@@ -1,0 +1,8 @@
+<!doctype html><html><head><meta charset="utf-8"><title>probe</title></head>
+<body style="background:#223;color:#cfc;font:14px monospace">
+<!-- Stands in for a chat/overlay URL panel. Counts its own loads so the spike can tell a move from a reload. -->
+<script>
+  const n = (+localStorage.getItem("probeLoads") || 0) + 1;
+  localStorage.setItem("probeLoads", String(n));
+  document.body.textContent = "iframe load #" + n + " at " + new Date().toLocaleTimeString();
+</script></body></html>
