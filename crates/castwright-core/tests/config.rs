@@ -360,3 +360,34 @@ fn load_resolves_relative_paths_against_the_config_folder() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn layers_flatten_nested_scenes_and_skip_audio_and_hidden() {
+    let c = Config::from_toml(BENCH).unwrap();
+    assert_eq!(
+        c.starting_scene().unwrap().id,
+        id("scope"),
+        "first scene by default"
+    );
+    let ids = |scene: &str| {
+        c.layers(&id(scene))
+            .iter()
+            .map(|l| l.source.id.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+    // scope: benchhud, pixy, hud-meter, logo, (mic is audio), alerts
+    assert_eq!(
+        ids("scope"),
+        ["benchhud", "pixy", "hud-meter", "logo", "alerts"]
+    );
+    // logic-analyzer nests overhead-bg (mevo) first; hud-meter is hidden
+    assert_eq!(ids("logic-analyzer"), ["mevo", "pulseview"]);
+    // starting-soon: music is audio-only
+    assert_eq!(ids("starting-soon"), ["logo"]);
+}
+
+#[test]
+fn program_scene_must_exist() {
+    let p = problems("schema_version = 1\nprogram_scene = \"nope\"\n");
+    assert_eq!(p, vec![Problem::UnknownProgramScene { scene: id("nope") }]);
+}

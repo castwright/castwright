@@ -18,6 +18,9 @@ pub struct Config {
     pub schema_version: u32,
     #[serde(default)]
     pub canvas: Canvas,
+    /// The scene on program at start. Defaults to the first scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_scene: Option<Id>,
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
     #[serde(default, rename = "scene", skip_serializing_if = "Vec::is_empty")]
@@ -28,6 +31,13 @@ pub struct Config {
     pub outputs: Vec<Output>,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// One layer of a flattened scene: a video source and the item that places it.
+#[derive(Debug, Clone, Copy)]
+pub struct Layer<'a> {
+    pub source: &'a Source,
+    pub item: &'a crate::model::SceneItem,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +70,7 @@ pub enum Problem {
     Alpha { scene: Id, index: usize, alpha: f32 },
     UnknownEncoder { output: Id, encoder: Id },
     BadColor { source: Id, color: String },
+    UnknownProgramScene { scene: Id },
 }
 
 impl fmt::Display for Problem {
@@ -113,6 +124,9 @@ impl fmt::Display for Problem {
             Problem::UnknownEncoder { output, encoder } => {
                 write!(f, "output `{output}` uses unknown encoder `{encoder}`")
             }
+            Problem::UnknownProgramScene { scene } => {
+                write!(f, "`program_scene` names unknown scene `{scene}`")
+            }
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -129,6 +143,7 @@ impl Config {
         Self {
             schema_version: SCHEMA_VERSION,
             canvas: Canvas::default(),
+            program_scene: None,
             sources: vec![],
             scenes: vec![],
             encoders: vec![],
@@ -210,6 +225,44 @@ impl Config {
         self.scenes.iter().find(|s| &s.id == id)
     }
 
+    /// The scene to put on program at start: `program_scene`, else the first scene.
+    pub fn starting_scene(&self) -> Option<&Scene> {
+        match &self.program_scene {
+            Some(id) => self.scene(id),
+            None => self.scenes.first(),
+        }
+    }
+
+    /// A scene's visible video layers, bottom to top, with nested scenes flattened in place.
+    /// Audio-only sources and hidden items are left out. Call on a validated config (no loops).
+    pub fn layers(&self, scene: &Id) -> Vec<Layer<'_>> {
+        let mut out = Vec::new();
+        self.collect_layers(scene, &mut out, 0);
+        out
+    }
+
+    fn collect_layers<'a>(&'a self, scene: &Id, out: &mut Vec<Layer<'a>>, depth: usize) {
+        let Some(scene) = self.scene(scene) else {
+            return;
+        };
+        if depth > 16 {
+            return; // validation rejects loops; this is a backstop
+        }
+        for item in scene.items.iter().filter(|i| i.visible) {
+            match item.target() {
+                Some(ItemTarget::Scene(id)) => self.collect_layers(id, out, depth + 1),
+                Some(ItemTarget::Source(id)) => {
+                    if let Some(source) = self.source(id)
+                        && source.kind.has_video()
+                    {
+                        out.push(Layer { source, item });
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     /// Every problem with this config. Empty means valid.
     pub fn validate(&self) -> Vec<Problem> {
         let mut problems = Vec::new();
@@ -269,6 +322,11 @@ impl Config {
                     });
                 }
             }
+        }
+        if let Some(p) = &self.program_scene
+            && !scene_ids.contains(p)
+        {
+            problems.push(Problem::UnknownProgramScene { scene: p.clone() });
         }
         if let Some(path) = self.find_scene_cycle() {
             problems.push(Problem::SceneCycle { path });

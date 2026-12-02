@@ -18,8 +18,30 @@ const DEFAULT_BIND: &str = "127.0.0.1:4466";
 /// How often the supervisor polls its units.
 const TICK: Duration = Duration::from_millis(250);
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    headless_gl_if_no_display();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+/// The engine usually runs without a display (a service, or over SSH). Point GStreamer's
+/// OpenGL at headless EGL then, so the GPU compositor still works.
+#[allow(unsafe_code)]
+fn headless_gl_if_no_display() {
+    let has_display =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    if !has_display && std::env::var_os("GST_GL_WINDOW").is_none() {
+        // SAFETY: called first thing in main, before the runtime or any other thread exists.
+        unsafe {
+            std::env::set_var("GST_GL_WINDOW", "surfaceless");
+            std::env::set_var("GST_GL_PLATFORM", "egl");
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -44,6 +66,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     warn!(source = %source.id, "this build can't run that source kind yet; skipping")
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(scene) = config.starting_scene() {
+            info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
+            sup.add("program", program_unit(&config, &scene.id), now);
         }
     }
 
@@ -91,6 +118,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn source_unit(
     source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
+    castwright_media::source_unit_in(source, media_context())
+}
+
+/// The engine's one media context: capabilities, restore tokens, browser host, frame registry.
+#[cfg(target_os = "linux")]
+fn media_context() -> &'static castwright_media::Context {
     use std::sync::OnceLock;
 
     use castwright_engine::tokens::FileTokenStore;
@@ -113,7 +146,7 @@ fn source_unit(
     }
 
     static CTX: OnceLock<castwright_media::Context> = OnceLock::new();
-    let ctx = CTX.get_or_init(|| {
+    CTX.get_or_init(|| {
         let path = std::env::var_os("CASTWRIGHT_TOKENS")
             .map(std::path::PathBuf::from)
             .or_else(FileTokenStore::default_path)
@@ -122,8 +155,67 @@ fn source_unit(
         let ctx = castwright_media::Context::detect();
         info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, "media");
         castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
-    });
-    castwright_media::source_unit_in(source, ctx)
+    })
+}
+
+/// The program compositor for a scene.
+#[cfg(target_os = "linux")]
+fn program_unit(
+    config: &Config,
+    scene: &castwright_core::model::Id,
+) -> Box<dyn castwright_core::unit::Unit> {
+    use castwright_core::model::SourceKind;
+    use castwright_media::compositor::{Canvas, CompositorUnit, Placement};
+    let ctx = media_context();
+    let layers = config
+        .layers(scene)
+        .into_iter()
+        .map(|l| {
+            let (x, y, width, height) = l
+                .item
+                .transform
+                .as_ref()
+                .map(|t| {
+                    (
+                        t.x.round() as i32,
+                        t.y.round() as i32,
+                        t.width.round() as i32,
+                        t.height.round() as i32,
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0));
+            Placement {
+                source: l.source.id.as_str().into(),
+                x,
+                y,
+                width,
+                height,
+                alpha: f64::from(l.item.alpha),
+                transparent: matches!(
+                    l.source.kind,
+                    SourceKind::Browser { .. }
+                        | SourceKind::Image { .. }
+                        | SourceKind::Color { .. }
+                        | SourceKind::WindowCapture { .. }
+                ),
+            }
+        })
+        .collect();
+    let c = &config.canvas;
+    let mut unit = CompositorUnit::new(
+        Canvas {
+            width: c.width,
+            height: c.height,
+            fps: c.fps,
+        },
+        layers,
+        ctx.frames.clone(),
+        ctx.caps,
+    );
+    if let Some(png) = std::env::var_os("CASTWRIGHT_PROGRAM_PREVIEW") {
+        unit = unit.preview_png(png);
+    }
+    Box::new(unit)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -9,7 +9,7 @@ pub mod frame_shm;
 pub mod model;
 pub mod unit;
 
-pub use config::{Config, ConfigError, Problem, SCHEMA_VERSION};
+pub use config::{Config, ConfigError, Layer, Problem, SCHEMA_VERSION};
 
 use serde::Serialize;
 

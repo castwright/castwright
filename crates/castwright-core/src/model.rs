@@ -194,6 +194,21 @@ pub fn parse_color(s: &str) -> Option<u32> {
     }
 }
 
+impl SourceKind {
+    /// Whether the source produces a picture (as opposed to audio only).
+    pub fn has_video(&self) -> bool {
+        const AUDIO: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac"];
+        match self {
+            SourceKind::PipewireAudio { .. } => false,
+            SourceKind::Media { path, .. } => !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| AUDIO.contains(&e.to_ascii_lowercase().as_str())),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum V4l2Format {
