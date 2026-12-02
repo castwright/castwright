@@ -344,6 +344,10 @@ pub enum Filter {
     ImageMask { path: PathBuf },
     /// Basic colour adjustment. Neutral values leave the picture unchanged.
     Color {
+        /// Multiply every pixel by this colour (`#rrggbb`) — OBS's "colour multiply".
+        /// `#999999` darkens to 60 %.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        multiply: Option<String>,
         #[serde(default)]
         brightness: f32,
         #[serde(default = "one")]

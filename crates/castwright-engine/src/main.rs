@@ -39,6 +39,11 @@ fn headless_gl_if_no_display() {
             std::env::set_var("GST_GL_PLATFORM", "egl");
         }
     }
+    if std::env::var_os("GST_GL_API").is_none() {
+        // The colour shader is GLSL ES 1.00; GLES 2 runs it the same on every driver.
+        // SAFETY: as above — before any other thread exists.
+        unsafe { std::env::set_var("GST_GL_API", "gles2") };
+    }
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -164,8 +169,8 @@ fn program_unit(
     config: &Config,
     scene: &castwright_core::model::Id,
 ) -> Box<dyn castwright_core::unit::Unit> {
-    use castwright_core::model::SourceKind;
-    use castwright_media::compositor::{Canvas, CompositorUnit, Placement};
+    use castwright_core::model::{Filter, SourceKind};
+    use castwright_media::compositor::{Canvas, ColorAdjust, CompositorUnit, Placement};
     let ctx = media_context();
     let layers = config
         .layers(scene)
@@ -190,7 +195,15 @@ fn program_unit(
                 y,
                 width,
                 height,
-                alpha: f64::from(l.item.alpha),
+                // A colour filter's opacity multiplies the item's own alpha.
+                alpha: l
+                    .item
+                    .filters
+                    .iter()
+                    .fold(f64::from(l.item.alpha), |a, f| match f {
+                        Filter::Color { opacity, .. } => a * f64::from(*opacity),
+                        _ => a,
+                    }),
                 transparent: matches!(
                     l.source.kind,
                     SourceKind::Browser { .. }
@@ -198,6 +211,38 @@ fn program_unit(
                         | SourceKind::Color { .. }
                         | SourceKind::WindowCapture { .. }
                 ),
+                crop: [
+                    l.item.crop.left,
+                    l.item.crop.top,
+                    l.item.crop.right,
+                    l.item.crop.bottom,
+                ],
+                mask: l.item.filters.iter().find_map(|f| match f {
+                    Filter::ImageMask { path } => Some(path.clone()),
+                    _ => None,
+                }),
+                color: l.item.filters.iter().find_map(|f| match f {
+                    Filter::Color {
+                        multiply,
+                        brightness,
+                        contrast,
+                        saturation,
+                        ..
+                    } => Some(ColorAdjust {
+                        multiply: multiply
+                            .as_deref()
+                            .and_then(castwright_core::model::parse_color)
+                            .map(|argb| {
+                                let ch = |shift: u32| ((argb >> shift) & 0xFF) as f32 / 255.0;
+                                [ch(16), ch(8), ch(0)]
+                            })
+                            .unwrap_or([1.0; 3]),
+                        brightness: *brightness,
+                        contrast: *contrast,
+                        saturation: *saturation,
+                    }),
+                    _ => None,
+                }),
             }
         })
         .collect();

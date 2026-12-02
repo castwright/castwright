@@ -26,7 +26,12 @@ pub struct PipelineUnit {
     fps: Option<f32>,
     looping: bool,
     mailbox: Mailbox,
+    setup: Option<Setup>,
 }
+
+/// Configures a freshly parsed pipeline before it plays (properties gst-launch syntax can't
+/// express, like shader source).
+pub type Setup = Box<dyn Fn(&gst::Pipeline) -> Result<(), String> + Send>;
 
 impl PipelineUnit {
     pub fn new(desc: impl Into<String>, stall_after: Duration) -> Self {
@@ -41,7 +46,14 @@ impl PipelineUnit {
             fps: None,
             looping: false,
             mailbox: Mailbox::default(),
+            setup: None,
         }
+    }
+
+    /// Run `setup` on each freshly parsed pipeline, before it plays.
+    pub fn with_setup(mut self, setup: Setup) -> Self {
+        self.setup = Some(setup);
+        self
     }
 
     /// Deliver frames into an existing mailbox (a unit that builds its pipeline late).
@@ -102,6 +114,9 @@ impl Unit for PipelineUnit {
                     })
                     .build(),
             );
+        }
+        if let Some(setup) = &self.setup {
+            setup(&pipeline)?;
         }
         share_va_display(&pipeline);
         pipeline
