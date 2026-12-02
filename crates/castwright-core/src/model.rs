@@ -120,6 +120,9 @@ pub enum SourceKind {
     /// An SRT caller, e.g. a network camera. Offline after `stall_timeout_s` without frames.
     Srt {
         uri: String,
+        /// What the sender encodes. Mevo cameras send HEVC.
+        #[serde(default = "default_srt_codec")]
+        codec: Codec,
         #[serde(default = "default_srt_latency_ms")]
         latency_ms: u32,
         #[serde(default = "default_stall_timeout_s")]
@@ -198,6 +201,9 @@ impl AudioPolicy {
     }
 }
 
+fn default_srt_codec() -> Codec {
+    Codec::Hevc
+}
 fn default_srt_latency_ms() -> u32 {
     300
 }

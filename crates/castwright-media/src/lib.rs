@@ -4,7 +4,7 @@
 //!
 //! GStreamer support is behind the `gst` feature (on for Linux builds of the engine).
 
-use castwright_core::model::{Source, SourceKind, V4l2Format};
+use castwright_core::model::{Codec, Source, SourceKind, V4l2Format};
 
 #[cfg(feature = "gst")]
 pub mod pipeline;
@@ -85,6 +85,26 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             };
             Some(format!(
                 "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {}",
+                tail(caps)
+            ))
+        }
+        SourceKind::Srt {
+            uri,
+            codec,
+            latency_ms,
+            ..
+        } => {
+            let (parse, hw, sw) = match codec {
+                Codec::Hevc => ("h265parse", "vah265dec", "avdec_h265"),
+                Codec::H264 => ("h264parse", "vah264dec", "avdec_h264"),
+            };
+            let dec = if caps.va { hw } else { sw };
+            let sep = if uri.contains('?') { '&' } else { '?' };
+            // Only the video pad of the demuxer is linked: the camera's embedded audio track
+            // (`audio = "drop"`) is never parsed or decoded. Audio passthrough arrives with the
+            // mixer (castwright/castwright#40).
+            Some(format!(
+                "srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\" ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
                 tail(caps)
             ))
         }
@@ -191,6 +211,39 @@ mod tests {
         assert!(
             d.contains("leaky=downstream"),
             "a slow consumer drops frames instead of blocking the camera: {d}"
+        );
+    }
+
+    #[test]
+    fn srt_camera_decodes_only_video_with_its_codec() {
+        let mevo = src(SourceKind::Srt {
+            uri: "srt://192.0.2.33:4201".into(),
+            codec: Codec::Hevc,
+            latency_ms: 300,
+            stall_timeout_s: 3,
+        });
+        let d = source_pipeline(&mevo, VA).unwrap();
+        assert!(
+            d.starts_with(r#"srtsrc uri="srt://192.0.2.33:4201?mode=caller&latency=300""#),
+            "{d}"
+        );
+        assert!(
+            d.contains("h265parse ! vah265dec") && !d.contains("aac"),
+            "{d}"
+        );
+        let sw = source_pipeline(&mevo, SW).unwrap();
+        assert!(sw.contains("avdec_h265"), "{sw}");
+        let h264 = src(SourceKind::Srt {
+            uri: "srt://h:1?streamid=x".into(),
+            codec: Codec::H264,
+            latency_ms: 120,
+            stall_timeout_s: 3,
+        });
+        let d = source_pipeline(&h264, VA).unwrap();
+        assert!(
+            d.contains(r#"uri="srt://h:1?streamid=x&mode=caller&latency=120""#)
+                && d.contains("vah264dec"),
+            "{d}"
         );
     }
 

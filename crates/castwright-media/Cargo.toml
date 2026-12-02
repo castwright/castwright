@@ -18,3 +18,7 @@ gst = ["dep:gstreamer"]
 [dependencies]
 castwright-core.workspace = true
 gstreamer = { workspace = true, optional = true }
+
+# Only the GStreamer-backed tests use it, and those only build with the `gst` feature (Linux).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gstreamer.workspace = true
