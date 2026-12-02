@@ -5,6 +5,7 @@
 //! (castwright/castwright#45) lands here too.
 
 mod auth;
+pub mod obs;
 pub mod ws;
 
 use std::sync::Arc;
@@ -297,15 +298,44 @@ pub fn router_with_status(status: StatusFn) -> Router {
 /// The full router: health, status, the WebSocket API at `/ws`, and — when the engine has
 /// them — scene switching, the audio mixer and going live.
 pub fn router_with(status: StatusFn, controls: Controls) -> Router {
-    let state = AppState {
-        status,
-        program: controls.program,
-        audio: controls.audio,
-        live: controls.live,
-        events: tokio::sync::broadcast::channel(64).0,
-        token: controls.token.map(Arc::from),
-        catalog: Arc::new(controls.catalog),
-    };
+    Api::new(status, controls).router()
+}
+
+/// The API over one set of controls. Its routers share an event channel, so a scene switched
+/// over one protocol is announced on every other.
+#[derive(Clone)]
+pub struct Api {
+    state: AppState,
+}
+
+impl Api {
+    pub fn new(status: StatusFn, controls: Controls) -> Self {
+        Self {
+            state: AppState {
+                status,
+                program: controls.program,
+                audio: controls.audio,
+                live: controls.live,
+                events: tokio::sync::broadcast::channel(64).0,
+                token: controls.token.map(Arc::from),
+                catalog: Arc::new(controls.catalog),
+            },
+        }
+    }
+
+    /// The native API: HTTP routes, `/ws` and the control page.
+    pub fn router(&self) -> Router {
+        native_router(self.state.clone())
+    }
+
+    /// The obs-websocket v5 subset, for tools built for OBS. `password` turns on its
+    /// challenge–response auth; without one, serve it on loopback only.
+    pub fn obs_router(&self, password: Option<String>) -> Router {
+        obs::router(self.state.clone(), password)
+    }
+}
+
+fn native_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(control_page))
         .route("/health", get(|| async { Json(Health::ok()) }))

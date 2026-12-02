@@ -389,11 +389,13 @@ name = "castwright-api"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "castwright-core",
  "futures-util",
  "http-body-util",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "tower",

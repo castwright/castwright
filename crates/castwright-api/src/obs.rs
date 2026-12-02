@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A subset of obs-websocket v5, so tools built for OBS (benchhud's tools dock, Stream Deck,
+//! Touch Portal, Streamer.bot) can drive Castwright. JSON only (`obswebsocket.json`, or no
+//! subprotocol); msgpack isn't offered.
+//!
+//! Scenes and inputs go by their Castwright **names**, the way OBS tools expect; the scene's
+//! id doubles as its UUID. Requests:
+//!
+//! - General: `GetVersion`, `GetStats`
+//! - Scenes: `GetSceneList`, `GetCurrentProgramScene`, `SetCurrentProgramScene`
+//! - Stream (Castwright's go-live: every enabled output): `GetStreamStatus`, `StartStream`,
+//!   `StopStream`, `ToggleStream`
+//! - Inputs: `GetInputMute`, `SetInputMute`, `ToggleInputMute`
+//!
+//! Anything else answers status 204 (unknown request type), as OBS does for requests it
+//! doesn't have. Events: `CurrentProgramSceneChanged` (Scenes), `StreamStateChanged`
+//! (Outputs), `InputMuteStateChanged` (Inputs) — whichever protocol made the change.
+//! Recording and scene-item requests come later: Castwright records as part of going live.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::response::Response;
+use axum::routing::get;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::{ApiError, AppState, StripChange, SwitchRequest, TransitionKind};
+
+/// The obs-websocket version whose protocol this follows.
+const OBS_WEBSOCKET_VERSION: &str = "5.5.0";
+const RPC_VERSION: u64 = 1;
+
+mod op {
+    pub const HELLO: u64 = 0;
+    pub const IDENTIFY: u64 = 1;
+    pub const IDENTIFIED: u64 = 2;
+    pub const REIDENTIFY: u64 = 3;
+    pub const EVENT: u64 = 5;
+    pub const REQUEST: u64 = 6;
+    pub const RESPONSE: u64 = 7;
+    pub const BATCH: u64 = 8;
+    pub const BATCH_RESPONSE: u64 = 9;
+}
+
+/// WebSocket close codes from the spec.
+mod close {
+    pub const MESSAGE_DECODE_ERROR: u16 = 4002;
+    pub const UNKNOWN_OP_CODE: u16 = 4006;
+    pub const NOT_IDENTIFIED: u16 = 4007;
+    pub const ALREADY_IDENTIFIED: u16 = 4008;
+    pub const AUTHENTICATION_FAILED: u16 = 4009;
+    pub const UNSUPPORTED_RPC_VERSION: u16 = 4010;
+}
+
+/// Request status codes from the spec.
+mod status {
+    pub const SUCCESS: u16 = 100;
+    pub const UNKNOWN_REQUEST_TYPE: u16 = 204;
+    pub const MISSING_REQUEST_FIELD: u16 = 300;
+    pub const INVALID_REQUEST_FIELD_TYPE: u16 = 401;
+    pub const OUTPUT_RUNNING: u16 = 500;
+    pub const OUTPUT_NOT_RUNNING: u16 = 501;
+    pub const RESOURCE_NOT_FOUND: u16 = 600;
+    pub const REQUEST_PROCESSING_FAILED: u16 = 702;
+}
+
+/// Event subscription bits.
+mod intent {
+    pub const SCENES: u32 = 1 << 2;
+    pub const INPUTS: u32 = 1 << 3;
+    pub const OUTPUTS: u32 = 1 << 6;
+    /// Every non-high-volume category, OBS's default when a client doesn't say.
+    pub const ALL: u32 = (1 << 11) - 1;
+}
+
+const REQUESTS: &[&str] = &[
+    "GetVersion",
+    "GetStats",
+    "GetSceneList",
+    "GetCurrentProgramScene",
+    "SetCurrentProgramScene",
+    "GetStreamStatus",
+    "StartStream",
+    "StopStream",
+    "ToggleStream",
+    "GetInputMute",
+    "SetInputMute",
+    "ToggleInputMute",
+];
+
+#[derive(Clone)]
+struct ObsState {
+    api: AppState,
+    password: Option<Arc<str>>,
+}
+
+pub(crate) fn router(api: AppState, password: Option<String>) -> Router {
+    Router::new().route("/", get(upgrade)).with_state(ObsState {
+        api,
+        password: password.filter(|p| !p.is_empty()).map(Arc::from),
+    })
+}
+
+async fn upgrade(State(s): State<ObsState>, ws: WebSocketUpgrade) -> Response {
+    ws.protocols(["obswebsocket.json"])
+        .on_upgrade(move |socket| session(socket, s))
+}
+
+/// The spec's challenge–response: base64(sha256(base64(sha256(password + salt)) + challenge)).
+pub fn auth_response(password: &str, salt: &str, challenge: &str) -> String {
+    let secret = B64.encode(Sha256::digest(format!("{password}{salt}")));
+    B64.encode(Sha256::digest(format!("{secret}{challenge}")))
+}
+
+fn random_b64() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut bytes);
+    }
+    B64.encode(bytes)
+}
+
+fn msg(op: u64, d: Value) -> Message {
+    Message::text(json!({ "op": op, "d": d }).to_string())
+}
+
+async fn close_with(socket: &mut WebSocket, code: u16, reason: &str) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
+async fn session(mut socket: WebSocket, s: ObsState) {
+    let mut events = s.api.events.subscribe();
+    let auth = s
+        .password
+        .as_ref()
+        .map(|p| (p.clone(), random_b64(), random_b64()));
+    let mut hello = json!({
+        "obsWebSocketVersion": OBS_WEBSOCKET_VERSION,
+        "rpcVersion": RPC_VERSION,
+    });
+    if let Some((_, salt, challenge)) = &auth {
+        hello["authentication"] = json!({ "challenge": challenge, "salt": salt });
+    }
+    if socket.send(msg(op::HELLO, hello)).await.is_err() {
+        return;
+    }
+
+    let mut subscriptions: Option<u32> = None; // Some once identified
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let text = match incoming {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                    Some(Ok(_)) => continue,
+                };
+                let Ok(m) = serde_json::from_str::<Value>(&text) else {
+                    return close_with(&mut socket, close::MESSAGE_DECODE_ERROR, "not JSON").await;
+                };
+                let (Some(code), d) = (m["op"].as_u64(), m["d"].clone()) else {
+                    return close_with(&mut socket, close::MESSAGE_DECODE_ERROR, "no op").await;
+                };
+                let reply = match code {
+                    op::IDENTIFY => {
+                        if subscriptions.is_some() {
+                            return close_with(&mut socket, close::ALREADY_IDENTIFIED, "already identified").await;
+                        }
+                        if d["rpcVersion"].as_u64() != Some(RPC_VERSION) {
+                            return close_with(&mut socket, close::UNSUPPORTED_RPC_VERSION, "rpcVersion 1 only").await;
+                        }
+                        if let Some((password, salt, challenge)) = &auth {
+                            let given = d["authentication"].as_str().unwrap_or_default();
+                            let want = auth_response(password, salt, challenge);
+                            if !crate::auth::same(given, &want) {
+                                return close_with(&mut socket, close::AUTHENTICATION_FAILED, "authentication failed").await;
+                            }
+                        }
+                        subscriptions = Some(subs(&d));
+                        msg(op::IDENTIFIED, json!({ "negotiatedRpcVersion": RPC_VERSION }))
+                    }
+                    _ if subscriptions.is_none() => {
+                        return close_with(&mut socket, close::NOT_IDENTIFIED, "identify first").await;
+                    }
+                    op::REIDENTIFY => {
+                        subscriptions = Some(subs(&d));
+                        msg(op::IDENTIFIED, json!({ "negotiatedRpcVersion": RPC_VERSION }))
+                    }
+                    op::REQUEST => msg(op::RESPONSE, s.api.obs_request(&d).await),
+                    op::BATCH => msg(op::BATCH_RESPONSE, s.api.obs_batch(&d).await),
+                    _ => return close_with(&mut socket, close::UNKNOWN_OP_CODE, "unknown op").await,
+                };
+                if socket.send(reply).await.is_err() {
+                    return;
+                }
+            }
+            ev = events.recv() => {
+                let e = match ev {
+                    Ok(e) => e,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                };
+                let Some(mask) = subscriptions else { continue };
+                if let Some((kind, bit, data)) = s.api.obs_event(e.event, &e.data)
+                    && mask & bit != 0
+                    && socket
+                        .send(msg(op::EVENT, json!({ "eventType": kind, "eventIntent": bit, "eventData": data })))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn subs(d: &Value) -> u32 {
+    d["eventSubscriptions"]
+        .as_u64()
+        .map_or(intent::ALL, |b| b as u32)
+}
+
+type ObsReply = Result<Option<Value>, (u16, String)>;
+
+fn field<'a>(data: &'a Value, name: &str) -> Result<&'a Value, (u16, String)> {
+    match data.get(name) {
+        Some(v) if !v.is_null() => Ok(v),
+        _ => Err((
+            status::MISSING_REQUEST_FIELD,
+            format!("Your request is missing the `{name}` field."),
+        )),
+    }
+}
+
+fn str_field<'a>(data: &'a Value, name: &str) -> Result<&'a str, (u16, String)> {
+    field(data, name)?.as_str().ok_or_else(|| {
+        (
+            status::INVALID_REQUEST_FIELD_TYPE,
+            format!("The field `{name}` must be a string."),
+        )
+    })
+}
+
+fn bool_field(data: &Value, name: &str) -> Result<bool, (u16, String)> {
+    field(data, name)?.as_bool().ok_or_else(|| {
+        (
+            status::INVALID_REQUEST_FIELD_TYPE,
+            format!("The field `{name}` must be a boolean."),
+        )
+    })
+}
+
+fn not_found(e: ApiError) -> (u16, String) {
+    (status::RESOURCE_NOT_FOUND, e.message)
+}
+
+impl AppState {
+    fn scene_name(&self, id: &str) -> String {
+        self.catalog
+            .scenes
+            .iter()
+            .find(|s| s.id == id)
+            .map_or_else(|| id.to_string(), |s| s.name.clone())
+    }
+
+    /// A scene by name (what OBS tools send) or by id (what `sceneUuid` carries).
+    fn scene_id(&self, name: Option<&str>, uuid: Option<&str>) -> Option<String> {
+        if let Some(n) = name
+            && let Some(s) = self.catalog.scenes.iter().find(|s| s.name == n)
+        {
+            return Some(s.id.clone());
+        }
+        name.or(uuid).map(str::to_string)
+    }
+
+    fn input_name(&self, source: &str) -> String {
+        self.catalog
+            .units
+            .iter()
+            .find(|u| u.id == source && u.role == "source")
+            .map_or_else(|| source.to_string(), |u| u.name.clone())
+    }
+
+    /// An input by name or id; must be an audio strip.
+    fn input_source(&self, data: &Value) -> Result<String, (u16, String)> {
+        let name = data.get("inputName").and_then(Value::as_str);
+        let uuid = data.get("inputUuid").and_then(Value::as_str);
+        if name.is_none() && uuid.is_none() {
+            return Err((
+                status::MISSING_REQUEST_FIELD,
+                "Your request is missing the `inputName` field.".into(),
+            ));
+        }
+        let strips = self.get_audio().map_err(not_found)?;
+        let ids: Vec<String> = strips["strips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["source"].as_str().map(String::from))
+            .collect();
+        ids.into_iter()
+            .find(|id| {
+                Some(self.input_name(id).as_str()) == name || Some(id.as_str()) == uuid.or(name)
+            })
+            .ok_or_else(|| {
+                (
+                    status::RESOURCE_NOT_FOUND,
+                    format!(
+                        "No audio input named `{}`.",
+                        name.or(uuid).unwrap_or_default()
+                    ),
+                )
+            })
+    }
+
+    fn input_muted(&self, source: &str) -> Result<bool, (u16, String)> {
+        let strips = self.get_audio().map_err(not_found)?;
+        Ok(strips["strips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["source"] == source)
+            .and_then(|s| s["mute"].as_bool())
+            .unwrap_or(false))
+    }
+
+    fn program_scene(&self) -> Result<String, (u16, String)> {
+        Ok(self.get_program().map_err(not_found)?["scene"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    fn stream_status(&self) -> Value {
+        let since = self
+            .live
+            .as_ref()
+            .and_then(|l| l.live_since())
+            .and_then(|t| t.elapsed().ok());
+        let ms = since.map_or(0, |d| d.as_millis() as u64);
+        let units = self.status();
+        let bytes: f64 = self
+            .catalog
+            .units
+            .iter()
+            .filter(|u| u.role == "output")
+            .filter_map(|u| units["units"][&u.id]["kbps"].as_f64())
+            .sum();
+        json!({
+            "outputActive": since.is_some(),
+            "outputReconnecting": self.catalog.units.iter().filter(|u| u.role == "output").any(|u| {
+                matches!(units["units"][&u.id]["state"].as_str(), Some("offline" | "stalled"))
+            }),
+            "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
+            "outputDuration": ms,
+            "outputCongestion": 0.0,
+            "outputBytes": (bytes * 125.0 * ms as f64 / 1000.0) as u64,
+            "outputSkippedFrames": 0,
+            "outputTotalFrames": 0,
+        })
+    }
+
+    async fn set_stream(&self, live: bool) -> ObsReply {
+        let on = self.stream_status()["outputActive"].as_bool() == Some(true);
+        match (live, on) {
+            (true, true) => Err((status::OUTPUT_RUNNING, "The stream is already live.".into())),
+            (false, false) => Err((status::OUTPUT_NOT_RUNNING, "The stream isn't live.".into())),
+            _ => self
+                .set_live(live)
+                .await
+                .map(|_| None)
+                .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message)),
+        }
+    }
+
+    async fn obs_dispatch(&self, kind: &str, data: &Value) -> ObsReply {
+        match kind {
+            "GetVersion" => Ok(Some(json!({
+                "obsVersion": format!("castwright-{}", castwright_core::VERSION),
+                "obsWebSocketVersion": OBS_WEBSOCKET_VERSION,
+                "rpcVersion": RPC_VERSION,
+                "availableRequests": REQUESTS,
+                "supportedImageFormats": [],
+                "platform": std::env::consts::OS,
+                "platformDescription": format!("Castwright {}", castwright_core::VERSION),
+            }))),
+            "GetStats" => {
+                let st = self.status();
+                Ok(Some(json!({
+                    "cpuUsage": st["stats"]["cpu_percent"].as_f64().unwrap_or(0.0),
+                    "memoryUsage": 0.0,
+                    "availableDiskSpace": 0.0,
+                    "activeFps": st["units"]["program"]["fps"].as_f64().unwrap_or(0.0),
+                    "averageFrameRenderTime": 0.0,
+                    "renderSkippedFrames": 0,
+                    "renderTotalFrames": 0,
+                    "outputSkippedFrames": 0,
+                    "outputTotalFrames": 0,
+                    "webSocketSessionIncomingMessages": 0,
+                    "webSocketSessionOutgoingMessages": 0,
+                })))
+            }
+            "GetSceneList" => {
+                let p = self.get_program().map_err(not_found)?;
+                let current = p["scene"].as_str().unwrap_or_default();
+                // OBS lists scenes bottom-first: the top of its Scenes dock is the last entry.
+                let ids: Vec<&str> = p["scenes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .rev()
+                    .collect();
+                let scenes: Vec<Value> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| json!({ "sceneIndex": i, "sceneName": self.scene_name(id), "sceneUuid": id }))
+                    .collect();
+                Ok(Some(json!({
+                    "currentProgramSceneName": self.scene_name(current),
+                    "currentProgramSceneUuid": current,
+                    "currentPreviewSceneName": null,
+                    "currentPreviewSceneUuid": null,
+                    "scenes": scenes,
+                })))
+            }
+            "GetCurrentProgramScene" => {
+                let id = self.program_scene()?;
+                let name = self.scene_name(&id);
+                Ok(Some(json!({
+                    "sceneName": name, "sceneUuid": id,
+                    "currentProgramSceneName": name, "currentProgramSceneUuid": id,
+                })))
+            }
+            "SetCurrentProgramScene" => {
+                let name = data.get("sceneName").and_then(Value::as_str);
+                let uuid = data.get("sceneUuid").and_then(Value::as_str);
+                let Some(id) = self.scene_id(name, uuid) else {
+                    return Err((
+                        status::MISSING_REQUEST_FIELD,
+                        "Your request is missing the `sceneName` field.".into(),
+                    ));
+                };
+                self.switch(SwitchRequest {
+                    scene: id,
+                    transition: TransitionKind::Cut,
+                    duration_ms: 0,
+                })
+                .map(|_| None)
+                .map_err(not_found)
+            }
+            "GetStreamStatus" => Ok(Some(self.stream_status())),
+            "StartStream" => self.set_stream(true).await,
+            "StopStream" => self.set_stream(false).await,
+            "ToggleStream" => {
+                let on = self.stream_status()["outputActive"].as_bool() == Some(true);
+                self.set_stream(!on).await?;
+                Ok(Some(json!({ "outputActive": !on })))
+            }
+            "GetInputMute" => {
+                let source = self.input_source(data)?;
+                Ok(Some(json!({ "inputMuted": self.input_muted(&source)? })))
+            }
+            "SetInputMute" | "ToggleInputMute" => {
+                let source = self.input_source(data)?;
+                let mute = if kind == "SetInputMute" {
+                    bool_field(data, "inputMuted")?
+                } else {
+                    !self.input_muted(&source)?
+                };
+                self.set_strip(
+                    &source,
+                    StripChange {
+                        mute: Some(mute),
+                        ..Default::default()
+                    },
+                )
+                .map_err(not_found)?;
+                Ok((kind == "ToggleInputMute").then(|| json!({ "inputMuted": mute })))
+            }
+            _ => Err((
+                status::UNKNOWN_REQUEST_TYPE,
+                format!("Castwright doesn't support `{kind}` yet."),
+            )),
+        }
+    }
+
+    /// One Request's data in, one RequestResponse's data out.
+    async fn obs_request(&self, d: &Value) -> Value {
+        let id = d["requestId"].clone();
+        let kind = str_field(d, "requestType").unwrap_or_default().to_string();
+        let empty = json!({});
+        let data = d.get("requestData").unwrap_or(&empty);
+        let mut out = json!({ "requestType": kind, "requestId": id });
+        match self.obs_dispatch(&kind, data).await {
+            Ok(body) => {
+                out["requestStatus"] = json!({ "result": true, "code": status::SUCCESS });
+                if let Some(b) = body {
+                    out["responseData"] = b;
+                }
+            }
+            Err((code, comment)) => {
+                out["requestStatus"] = json!({ "result": false, "code": code, "comment": comment });
+            }
+        }
+        out
+    }
+
+    /// A RequestBatch, run in order; `haltOnFailure` stops at the first failure.
+    async fn obs_batch(&self, d: &Value) -> Value {
+        let halt = d["haltOnFailure"].as_bool().unwrap_or(false);
+        let mut results = Vec::new();
+        for r in d["requests"].as_array().into_iter().flatten() {
+            let res = self.obs_request(r).await;
+            let failed = res["requestStatus"]["result"] != true;
+            results.push(res);
+            if halt && failed {
+                break;
+            }
+        }
+        json!({ "requestId": d["requestId"], "results": results })
+    }
+
+    /// A Castwright event as an obs-websocket event: (type, intent bit, data).
+    fn obs_event(&self, event: &str, data: &Value) -> Option<(&'static str, u32, Value)> {
+        match event {
+            "program.scene" => {
+                let id = data["scene"].as_str()?;
+                Some((
+                    "CurrentProgramSceneChanged",
+                    intent::SCENES,
+                    json!({ "sceneName": self.scene_name(id), "sceneUuid": id }),
+                ))
+            }
+            "live" => {
+                let on = data["live"].as_bool()?;
+                Some((
+                    "StreamStateChanged",
+                    intent::OUTPUTS,
+                    json!({
+                        "outputActive": on,
+                        "outputState": if on { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" },
+                    }),
+                ))
+            }
+            "audio.strip" => {
+                let id = data["source"].as_str()?;
+                Some((
+                    "InputMuteStateChanged",
+                    intent::INPUTS,
+                    json!({ "inputName": self.input_name(id), "inputUuid": id, "inputMuted": data["mute"] }),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auth_response;
+
+    #[test]
+    fn auth_matches_the_spec_and_benchhud() {
+        // Computed with benchhud's protocol.auth_response("supersecretpassword", salt, challenge).
+        assert_eq!(
+            auth_response(
+                "supersecretpassword",
+                "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=",
+                "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY="
+            ),
+            "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4="
+        );
+    }
+}
