@@ -60,17 +60,54 @@ pub enum ConfigError {
 /// One thing wrong with a config. Validation reports all of them, not just the first.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Problem {
-    DuplicateId { kind: &'static str, id: Id },
-    EmptyId { kind: &'static str },
-    ZeroSize { what: String },
-    ItemTarget { scene: Id, index: usize },
-    UnknownSource { scene: Id, index: usize, source: Id },
-    UnknownScene { scene: Id, index: usize, target: Id },
-    SceneCycle { path: Vec<Id> },
-    Alpha { scene: Id, index: usize, alpha: f32 },
-    UnknownEncoder { output: Id, encoder: Id },
-    BadColor { source: Id, color: String },
-    UnknownProgramScene { scene: Id },
+    DuplicateId {
+        kind: &'static str,
+        id: Id,
+    },
+    EmptyId {
+        kind: &'static str,
+    },
+    ZeroSize {
+        what: String,
+    },
+    ItemTarget {
+        scene: Id,
+        index: usize,
+    },
+    UnknownSource {
+        scene: Id,
+        index: usize,
+        source: Id,
+    },
+    UnknownScene {
+        scene: Id,
+        index: usize,
+        target: Id,
+    },
+    SceneCycle {
+        path: Vec<Id>,
+    },
+    Alpha {
+        scene: Id,
+        index: usize,
+        alpha: f32,
+    },
+    Rotation {
+        scene: Id,
+        index: usize,
+        rotation: u16,
+    },
+    UnknownEncoder {
+        output: Id,
+        encoder: Id,
+    },
+    BadColor {
+        source: Id,
+        color: String,
+    },
+    UnknownProgramScene {
+        scene: Id,
+    },
 }
 
 impl fmt::Display for Problem {
@@ -119,6 +156,16 @@ impl fmt::Display for Problem {
                 write!(
                     f,
                     "scene `{scene}` item {index} has alpha {alpha}; it must be 0.0–1.0"
+                )
+            }
+            Problem::Rotation {
+                scene,
+                index,
+                rotation,
+            } => {
+                write!(
+                    f,
+                    "scene `{scene}` item {index} has rotation {rotation}; it must be 0, 90, 180 or 270"
                 )
             }
             Problem::UnknownEncoder { output, encoder } => {
@@ -319,6 +366,13 @@ impl Config {
                         scene: scene.id.clone(),
                         index,
                         alpha: item.alpha,
+                    });
+                }
+                if !matches!(item.rotation, 0 | 90 | 180 | 270) {
+                    problems.push(Problem::Rotation {
+                        scene: scene.id.clone(),
+                        index,
+                        rotation: item.rotation,
                     });
                 }
             }

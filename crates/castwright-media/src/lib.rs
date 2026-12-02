@@ -227,12 +227,19 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
                 Codec::H264 => ("h264parse", "vah264dec", "avdec_h264"),
             };
             let dec = if caps.va { hw } else { sw };
-            let sep = if uri.contains('?') { '&' } else { '?' };
+            // A `udp://` uri reads MPEG-TS from a local relay (the bench's mevo-watch copies the
+            // camera's SRT feed to UDP for OBS); anything else is an SRT caller.
+            let input = if uri.starts_with("udp://") {
+                format!("udpsrc uri=\"{uri}\"")
+            } else {
+                let sep = if uri.contains('?') { '&' } else { '?' };
+                format!("srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\"")
+            };
             // Only the video pad of the demuxer is linked: the camera's embedded audio track
             // (`audio = "drop"`) is never parsed or decoded. Audio passthrough arrives with the
             // mixer (castwright/castwright#40).
             Some(format!(
-                "srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\" ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
+                "{input} ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
                 tail(if caps.va { FROM_VA } else { SYSTEM })
             ))
         }
@@ -496,6 +503,17 @@ mod tests {
             d.contains(r#"uri="srt://h:1?streamid=x&mode=caller&latency=120""#)
                 && d.contains("vah264dec"),
             "{d}"
+        );
+        let relay = src(SourceKind::Srt {
+            uri: "udp://127.0.0.1:4202".into(),
+            codec: Codec::Hevc,
+            latency_ms: 300,
+            stall_timeout_s: 3,
+        });
+        let d = source_pipeline(&relay, VA).unwrap();
+        assert!(
+            d.starts_with(r#"udpsrc uri="udp://127.0.0.1:4202" ! tsdemux"#),
+            "a udp relay is read as MPEG-TS without SRT options: {d}"
         );
     }
 
