@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use castwright_core::model::{AudioPolicy, Filter, Id, ItemTarget, OutputKind, SourceKind};
+use castwright_core::{Config, ConfigError, Problem, SCHEMA_VERSION};
+use pretty_assertions::assert_eq;
+
+const BENCH: &str = include_str!("fixtures/bench.toml");
+
+fn id(s: &str) -> Id {
+    Id::new(s)
+}
+
+fn problems(text: &str) -> Vec<Problem> {
+    match Config::from_toml(text) {
+        Err(ConfigError::Invalid(p)) => p,
+        other => panic!("expected validation problems, got {other:?}"),
+    }
+}
+
+#[test]
+fn bench_fixture_loads_and_validates() {
+    let c = Config::from_toml(BENCH).unwrap();
+    assert_eq!(c.sources.len(), 9);
+    assert_eq!(c.scenes.len(), 4);
+    assert_eq!(c.encoders.len(), 2);
+    assert_eq!(c.outputs.len(), 3);
+
+    let mevo = c.source(&id("mevo")).unwrap();
+    assert_eq!(mevo.audio, AudioPolicy::Drop);
+    match &mevo.kind {
+        SourceKind::Srt {
+            latency_ms,
+            stall_timeout_s,
+            ..
+        } => {
+            assert_eq!(
+                (*latency_ms, *stall_timeout_s),
+                (300, 3),
+                "SRT defaults apply"
+            );
+        }
+        k => panic!("mevo should be srt, got {k:?}"),
+    }
+    assert!(matches!(
+        c.source(&id("music")).unwrap().kind,
+        SourceKind::Media { looping: true, .. }
+    ));
+
+    let la = c.scene(&id("logic-analyzer")).unwrap();
+    assert_eq!(
+        la.items[0].target(),
+        Some(ItemTarget::Scene(&id("overhead-bg")))
+    );
+    assert_eq!(la.items[1].crop.top, 30);
+    assert!(!la.items[2].visible);
+
+    let scope = c.scene(&id("scope")).unwrap();
+    assert!(matches!(
+        scope.items[1].filters[0],
+        Filter::ImageMask { .. }
+    ));
+    assert_eq!(c.scene(&id("starting-soon")).unwrap().items[1].alpha, 0.8);
+
+    let twitch = c.outputs.iter().find(|o| o.id == id("twitch")).unwrap();
+    assert!(
+        matches!(&twitch.kind, OutputKind::Rtmp { stream_key_ref, .. } if stream_key_ref.starts_with("keyring:"))
+    );
+}
+
+#[test]
+fn round_trip_is_lossless() {
+    let first = Config::from_toml(BENCH).unwrap();
+    let text = first.to_toml().unwrap();
+    let second = Config::from_toml(&text).unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn unknown_keys_survive_a_round_trip() {
+    let c = Config::from_toml(BENCH).unwrap();
+    let text = c.to_toml().unwrap();
+    assert!(
+        text.contains("notes = \"unknown top-level keys survive a round trip\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("owner_note = \"unknown item keys survive too\""),
+        "{text}"
+    );
+    let again = Config::from_toml(&text).unwrap();
+    assert_eq!(
+        again.extra.get("notes").and_then(|v| v.as_str()),
+        Some("unknown top-level keys survive a round trip")
+    );
+}
+
+#[test]
+fn source_settings_dont_leak_into_extra() {
+    let c = Config::from_toml(BENCH).unwrap();
+    for s in &c.sources {
+        assert!(
+            s.extra.is_empty(),
+            "source `{}` put known keys in extra: {:?}",
+            s.id,
+            s.extra
+        );
+    }
+    for o in &c.outputs {
+        assert!(
+            o.extra.is_empty(),
+            "output `{}` put known keys in extra: {:?}",
+            o.id,
+            o.extra
+        );
+    }
+}
+
+#[test]
+fn defaults_are_omitted_when_saving() {
+    let text = Config::from_toml(BENCH).unwrap().to_toml().unwrap();
+    assert!(!text.contains("visible = true"));
+    assert!(!text.contains("alpha = 1.0"));
+    assert!(!text.contains("audio = \"use\""));
+}
+
+#[test]
+fn save_and_load_round_trip_on_disk() {
+    let dir = std::env::temp_dir().join(format!("cw-config-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("castwright.toml");
+    let c = Config::from_toml(BENCH).unwrap();
+    c.save(&path).unwrap();
+    assert!(
+        !path.with_extension("toml.tmp").exists(),
+        "temp file cleaned up by the rename"
+    );
+    assert_eq!(Config::load(&path).unwrap(), c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn empty_config_is_valid() {
+    let c = Config::from_toml("schema_version = 1").unwrap();
+    assert_eq!(c.canvas.fps, 60);
+    assert_eq!(Config::new().schema_version, SCHEMA_VERSION);
+}
+
+#[test]
+fn newer_schema_is_refused() {
+    let err = Config::from_toml("schema_version = 99").unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::UnsupportedVersion { found: 99, .. }
+    ));
+}
+
+#[test]
+fn dangling_references_are_reported() {
+    let p = problems(
+        r##"schema_version = 1
+[[scene]]
+id = "a"
+name = "A"
+  [[scene.items]]
+  source = "ghost"
+  [[scene.items]]
+  scene = "nowhere"
+[[encoder]]
+id = "e"
+codec = "h264"
+width = 1280
+height = 720
+fps = 60
+bitrate_kbps = 4500
+[[output]]
+id = "o"
+name = "O"
+encoder = "missing"
+kind = "srt"
+uri = "srt://192.0.2.1:9000"
+"##,
+    );
+    assert_eq!(
+        p,
+        vec![
+            Problem::UnknownSource {
+                scene: id("a"),
+                index: 0,
+                source: id("ghost")
+            },
+            Problem::UnknownScene {
+                scene: id("a"),
+                index: 1,
+                target: id("nowhere")
+            },
+            Problem::UnknownEncoder {
+                output: id("o"),
+                encoder: id("missing")
+            },
+        ]
+    );
+}
+
+#[test]
+fn nested_scene_loops_are_reported() {
+    let p = problems(
+        r##"schema_version = 1
+[[scene]]
+id = "a"
+name = "A"
+  [[scene.items]]
+  scene = "b"
+[[scene]]
+id = "b"
+name = "B"
+  [[scene.items]]
+  scene = "a"
+"##,
+    );
+    assert_eq!(
+        p,
+        vec![Problem::SceneCycle {
+            path: vec![id("a"), id("b"), id("a")]
+        }]
+    );
+}
+
+#[test]
+fn self_nesting_is_a_loop() {
+    let p = problems(
+        "schema_version = 1\n[[scene]]\nid = \"a\"\nname = \"A\"\n  [[scene.items]]\n  scene = \"a\"\n",
+    );
+    assert_eq!(
+        p,
+        vec![Problem::SceneCycle {
+            path: vec![id("a"), id("a")]
+        }]
+    );
+}
+
+#[test]
+fn item_must_name_exactly_one_target() {
+    let p = problems(
+        r##"schema_version = 1
+[[source]]
+id = "s"
+name = "S"
+kind = "color"
+color = "#000000"
+[[scene]]
+id = "a"
+name = "A"
+  [[scene.items]]
+  source = "s"
+  scene = "a"
+  [[scene.items]]
+  alpha = 0.5
+"##,
+    );
+    assert_eq!(
+        p,
+        vec![
+            Problem::ItemTarget {
+                scene: id("a"),
+                index: 0
+            },
+            Problem::ItemTarget {
+                scene: id("a"),
+                index: 1
+            }
+        ]
+    );
+}
+
+#[test]
+fn duplicate_ids_bad_alpha_and_zero_sizes_are_all_reported() {
+    let p = problems(
+        r##"schema_version = 1
+[canvas]
+width = 0
+height = 1080
+fps = 60
+[[source]]
+id = "s"
+name = "S"
+kind = "color"
+color = "#000000"
+[[source]]
+id = "s"
+name = "S again"
+kind = "color"
+color = "#ffffff"
+[[scene]]
+id = "a"
+name = "A"
+  [[scene.items]]
+  source = "s"
+  alpha = 1.5
+"##,
+    );
+    assert_eq!(
+        p,
+        vec![
+            Problem::DuplicateId {
+                kind: "source",
+                id: id("s")
+            },
+            Problem::ZeroSize {
+                what: "the canvas".into()
+            },
+            Problem::Alpha {
+                scene: id("a"),
+                index: 0,
+                alpha: 1.5
+            },
+        ]
+    );
+}
+
+#[test]
+fn problems_read_as_plain_english() {
+    let err = Config::from_toml("schema_version = 1\n[[scene]]\nid = \"a\"\nname = \"A\"\n  [[scene.items]]\n  source = \"ghost\"\n")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "config has 1 problem(s):\n  - scene `a` item 0 uses unknown source `ghost`"
+    );
+}

@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The scene model: what the engine composes and where it sends it.
+//!
+//! Every struct keeps unknown keys in `extra`, so a config written by a newer Castwright (or
+//! hand-edited with notes) survives a load/save round trip through an older one.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Identifier for a source, scene, encoder or output. Unique within its config.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Id(pub String);
+
+impl Id {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The program canvas everything is composed onto.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }
+    }
+}
+
+/// Something that produces video and/or audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawSource")]
+pub struct Source {
+    pub id: Id,
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: SourceKind,
+    /// Whether this source's audio reaches the mixer. `drop` never decodes it.
+    #[serde(default, skip_serializing_if = "AudioPolicy::is_default")]
+    pub audio: AudioPolicy,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+/// Same shape as [`Source`]. serde hands *every* leftover key to both flattened fields, so
+/// `extra` also receives the kind's own keys; [`From`] strips them back out.
+#[derive(Deserialize)]
+struct RawSource {
+    id: Id,
+    name: String,
+    #[serde(flatten)]
+    kind: SourceKind,
+    #[serde(default)]
+    audio: AudioPolicy,
+    #[serde(flatten)]
+    extra: toml::Table,
+}
+
+impl From<RawSource> for Source {
+    fn from(r: RawSource) -> Self {
+        let mut extra = r.extra;
+        strip_keys_of(&mut extra, &r.kind, &["id", "name", "audio"]);
+        Self {
+            id: r.id,
+            name: r.name,
+            kind: r.kind,
+            audio: r.audio,
+            extra,
+        }
+    }
+}
+
+/// Remove from `extra` every key that `owned` serializes to, plus `also`.
+fn strip_keys_of<T: Serialize>(extra: &mut toml::Table, owned: &T, also: &[&str]) {
+    if let Ok(toml::Value::Table(t)) = toml::Value::try_from(owned) {
+        for k in t.keys() {
+            extra.remove(k);
+        }
+    }
+    for k in also {
+        extra.remove(*k);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SourceKind {
+    /// A V4L2 device: a webcam, a capture card or a v4l2loopback feed.
+    V4l2 {
+        device: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<V4l2Format>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fps: Option<u32>,
+    },
+    /// An SRT caller, e.g. a network camera. Offline after `stall_timeout_s` without frames.
+    Srt {
+        uri: String,
+        #[serde(default = "default_srt_latency_ms")]
+        latency_ms: u32,
+        #[serde(default = "default_stall_timeout_s")]
+        stall_timeout_s: u32,
+    },
+    /// A media file (video and/or audio).
+    Media {
+        path: PathBuf,
+        #[serde(default, rename = "loop")]
+        looping: bool,
+    },
+    /// A still image.
+    Image { path: PathBuf },
+    /// A solid colour, `#rrggbb` or `#rrggbbaa`.
+    Color { color: String },
+    /// A web page rendered off screen with a transparent background.
+    Browser {
+        url: String,
+        width: u32,
+        height: u32,
+        #[serde(default = "default_browser_fps")]
+        fps: u32,
+    },
+    /// A PipeWire audio node, matched by node name.
+    PipewireAudio { node: String },
+    /// A window picked through the desktop portal. The restore token lives in engine state,
+    /// not here: it changes on every start.
+    WindowCapture {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_hint: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum V4l2Format {
+    Raw,
+    Mjpeg,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioPolicy {
+    #[default]
+    Use,
+    Drop,
+}
+
+impl AudioPolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_srt_latency_ms() -> u32 {
+    300
+}
+fn default_stall_timeout_s() -> u32 {
+    3
+}
+fn default_browser_fps() -> u32 {
+    30
+}
+
+/// A named arrangement of sources (and other scenes) on the canvas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Scene {
+    pub id: Id,
+    pub name: String,
+    /// Bottom to top: later items draw over earlier ones.
+    #[serde(default)]
+    pub items: Vec<SceneItem>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+/// One layer in a scene: a source or a nested scene, placed on the canvas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneItem {
+    /// Exactly one of `source` or `scene` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Id>,
+    /// Where it lands on the canvas. `None` draws it at its own size from the top-left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<Transform>,
+    #[serde(default, skip_serializing_if = "Crop::is_zero")]
+    pub crop: Crop,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub alpha: f32,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<Filter>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+/// What a scene item points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemTarget<'a> {
+    Source(&'a Id),
+    Scene(&'a Id),
+}
+
+impl SceneItem {
+    /// The item's target, or `None` if it names neither or both (a validation error).
+    pub fn target(&self) -> Option<ItemTarget<'_>> {
+        match (&self.source, &self.scene) {
+            (Some(s), None) => Some(ItemTarget::Source(s)),
+            (None, Some(s)) => Some(ItemTarget::Scene(s)),
+            _ => None,
+        }
+    }
+}
+
+fn one() -> f32 {
+    1.0
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+fn yes() -> bool {
+    true
+}
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Position and size on the canvas, in canvas pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transform {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Pixels trimmed from each edge of the source before it's placed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crop {
+    #[serde(default)]
+    pub left: u32,
+    #[serde(default)]
+    pub top: u32,
+    #[serde(default)]
+    pub right: u32,
+    #[serde(default)]
+    pub bottom: u32,
+}
+
+impl Crop {
+    fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Filter {
+    /// Multiply alpha by an image's alpha (or luminance), e.g. a rounded picture-in-picture.
+    ImageMask { path: PathBuf },
+    /// Basic colour adjustment. Neutral values leave the picture unchanged.
+    Color {
+        #[serde(default)]
+        brightness: f32,
+        #[serde(default = "one")]
+        contrast: f32,
+        #[serde(default = "one")]
+        saturation: f32,
+        #[serde(default)]
+        hue: f32,
+        #[serde(default = "one")]
+        opacity: f32,
+    },
+}
+
+/// One encode of the program. Outputs share an encoder: encode once, fan out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Encoder {
+    pub id: Id,
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+/// Where an encode goes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawOutput")]
+pub struct Output {
+    pub id: Id,
+    pub name: String,
+    pub encoder: Id,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub kind: OutputKind,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+#[derive(Deserialize)]
+struct RawOutput {
+    id: Id,
+    name: String,
+    encoder: Id,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(flatten)]
+    kind: OutputKind,
+    #[serde(flatten)]
+    extra: toml::Table,
+}
+
+impl From<RawOutput> for Output {
+    fn from(r: RawOutput) -> Self {
+        let mut extra = r.extra;
+        strip_keys_of(&mut extra, &r.kind, &["id", "name", "encoder", "enabled"]);
+        Self {
+            id: r.id,
+            name: r.name,
+            encoder: r.encoder,
+            enabled: r.enabled,
+            kind: r.kind,
+            extra,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum OutputKind {
+    /// RTMP(S) to a platform. The stream key is a reference into the system keyring, never
+    /// the key itself.
+    Rtmp { url: String, stream_key_ref: String },
+    /// SRT to a relay.
+    Srt { uri: String },
+    /// A local recording.
+    Recording { dir: PathBuf },
+}

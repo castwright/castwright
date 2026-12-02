@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Loading, validating and saving a Castwright config.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Canvas, Encoder, Id, ItemTarget, Output, Scene, Source};
+
+/// The config schema this build writes and the newest it can read.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Everything the engine needs to know to run a show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub canvas: Canvas,
+    #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
+    #[serde(default, rename = "scene", skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<Scene>,
+    #[serde(default, rename = "encoder", skip_serializing_if = "Vec::is_empty")]
+    pub encoders: Vec<Encoder>,
+    #[serde(default, rename = "output", skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<Output>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("config isn't valid TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("couldn't write config: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("couldn't read or write {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("config schema {found} is newer than this build supports ({max})")]
+    UnsupportedVersion { found: u32, max: u32 },
+    #[error("config has {} problem(s):\n{}", .0.len(), .0.iter().map(|p| format!("  - {p}")).collect::<Vec<_>>().join("\n"))]
+    Invalid(Vec<Problem>),
+}
+
+/// One thing wrong with a config. Validation reports all of them, not just the first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Problem {
+    DuplicateId { kind: &'static str, id: Id },
+    EmptyId { kind: &'static str },
+    ZeroSize { what: String },
+    ItemTarget { scene: Id, index: usize },
+    UnknownSource { scene: Id, index: usize, source: Id },
+    UnknownScene { scene: Id, index: usize, target: Id },
+    SceneCycle { path: Vec<Id> },
+    Alpha { scene: Id, index: usize, alpha: f32 },
+    UnknownEncoder { output: Id, encoder: Id },
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Problem::DuplicateId { kind, id } => {
+                write!(f, "{kind} id `{id}` is used more than once")
+            }
+            Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
+            Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
+            Problem::ItemTarget { scene, index } => {
+                write!(
+                    f,
+                    "scene `{scene}` item {index} must name exactly one of `source` or `scene`"
+                )
+            }
+            Problem::UnknownSource {
+                scene,
+                index,
+                source,
+            } => {
+                write!(
+                    f,
+                    "scene `{scene}` item {index} uses unknown source `{source}`"
+                )
+            }
+            Problem::UnknownScene {
+                scene,
+                index,
+                target,
+            } => {
+                write!(
+                    f,
+                    "scene `{scene}` item {index} nests unknown scene `{target}`"
+                )
+            }
+            Problem::SceneCycle { path } => {
+                let p: Vec<_> = path.iter().map(Id::as_str).collect();
+                write!(f, "scenes nest in a loop: {}", p.join(" → "))
+            }
+            Problem::Alpha {
+                scene,
+                index,
+                alpha,
+            } => {
+                write!(
+                    f,
+                    "scene `{scene}` item {index} has alpha {alpha}; it must be 0.0–1.0"
+                )
+            }
+            Problem::UnknownEncoder { output, encoder } => {
+                write!(f, "output `{output}` uses unknown encoder `{encoder}`")
+            }
+        }
+    }
+}
+
+impl Config {
+    /// An empty config at the current schema.
+    pub fn new() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            canvas: Canvas::default(),
+            sources: vec![],
+            scenes: vec![],
+            encoders: vec![],
+            outputs: vec![],
+            extra: toml::Table::new(),
+        }
+    }
+
+    /// Parse and validate.
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let config: Config = toml::from_str(text)?;
+        if config.schema_version > SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedVersion {
+                found: config.schema_version,
+                max: SCHEMA_VERSION,
+            });
+        }
+        let problems = config.validate();
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(ConfigError::Invalid(problems))
+        }
+    }
+
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| io_err(path, source))?;
+        Self::from_toml(&text)
+    }
+
+    /// Write atomically: a crash mid-save never leaves a half-written config.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let text = self.to_toml()?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|source| io_err(&tmp, source))?;
+        std::fs::rename(&tmp, path).map_err(|source| io_err(path, source))
+    }
+
+    pub fn source(&self, id: &Id) -> Option<&Source> {
+        self.sources.iter().find(|s| &s.id == id)
+    }
+
+    pub fn scene(&self, id: &Id) -> Option<&Scene> {
+        self.scenes.iter().find(|s| &s.id == id)
+    }
+
+    /// Every problem with this config. Empty means valid.
+    pub fn validate(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+
+        check_ids(&mut problems, "source", self.sources.iter().map(|s| &s.id));
+        check_ids(&mut problems, "scene", self.scenes.iter().map(|s| &s.id));
+        check_ids(
+            &mut problems,
+            "encoder",
+            self.encoders.iter().map(|e| &e.id),
+        );
+        check_ids(&mut problems, "output", self.outputs.iter().map(|o| &o.id));
+
+        if self.canvas.width == 0 || self.canvas.height == 0 || self.canvas.fps == 0 {
+            problems.push(Problem::ZeroSize {
+                what: "the canvas".into(),
+            });
+        }
+        for e in &self.encoders {
+            if e.width == 0 || e.height == 0 || e.fps == 0 {
+                problems.push(Problem::ZeroSize {
+                    what: format!("encoder `{}`", e.id),
+                });
+            }
+        }
+
+        let source_ids: BTreeSet<&Id> = self.sources.iter().map(|s| &s.id).collect();
+        let scene_ids: BTreeSet<&Id> = self.scenes.iter().map(|s| &s.id).collect();
+        for scene in &self.scenes {
+            for (index, item) in scene.items.iter().enumerate() {
+                match item.target() {
+                    None => problems.push(Problem::ItemTarget {
+                        scene: scene.id.clone(),
+                        index,
+                    }),
+                    Some(ItemTarget::Source(id)) if !source_ids.contains(id) => {
+                        problems.push(Problem::UnknownSource {
+                            scene: scene.id.clone(),
+                            index,
+                            source: id.clone(),
+                        })
+                    }
+                    Some(ItemTarget::Scene(id)) if !scene_ids.contains(id) => {
+                        problems.push(Problem::UnknownScene {
+                            scene: scene.id.clone(),
+                            index,
+                            target: id.clone(),
+                        })
+                    }
+                    Some(_) => {}
+                }
+                if !(0.0..=1.0).contains(&item.alpha) {
+                    problems.push(Problem::Alpha {
+                        scene: scene.id.clone(),
+                        index,
+                        alpha: item.alpha,
+                    });
+                }
+            }
+        }
+        if let Some(path) = self.find_scene_cycle() {
+            problems.push(Problem::SceneCycle { path });
+        }
+
+        let encoder_ids: BTreeSet<&Id> = self.encoders.iter().map(|e| &e.id).collect();
+        for o in &self.outputs {
+            if !encoder_ids.contains(&o.encoder) {
+                problems.push(Problem::UnknownEncoder {
+                    output: o.id.clone(),
+                    encoder: o.encoder.clone(),
+                });
+            }
+        }
+        problems
+    }
+
+    /// The first loop of nested scenes, as a path that starts and ends on the same scene.
+    fn find_scene_cycle(&self) -> Option<Vec<Id>> {
+        let edges: BTreeMap<&Id, Vec<&Id>> = self
+            .scenes
+            .iter()
+            .map(|s| {
+                let nested = s
+                    .items
+                    .iter()
+                    .filter_map(|i| match i.target() {
+                        Some(ItemTarget::Scene(id)) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                (&s.id, nested)
+            })
+            .collect();
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            Visiting,
+            Done,
+        }
+        fn visit<'a>(
+            node: &'a Id,
+            edges: &BTreeMap<&'a Id, Vec<&'a Id>>,
+            marks: &mut BTreeMap<&'a Id, Mark>,
+            stack: &mut Vec<&'a Id>,
+        ) -> Option<Vec<Id>> {
+            match marks.get(node) {
+                Some(Mark::Done) => return None,
+                Some(Mark::Visiting) => {
+                    let start = stack.iter().position(|n| *n == node).unwrap_or(0);
+                    let mut path: Vec<Id> = stack[start..].iter().map(|n| (*n).clone()).collect();
+                    path.push(node.clone());
+                    return Some(path);
+                }
+                None => {}
+            }
+            marks.insert(node, Mark::Visiting);
+            stack.push(node);
+            for next in edges.get(node).into_iter().flatten() {
+                if let Some(cycle) = visit(next, edges, marks, stack) {
+                    return Some(cycle);
+                }
+            }
+            stack.pop();
+            marks.insert(node, Mark::Done);
+            None
+        }
+
+        let mut marks = BTreeMap::new();
+        for node in edges.keys() {
+            if let Some(cycle) = visit(node, &edges, &mut marks, &mut Vec::new()) {
+                return Some(cycle);
+            }
+        }
+        None
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn check_ids<'a>(
+    problems: &mut Vec<Problem>,
+    kind: &'static str,
+    ids: impl Iterator<Item = &'a Id>,
+) {
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if id.as_str().trim().is_empty() {
+            problems.push(Problem::EmptyId { kind });
+        } else if !seen.insert(id) {
+            problems.push(Problem::DuplicateId {
+                kind,
+                id: id.clone(),
+            });
+        }
+    }
+}
+
+fn io_err(path: &Path, source: std::io::Error) -> ConfigError {
+    ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    }
+}

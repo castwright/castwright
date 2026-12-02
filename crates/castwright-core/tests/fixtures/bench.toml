@@ -1,0 +1,177 @@
+# A BENCH repair-stream config shaped like the real one: cameras, a benchhud loopback feed,
+# an SRT overhead camera, HUD browser panels, a tool-window scene that nests a background,
+# one stream encode fanned out to two platforms, and a separate recording.
+# URLs are placeholders; stream keys are keyring references.
+schema_version = 1
+notes = "unknown top-level keys survive a round trip"
+
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+
+[[source]]
+id = "benchhud"
+name = "benchhud composite"
+kind = "v4l2"
+device = "/dev/video10"
+
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "v4l2"
+device = "/dev/video0"
+format = "mjpeg"
+width = 1280
+height = 720
+fps = 30
+
+[[source]]
+id = "mevo"
+name = "Mevo (overhead)"
+kind = "srt"
+uri = "srt://192.0.2.33:4201"
+audio = "drop"
+
+[[source]]
+id = "hud-meter"
+name = "HUD meter"
+kind = "browser"
+url = "http://127.0.0.1:8780/panel/meter"
+width = 440
+height = 260
+
+[[source]]
+id = "alerts"
+name = "Alerts"
+kind = "browser"
+url = "https://alerts.example.invalid/overlay"
+width = 1920
+height = 1080
+
+[[source]]
+id = "logo"
+name = "Logo"
+kind = "image"
+path = "logos/logo-round.png"
+
+[[source]]
+id = "mic"
+name = "Wireless mic"
+kind = "pipewire-audio"
+node = "alsa_input.usb-mic"
+
+[[source]]
+id = "pulseview"
+name = "PulseView window"
+kind = "window-capture"
+title_hint = "PulseView"
+
+[[source]]
+id = "music"
+name = "Stream music"
+kind = "media"
+path = "music/chill.wav"
+loop = true
+
+[[scene]]
+id = "scope"
+name = "Scope Camera"
+
+  [[scene.items]]
+  source = "benchhud"
+  transform = { x = 0.0, y = 0.0, width = 1920.0, height = 1080.0 }
+
+  [[scene.items]]
+  source = "pixy"
+  transform = { x = 1380.0, y = 640.0, width = 480.0, height = 270.0 }
+  filters = [{ type = "image-mask", path = "masks/rounded.png" }]
+
+  [[scene.items]]
+  source = "hud-meter"
+  transform = { x = 1440.0, y = 40.0, width = 440.0, height = 260.0 }
+
+  [[scene.items]]
+  source = "logo"
+  transform = { x = 40.0, y = 40.0, width = 160.0, height = 160.0 }
+
+  [[scene.items]]
+  source = "mic"
+
+  [[scene.items]]
+  source = "alerts"
+  owner_note = "unknown item keys survive too"
+
+[[scene]]
+id = "overhead-bg"
+name = "Overhead Background"
+
+  [[scene.items]]
+  source = "mevo"
+  filters = [{ type = "color", saturation = 0.4, opacity = 0.6 }]
+
+[[scene]]
+id = "logic-analyzer"
+name = "Logic Analyzer"
+
+  [[scene.items]]
+  scene = "overhead-bg"
+
+  [[scene.items]]
+  source = "pulseview"
+  transform = { x = 160.0, y = 90.0, width = 1600.0, height = 900.0 }
+  crop = { top = 30 }
+
+  [[scene.items]]
+  source = "hud-meter"
+  visible = false
+
+[[scene]]
+id = "starting-soon"
+name = "Starting Soon"
+
+  [[scene.items]]
+  source = "music"
+
+  [[scene.items]]
+  source = "logo"
+  alpha = 0.8
+
+[[encoder]]
+id = "stream"
+codec = "h264"
+width = 1280
+height = 720
+fps = 60
+bitrate_kbps = 4500
+
+[[encoder]]
+id = "record"
+codec = "hevc"
+width = 1920
+height = 1080
+fps = 30
+bitrate_kbps = 12000
+
+[[output]]
+id = "twitch"
+name = "Twitch"
+encoder = "stream"
+kind = "rtmp"
+url = "rtmps://ingest.example.invalid/app"
+stream_key_ref = "keyring:castwright/twitch"
+
+[[output]]
+id = "youtube"
+name = "YouTube"
+encoder = "stream"
+kind = "rtmp"
+url = "rtmps://ingest.example.invalid/live2"
+stream_key_ref = "keyring:castwright/youtube"
+
+[[output]]
+id = "recording"
+name = "Local recording"
+encoder = "record"
+kind = "recording"
+dir = "recordings"
