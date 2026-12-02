@@ -15,6 +15,9 @@ use tracing_subscriber::EnvFilter;
 
 /// Where the API listens unless `CASTWRIGHT_BIND` says otherwise. Loopback only by default.
 const DEFAULT_BIND: &str = "127.0.0.1:4466";
+/// Where the obs-websocket subset listens unless `CASTWRIGHT_OBS_BIND` says otherwise: OBS's
+/// own port, so tools built for OBS find it. `CASTWRIGHT_OBS_BIND=off` turns it off.
+const DEFAULT_OBS_BIND: &str = "127.0.0.1:4455";
 /// How often the supervisor polls its units.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -270,26 +273,71 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
     let report = status.clone();
-    axum::serve(
-        listener,
-        castwright_api::router_with(
-            Arc::new(move || report.lock().unwrap().clone()),
-            castwright_api::Controls {
-                program,
-                audio,
-                live,
-                token: Some(token),
-                catalog,
-            },
-        ),
-    )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("shutting down");
-    })
-    .await?;
+    let api = castwright_api::Api::new(
+        Arc::new(move || report.lock().unwrap().clone()),
+        castwright_api::Controls {
+            program,
+            audio,
+            live,
+            token: Some(token),
+            catalog,
+        },
+    );
+    if let Some(router) = obs_websocket(&api).await {
+        tokio::spawn(router);
+    }
+    axum::serve(listener, api.router())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("shutting down");
+        })
+        .await?;
     supervisor.lock().unwrap().stop_all();
     Ok(())
+}
+
+/// The obs-websocket listener, ready to run — or `None` (and why, in the log) when it's off,
+/// its port is taken (OBS itself is probably running), or it would be open to the network
+/// without a password.
+async fn obs_websocket(
+    api: &castwright_api::Api,
+) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+    let bind = std::env::var("CASTWRIGHT_OBS_BIND").unwrap_or_else(|_| DEFAULT_OBS_BIND.into());
+    if bind == "off" {
+        return None;
+    }
+    let bind: SocketAddr = match bind.parse() {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(%bind, "CASTWRIGHT_OBS_BIND isn't an address ({e}); obs-websocket is off");
+            return None;
+        }
+    };
+    let (password, from) = match castwright_engine::obs_password::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("obs-websocket password: {e}; obs-websocket is off");
+            return None;
+        }
+    };
+    if password.is_none() && !bind.ip().is_loopback() {
+        warn!(%bind, "obs-websocket has no password, so it stays off rather than open to the network");
+        return None;
+    }
+    let listener = match tokio::net::TcpListener::bind(bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!(%bind, "obs-websocket can't listen ({e}) — is OBS running? It's off for now");
+            return None;
+        }
+    };
+    info!(%bind, auth = password.is_some(), password_from = %from, "obs-websocket listening");
+    let router = api.obs_router(password);
+    Some(async move {
+        if let Err(e) = axum::serve(listener, router).await {
+            warn!("obs-websocket stopped: {e}");
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
