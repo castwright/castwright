@@ -19,6 +19,7 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use castwright_core::unit::{Unit, UnitHealth};
 
 use crate::MediaCaps;
+use crate::frames::Mailbox;
 use crate::pipeline::PipelineUnit;
 
 /// Where restore tokens live between runs, keyed by source id.
@@ -75,6 +76,7 @@ pub struct WindowCaptureUnit {
     started: Option<Instant>,
     fd: Option<OwnedFd>,
     inner: Option<PipelineUnit>,
+    mailbox: Mailbox,
 }
 
 impl WindowCaptureUnit {
@@ -89,7 +91,13 @@ impl WindowCaptureUnit {
             started: None,
             fd: None,
             inner: None,
+            mailbox: Mailbox::default(),
         }
+    }
+
+    /// Where this capture's latest frame lands, across restarts.
+    pub fn mailbox(&self) -> Mailbox {
+        self.mailbox.clone()
     }
 
     pub fn pick_timeout(mut self, d: Duration) -> Self {
@@ -99,7 +107,7 @@ impl WindowCaptureUnit {
 
     fn pipeline(&self, fd: i32, node: u32) -> String {
         let convert = if self.caps.va {
-            "vapostproc ! video/x-raw(memory:VAMemory),format=BGRA"
+            "vapostproc ! video/x-raw,format=BGRA"
         } else {
             "videoconvert ! video/x-raw,format=BGRA"
         };
@@ -108,7 +116,7 @@ impl WindowCaptureUnit {
         format!(
             "pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=500 \
              stream-properties=\"props,media.type=Video,media.category=Capture,media.role=Screen\" \
-             ! {convert} ! identity name=cw-tap silent=true ! fakesink sync=false"
+             ! {convert} ! identity name=cw-tap silent=true ! appsink name=cw-out max-buffers=1 drop=true sync=false"
         )
     }
 }
@@ -221,7 +229,8 @@ impl Unit for WindowCaptureUnit {
                 }
                 let desc = self.pipeline(shared.fd.as_raw_fd(), shared.node);
                 self.fd = Some(shared.fd);
-                let mut inner = PipelineUnit::new(desc, self.stall_after);
+                let mut inner =
+                    PipelineUnit::new(desc, self.stall_after).with_mailbox(self.mailbox.clone());
                 if let Err(e) = inner.start() {
                     return UnitHealth::Failed(e);
                 }
@@ -271,7 +280,7 @@ mod tests {
         let u = WindowCaptureUnit::new(
             "w",
             Arc::new(MemoryTokenStore::default()),
-            MediaCaps { va: true },
+            MediaCaps { va: true, gl: true },
         );
         let d = u.pipeline(42, 172);
         assert!(d.starts_with("pipewiresrc fd=42 path=172"), "{d}");

@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+
+use crate::frames::{Mailbox, share_va_display};
 
 pub struct PipelineUnit {
     desc: String,
@@ -22,6 +25,7 @@ pub struct PipelineUnit {
     window: Option<(Instant, u64)>,
     fps: Option<f32>,
     looping: bool,
+    mailbox: Mailbox,
 }
 
 impl PipelineUnit {
@@ -36,7 +40,20 @@ impl PipelineUnit {
             window: None,
             fps: None,
             looping: false,
+            mailbox: Mailbox::default(),
         }
+    }
+
+    /// Deliver frames into an existing mailbox (a unit that builds its pipeline late).
+    pub fn with_mailbox(mut self, mailbox: Mailbox) -> Self {
+        self.mailbox = mailbox;
+        self
+    }
+
+    /// This unit's latest frame (from an `appsink name=cw-out`, if the pipeline has one).
+    /// The same mailbox survives restarts.
+    pub fn mailbox(&self) -> Mailbox {
+        self.mailbox.clone()
     }
 
     /// Seek back to the start at end-of-stream instead of failing (looping media files).
@@ -70,6 +87,23 @@ impl Unit for PipelineUnit {
             *last.lock().unwrap() = Some(Instant::now());
             gst::PadProbeReturn::Ok
         });
+        if let Some(out) = pipeline
+            .by_name("cw-out")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        {
+            let mailbox = self.mailbox.clone();
+            out.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        if let Ok(sample) = sink.pull_sample() {
+                            *mailbox.lock().unwrap() = Some(sample);
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        }
+        share_va_display(&pipeline);
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("won't play: {e}"))?;
@@ -84,6 +118,8 @@ impl Unit for PipelineUnit {
         if let Some(p) = self.pipeline.take() {
             let _ = p.set_state(gst::State::Null);
         }
+        // A stopped source shows nothing rather than its last frame forever.
+        *self.mailbox.lock().unwrap() = None;
         self.started = None;
     }
 

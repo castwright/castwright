@@ -10,6 +10,10 @@ use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color}
 
 pub mod browser;
 #[cfg(feature = "gst")]
+pub mod compositor;
+#[cfg(feature = "gst")]
+pub mod frames;
+#[cfg(feature = "gst")]
 pub mod pipeline;
 #[cfg(feature = "gst")]
 pub mod window_capture;
@@ -20,6 +24,8 @@ pub struct MediaCaps {
     /// VA-API elements (`vapostproc`, `vajpegdec`, `vah265dec`, …) are available. On the G11
     /// they are; on CI runners they aren't, and pipelines fall back to software.
     pub va: bool,
+    /// OpenGL elements (`glvideomixer`, `glupload`) work here — the GPU compositor.
+    pub gl: bool,
 }
 
 impl MediaCaps {
@@ -30,44 +36,80 @@ impl MediaCaps {
         let has = |name| gstreamer::ElementFactory::find(name).is_some();
         Self {
             va: has("vapostproc") && has("vajpegdec"),
+            gl: has("glvideomixer") && has("glupload") && gl_context_works(),
         }
     }
 }
 
-/// How a pipeline ends: a tap the unit counts frames at, then (for now) a sink. The compositor
-/// (castwright/castwright#37) replaces the sink with an `appsink`.
+/// Whether an OpenGL context can actually be made (headless EGL on a server, a display on a
+/// desktop). Elements can exist without a usable context.
+#[cfg(feature = "gst")]
+fn gl_context_works() -> bool {
+    use gstreamer::prelude::*;
+    let Ok(p) = gstreamer::parse::launch(
+        "videotestsrc num-buffers=1 ! glupload ! glcolorconvert ! gldownload ! fakesink",
+    ) else {
+        return false;
+    };
+    if p.set_state(gstreamer::State::Playing).is_err() {
+        return false;
+    }
+    let ok = p.bus().is_some_and(|bus| {
+        matches!(
+            bus.timed_pop_filtered(
+                gstreamer::ClockTime::from_seconds(5),
+                &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+            )
+            .map(|m| m.type_()),
+            Some(gstreamer::MessageType::Eos)
+        )
+    });
+    let _ = p.set_state(gstreamer::State::Null);
+    ok
+}
+
+/// How a source pipeline ends: a tap the unit counts frames at, then `cw-out`, which keeps
+/// only the latest frame for the compositor. Frames leave in system memory: the compositor
+/// blends in OpenGL (`glvideomixer`), because radeonsi's VA compositing ignores per-pixel alpha
+/// (Phase 1 finding, castwright/castwright#37).
 #[derive(Clone, Copy)]
 struct Tail {
     /// Keep an alpha channel (logos, overlays, colours) — BGRA instead of NV12.
     alpha: bool,
     /// Play in real time (files). Live sources already arrive in real time.
     sync: bool,
+    /// The frames before the tail are VA surfaces (hardware decoders): download them.
+    from_va: bool,
 }
 
-fn tail(caps: MediaCaps, t: Tail) -> String {
+fn tail(t: Tail) -> String {
     let format = if t.alpha { "BGRA" } else { "NV12" };
-    let convert = if caps.va {
-        format!("vapostproc ! video/x-raw(memory:VAMemory),format={format}")
+    let convert = if t.from_va {
+        "vapostproc"
     } else {
-        format!("videoconvert ! video/x-raw,format={format}")
+        "videoconvert"
     };
     format!(
-        "{convert} ! identity name=cw-tap silent=true ! fakesink sync={}",
+        "{convert} ! video/x-raw,format={format} ! identity name=cw-tap silent=true \
+         ! appsink name=cw-out max-buffers=1 drop=true sync={}",
         t.sync
     )
 }
 
-const LIVE: Tail = Tail {
+const SYSTEM: Tail = Tail {
     alpha: false,
     sync: false,
+    from_va: false,
 };
-const LIVE_ALPHA: Tail = Tail {
+const SYSTEM_ALPHA: Tail = Tail {
     alpha: true,
     sync: false,
+    from_va: false,
 };
-const FILE: Tail = Tail {
+const FROM_VA: Tail = Tail {
     alpha: false,
-    sync: true,
+    sync: false,
+    from_va: true,
 };
 
 /// File extensions treated as audio-only media.
@@ -123,7 +165,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             fps,
         } => Some(format!(
             "videotestsrc is-live=true pattern={pattern} ! video/x-raw,width={width},height={height},framerate={fps}/1 ! {}",
-            tail(MediaCaps { va: false }, LIVE)
+            tail(SYSTEM)
         )),
         SourceKind::V4l2 {
             device,
@@ -139,12 +181,14 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
                     format!("image/jpeg{dims} ! jpegparse ! vajpegdec")
                 }
                 Some(V4l2Format::Mjpeg) => format!("image/jpeg{dims} ! jpegparse ! jpegdec"),
-                // Raw formats, including benchhud's BGR24 loopback feeds.
-                _ => format!("video/x-raw{dims} ! videoconvert"),
+                // Raw formats, including benchhud's BGR24 loopback feeds: converted on the CPU in
+                // the tail (radeonsi's VA conversion from BGRx tints the picture green).
+                _ => format!("video/x-raw{dims}"),
             };
+            let decoded_on_va = matches!(format, Some(V4l2Format::Mjpeg)) && caps.va;
             Some(format!(
                 "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {}",
-                tail(caps, LIVE)
+                tail(if decoded_on_va { FROM_VA } else { SYSTEM })
             ))
         }
         SourceKind::Srt {
@@ -164,7 +208,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             // mixer (castwright/castwright#40).
             Some(format!(
                 "srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\" ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
-                tail(caps, LIVE)
+                tail(if caps.va { FROM_VA } else { SYSTEM })
             ))
         }
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
@@ -172,14 +216,19 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             quoted(&file_uri(path))
         )),
         SourceKind::Media { path, .. } => Some(format!(
-            "uridecodebin3 uri={} ! queue ! videoconvert ! {}",
+            "uridecodebin3 uri={} ! queue ! {}",
             quoted(&file_uri(path)),
-            tail(caps, FILE)
+            // decodebin3 picks VA decoders when they exist; vapostproc also takes system memory.
+            tail(Tail {
+                alpha: false,
+                sync: true,
+                from_va: caps.va
+            })
         )),
         SourceKind::Image { path } => Some(format!(
             "filesrc location={} ! decodebin3 ! videoconvert ! imagefreeze is-live=true ! video/x-raw,framerate=30/1 ! {}",
             quoted(&path.to_string_lossy()),
-            tail(caps, LIVE_ALPHA)
+            tail(SYSTEM_ALPHA)
         )),
         SourceKind::PipewireAudio { node } => Some(format!(
             // dont-fallback: a missing mic must fail, not silently capture the default one.
@@ -191,7 +240,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
         SourceKind::Color { color } => Some(format!(
             "videotestsrc is-live=true pattern=solid-color foreground-color={} ! video/x-raw,format=BGRA,width=64,height=64,framerate=30/1 ! {}",
             parse_color(color)?,
-            tail(caps, LIVE_ALPHA)
+            tail(SYSTEM_ALPHA)
         )),
         _ => None,
     }
@@ -206,6 +255,8 @@ pub struct Context {
     pub tokens: std::sync::Arc<dyn window_capture::TokenStore>,
     /// The browser helper every browser source shares.
     pub browser: std::sync::Arc<browser::BrowserHost>,
+    /// Where each source's latest frame lives — the compositor reads from here.
+    pub frames: std::sync::Arc<frames::FrameRegistry>,
 }
 
 #[cfg(feature = "gst")]
@@ -218,6 +269,7 @@ impl Context {
             browser: std::sync::Arc::new(browser::BrowserHost::new(
                 browser::BrowserHost::default_program(),
             )),
+            frames: Default::default(),
         }
     }
 }
@@ -247,11 +299,16 @@ pub fn source_unit_in(
     let caps = ctx.caps;
     match &source.kind {
         SourceKind::WindowCapture { .. } => {
-            return Some(Box::new(window_capture::WindowCaptureUnit::new(
+            let unit = window_capture::WindowCaptureUnit::new(
                 source.id.as_str(),
                 ctx.tokens.clone(),
                 caps,
-            )));
+            );
+            ctx.frames.insert(
+                source.id.as_str(),
+                frames::FrameSource::Mailbox(unit.mailbox()),
+            );
+            return Some(Box::new(unit));
         }
         SourceKind::Browser {
             url,
@@ -259,14 +316,19 @@ pub fn source_unit_in(
             height,
             fps,
         } => {
-            return Some(Box::new(browser::BrowserUnit::new(
+            let unit = browser::BrowserUnit::new(
                 source.id.as_str(),
                 url,
                 *width,
                 *height,
                 *fps,
                 ctx.browser.clone(),
-            )));
+            );
+            ctx.frames.insert(
+                source.id.as_str(),
+                frames::FrameSource::Shm(unit.frame_path().into()),
+            );
+            return Some(Box::new(unit));
         }
         _ => {}
     }
@@ -278,9 +340,14 @@ pub fn source_unit_in(
         _ => std::time::Duration::from_secs(3),
     };
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
-    Some(Box::new(
-        pipeline::PipelineUnit::new(desc, stall).looping(looping),
-    ))
+    let unit = pipeline::PipelineUnit::new(desc, stall).looping(looping);
+    if source.kind.has_video() {
+        ctx.frames.insert(
+            source.id.as_str(),
+            frames::FrameSource::Mailbox(unit.mailbox()),
+        );
+    }
+    Some(Box::new(unit))
 }
 
 #[cfg(test)]
@@ -298,8 +365,11 @@ mod tests {
         }
     }
 
-    const VA: MediaCaps = MediaCaps { va: true };
-    const SW: MediaCaps = MediaCaps { va: false };
+    const VA: MediaCaps = MediaCaps { va: true, gl: true };
+    const SW: MediaCaps = MediaCaps {
+        va: false,
+        gl: false,
+    };
 
     #[test]
     fn test_pattern_pipeline_has_a_tap() {
@@ -337,12 +407,12 @@ mod tests {
             "{va}"
         );
         assert!(
-            va.contains("video/x-raw(memory:VAMemory)") && va.contains("cw-tap"),
+            va.contains("vapostproc ! video/x-raw,format=NV12") && va.contains("cw-tap"),
             "{va}"
         );
         let sw = source_pipeline(&pixy, SW).unwrap();
         assert!(
-            sw.contains("jpegdec") && !sw.contains("vajpegdec") && !sw.contains("VAMemory"),
+            sw.contains("jpegdec") && !sw.contains("vajpegdec") && !sw.contains("vapostproc"),
             "{sw}"
         );
     }
@@ -358,10 +428,10 @@ mod tests {
         });
         let d = source_pipeline(&hud, VA).unwrap();
         assert!(
-            d.contains(
-                "v4l2src device=/dev/video10 do-timestamp=true ! video/x-raw ! videoconvert"
-            ),
-            "{d}"
+            d.starts_with("v4l2src device=/dev/video10 do-timestamp=true ! video/x-raw ! queue")
+                && d.contains("videoconvert ! video/x-raw,format=NV12")
+                && !d.contains("vapostproc"),
+            "raw feeds convert on the CPU (VA's BGRx conversion tints green): {d}"
         );
         assert!(
             d.contains("leaky=downstream"),
@@ -433,7 +503,7 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.ends_with("fakesink sync=true"),
+            d.ends_with("sync=true") && d.contains("appsink name=cw-out"),
             "a file must play at its own rate, not as fast as it decodes: {d}"
         );
     }
@@ -449,12 +519,13 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("imagefreeze is-live=true") && d.contains("VAMemory),format=BGRA"),
+            d.contains("imagefreeze is-live=true")
+                && d.contains("videoconvert ! video/x-raw,format=BGRA"),
             "{d}"
         );
         let sw = source_pipeline(&logo, SW).unwrap();
         assert!(
-            sw.contains("video/x-raw,format=BGRA") && !sw.contains("VAMemory"),
+            sw.contains("video/x-raw,format=BGRA") && !sw.contains("vapostproc"),
             "{sw}"
         );
     }
