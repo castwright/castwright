@@ -57,6 +57,9 @@ pub struct UnitStatus {
     #[serde(flatten)]
     pub state: UnitState,
     pub restarts: u32,
+    /// How long the unit has been without output (stalled or offline), if it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down_for_ms: Option<u64>,
 }
 
 struct Slot {
@@ -64,6 +67,8 @@ struct Slot {
     phase: Phase,
     restarts: u32,
     backoff: Duration,
+    /// When the unit last stopped producing output; cleared when it's live again.
+    down_since: Option<Instant>,
 }
 
 enum Phase {
@@ -99,6 +104,7 @@ impl Supervisor {
             phase: Phase::Stopped,
             restarts: 0,
             backoff: self.policy.initial,
+            down_since: None,
         };
         start(&mut slot, &self.policy, now, false);
         self.slots.insert(id.into(), slot);
@@ -144,6 +150,7 @@ impl Supervisor {
                         UnitHealth::Starting => {}
                         UnitHealth::Live { .. } => {
                             *stalled_since = None;
+                            slot.down_since = None;
                             let since = *live_since.get_or_insert(now);
                             if now.duration_since(since) >= policy.stable_after {
                                 slot.backoff = policy.initial;
@@ -151,6 +158,7 @@ impl Supervisor {
                         }
                         UnitHealth::Stalled => {
                             *live_since = None;
+                            slot.down_since.get_or_insert(now);
                             let since = *stalled_since.get_or_insert(now);
                             if now.duration_since(since) >= policy.restart_stalled_after {
                                 fail(slot, &policy, now, "stalled — no output".into());
@@ -190,11 +198,15 @@ impl Supervisor {
                         },
                     },
                 };
+                let down_for_ms = slot
+                    .down_since
+                    .map(|t| now.saturating_duration_since(t).as_millis() as u64);
                 (
                     id.clone(),
                     UnitStatus {
                         state,
                         restarts: slot.restarts,
+                        down_for_ms,
                     },
                 )
             })
@@ -220,6 +232,7 @@ fn start(slot: &mut Slot, policy: &Backoff, now: Instant, restarting: bool) {
 
 fn fail(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
     slot.unit.stop();
+    slot.down_since.get_or_insert(now);
     slot.phase = Phase::Waiting {
         until: now + slot.backoff,
         reason,
@@ -445,6 +458,33 @@ mod tests {
     }
 
     #[test]
+    fn down_time_accumulates_across_restarts_and_clears_when_live() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        sup.add("mevo", Box::new(u.clone()), t0);
+        u.set(UnitHealth::Live { fps: Some(30.0) });
+        sup.tick(t0);
+        assert_eq!(sup.snapshot(t0)["mevo"].down_for_ms, None);
+        // Stalls at t0+1, restarted at t0+6, fails again, restarted... still down at t0+70.
+        u.set(UnitHealth::Stalled);
+        sup.tick(t0 + secs(1));
+        u.set(UnitHealth::Failed("no route".into()));
+        for s in [6, 7, 8, 10, 14, 22, 30, 38, 46, 54, 62, 70] {
+            sup.tick(t0 + secs(s));
+        }
+        assert_eq!(
+            sup.snapshot(t0 + secs(70))["mevo"].down_for_ms,
+            Some(69_000),
+            "an operator alert can key off this"
+        );
+        u.set(UnitHealth::Live { fps: Some(30.0) });
+        sup.tick(t0 + secs(78));
+        sup.tick(t0 + secs(79));
+        assert_eq!(sup.snapshot(t0 + secs(79))["mevo"].down_for_ms, None);
+    }
+
+    #[test]
     fn stop_all_stops_every_unit() {
         let t0 = Instant::now();
         let mut sup = Supervisor::new(Backoff::default());
@@ -466,10 +506,11 @@ mod tests {
                 retry_in_ms: 2000,
             },
             restarts: 3,
+            down_for_ms: Some(65000),
         };
         assert_eq!(
             serde_json::to_value(&s).unwrap(),
-            serde_json::json!({"state": "offline", "reason": "gone", "retry_in_ms": 2000, "restarts": 3})
+            serde_json::json!({"state": "offline", "reason": "gone", "retry_in_ms": 2000, "restarts": 3, "down_for_ms": 65000})
         );
     }
 }
