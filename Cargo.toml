@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The CEF helper downloads and builds CEF; build it explicitly (`-p castwright-browser`).
+default-members = ["crates/castwright-core", "crates/castwright-media", "crates/castwright-api", "crates/castwright-engine"]
 
 [workspace.package]
 version = "0.0.0"
