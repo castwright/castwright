@@ -391,3 +391,16 @@ fn program_scene_must_exist() {
     let p = problems("schema_version = 1\nprogram_scene = \"nope\"\n");
     assert_eq!(p, vec![Problem::UnknownProgramScene { scene: id("nope") }]);
 }
+
+#[test]
+fn parse_errors_never_echo_the_config() {
+    let secret = "https://alerts.example/s3cr3t-token";
+    let text = format!(
+        "schema_version = 1\n[[source]]\nid = \"a\"\nname = \"A\"\nkind = \"browser\"\nurl = \"{secret}\"\nwidth = 1\nheight = 1\nid = \"dup\"\n"
+    );
+    let err = Config::from_toml(&text).unwrap_err();
+    for shown in [format!("{err}"), format!("{err:?}")] {
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+    }
+    assert!(format!("{err}").contains("line 9"), "{err}");
+}
