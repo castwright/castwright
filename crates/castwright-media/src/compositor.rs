@@ -283,6 +283,18 @@ impl ProgramControl {
         self.plan.scenes.iter().map(|(id, _)| id.clone()).collect()
     }
 
+    /// The scenes being shown at `now`: the one on program and, mid-fade, the one fading out.
+    pub fn showing(&self, now: Instant) -> Vec<String> {
+        let st = *self.state.lock().unwrap();
+        let mut out = vec![self.plan.scenes[st.current].0.clone()];
+        if let Some((from, start, dur)) = st.fade
+            && now.duration_since(start) < dur
+        {
+            out.push(self.plan.scenes[from].0.clone());
+        }
+        out
+    }
+
     /// Pad alphas and z-orders right now.
     pub fn pad_state(&self, now: Instant) -> Vec<(f64, u32)> {
         let mut st = self.state.lock().unwrap();
@@ -1013,6 +1025,19 @@ mod tests {
         let done = ctl.pad_state(Instant::now());
         assert_eq!((done[0].0, done[2].0), (0.0, 1.0));
         assert_eq!(ctl.scenes(), ["scope", "overhead"]);
+    }
+
+    #[test]
+    fn showing_covers_both_scenes_during_a_fade() {
+        let ctl = ProgramControl::new(PadPlan::new(&bench_scenes()), 0);
+        assert_eq!(ctl.showing(Instant::now()), ["scope"]);
+        ctl.switch("overhead", Transition::Fade(Duration::from_millis(50)))
+            .unwrap();
+        assert_eq!(ctl.showing(Instant::now()), ["overhead", "scope"]);
+        let later = Instant::now() + Duration::from_millis(80);
+        assert_eq!(ctl.showing(later), ["overhead"]);
+        ctl.switch("scope", Transition::Cut).unwrap();
+        assert_eq!(ctl.showing(Instant::now()), ["scope"]);
     }
 
     #[test]

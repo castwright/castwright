@@ -304,6 +304,21 @@ impl Config {
         out
     }
 
+    /// Every browser source, and whether it's visible in one of the `showing` scenes. The
+    /// engine lets pages that aren't on program repaint slowly.
+    pub fn browser_activity(&self, showing: &[Id]) -> Vec<(&Id, bool)> {
+        let on: std::collections::BTreeSet<&Id> = showing
+            .iter()
+            .flat_map(|s| self.layers(s))
+            .map(|l| &l.source.id)
+            .collect();
+        self.sources
+            .iter()
+            .filter(|s| matches!(s.kind, crate::model::SourceKind::Browser { .. }))
+            .map(|s| (&s.id, on.contains(&s.id)))
+            .collect()
+    }
+
     fn collect_layers<'a>(&'a self, scene: &Id, out: &mut Vec<Layer<'a>>, depth: usize) {
         let Some(scene) = self.scene(scene) else {
             return;
