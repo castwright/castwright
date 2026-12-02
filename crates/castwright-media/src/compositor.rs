@@ -85,6 +85,14 @@ impl Placement {
         ))
     }
 
+    /// The largest size worth uploading for this layer: its box, rounded up to even sides
+    /// (NV12). `None` when the size is only known at run time — natural size, a `contain` fit
+    /// or a rotation.
+    fn upload_bound(&self) -> Option<(i32, i32)> {
+        (self.width > 0 && self.height > 0 && self.contain.is_none() && self.rotation == 0)
+            .then(|| ((self.width + 1) & !1, (self.height + 1) & !1))
+    }
+
     /// The `video-direction` for this layer's rotation, if it has one.
     fn direction(&self) -> Option<&'static str> {
         match self.rotation {
@@ -426,6 +434,13 @@ impl CompositorUnit {
             if l.crop != [0; 4] {
                 d += &format!("videocrop left={cl} top={ct} right={cr} bottom={cb} ! ");
             }
+            if let Some((w, h)) = l.upload_bound() {
+                // Shrink to the layer's size before the upload: every upload runs on the one
+                // GL thread all layers share, and a 1280×720 camera shown at 427×240 (or a
+                // 1080p alert page shown in a corner) cost the full BENCH scene two thirds of
+                // its frame rate. Smaller sources pass through untouched.
+                d += &format!("videoscale ! video/x-raw,width=[1,{w}],height=[1,{h}] ! ");
+            }
             match l.direction() {
                 // Rotated on the GPU after the upload; on the CPU before it.
                 Some(dir) if self.caps.gl => {
@@ -445,7 +460,8 @@ impl CompositorUnit {
             match &l.mask {
                 Some(mask) if l.width > 0 && l.height > 0 => {
                     // Draw the mask, then the video with "keep where the mask is": the result is
-                    // the video, shaped and with the mask's alpha.
+                    // the video, shaped and with the mask's alpha. The mask is scaled to the layer
+                    // and uploaded once; imagefreeze then repeats the texture, not the image.
                     d += &format!(
                         "mask{i}.sink_1 \
                          glvideomixer name=mask{i} background=transparent sink_0::zorder=0 sink_1::zorder=1 \
@@ -453,8 +469,8 @@ impl CompositorUnit {
                          sink_1::blend-function-src-rgb=dst-alpha sink_1::blend-function-dst-rgb=zero \
                          sink_1::blend-function-src-alpha=zero sink_1::blend-function-dst-alpha=one \
                          ! video/x-raw(memory:GLMemory),width={w},height={h},framerate={fps}/1 ! comp.sink_{pad} \
-                         filesrc location=\"{path}\" ! decodebin3 ! videoconvert ! imagefreeze is-live=true \
-                         ! video/x-raw,framerate={fps}/1 ! glupload ! glcolorconvert ! mask{i}.sink_0 ",
+                         filesrc location=\"{path}\" ! decodebin3 ! videoconvert ! videoscale ! video/x-raw,width={w},height={h} ! glupload ! glcolorconvert \
+                         ! imagefreeze is-live=true ! video/x-raw(memory:GLMemory),framerate={fps}/1 ! mask{i}.sink_0 ",
                         w = l.width,
                         h = l.height,
                         path = mask.display()
@@ -806,6 +822,27 @@ mod tests {
     }
 
     #[test]
+    fn layers_shrink_to_their_box_before_the_upload() {
+        let pip = layer("pixy", 12, 10, 427, 240, 1.0, false);
+        let natural = layer("logo", 40, 40, 0, 0, 1.0, true);
+        let mut fitted = layer("window", 0, 0, 1050, 895, 1.0, true);
+        fitted.contain = Some((0.0, 0.0));
+        let mut turned = layer("mevo", 0, 0, 1920, 1080, 1.0, false);
+        turned.rotation = 180;
+        let d = unit(true, vec![pip, natural, fitted, turned]).description();
+        assert!(
+            d.contains("appsrc name=layer0 ")
+                && d.contains("videoscale ! video/x-raw,width=[1,428],height=[1,240] ! glupload"),
+            "a picture-in-picture is shrunk on the CPU, to even sides: {d}"
+        );
+        assert_eq!(
+            d.matches("videoscale ! video/x-raw,width=[").count(),
+            1,
+            "natural-size, contain and rotated layers are sized at run time: {d}"
+        );
+    }
+
+    #[test]
     fn contain_fits_inside_the_box_at_its_anchor() {
         // OBS "scale to inner bounds", 1050×895 box pinned top-left, a 1920×1080 window.
         let mut w = layer("terminal", 870, 185, 1050, 895, 1.0, true);
@@ -852,8 +889,8 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("filesrc location=\"/srv/mask-rounded.png\""),
-            "{d}"
+            d.contains("filesrc location=\"/srv/mask-rounded.png\" ! decodebin3 ! videoconvert ! videoscale ! video/x-raw,width=427,height=240 ! glupload ! glcolorconvert ! imagefreeze"),
+            "the mask is scaled and uploaded once, then repeated on the GPU: {d}"
         );
         assert!(
             d.contains("width=427,height=240,framerate=60/1 ! comp.sink_2"),
