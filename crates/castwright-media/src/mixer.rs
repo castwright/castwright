@@ -179,10 +179,11 @@ impl MixerUnit {
 }
 
 /// Peak of an interleaved F32 buffer, |x| over all channels.
-fn peak_f32(bytes: &[u8]) -> f32 {
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+pub fn peak_f32(bytes: &[u8]) -> f32 {
+    let (samples, _) = bytes.as_chunks::<4>();
+    samples
+        .iter()
+        .map(|s| f32::from_le_bytes(*s).abs())
         .fold(0.0, f32::max)
 }
 
