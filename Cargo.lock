@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-browser"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "castwright-core",
  "cef",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "memmap2",
  "pretty_assertions",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-engine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "castwright-api",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-media"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ashpd",
  "castwright-core",
