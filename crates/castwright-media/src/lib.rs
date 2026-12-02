@@ -10,6 +10,8 @@ use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color}
 
 #[cfg(feature = "gst")]
 pub mod pipeline;
+#[cfg(feature = "gst")]
+pub mod window_capture;
 
 /// What this machine's GStreamer can do, which decides how pipelines are built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,11 +197,34 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
 }
 
 /// A supervised unit for a source, or `None` if this build can't run that kind yet.
+/// Window-capture restore tokens are kept in memory only; the engine uses
+/// [`source_unit_with`] and a persistent store.
 #[cfg(feature = "gst")]
 pub fn source_unit(
     source: &Source,
     caps: MediaCaps,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
+    source_unit_with(
+        source,
+        caps,
+        std::sync::Arc::new(window_capture::MemoryTokenStore::default()),
+    )
+}
+
+/// Like [`source_unit`], with a store that keeps window-capture restore tokens across runs.
+#[cfg(feature = "gst")]
+pub fn source_unit_with(
+    source: &Source,
+    caps: MediaCaps,
+    tokens: std::sync::Arc<dyn window_capture::TokenStore>,
+) -> Option<Box<dyn castwright_core::unit::Unit>> {
+    if let SourceKind::WindowCapture { .. } = source.kind {
+        return Some(Box::new(window_capture::WindowCaptureUnit::new(
+            source.id.as_str(),
+            tokens,
+            caps,
+        )));
+    }
     let desc = source_pipeline(source, caps)?;
     let stall = match &source.kind {
         SourceKind::Srt {

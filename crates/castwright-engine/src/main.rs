@@ -92,10 +92,40 @@ fn source_unit(
     source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     use std::sync::OnceLock;
+
+    use castwright_engine::tokens::FileTokenStore;
+    use castwright_media::window_capture::TokenStore;
+
+    /// Bridges the engine's on-disk store to the media layer's trait.
+    struct Tokens(FileTokenStore);
+    impl TokenStore for Tokens {
+        fn load(&self, key: &str) -> Option<String> {
+            self.0.load(key)
+        }
+        fn save(&self, key: &str, token: &str) {
+            if let Err(e) = self.0.save(key, token) {
+                warn!(
+                    source = key,
+                    "couldn't save the window-capture restore token: {e}"
+                );
+            }
+        }
+    }
+
     static CAPS: OnceLock<castwright_media::MediaCaps> = OnceLock::new();
-    castwright_media::source_unit(
+    static TOKENS: OnceLock<Arc<dyn TokenStore>> = OnceLock::new();
+    let tokens = TOKENS.get_or_init(|| {
+        let path = std::env::var_os("CASTWRIGHT_TOKENS")
+            .map(std::path::PathBuf::from)
+            .or_else(FileTokenStore::default_path)
+            .unwrap_or_else(|| "restore-tokens.toml".into());
+        info!(path = %path.display(), "window-capture restore tokens");
+        Arc::new(Tokens(FileTokenStore::open(path)))
+    });
+    castwright_media::source_unit_with(
         source,
         *CAPS.get_or_init(castwright_media::MediaCaps::detect),
+        tokens.clone(),
     )
 }
 
