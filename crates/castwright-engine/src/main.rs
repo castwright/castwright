@@ -21,7 +21,16 @@ const DEFAULT_OBS_BIND: &str = "127.0.0.1:4455";
 /// How often the supervisor polls its units.
 const TICK: Duration = Duration::from_millis(250);
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    // Display, not the Debug that returning the error from `main` prints: Debug forms can
+    // carry inputs (a config with browser-source tokens).
+    if let Err(e) = run_cli() {
+        eprintln!("castwright-engine: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args
         .iter()

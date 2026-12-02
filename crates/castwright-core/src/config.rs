@@ -42,8 +42,13 @@ pub struct Layer<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("config isn't valid TOML: {0}")]
-    Parse(#[from] toml::de::Error),
+    /// Only the parser's message and where: never the input, which holds browser-source
+    /// URLs (often with tokens).
+    #[error("config isn't valid TOML{}: {message}", .line.map(|l| format!(" at line {l}")).unwrap_or_default())]
+    Parse {
+        message: String,
+        line: Option<usize>,
+    },
     #[error("couldn't write config: {0}")]
     Serialize(#[from] toml::ser::Error),
     #[error("couldn't read or write {path}: {source}")]
@@ -184,6 +189,17 @@ impl fmt::Display for Problem {
     }
 }
 
+impl ConfigError {
+    fn parse(e: &toml::de::Error, text: &str) -> Self {
+        ConfigError::Parse {
+            message: e.message().trim().to_string(),
+            line: e
+                .span()
+                .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1),
+        }
+    }
+}
+
 impl Config {
     /// An empty config at the current schema.
     pub fn new() -> Self {
@@ -201,7 +217,7 @@ impl Config {
 
     /// Parse and validate.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text)?;
+        let config: Config = toml::from_str(text).map_err(|e| ConfigError::parse(&e, text))?;
         if config.schema_version > SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedVersion {
                 found: config.schema_version,
