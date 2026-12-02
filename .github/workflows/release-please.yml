@@ -20,16 +20,25 @@ jobs:
           manifest-file: .release-please-manifest.json
 
       # release-please bumps the workspace version in Cargo.toml but can't edit Cargo.lock's
-      # [[package]] entries, and CI builds with --locked. Re-sync the lock on the release PR.
+      # [[package]] entries, and CI builds with --locked. Re-sync the lock on the open release
+      # PR on every push — release-please only reports a PR when it creates or edits one.
+      - name: Find the open release PR
+        id: release_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --label "autorelease: pending" \
+            --json headRefName --jq '.[0].headRefName // empty')
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
       - name: Check out the release PR
-        if: steps.rp.outputs.prs_created == 'true'
+        if: steps.release_pr.outputs.branch != ''
         uses: actions/checkout@v7
         with:
-          ref: ${{ fromJSON(steps.rp.outputs.pr).headBranchName }}
+          ref: ${{ steps.release_pr.outputs.branch }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.rp.outputs.prs_created == 'true'
+        if: steps.release_pr.outputs.branch != ''
       - name: Sync Cargo.lock with the bumped workspace version
-        if: steps.rp.outputs.prs_created == 'true'
+        if: steps.release_pr.outputs.branch != ''
         run: |
           cargo update --workspace
           if git diff --quiet -- Cargo.lock; then
