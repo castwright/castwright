@@ -1,0 +1,18 @@
+[package]
+name = "castwright-browser"
+description = "Castwright's browser-source helper: renders web pages off screen into shared memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+castwright-core.workspace = true
+cef = { version = "158", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

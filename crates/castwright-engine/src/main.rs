@@ -112,21 +112,18 @@ fn source_unit(
         }
     }
 
-    static CAPS: OnceLock<castwright_media::MediaCaps> = OnceLock::new();
-    static TOKENS: OnceLock<Arc<dyn TokenStore>> = OnceLock::new();
-    let tokens = TOKENS.get_or_init(|| {
+    static CTX: OnceLock<castwright_media::Context> = OnceLock::new();
+    let ctx = CTX.get_or_init(|| {
         let path = std::env::var_os("CASTWRIGHT_TOKENS")
             .map(std::path::PathBuf::from)
             .or_else(FileTokenStore::default_path)
             .unwrap_or_else(|| "restore-tokens.toml".into());
         info!(path = %path.display(), "window-capture restore tokens");
-        Arc::new(Tokens(FileTokenStore::open(path)))
+        let ctx = castwright_media::Context::detect();
+        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, "media");
+        castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
     });
-    castwright_media::source_unit_with(
-        source,
-        *CAPS.get_or_init(castwright_media::MediaCaps::detect),
-        tokens.clone(),
-    )
+    castwright_media::source_unit_in(source, ctx)
 }
 
 #[cfg(not(target_os = "linux"))]

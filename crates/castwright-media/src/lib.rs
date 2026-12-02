@@ -8,6 +8,7 @@ use std::path::Path;
 
 use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color};
 
+pub mod browser;
 #[cfg(feature = "gst")]
 pub mod pipeline;
 #[cfg(feature = "gst")]
@@ -196,34 +197,78 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
     }
 }
 
-/// A supervised unit for a source, or `None` if this build can't run that kind yet.
-/// Window-capture restore tokens are kept in memory only; the engine uses
-/// [`source_unit_with`] and a persistent store.
+/// Everything building a source unit needs beyond the source itself. One per engine.
+#[cfg(feature = "gst")]
+#[derive(Clone)]
+pub struct Context {
+    pub caps: MediaCaps,
+    /// Keeps window-capture restore tokens across runs.
+    pub tokens: std::sync::Arc<dyn window_capture::TokenStore>,
+    /// The browser helper every browser source shares.
+    pub browser: std::sync::Arc<browser::BrowserHost>,
+}
+
+#[cfg(feature = "gst")]
+impl Context {
+    /// Detected capabilities, in-memory tokens, and the helper next to the running binary.
+    pub fn detect() -> Self {
+        Self {
+            caps: MediaCaps::detect(),
+            tokens: std::sync::Arc::new(window_capture::MemoryTokenStore::default()),
+            browser: std::sync::Arc::new(browser::BrowserHost::new(
+                browser::BrowserHost::default_program(),
+            )),
+        }
+    }
+}
+
+/// A supervised unit for a source, or `None` if this build can't run that kind yet. Uses a
+/// fresh [`Context`]; the engine keeps one and calls [`source_unit_in`].
 #[cfg(feature = "gst")]
 pub fn source_unit(
     source: &Source,
     caps: MediaCaps,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
-    source_unit_with(
+    source_unit_in(
         source,
-        caps,
-        std::sync::Arc::new(window_capture::MemoryTokenStore::default()),
+        &Context {
+            caps,
+            ..Context::detect()
+        },
     )
 }
 
-/// Like [`source_unit`], with a store that keeps window-capture restore tokens across runs.
+/// A supervised unit for a source, built with the engine's shared [`Context`].
 #[cfg(feature = "gst")]
-pub fn source_unit_with(
+pub fn source_unit_in(
     source: &Source,
-    caps: MediaCaps,
-    tokens: std::sync::Arc<dyn window_capture::TokenStore>,
+    ctx: &Context,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
-    if let SourceKind::WindowCapture { .. } = source.kind {
-        return Some(Box::new(window_capture::WindowCaptureUnit::new(
-            source.id.as_str(),
-            tokens,
-            caps,
-        )));
+    let caps = ctx.caps;
+    match &source.kind {
+        SourceKind::WindowCapture { .. } => {
+            return Some(Box::new(window_capture::WindowCaptureUnit::new(
+                source.id.as_str(),
+                ctx.tokens.clone(),
+                caps,
+            )));
+        }
+        SourceKind::Browser {
+            url,
+            width,
+            height,
+            fps,
+        } => {
+            return Some(Box::new(browser::BrowserUnit::new(
+                source.id.as_str(),
+                url,
+                *width,
+                *height,
+                *fps,
+                ctx.browser.clone(),
+            )));
+        }
+        _ => {}
     }
     let desc = source_pipeline(source, caps)?;
     let stall = match &source.kind {
