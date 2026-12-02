@@ -69,6 +69,17 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
             peak_db: Some(-18.0),
         })))),
         token: token.map(Into::into),
+        catalog: castwright_api::Catalog {
+            scenes: vec![castwright_api::Named {
+                id: "scope".into(),
+                name: "Scope Camera".into(),
+            }],
+            units: vec![castwright_api::CatalogUnit {
+                id: "twitch".into(),
+                name: "Twitch".into(),
+                role: "output",
+            }],
+        },
     };
     let app = router_with(
         Arc::new(|| json!({"units": {"program": {"state": "live"}}})),
@@ -123,6 +134,11 @@ async fn requests_get_replies_and_changes_reach_every_client() {
     assert_eq!(hello["data"]["program"]["scene"], "scope");
     assert_eq!(hello["data"]["live"]["live"], false);
     assert_eq!(hello["data"]["audio"]["strips"][0]["source"], "mic");
+    assert_eq!(
+        hello["data"]["catalog"]["scenes"][0]["name"],
+        "Scope Camera"
+    );
+    assert_eq!(hello["data"]["catalog"]["units"][0]["role"], "output");
     next(&mut b, |v| v["event"] == "hello").await;
 
     let r = call(&mut a, 1, "program.switch", json!({"scene": "overhead"})).await;
@@ -170,6 +186,21 @@ async fn requests_get_replies_and_changes_reach_every_client() {
 async fn the_token_guards_everything_but_health_and_the_page() {
     let addr = serve(Some("s3cret-token")).await;
     assert_eq!(http_get(addr, "/health", None).await, 200);
+    let (code, page) = raw(
+        addr,
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".into(),
+    )
+    .await;
+    assert_eq!(
+        code, 200,
+        "the control page is open; it asks for the token itself"
+    );
+    assert!(page.contains("<title>Castwright</title>"));
+    assert!(page.contains("Content-Security-Policy") || page.contains("content-security-policy"));
+    assert!(
+        !page.contains("s3cret-token"),
+        "the page never embeds the token"
+    );
     assert_eq!(http_get(addr, "/status", None).await, 401);
     assert_eq!(http_get(addr, "/status", Some("wrong")).await, 401);
     assert_eq!(http_get(addr, "/status", Some("s3cret-token")).await, 200);

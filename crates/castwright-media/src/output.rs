@@ -226,7 +226,14 @@ pub struct DestinationUnit {
     feeder: Option<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>)>,
     /// (last out-bytes-total, when it last grew)
     progress: Option<(u64, Instant)>,
+    /// (out-bytes-total, when) at the start of the current rate window.
+    window: Option<(u64, Instant)>,
+    kbps: Option<f64>,
+    backlog_ms: f64,
 }
+
+/// How often a destination's bitrate is worked out.
+const RATE_WINDOW: Duration = Duration::from_secs(1);
 
 impl DestinationUnit {
     /// `location` is the full RTMP(S) URL including the stream key. It never appears in logs.
@@ -237,6 +244,22 @@ impl DestinationUnit {
             inner: None,
             feeder: None,
             progress: None,
+            window: None,
+            kbps: None,
+            backlog_ms: 0.0,
+        }
+    }
+
+    /// Bitrate from the bytes the server has taken, over [`RATE_WINDOW`].
+    fn measure(&mut self, sent: u64, now: Instant) {
+        match self.window {
+            Some((bytes, at)) if now.duration_since(at) >= RATE_WINDOW => {
+                let secs = now.duration_since(at).as_secs_f64();
+                self.kbps = Some(sent.saturating_sub(bytes) as f64 * 8.0 / 1000.0 / secs);
+                self.window = Some((sent, now));
+            }
+            Some(_) => {}
+            None => self.window = Some((sent, now)),
         }
     }
 
@@ -293,6 +316,8 @@ impl Unit for DestinationUnit {
         self.feeder = Some((stop, thread));
         self.inner = Some(inner);
         self.progress = None;
+        self.window = None;
+        self.kbps = None;
         Ok(())
     }
 
@@ -304,6 +329,14 @@ impl Unit for DestinationUnit {
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
         }
+    }
+
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        let mut m = vec![("backlog_ms", self.backlog_ms.round())];
+        if let Some(k) = self.kbps {
+            m.push(("kbps", k.round()));
+        }
+        m
     }
 
     fn health(&mut self) -> UnitHealth {
@@ -319,6 +352,7 @@ impl Unit for DestinationUnit {
             .element("backlog")
             .map(|q| q.property::<u64>("current-level-time"))
             .unwrap_or(0);
+        self.backlog_ms = backlog as f64 / 1e6;
         if backlog >= BACKLOG_STALL.as_nanos() as u64 {
             return UnitHealth::Stalled;
         }
@@ -329,6 +363,7 @@ impl Unit for DestinationUnit {
             .and_then(|st| st.get::<u64>("out-bytes-total").ok())
             .unwrap_or(0);
         let now = Instant::now();
+        self.measure(sent, now);
         match self.progress {
             Some((last, _)) if sent > last => self.progress = Some((sent, now)),
             Some((_, since)) if now.duration_since(since) >= SEND_STALL => {
@@ -461,6 +496,23 @@ fn time_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_bitrate_is_measured_over_a_window() {
+        let mut d = DestinationUnit::new("rtmp://x/app/key", Arc::new(FlvHub::default()));
+        assert_eq!(
+            d.metrics(),
+            vec![("backlog_ms", 0.0)],
+            "no rate before a window"
+        );
+        let t0 = Instant::now();
+        d.measure(1_000, t0);
+        d.measure(200_000, t0 + Duration::from_millis(500));
+        assert_eq!(d.kbps, None, "half a window isn't enough");
+        d.measure(563_500, t0 + Duration::from_secs(1));
+        // 562,500 bytes in 1 s = 4500 kbps
+        assert_eq!(d.metrics()[1], ("kbps", 4500.0));
+    }
 
     const STREAM: EncoderSpec = EncoderSpec {
         codec: Codec::H264,

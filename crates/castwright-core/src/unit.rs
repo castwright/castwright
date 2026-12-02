@@ -20,4 +20,9 @@ pub trait Unit: Send {
     fn start(&mut self) -> Result<(), String>;
     fn stop(&mut self);
     fn health(&mut self) -> UnitHealth;
+    /// Numbers worth showing beside the state, like a destination's `kbps`. Read right after
+    /// each `health` poll; nothing by default.
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        Vec::new()
+    }
 }

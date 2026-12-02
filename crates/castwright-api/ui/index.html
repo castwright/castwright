@@ -1,0 +1,528 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>Castwright</title>
+<style>
+  :root {
+    --bg: #101114; --panel: #181a1f; --line: #2a2d34; --text: #e8e9ec; --dim: #8b8f99;
+    --live: #e5484d; --live-dim: #4a1d20; --ok: #3dd68c; --warn: #f5a524; --pgm: #e5484d;
+    --accent: #5b8def; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-tap-highlight-color: transparent; }
+  body { padding: max(12px, env(safe-area-inset-top)) 14px 24px; }
+  button { font: inherit; color: inherit; cursor: pointer; touch-action: manipulation; }
+  h2 { font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--dim); margin: 0 0 10px; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  header { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+  .brand { font-weight: 700; letter-spacing: .02em; }
+  .conn { display: inline-flex; align-items: center; gap: 6px; color: var(--dim); font-size: 13px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .conn.up .dot { background: var(--ok); }
+  .conn.down .dot { background: var(--live); }
+  .stats { margin-left: auto; display: flex; gap: 16px; align-items: center; color: var(--dim); font-size: 13px; }
+  .gauge { display: inline-flex; align-items: center; gap: 8px; }
+  .gauge .bar { width: 90px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; position: relative; }
+  .gauge .fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
+  .gauge .own { position: absolute; inset: 0 auto 0 0; background: #8fb0ff; }
+  .gauge.hot .fill { background: var(--warn); }
+
+  main { display: grid; gap: 14px; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+  .col { display: grid; gap: 14px; align-content: start; }
+
+  /* Go live */
+  .golive { display: grid; gap: 10px; }
+  .hold { position: relative; overflow: hidden; width: 100%; min-height: 72px; border-radius: var(--radius);
+    border: 2px solid var(--live); background: transparent; font-size: 20px; font-weight: 700;
+    letter-spacing: .03em; user-select: none; -webkit-user-select: none; }
+  .hold .progress { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--live-dim); }
+  .hold.holding .progress { width: 100%; transition: width var(--hold-ms) linear; }
+  .hold span { position: relative; }
+  .hold small { display: block; font-size: 12px; font-weight: 500; color: var(--dim); position: relative; }
+  .hold.on { background: var(--live); border-color: var(--live); }
+  .hold.on small { color: #ffd5d6; }
+  .hold.on .progress { background: #8c1d22; }
+  .hold:disabled { opacity: .5; cursor: default; }
+  .error { background: #3a1416; border: 1px solid #6e2226; color: #ffb4b6; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+  .error[hidden] { display: none; }
+
+  /* Scenes */
+  .scenes-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .scenes-head h2 { margin: 0; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { background: transparent; border: 0; padding: 6px 12px; color: var(--dim); font-size: 13px; }
+  .seg button.on { background: var(--line); color: var(--text); }
+  .scenes { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .scene { min-height: 78px; padding: 10px; border-radius: var(--radius); border: 2px solid var(--line);
+    background: #1f2228; text-align: left; display: flex; flex-direction: column; justify-content: space-between; }
+  .scene .tag { font-size: 11px; font-weight: 700; letter-spacing: .08em; color: transparent; }
+  .scene.pgm { border-color: var(--pgm); }
+  .scene.pgm .tag { color: var(--pgm); }
+  .scene.pending { border-color: var(--accent); }
+  .scene .name { font-weight: 600; font-size: 16px; }
+
+  /* Audio */
+  .strip { display: grid; grid-template-columns: minmax(80px, 1fr) auto; gap: 6px 10px; padding: 10px 0;
+    border-top: 1px solid var(--line); align-items: center; }
+  .strip:first-of-type { border-top: 0; padding-top: 0; }
+  .strip .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mute { border: 1px solid var(--line); background: transparent; border-radius: 8px; padding: 8px 14px; min-width: 76px; font-weight: 600; }
+  .mute.on { background: var(--live); border-color: var(--live); }
+  .meter { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; position: relative; }
+  .meter .lvl { position: absolute; inset: 0 auto 0 0; width: 0;
+    background: linear-gradient(90deg, var(--ok) 0 70%, var(--warn) 70% 88%, var(--live) 88%);
+    background-size: var(--w, 100%) 100%; transition: width 80ms linear; }
+  .vol { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; color: var(--dim); font-size: 13px; }
+  .vol input { flex: 1; accent-color: var(--accent); height: 28px; }
+  .vol .db { width: 62px; text-align: right; }
+
+  /* Health */
+  .rows { display: grid; gap: 2px; }
+  .row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .row:first-child { border-top: 0; padding-top: 0; }
+  .row .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .meta { grid-column: 1 / -1; color: var(--dim); font-size: 13px; }
+  .pill { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--line); color: var(--dim); white-space: nowrap; }
+  .pill.live { background: #12382a; color: var(--ok); }
+  .pill.stalled, .pill.starting { background: #3d2c0b; color: var(--warn); }
+  .pill.offline { background: #3a1416; color: #ff8c8f; }
+  .empty { color: var(--dim); font-size: 14px; }
+
+  /* Token / offline overlay */
+  .overlay { position: fixed; inset: 0; background: rgba(10, 11, 13, .92); display: grid; place-items: center; padding: 20px; z-index: 10; }
+  .overlay[hidden] { display: none; }
+  .card { max-width: 440px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+  .card h1 { font-size: 18px; margin: 0 0 8px; }
+  .card p { color: var(--dim); margin: 0 0 14px; }
+  .card code { color: var(--text); }
+  .card input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: #0c0d10; color: var(--text); font: 14px ui-monospace, monospace; }
+  .card button { margin-top: 10px; padding: 10px 16px; border-radius: 8px; border: 0; background: var(--accent); color: #fff; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">Castwright</span>
+  <span class="conn" id="conn"><span class="dot"></span><span id="conn-text">connecting…</span></span>
+  <div class="stats">
+    <span class="num" id="pgm-fps" title="Program frame rate"></span>
+    <span class="num" id="cpu" title="Engine CPU"></span>
+    <span class="gauge" id="vram" title="GPU memory: whole card, and Castwright's share (lighter)">
+      VRAM <span class="bar"><span class="fill"></span><span class="own"></span></span><span class="num txt"></span>
+    </span>
+  </div>
+</header>
+
+<main>
+  <div class="col">
+    <section class="golive">
+      <button class="hold" id="hold" disabled><span class="progress"></span><span id="hold-label">Go live</span><small id="hold-hint">hold</small></button>
+      <div class="error" id="live-error" role="alert" hidden></div>
+    </section>
+    <section>
+      <div class="scenes-head">
+        <h2>Scenes</h2>
+        <div class="seg" id="transition" role="group" aria-label="Transition">
+          <button data-t="cut">Cut</button><button data-t="fade">Fade</button>
+        </div>
+      </div>
+      <div class="scenes" id="scenes"></div>
+      <div class="error" id="scene-error" role="alert" hidden></div>
+    </section>
+    <section>
+      <h2>Audio</h2>
+      <div id="audio"></div>
+    </section>
+  </div>
+  <div class="col">
+    <section>
+      <h2>Destinations</h2>
+      <div class="rows" id="outputs"></div>
+    </section>
+    <section>
+      <h2>Sources</h2>
+      <div class="rows" id="sources"></div>
+    </section>
+  </div>
+</main>
+
+<div class="overlay" id="overlay" hidden>
+  <div class="card" id="card"></div>
+</div>
+
+<script>
+"use strict";
+const HOLD_MS = 1200;
+const FADE_MS = 300;
+const TOKEN_KEY = "castwright-token";
+
+// The token arrives in the URL fragment (never sent to the server). Keep it, then take it
+// out of the address bar so it doesn't end up in screenshots or shared links.
+function absorbToken() {
+  const t = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (!t) return false;
+  localStorage.setItem(TOKEN_KEY, t);
+  history.replaceState(null, "", location.pathname + location.search);
+  return true;
+}
+absorbToken();
+// A new link opened in a tab that's already showing the page.
+addEventListener("hashchange", () => {
+  if (!absorbToken()) return;
+  if (ws) { ws.onclose = null; ws.close(); }
+  hideOverlay();
+  connect();
+});
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+
+const state = {
+  catalog: { scenes: [], units: [] },
+  program: null, live: null, audio: null, status: null, meters: {},
+  pendingScene: null,
+  transition: localStorage.getItem("castwright-transition") || "cut",
+};
+
+const nameOf = (id) => state.catalog.units.find((u) => u.id === id)?.name ?? id;
+const sceneName = (id) => state.catalog.scenes.find((s) => s.id === id)?.name ?? id;
+
+// ---- connection --------------------------------------------------------------------------
+
+let ws = null, nextId = 1, opened = false, retry = 1000;
+const pending = new Map();
+
+function connect() {
+  const token = localStorage.getItem(TOKEN_KEY) || "";
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  opened = false;
+  ws.onopen = () => { opened = true; retry = 1000; setConn(true); hideOverlay(); };
+  ws.onmessage = (m) => onMessage(JSON.parse(m.data));
+  ws.onclose = async () => {
+    setConn(false);
+    for (const [, p] of pending) p.reject(new Error("connection lost"));
+    pending.clear();
+    if (!opened) {
+      // Never got in: if the engine answers /health, it's the token.
+      const up = await fetch("/health", { cache: "no-store" }).then((r) => r.ok, () => false);
+      if (up) return askForToken(!!localStorage.getItem(TOKEN_KEY));
+    }
+    setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 8000);
+  };
+}
+
+function call(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return reject(new Error("not connected"));
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error("no answer from the engine")); }, 30000);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+function onMessage(m) {
+  if (m.id !== undefined && m.id !== null && pending.has(m.id)) {
+    const p = pending.get(m.id);
+    pending.delete(m.id);
+    return m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result);
+  }
+  switch (m.event) {
+    case "hello":
+      Object.assign(state, {
+        catalog: m.data.catalog || state.catalog, program: m.data.program,
+        live: m.data.live, audio: m.data.audio, status: m.data.status,
+      });
+      renderAll();
+      break;
+    case "program.scene":
+      if (state.program) state.program.scene = m.data.scene;
+      state.pendingScene = null;
+      renderScenes();
+      break;
+    case "live": state.live = m.data; renderLive(); break;
+    case "audio.strip": {
+      const s = state.audio?.strips.find((x) => x.source === m.data.source);
+      if (s) Object.assign(s, m.data);
+      renderAudio();
+      break;
+    }
+    case "audio.meters": state.meters = m.data; renderMeters(); break;
+    case "status": state.status = m.data; renderHealth(); renderStats(); break;
+  }
+}
+
+function setConn(up) {
+  $("conn").className = "conn " + (up ? "up" : "down");
+  $("conn-text").textContent = up ? "connected" : "reconnecting…";
+  $("hold").disabled = !up || !state.live;
+}
+
+function askForToken(hadOne) {
+  const card = $("card");
+  card.replaceChildren(
+    el("h1", null, hadOne ? "That token didn't work" : "This page needs the engine's token"),
+    (() => {
+      const p = el("p");
+      p.append("On the engine machine, run ", el("code", null, "castwright-engine control-url"),
+        " and open the link it prints — or paste the token here.");
+      return p;
+    })(),
+  );
+  const input = el("input");
+  input.type = "password"; input.autocomplete = "off"; input.placeholder = "API token";
+  const btn = el("button", null, "Connect");
+  btn.onclick = () => { if (input.value.trim()) { localStorage.setItem(TOKEN_KEY, input.value.trim()); hideOverlay(); connect(); } };
+  input.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
+  card.append(input, btn);
+  $("overlay").hidden = false;
+  input.focus();
+}
+const hideOverlay = () => { $("overlay").hidden = true; };
+
+// ---- go live / end -----------------------------------------------------------------------
+
+let holdTimer = null, busy = false;
+const hold = $("hold");
+hold.style.setProperty("--hold-ms", HOLD_MS + "ms");
+
+function startHold(e) {
+  if (hold.disabled || busy || holdTimer) return;
+  e.preventDefault();
+  hold.classList.add("holding");
+  holdTimer = setTimeout(async () => {
+    holdTimer = null;
+    hold.classList.remove("holding");
+    busy = true;
+    const goingLive = !state.live?.live;
+    $("hold-label").textContent = goingLive ? "Starting…" : "Ending…";
+    $("live-error").hidden = true;
+    try {
+      state.live = await call("live.set", { live: goingLive });
+    } catch (err) {
+      $("live-error").textContent = (goingLive ? "Couldn't go live: " : "Couldn't end: ") + err.message;
+      $("live-error").hidden = false;
+    }
+    busy = false;
+    renderLive();
+  }, HOLD_MS);
+}
+function cancelHold() {
+  if (!holdTimer) return;
+  clearTimeout(holdTimer);
+  holdTimer = null;
+  hold.classList.remove("holding");
+}
+hold.addEventListener("pointerdown", startHold);
+["pointerup", "pointerleave", "pointercancel"].forEach((t) => hold.addEventListener(t, cancelHold));
+hold.addEventListener("contextmenu", (e) => e.preventDefault());
+hold.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) startHold(e); });
+hold.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") cancelHold(); });
+
+const clock = (secs) => {
+  const h = Math.floor(secs / 3600), m = Math.floor(secs / 60) % 60, s = secs % 60;
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+};
+
+function renderLive() {
+  const l = state.live;
+  hold.disabled = !l || !ws || ws.readyState !== WebSocket.OPEN || busy;
+  if (!l) {
+    $("hold-label").textContent = "Go live";
+    $("hold-hint").textContent = "no outputs configured";
+    hold.classList.remove("on");
+    return;
+  }
+  if (busy) return;
+  hold.classList.toggle("on", l.live);
+  if (l.live) {
+    const secs = Math.max(0, Math.floor(Date.now() / 1000) - (l.since_unix || 0));
+    $("hold-label").textContent = "LIVE " + clock(secs);
+    $("hold-hint").textContent = "hold to end";
+  } else {
+    $("hold-label").textContent = "Go live";
+    $("hold-hint").textContent = "hold";
+  }
+}
+setInterval(() => { if (state.live?.live && !busy) renderLive(); }, 1000);
+
+// ---- scenes ------------------------------------------------------------------------------
+
+for (const b of $("transition").children) {
+  b.onclick = () => {
+    state.transition = b.dataset.t;
+    localStorage.setItem("castwright-transition", state.transition);
+    renderTransition();
+  };
+}
+function renderTransition() {
+  for (const b of $("transition").children) b.classList.toggle("on", b.dataset.t === state.transition);
+}
+
+function renderScenes() {
+  const box = $("scenes");
+  const p = state.program;
+  if (!p) { box.replaceChildren(el("div", "empty", "No program running.")); return; }
+  box.replaceChildren(...p.scenes.map((id) => {
+    const b = el("button", "scene");
+    b.classList.toggle("pgm", id === p.scene);
+    b.classList.toggle("pending", id === state.pendingScene && id !== p.scene);
+    b.append(el("span", "tag", "PROGRAM"), el("span", "name", sceneName(id)));
+    b.onclick = async () => {
+      if (id === p.scene) return;
+      state.pendingScene = id;
+      renderScenes();
+      $("scene-error").hidden = true;
+      try {
+        const params = state.transition === "fade"
+          ? { scene: id, transition: "fade", duration_ms: FADE_MS } : { scene: id };
+        const r = await call("program.switch", params);
+        p.scene = r.scene;
+      } catch (err) {
+        $("scene-error").textContent = "Couldn't switch: " + err.message;
+        $("scene-error").hidden = false;
+      }
+      state.pendingScene = null;
+      renderScenes();
+    };
+    return b;
+  }));
+}
+
+// ---- audio -------------------------------------------------------------------------------
+
+const DB_FLOOR = -60;
+const dbToPct = (db) => (db === null || db === undefined || db <= DB_FLOOR) ? 0 : Math.min(100, (1 - db / DB_FLOOR) * 100);
+const volDb = (v) => v <= 0 ? "−∞ dB" : `${(20 * Math.log10(v)).toFixed(1)} dB`;
+const sendVolume = (() => {
+  const timers = {};
+  return (source, volume) => {
+    clearTimeout(timers[source]);
+    timers[source] = setTimeout(() => call("audio.set", { source, volume }).catch(() => {}), 60);
+  };
+})();
+
+function renderAudio() {
+  const box = $("audio");
+  const strips = state.audio?.strips || [];
+  if (!strips.length) { box.replaceChildren(el("div", "empty", "No audio sources in this show.")); return; }
+  box.replaceChildren(...strips.map((s) => {
+    const row = el("div", "strip");
+    row.dataset.source = s.source;
+    const mute = el("button", "mute" + (s.mute ? " on" : ""), s.mute ? "Muted" : "Mute");
+    mute.setAttribute("aria-pressed", String(s.mute));
+    mute.onclick = () => call("audio.set", { source: s.source, mute: !s.mute }).catch(() => {});
+    const meter = el("div", "meter"); meter.append(el("div", "lvl"));
+    const vol = el("label", "vol");
+    const slider = el("input"); slider.type = "range"; slider.min = "0"; slider.max = "2"; slider.step = "0.01";
+    slider.value = String(s.volume);
+    slider.setAttribute("aria-label", `${nameOf(s.source)} volume`);
+    const db = el("span", "db num", volDb(s.volume));
+    slider.oninput = () => { db.textContent = volDb(+slider.value); sendVolume(s.source, +slider.value); };
+    vol.append(slider, db);
+    row.append(el("div", "name", nameOf(s.source)), mute, meter, vol);
+    return row;
+  }));
+  renderMeters();
+}
+
+function renderMeters() {
+  for (const row of $("audio").querySelectorAll(".strip")) {
+    const lvl = row.querySelector(".lvl");
+    const pct = dbToPct(state.meters[row.dataset.source]);
+    lvl.style.width = pct + "%";
+    lvl.style.setProperty("--w", pct ? (10000 / pct) + "%" : "100%");
+  }
+}
+
+// ---- health ------------------------------------------------------------------------------
+
+function pill(u) {
+  if (!u) return el("span", "pill", "off air");
+  const label = { live: "live", starting: "starting", stalled: "stalled", offline: "offline", stopped: "stopped" }[u.state] || u.state;
+  return el("span", "pill " + u.state, label);
+}
+
+function meta(u, role) {
+  if (!u) return "";
+  const bits = [];
+  // GStreamer errors trail a long debug suffix; the first sentence is the useful part.
+  if (u.state === "offline" && u.reason) bits.push(u.reason.split(" (")[0]);
+  if (u.state === "offline" && u.retry_in_ms) bits.push(`retry in ${Math.ceil(u.retry_in_ms / 1000)} s`);
+  if (role === "output" && u.kbps !== undefined) bits.push(`${Math.round(u.kbps).toLocaleString()} kbps`);
+  if (role === "output" && u.backlog_ms) bits.push(`${Math.round(u.backlog_ms)} ms queued`);
+  // Encoders and recordings count audio and video packets together; that's not a frame rate.
+  if ((role === "source" || role === "core") && u.fps) bits.push(`${u.fps.toFixed(0)} fps`);
+  if (u.restarts) bits.push(`${u.restarts} ${role === "output" ? "reconnect" : "restart"}${u.restarts === 1 ? "" : "s"}`);
+  if (u.down_for_ms) bits.push(`down ${Math.round(u.down_for_ms / 1000)} s`);
+  return bits.join(" · ");
+}
+
+function rows(box, list, empty) {
+  if (!list.length) { box.replaceChildren(el("div", "empty", empty)); return; }
+  box.replaceChildren(...list.map(({ name, unit, role }) => {
+    const r = el("div", "row");
+    r.append(el("div", "name", name), pill(unit), el("div", "meta num", meta(unit, role)));
+    if (unit?.reason) r.title = unit.reason;
+    return r;
+  }));
+}
+
+function renderHealth() {
+  const units = state.status?.units || {};
+  const of = (role) => state.catalog.units.filter((u) => u.role === role)
+    .map((u) => ({ name: u.name, unit: units[u.id], role }));
+  const outs = [...of("output"), ...of("recording").map((x) => ({ ...x, role: "recording" }))];
+  // Encoders only exist while live; show them under the destinations then.
+  for (const e of of("encoder")) if (e.unit) outs.unshift(e);
+  rows($("outputs"), outs, "No destinations configured.");
+  rows($("sources"), of("source"), "No sources configured.");
+}
+
+function renderStats() {
+  const st = state.status?.stats || {};
+  const pgm = state.status?.units?.program;
+  $("pgm-fps").textContent = pgm?.fps ? `PGM ${pgm.fps.toFixed(0)} fps` : "";
+  $("cpu").textContent = st.cpu_percent !== undefined ? `CPU ${Math.round(st.cpu_percent)}%` : "";
+  const g = $("vram");
+  if (st.vram_total_mib) {
+    const used = st.vram_used_mib / st.vram_total_mib, own = (st.vram_own_mib || 0) / st.vram_total_mib;
+    g.querySelector(".fill").style.width = (used * 100) + "%";
+    g.querySelector(".own").style.width = (own * 100) + "%";
+    g.querySelector(".txt").textContent = `${(st.vram_used_mib / 1024).toFixed(1)} / ${(st.vram_total_mib / 1024).toFixed(1)} GB`;
+    g.classList.toggle("hot", used > 0.85);
+    g.hidden = false;
+  } else {
+    g.hidden = true;
+  }
+}
+
+function renderAll() {
+  renderTransition(); renderLive(); renderScenes(); renderAudio(); renderHealth(); renderStats();
+}
+
+renderAll();
+connect();
+</script>
+</body>
+</html>

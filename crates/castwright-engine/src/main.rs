@@ -41,6 +41,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(run())
 }
 
+/// Names and roles for everything the API reports by id, from the config.
+fn catalog(config: &Config) -> castwright_api::Catalog {
+    use castwright_api::{CatalogUnit, Named};
+    use castwright_core::model::OutputKind;
+    let unit = |id: &str, name: &str, role| CatalogUnit {
+        id: id.into(),
+        name: name.into(),
+        role,
+    };
+    let mut units = vec![
+        unit("program", "Program", "core"),
+        unit("mixer", "Audio mixer", "core"),
+    ];
+    units.extend(
+        config
+            .sources
+            .iter()
+            .map(|s| unit(s.id.as_str(), &s.name, "source")),
+    );
+    units.extend(config.encoders.iter().map(|e| {
+        let id = e.id.as_str();
+        unit(
+            &format!("encoder:{id}"),
+            &format!("{id} encoder"),
+            "encoder",
+        )
+    }));
+    units.extend(config.outputs.iter().filter(|o| o.enabled).map(|o| {
+        let role = match o.kind {
+            OutputKind::Recording { .. } => "recording",
+            _ => "output",
+        };
+        unit(o.id.as_str(), &o.name, role)
+    }));
+    castwright_api::Catalog {
+        scenes: config
+            .scenes
+            .iter()
+            .map(|s| Named {
+                id: s.id.as_str().into(),
+                name: s.name.clone(),
+            })
+            .collect(),
+        units,
+    }
+}
+
 fn api_token_path() -> std::path::PathBuf {
     std::env::var_os("CASTWRIGHT_API_TOKEN_FILE")
         .map(std::path::PathBuf::from)
@@ -145,6 +192,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => Config::new(),
     };
 
+    let catalog = catalog(&config);
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
     #[allow(unused_mut)] // only the Linux build has a program compositor and mixer yet
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
@@ -231,6 +279,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 audio,
                 live,
                 token: Some(token),
+                catalog,
             },
         ),
     )

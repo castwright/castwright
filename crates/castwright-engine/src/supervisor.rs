@@ -60,6 +60,10 @@ pub struct UnitStatus {
     /// How long the unit has been without output (stalled or offline), if it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub down_for_ms: Option<u64>,
+    /// What the unit measures beside its state (a destination's `kbps`, `backlog_ms`), while
+    /// it runs.
+    #[serde(flatten)]
+    pub metrics: BTreeMap<&'static str, f64>,
 }
 
 struct Slot {
@@ -69,6 +73,8 @@ struct Slot {
     backoff: Duration,
     /// When the unit last stopped producing output; cleared when it's live again.
     down_since: Option<Instant>,
+    /// The unit's metrics from its last poll.
+    metrics: Vec<(&'static str, f64)>,
 }
 
 enum Phase {
@@ -105,6 +111,7 @@ impl Supervisor {
             restarts: 0,
             backoff: self.policy.initial,
             down_since: None,
+            metrics: Vec::new(),
         };
         start(&mut slot, &self.policy, now, false);
         self.slots.insert(id.into(), slot);
@@ -138,6 +145,7 @@ impl Supervisor {
                 }
                 Phase::Running { .. } => {
                     let health = slot.unit.health();
+                    slot.metrics = slot.unit.metrics();
                     let Phase::Running {
                         live_since,
                         stalled_since,
@@ -207,6 +215,11 @@ impl Supervisor {
                         state,
                         restarts: slot.restarts,
                         down_for_ms,
+                        metrics: if matches!(slot.phase, Phase::Running { .. }) {
+                            slot.metrics.iter().copied().collect()
+                        } else {
+                            BTreeMap::new()
+                        },
                     },
                 )
             })
@@ -507,6 +520,7 @@ mod tests {
             },
             restarts: 3,
             down_for_ms: Some(65000),
+            metrics: BTreeMap::new(),
         };
         assert_eq!(
             serde_json::to_value(&s).unwrap(),

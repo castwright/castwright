@@ -139,6 +139,29 @@ pub(crate) struct AppState {
     live: Option<Arc<dyn Live>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
+    catalog: Arc<Catalog>,
+}
+
+/// Names and roles for the things the API reports by id, so a UI can label and group them.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Catalog {
+    pub scenes: Vec<Named>,
+    pub units: Vec<CatalogUnit>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
+/// A supervised unit as `/status` reports it: its id there, a name, and what it is —
+/// `source`, `output`, `recording`, `encoder` or `core` (program, mixer).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CatalogUnit {
+    pub id: String,
+    pub name: String,
+    pub role: &'static str,
 }
 
 /// What the engine offers the API beyond health and status.
@@ -150,6 +173,7 @@ pub struct Controls {
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
+    pub catalog: Catalog,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -237,6 +261,7 @@ impl AppState {
     fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "version": castwright_core::VERSION,
+            "catalog": &*self.catalog,
             "program": self.get_program().ok(),
             "live": self.get_live().ok(),
             "audio": self.get_audio().ok(),
@@ -279,8 +304,10 @@ pub fn router_with(status: StatusFn, controls: Controls) -> Router {
         live: controls.live,
         events: tokio::sync::broadcast::channel(64).0,
         token: controls.token.map(Arc::from),
+        catalog: Arc::new(controls.catalog),
     };
     Router::new()
+        .route("/", get(control_page))
         .route("/health", get(|| async { Json(Health::ok()) }))
         .route(
             "/status",
@@ -326,6 +353,23 @@ pub fn router_with(status: StatusFn, controls: Controls) -> Router {
             auth::require_token,
         ))
         .with_state(state)
+}
+
+/// The control page: one self-contained file, built in, so it works with no internet.
+async fn control_page() -> impl axum::response::IntoResponse {
+    (
+        [
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                 connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; \
+                 frame-ancestors 'none'",
+            ),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+        ],
+        axum::response::Html(include_str!("../ui/index.html")),
+    )
 }
 
 fn live_json(l: &dyn Live) -> serde_json::Value {
