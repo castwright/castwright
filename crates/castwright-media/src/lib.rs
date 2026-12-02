@@ -178,6 +178,13 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             quoted(&path.to_string_lossy()),
             tail(caps, LIVE_ALPHA)
         )),
+        SourceKind::PipewireAudio { node } => Some(format!(
+            // dont-fallback: a missing mic must fail, not silently capture the default one.
+            "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
+             stream-properties=\"props,node.dont-fallback=true,node.dont-reconnect=true\" \
+             ! audio/x-raw ! audioconvert ! audioresample ! identity name=cw-tap silent=true ! fakesink sync=false",
+            quoted(node)
+        )),
         SourceKind::Color { color } => Some(format!(
             "videotestsrc is-live=true pattern=solid-color foreground-color={} ! video/x-raw,format=BGRA,width=64,height=64,framerate=30/1 ! {}",
             parse_color(color)?,
@@ -401,6 +408,22 @@ mod tests {
                 SW
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn pipewire_audio_targets_the_node_by_name_and_fails_on_disconnect() {
+        let mic = src(SourceKind::PipewireAudio {
+            node: "alsa_input.usb-DJI_Mic".into(),
+        });
+        let d = source_pipeline(&mic, VA).unwrap();
+        assert!(
+            d.starts_with(r#"pipewiresrc target-object="alsa_input.usb-DJI_Mic""#),
+            "{d}"
+        );
+        assert!(
+            d.contains("on-disconnect=error") && d.contains("audioconvert") && d.contains("cw-tap"),
+            "{d}"
         );
     }
 
