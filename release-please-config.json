@@ -7,7 +7,19 @@
   "packages": {
     ".": {
       "package-name": "castwright",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name == 'castwright-core' || @.name == 'castwright-media' || @.name == 'castwright-api' || @.name == 'castwright-engine')].version"
+        }
+      ]
     }
   }
 }
