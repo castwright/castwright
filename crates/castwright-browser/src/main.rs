@@ -5,8 +5,13 @@
 //!
 //! ```json
 //! {"op":"open","id":"alerts","url":"https://…","width":1920,"height":1080,"fps":30,"shm":"/dev/shm/…"}
+//! {"op":"active","id":"alerts","active":false}
 //! {"op":"close","id":"alerts"}
 //! ```
+//!
+//! A view that isn't on program can be marked inactive: it keeps running its scripts but
+//! repaints once a second instead of at its frame rate, so it stays current without costing a
+//! full-rate upload. Views open active.
 //!
 //! Each view renders off screen with a transparent background (CEF windowless rendering, CPU
 //! paint) into its shared-memory frame file ([`castwright_core::frame_shm`]). The helper beats
@@ -38,10 +43,17 @@ enum Command {
         fps: u32,
         shm: PathBuf,
     },
+    Active {
+        id: String,
+        active: bool,
+    },
     Close {
         id: String,
     },
 }
+
+/// How often an inactive view repaints.
+const INACTIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---- CEF app: process-wide switches -------------------------------------------------------
 
@@ -246,8 +258,34 @@ wrap_client! {
 struct View {
     browser: Browser,
     writer: Rc<RefCell<FrameWriter>>,
+    /// The interval at the view's own frame rate.
+    base_interval: Duration,
     frame_interval: Duration,
     last_invalidate: Instant,
+    fps: u32,
+}
+
+impl View {
+    /// Repaints at the view's own rate when active, once a second when not. Becoming active
+    /// asks for a frame straight away so the switch shows current content.
+    fn set_active(&mut self, active: bool) {
+        let interval = if active {
+            self.base_interval
+        } else {
+            INACTIVE_INTERVAL.max(self.base_interval)
+        };
+        if interval == self.frame_interval {
+            return;
+        }
+        self.frame_interval = interval;
+        if let Some(host) = self.browser.host() {
+            host.set_windowless_frame_rate(if active { self.fps as _ } else { 1 });
+            if active {
+                host.invalidate(PaintElementType::default());
+                self.last_invalidate = Instant::now();
+            }
+        }
+    }
 }
 
 fn open_view(
@@ -304,11 +342,15 @@ fn open_view(
         host.was_hidden(0);
         host.was_resized();
     }
+    let fps = fps.clamp(1, 60);
+    let base_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
     Ok(View {
         browser,
         writer,
-        frame_interval: Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 60))),
+        base_interval,
+        frame_interval: base_interval,
         last_invalidate: Instant::now(),
+        fps,
     })
 }
 
@@ -394,6 +436,12 @@ fn main() -> ExitCode {
                             views.insert(id, v);
                         }
                         Err(e) => eprintln!("castwright-browser: view {id}: {e}"),
+                    }
+                }
+                Ok(Command::Active { id, active }) => {
+                    if let Some(v) = views.get_mut(&id) {
+                        v.set_active(active);
+                        debug(|| format!("view {id} active={active}"));
                     }
                 }
                 Ok(Command::Close { id }) => {

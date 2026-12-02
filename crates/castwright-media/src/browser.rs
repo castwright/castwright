@@ -91,6 +91,15 @@ impl BrowserHost {
             .map_err(|e| format!("browser helper: {e}"))
     }
 
+    /// Mark a page on or off program. An inactive page keeps running but repaints once a
+    /// second. A no-op while the helper isn't running: pages open active.
+    pub fn set_active(&self, id: &str, active: bool) -> Result<(), String> {
+        if !self.alive() {
+            return Ok(());
+        }
+        self.send(&serde_json::json!({ "op": "active", "id": id, "active": active }))
+    }
+
     /// Whether the helper process is still running.
     pub fn alive(&self) -> bool {
         let mut guard = self.child.lock().unwrap();

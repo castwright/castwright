@@ -228,9 +228,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(scene) = config.starting_scene() {
             info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
             match program_unit(&config, &scene.id) {
-                Ok((unit, switch)) => {
+                Ok((unit, switch, control)) => {
                     sup.add("program", unit, now);
                     program = Some(switch);
+                    tokio::spawn(follow_program_pages(config.clone(), control));
                 }
                 Err(e) => warn!("no program compositor: {e}"),
             }
@@ -488,11 +489,54 @@ fn scene_placements(
         .collect()
 }
 
+/// Keeps the browser helper told which pages are on program: those repaint at their rate, the
+/// rest once a second. Sends on every change, and everything every few seconds so a restarted
+/// helper (whose pages open active) catches up.
+#[cfg(target_os = "linux")]
+async fn follow_program_pages(
+    config: Config,
+    control: Arc<castwright_media::compositor::ProgramControl>,
+) {
+    const RESEND: Duration = Duration::from_secs(5);
+    let host = media_context().browser.clone();
+    let mut sent: Vec<(String, bool)> = Vec::new();
+    let mut last_full = Instant::now();
+    let mut interval = tokio::time::interval(TICK);
+    loop {
+        interval.tick().await;
+        let now = Instant::now();
+        let showing: Vec<castwright_core::model::Id> = control
+            .showing(now)
+            .into_iter()
+            .map(castwright_core::model::Id::new)
+            .collect();
+        let pages: Vec<(String, bool)> = config
+            .browser_activity(&showing)
+            .into_iter()
+            .map(|(id, on)| (id.as_str().to_string(), on))
+            .collect();
+        let full = now.duration_since(last_full) >= RESEND;
+        for (i, (id, on)) in pages.iter().enumerate() {
+            let changed = sent.get(i).is_none_or(|(s, o)| s != id || o != on);
+            if (full || changed)
+                && let Err(e) = host.set_active(id, *on)
+            {
+                tracing::debug!(page = %id, "set_active: {e}");
+            }
+        }
+        if full {
+            last_full = now;
+        }
+        sent = pages;
+    }
+}
+
 /// The program compositor, and the handle the API switches scenes with.
 #[cfg(target_os = "linux")]
 type ProgramParts = (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Program>,
+    Arc<castwright_media::compositor::ProgramControl>,
 );
 
 /// The program compositor holding every scene, `start` on program, and its switch for the API.
@@ -557,8 +601,9 @@ fn program_unit(
     if let Some(png) = std::env::var_os("CASTWRIGHT_PROGRAM_PREVIEW") {
         unit = unit.preview_png(png);
     }
-    let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(unit.control()));
-    Ok((Box::new(unit), switch))
+    let control = unit.control();
+    let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));
+    Ok((Box::new(unit), switch, control))
 }
 
 #[cfg(not(target_os = "linux"))]

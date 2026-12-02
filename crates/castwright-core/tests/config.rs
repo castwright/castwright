@@ -404,3 +404,21 @@ fn parse_errors_never_echo_the_config() {
     }
     assert!(format!("{err}").contains("line 9"), "{err}");
 }
+
+#[test]
+fn browser_activity_follows_the_scenes_on_program() {
+    let c = Config::from_toml(BENCH).unwrap();
+    let act = |scenes: &[&str]| {
+        let ids: Vec<Id> = scenes.iter().map(|s| id(s)).collect();
+        c.browser_activity(&ids)
+            .into_iter()
+            .map(|(s, on)| (s.as_str().to_string(), on))
+            .collect::<Vec<_>>()
+    };
+    let pages = |a: bool, b: bool| vec![("hud-meter".to_string(), a), ("alerts".to_string(), b)];
+    assert_eq!(act(&["scope"]), pages(true, true));
+    // logic-analyzer hides the meter and has no alerts
+    assert_eq!(act(&["logic-analyzer"]), pages(false, false));
+    // mid-fade both scenes count
+    assert_eq!(act(&["logic-analyzer", "scope"]), pages(true, true));
+}
