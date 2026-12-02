@@ -318,9 +318,9 @@ impl CompositorUnit {
         if self.caps.gl {
             // OpenGL blending on the GPU (headless EGL). Unlike radeonsi's VA compositing it
             // honours per-pixel alpha, which overlays and logos need.
-            d += "glvideomixer name=comp background=black sink_0::zorder=0 ";
+            d += "glvideomixer name=comp background=black latency=40000000 sink_0::zorder=0 ";
         } else {
-            d += "compositor name=comp background=black sink_0::zorder=0 ";
+            d += "compositor name=comp background=black latency=40000000 sink_0::zorder=0 ";
         }
         let initial = self.control.pad_state(Instant::now());
         for (i, l) in self.layers.iter().enumerate() {
@@ -352,7 +352,8 @@ impl CompositorUnit {
         };
         d += &format!(
             "! {out} ! identity name=cw-tap silent=true ! tee name=program \
-             program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false "
+             program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false \
+             program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink channel=cw-program-video "
         );
         if let Some(png) = &self.preview {
             d += &format!(
@@ -694,7 +695,9 @@ mod tests {
         )
         .description();
         assert!(
-            d.starts_with("glvideomixer name=comp background=black sink_0::zorder=0 "),
+            d.starts_with(
+                "glvideomixer name=comp background=black latency=40000000 sink_0::zorder=0 "
+            ),
             "{d}"
         );
         assert!(

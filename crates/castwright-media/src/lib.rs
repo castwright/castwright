@@ -16,6 +16,8 @@ pub mod frames;
 #[cfg(feature = "gst")]
 pub mod mixer;
 #[cfg(feature = "gst")]
+pub mod output;
+#[cfg(feature = "gst")]
 pub mod pipeline;
 #[cfg(feature = "gst")]
 pub mod window_capture;

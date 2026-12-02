@@ -40,6 +40,12 @@ pub enum SwitchError {
     UnknownScene(String),
 }
 
+/// Going live: starts every enabled output (encoders, platforms, recording) and stops them.
+pub trait Live: Send + Sync {
+    fn live_since(&self) -> Option<std::time::SystemTime>;
+    fn set_live(&self, live: bool) -> Result<(), String>;
+}
+
 /// The audio mixer: strips and their settings. The engine implements this over the mixer.
 pub trait Audio: Send + Sync {
     fn strips(&self) -> Vec<StripInfo>;
@@ -85,25 +91,33 @@ struct AppState {
     status: StatusFn,
     program: Option<Arc<dyn Program>>,
     audio: Option<Arc<dyn Audio>>,
+    live: Option<Arc<dyn Live>>,
+}
+
+/// What the engine offers the API beyond health and status.
+#[derive(Default, Clone)]
+pub struct Controls {
+    pub program: Option<Arc<dyn Program>>,
+    pub audio: Option<Arc<dyn Audio>>,
+    pub live: Option<Arc<dyn Live>>,
 }
 
 /// The engine's HTTP router with nothing to report beyond health.
 pub fn router() -> Router {
-    router_with(Arc::new(|| serde_json::json!({ "units": {} })), None, None)
+    router_with(
+        Arc::new(|| serde_json::json!({ "units": {} })),
+        Controls::default(),
+    )
 }
 
 /// The engine's HTTP router, with `/status` answered by `status`.
 pub fn router_with_status(status: StatusFn) -> Router {
-    router_with(status, None, None)
+    router_with(status, Controls::default())
 }
 
 /// The full router: health, status, and — when the engine has them — scene switching and the
 /// audio mixer.
-pub fn router_with(
-    status: StatusFn,
-    program: Option<Arc<dyn Program>>,
-    audio: Option<Arc<dyn Audio>>,
-) -> Router {
+pub fn router_with(status: StatusFn, controls: Controls) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(Health::ok()) }))
         .route(
@@ -114,11 +128,51 @@ pub fn router_with(
         .route("/program/scene", post(switch_scene))
         .route("/audio", get(get_audio))
         .route("/audio/{source}", post(set_strip))
+        .route("/live", get(get_live).post(set_live))
         .with_state(AppState {
             status,
-            program,
-            audio,
+            program: controls.program,
+            audio: controls.audio,
+            live: controls.live,
         })
+}
+
+fn live_json(l: &dyn Live) -> serde_json::Value {
+    let since = l
+        .live_since()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    serde_json::json!({ "live": since.is_some(), "since_unix": since })
+}
+
+async fn get_live(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let l = s.live.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(live_json(l.as_ref())))
+}
+
+#[derive(Deserialize)]
+struct LiveRequest {
+    live: bool,
+}
+
+async fn set_live(
+    State(s): State<AppState>,
+    Json(req): Json<LiveRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let l = s.live.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no outputs configured" })),
+        )
+    })?;
+    // Going live resolves stream keys and builds pipelines: refuse cleanly when that fails.
+    l.set_live(req.live).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(live_json(l.as_ref())))
 }
 
 async fn get_audio(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -247,7 +301,15 @@ mod tests {
             current: Mutex::new("scope".into()),
             ..Default::default()
         });
-        let app = || router_with(Arc::new(|| serde_json::json!({})), Some(prog.clone()), None);
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    program: Some(prog.clone()),
+                    ..Default::default()
+                },
+            )
+        };
 
         let (code, json) = call(app(), Request::get("/program").body(Body::empty()).unwrap()).await;
         assert_eq!(code, StatusCode::OK);
@@ -292,7 +354,13 @@ mod tests {
             current: Mutex::new("scope".into()),
             ..Default::default()
         });
-        let app = router_with(Arc::new(|| serde_json::json!({})), Some(prog), None);
+        let app = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                program: Some(prog),
+                ..Default::default()
+            },
+        );
         let (code, json) = call(
             app,
             post("/program/scene", serde_json::json!({"scene": "nope"})),
@@ -346,8 +414,10 @@ mod tests {
         let app = || {
             router_with(
                 Arc::new(|| serde_json::json!({})),
-                None,
-                Some(audio.clone()),
+                Controls {
+                    audio: Some(audio.clone()),
+                    ..Default::default()
+                },
             )
         };
         let (code, json) = call(app(), Request::get("/audio").body(Body::empty()).unwrap()).await;
@@ -379,6 +449,57 @@ mod tests {
             (code, json["error"].clone()),
             (StatusCode::NOT_FOUND, "no audio strip `ghost`".into())
         );
+    }
+
+    struct FakeLive(Mutex<Option<std::time::SystemTime>>, bool);
+    impl Live for FakeLive {
+        fn live_since(&self) -> Option<std::time::SystemTime> {
+            *self.0.lock().unwrap()
+        }
+        fn set_live(&self, live: bool) -> Result<(), String> {
+            if live && !self.1 {
+                return Err("output `twitch`: stream key variable TWITCH_KEY isn't set".into());
+            }
+            *self.0.lock().unwrap() = live.then(std::time::SystemTime::now);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn going_live_and_off_air() {
+        let live = Arc::new(FakeLive(Mutex::new(None), true));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    live: Some(live.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (_, json) = call(app(), Request::get("/live").body(Body::empty()).unwrap()).await;
+        assert_eq!(json["live"], false);
+        let (code, json) = call(app(), post("/live", serde_json::json!({"live": true}))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["live"], true);
+        assert!(json["since_unix"].as_u64().is_some());
+        let (_, json) = call(app(), post("/live", serde_json::json!({"live": false}))).await;
+        assert_eq!(json["live"], false);
+    }
+
+    #[tokio::test]
+    async fn a_failed_go_live_is_a_conflict_with_the_reason() {
+        let live = Arc::new(FakeLive(Mutex::new(None), false));
+        let app = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                live: Some(live),
+                ..Default::default()
+            },
+        );
+        let (code, json) = call(app, post("/live", serde_json::json!({"live": true}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(json["error"].as_str().unwrap().contains("TWITCH_KEY"));
     }
 
     #[tokio::test]
