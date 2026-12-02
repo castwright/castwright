@@ -61,8 +61,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
-    #[allow(unused_mut)] // only the Linux build has a program compositor yet
+    #[allow(unused_mut)] // only the Linux build has a program compositor and mixer yet
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
+    #[allow(unused_mut, unused_assignments)] // set unconditionally on Linux
+    let mut audio: Option<Arc<dyn castwright_api::Audio>> = None;
     {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
@@ -84,6 +86,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(e) => warn!("no program compositor: {e}"),
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (unit, control) = mixer_unit(&config);
+            sup.add("mixer", unit, now);
+            audio = Some(control);
         }
     }
 
@@ -116,7 +124,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let report = status.clone();
     axum::serve(
         listener,
-        castwright_api::router_with(Arc::new(move || report.lock().unwrap().clone()), program),
+        castwright_api::router_with(
+            Arc::new(move || report.lock().unwrap().clone()),
+            program,
+            audio,
+        ),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -333,4 +345,66 @@ fn source_unit(
     _source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     None
+}
+
+/// The audio mixer: a strip for every source whose audio is used (mics, music, …), and its
+/// control for the API.
+#[cfg(target_os = "linux")]
+fn mixer_unit(
+    config: &Config,
+) -> (
+    Box<dyn castwright_core::unit::Unit>,
+    Arc<dyn castwright_api::Audio>,
+) {
+    use castwright_core::model::{AudioPolicy, SourceKind};
+    use castwright_media::mixer::{MixerControl, MixerUnit, Strip};
+
+    /// The API's view of the mixer.
+    struct Mixer(Arc<MixerControl>);
+    impl castwright_api::Audio for Mixer {
+        fn strips(&self) -> Vec<castwright_api::StripInfo> {
+            self.0.status().into_iter().map(info).collect()
+        }
+        fn set(
+            &self,
+            source: &str,
+            c: castwright_api::StripChange,
+        ) -> Result<castwright_api::StripInfo, String> {
+            self.0.set(source, c.volume, c.mute, c.offset_ms)?;
+            self.strips()
+                .into_iter()
+                .find(|s| s.source == source)
+                .ok_or_else(|| format!("no audio strip `{source}`"))
+        }
+    }
+    fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {
+        castwright_api::StripInfo {
+            source: s.strip.source,
+            volume: s.strip.volume,
+            mute: s.strip.mute,
+            offset_ms: s.strip.offset_ms,
+            peak_db: s
+                .peak_db
+                .is_finite()
+                .then_some((s.peak_db * 10.0).round() / 10.0),
+        }
+    }
+
+    let strips = config
+        .sources
+        .iter()
+        .filter(|s| s.audio == AudioPolicy::Use)
+        .filter(|s| match &s.kind {
+            SourceKind::PipewireAudio { .. } => true,
+            SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
+            _ => false,
+        })
+        .map(|s| Strip::new(s.id.as_str()))
+        .collect::<Vec<_>>();
+    info!(strips = strips.len(), "audio mixer");
+    let control = Arc::new(MixerControl::new(strips));
+    (
+        Box::new(MixerUnit::new(control.clone())),
+        Arc::new(Mixer(control)),
+    )
 }

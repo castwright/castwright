@@ -40,6 +40,30 @@ pub enum SwitchError {
     UnknownScene(String),
 }
 
+/// The audio mixer: strips and their settings. The engine implements this over the mixer.
+pub trait Audio: Send + Sync {
+    fn strips(&self) -> Vec<StripInfo>;
+    /// Change a strip; `None` leaves a setting as it is. `Err` when there's no such strip.
+    fn set(&self, source: &str, change: StripChange) -> Result<StripInfo, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StripInfo {
+    pub source: String,
+    pub volume: f64,
+    pub mute: bool,
+    pub offset_ms: u32,
+    /// Peak over the last ~300 ms in dBFS; `null` when silent.
+    pub peak_db: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct StripChange {
+    pub volume: Option<f64>,
+    pub mute: Option<bool>,
+    pub offset_ms: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SwitchRequest {
     scene: String,
@@ -60,20 +84,26 @@ fn default_fade_ms() -> u32 {
 struct AppState {
     status: StatusFn,
     program: Option<Arc<dyn Program>>,
+    audio: Option<Arc<dyn Audio>>,
 }
 
 /// The engine's HTTP router with nothing to report beyond health.
 pub fn router() -> Router {
-    router_with(Arc::new(|| serde_json::json!({ "units": {} })), None)
+    router_with(Arc::new(|| serde_json::json!({ "units": {} })), None, None)
 }
 
 /// The engine's HTTP router, with `/status` answered by `status`.
 pub fn router_with_status(status: StatusFn) -> Router {
-    router_with(status, None)
+    router_with(status, None, None)
 }
 
-/// The full router: health, status, and — when the engine has a program — scene switching.
-pub fn router_with(status: StatusFn, program: Option<Arc<dyn Program>>) -> Router {
+/// The full router: health, status, and — when the engine has them — scene switching and the
+/// audio mixer.
+pub fn router_with(
+    status: StatusFn,
+    program: Option<Arc<dyn Program>>,
+    audio: Option<Arc<dyn Audio>>,
+) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(Health::ok()) }))
         .route(
@@ -82,7 +112,35 @@ pub fn router_with(status: StatusFn, program: Option<Arc<dyn Program>>) -> Route
         )
         .route("/program", get(get_program))
         .route("/program/scene", post(switch_scene))
-        .with_state(AppState { status, program })
+        .route("/audio", get(get_audio))
+        .route("/audio/{source}", post(set_strip))
+        .with_state(AppState {
+            status,
+            program,
+            audio,
+        })
+}
+
+async fn get_audio(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let a = s.audio.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(serde_json::json!({ "strips": a.strips() })))
+}
+
+async fn set_strip(
+    State(s): State<AppState>,
+    axum::extract::Path(source): axum::extract::Path<String>,
+    Json(change): Json<StripChange>,
+) -> Result<Json<StripInfo>, (StatusCode, Json<serde_json::Value>)> {
+    let not_found = |msg: String| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": msg })),
+        )
+    };
+    let a = s
+        .audio
+        .ok_or_else(|| not_found("no mixer running".into()))?;
+    a.set(&source, change).map(Json).map_err(not_found)
 }
 
 async fn get_program(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -189,7 +247,7 @@ mod tests {
             current: Mutex::new("scope".into()),
             ..Default::default()
         });
-        let app = || router_with(Arc::new(|| serde_json::json!({})), Some(prog.clone()));
+        let app = || router_with(Arc::new(|| serde_json::json!({})), Some(prog.clone()), None);
 
         let (code, json) = call(app(), Request::get("/program").body(Body::empty()).unwrap()).await;
         assert_eq!(code, StatusCode::OK);
@@ -234,7 +292,7 @@ mod tests {
             current: Mutex::new("scope".into()),
             ..Default::default()
         });
-        let app = router_with(Arc::new(|| serde_json::json!({})), Some(prog));
+        let app = router_with(Arc::new(|| serde_json::json!({})), Some(prog), None);
         let (code, json) = call(
             app,
             post("/program/scene", serde_json::json!({"scene": "nope"})),
@@ -248,6 +306,79 @@ mod tests {
         )
         .await;
         assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[derive(Default)]
+    struct FakeAudio(Mutex<Vec<StripInfo>>);
+
+    impl Audio for FakeAudio {
+        fn strips(&self) -> Vec<StripInfo> {
+            self.0.lock().unwrap().clone()
+        }
+        fn set(&self, source: &str, c: StripChange) -> Result<StripInfo, String> {
+            let mut strips = self.0.lock().unwrap();
+            let s = strips
+                .iter_mut()
+                .find(|s| s.source == source)
+                .ok_or(format!("no audio strip `{source}`"))?;
+            if let Some(v) = c.volume {
+                s.volume = v;
+            }
+            if let Some(m) = c.mute {
+                s.mute = m;
+            }
+            if let Some(o) = c.offset_ms {
+                s.offset_ms = o;
+            }
+            Ok(s.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_lists_and_changes_strips() {
+        let audio = Arc::new(FakeAudio(Mutex::new(vec![StripInfo {
+            source: "mic".into(),
+            volume: 1.0,
+            mute: false,
+            offset_ms: 0,
+            peak_db: Some(-12.5),
+        }])));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                None,
+                Some(audio.clone()),
+            )
+        };
+        let (code, json) = call(app(), Request::get("/audio").body(Body::empty()).unwrap()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["strips"][0]["peak_db"], -12.5);
+        let (code, json) = call(
+            app(),
+            post(
+                "/audio/mic",
+                serde_json::json!({"mute": true, "offset_ms": 80}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            (
+                json["mute"].clone(),
+                json["offset_ms"].clone(),
+                json["volume"].clone()
+            ),
+            (true.into(), 80.into(), 1.0.into())
+        );
+        let (code, json) = call(
+            app(),
+            post("/audio/ghost", serde_json::json!({"mute": true})),
+        )
+        .await;
+        assert_eq!(
+            (code, json["error"].clone()),
+            (StatusCode::NOT_FOUND, "no audio strip `ghost`".into())
+        );
     }
 
     #[tokio::test]

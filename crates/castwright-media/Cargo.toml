@@ -26,3 +26,4 @@ gstreamer-app = { version = "0.24.5", optional = true }
 # Only the GStreamer-backed tests use it, and those only build with the `gst` feature (Linux).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gstreamer.workspace = true
+gstreamer-app = "0.24.5"
