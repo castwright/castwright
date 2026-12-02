@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod frame_shm;
+pub mod import_obs;
 pub mod model;
 pub mod unit;
 

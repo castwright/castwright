@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The OBS importer against a collection shaped like the BENCH one (names and paths made up).
+
+use castwright_core::config::Config;
+use castwright_core::import_obs::{Probe, import};
+use castwright_core::model::{
+    Anchor, AudioPolicy, Canvas, Crop, Filter, Fit, Id, SourceKind, Transform, V4l2Format,
+};
+use serde_json::{Value, json};
+
+struct FakeProbe;
+
+impl Probe for FakeProbe {
+    fn video_size(&self, kind: &SourceKind) -> Option<(u32, u32)> {
+        match kind {
+            SourceKind::V4l2 { device, .. } if device == "/dev/video10" => Some((1280, 720)),
+            SourceKind::Image { .. } => Some((512, 512)),
+            _ => None,
+        }
+    }
+}
+
+const SECRET: &str = "s3cr3t-token";
+
+fn item(name: &str, extra: Value) -> Value {
+    let mut v = json!({
+        "name": name, "visible": true, "rot": 0.0, "align": 5,
+        "bounds_type": 0, "bounds_align": 0, "bounds": {"x": 0.0, "y": 0.0},
+        "crop_left": 0, "crop_top": 0, "crop_right": 0, "crop_bottom": 0,
+        "pos": {"x": 0.0, "y": 0.0}, "scale": {"x": 1.0, "y": 1.0}
+    });
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    v
+}
+
+fn collection() -> Value {
+    json!({
+        "name": "Bench",
+        "current_program_scene": "Scope Camera",
+        "scene_order": [
+            {"name": "Starting Soon"}, {"name": "Overhead Camera"},
+            {"name": "Scope Camera"}, {"name": "Terminal"}, {"name": "Overhead Background"}
+        ],
+        "groups": [],
+        "DesktopAudioDevice1": {"id": "pulse_output_capture", "name": "Desktop Audio"},
+        "sources": [
+            {"id": "v4l2_input", "name": "PIXY", "muted": false, "volume": 1.0,
+             "settings": {"device_id": "/dev/video0", "pixelformat": 1196444237u64,
+                          "resolution": (1280u64 << 32) | 720},
+             "filters": [{"id": "mask_filter", "name": "Rounded", "enabled": true,
+                          "settings": {"image_path": "/srv/mask.png", "type": "mask_alpha_filter.effect"}}]},
+            {"id": "v4l2_input", "name": "BenchHud", "muted": false, "volume": 1.0,
+             "settings": {"device_id": "/dev/video10", "pixelformat": 861030210u64}},
+            {"id": "ffmpeg_source", "name": "Mevo SRT", "muted": true, "volume": 0.0,
+             "settings": {"is_local_file": false, "input": "udp://127.0.0.1:4202?timeout=15000000&overrun_nonfatal=1"}},
+            {"id": "browser_source", "name": "HUD Meter", "muted": false, "volume": 1.0,
+             "settings": {"url": format!("http://127.0.0.1:8080/meter?token={SECRET}"),
+                          "width": 400, "height": 200, "css": "body { opacity: 0.8; }"}},
+            {"id": "browser_source", "name": "Alerts", "muted": true, "volume": 1.0,
+             "settings": {"url": format!("https://alerts.example/{SECRET}#k"), "width": 1920, "height": 1080,
+                          "reroute_audio": true}},
+            {"id": "browser_source", "name": "Intro Screen", "muted": false, "volume": 1.0,
+             "settings": {"is_local_file": true, "local_file": "/srv/intro.html", "width": 1920, "height": 1080}},
+            {"id": "image_source", "name": "Logo", "muted": false, "volume": 1.0,
+             "settings": {"file": "/srv/logo.png"}},
+            {"id": "pulse_input_capture", "name": "Mic", "muted": false, "volume": 1.0,
+             "settings": {"device_id": "alsa_input.usb-Mic.analog-stereo"}},
+            {"id": "ffmpeg_source", "name": "Stream Music", "muted": false, "volume": 0.3,
+             "settings": {"is_local_file": true, "local_file": "/srv/music.wav", "looping": true}},
+            {"id": "pipewire-screen-capture-source", "name": "Terminal Window", "muted": false, "volume": 1.0,
+             "settings": {"RestoreToken": "not-reusable"}},
+            {"id": "text_ft2_source_v2", "name": "Caption", "muted": false, "volume": 1.0, "settings": {}},
+            {"id": "scene", "name": "Overhead Background", "settings": {"items": [
+                item("Mevo SRT", json!({"rot": 180.0, "pos": {"x": 1920.0, "y": 1080.0}}))
+             ]},
+             "filters": [{"id": "color_filter", "name": "Dim", "enabled": true,
+                          "settings": {"color_multiply": 4288256409u64}}]},
+            {"id": "scene", "name": "Overhead Camera", "settings": {"items": [
+                item("Mevo SRT", json!({"rot": 180.0, "pos": {"x": 1920.0, "y": 1080.0}})),
+                item("PIXY", json!({"pos": {"x": 1380.0, "y": 640.0}, "scale": {"x": 0.375, "y": 0.375}})),
+                item("Caption", json!({}))
+             ]}},
+            {"id": "scene", "name": "Scope Camera", "settings": {"items": [
+                item("BenchHud", json!({"scale": {"x": 1.5, "y": 1.5}})),
+                item("HUD Meter", json!({"align": 6, "pos": {"x": 1920.0, "y": 0.0}})),
+                item("Alerts", json!({"crop_right": 1187, "crop_bottom": 463, "scale": {"x": 0.7, "y": 0.7}})),
+                item("Logo", json!({"visible": false, "pos": {"x": 40.0, "y": 40.0}, "scale": {"x": 0.25, "y": 0.25}}))
+             ]}},
+            {"id": "scene", "name": "Terminal", "settings": {"items": [
+                item("Overhead Background", json!({})),
+                item("Terminal Window", json!({"bounds_type": 2, "bounds_align": 5,
+                    "bounds": {"x": 1050.0, "y": 895.0}, "pos": {"x": 870.0, "y": 185.0}, "crop_top": 35}))
+             ]}},
+            {"id": "scene", "name": "Starting Soon", "settings": {"items": [
+                item("Intro Screen", json!({})),
+                item("Stream Music", json!({})),
+                item("Mic", json!({}))
+             ]}}
+        ]
+    })
+}
+
+fn canvas() -> Canvas {
+    Canvas {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+    }
+}
+
+fn tf(x: f32, y: f32, width: f32, height: f32) -> Transform {
+    Transform {
+        x,
+        y,
+        width,
+        height,
+        fit: Fit::Stretch,
+        anchor: Anchor::Center,
+    }
+}
+
+#[test]
+fn bench_collection_imports_valid_and_round_trips() {
+    let out = import(&collection(), canvas(), &FakeProbe);
+    let c = &out.config;
+    assert_eq!(c.validate(), vec![], "notes: {:#?}", out.notes);
+    let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(&back, c);
+    let ids: Vec<_> = c.scenes.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "starting-soon",
+            "overhead-camera",
+            "scope-camera",
+            "terminal",
+            "overhead-background"
+        ],
+        "OBS's scene order"
+    );
+    assert_eq!(c.program_scene, Some(Id::new("scope-camera")));
+    assert_eq!(c.canvas.fps, 30);
+}
+
+#[test]
+fn sources_map_to_their_castwright_kinds() {
+    let c = import(&collection(), canvas(), &FakeProbe).config;
+    let kind = |id: &str| &c.source(&Id::new(id)).unwrap().kind;
+    assert_eq!(
+        kind("pixy"),
+        &SourceKind::V4l2 {
+            device: "/dev/video0".into(),
+            format: Some(V4l2Format::Mjpeg),
+            width: Some(1280),
+            height: Some(720),
+            fps: None
+        }
+    );
+    assert!(matches!(
+        kind("benchhud"),
+        SourceKind::V4l2 {
+            format: Some(V4l2Format::Raw),
+            width: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(kind("mevo-srt"), SourceKind::Srt { uri, .. } if uri == "udp://127.0.0.1:4202"),
+        "ffmpeg's udp options are dropped"
+    );
+    assert_eq!(
+        c.source(&Id::new("mevo-srt")).unwrap().audio,
+        AudioPolicy::Drop,
+        "muted in OBS"
+    );
+    assert!(
+        matches!(kind("intro-screen"), SourceKind::Browser { url, .. } if url == "file:///srv/intro.html")
+    );
+    assert_eq!(
+        c.source(&Id::new("hud-meter")).unwrap().audio,
+        AudioPolicy::Drop,
+        "browser audio not rerouted into OBS"
+    );
+    assert!(
+        matches!(kind("mic"), SourceKind::PipewireAudio { node } if node == "alsa_input.usb-Mic.analog-stereo")
+    );
+    assert!(matches!(
+        kind("stream-music"),
+        SourceKind::Media { looping: true, .. }
+    ));
+    assert!(
+        matches!(kind("terminal-window"), SourceKind::WindowCapture { title_hint: Some(h) } if h == "Terminal")
+    );
+    assert!(
+        c.source(&Id::new("caption")).is_none(),
+        "text isn't supported"
+    );
+}
+
+#[test]
+fn transforms_match_obs_placement() {
+    let c = import(&collection(), canvas(), &FakeProbe).config;
+    let scene = |id: &str| c.scene(&Id::new(id)).unwrap();
+
+    let overhead = &scene("overhead-camera").items;
+    assert_eq!(overhead[0].transform, Some(tf(0.0, 0.0, 1920.0, 1080.0)));
+    assert_eq!(overhead[0].rotation, 180, "the upside-down Mevo");
+    assert_eq!(overhead[1].transform, Some(tf(1380.0, 640.0, 480.0, 270.0)));
+    assert!(
+        matches!(&overhead[1].filters[..], [Filter::ImageMask { path }] if path.to_str() == Some("/srv/mask.png"))
+    );
+    assert_eq!(overhead.len(), 2, "the caption item is left out");
+
+    let scope = &scene("scope-camera").items;
+    assert_eq!(
+        scope[0].transform,
+        Some(tf(0.0, 0.0, 1920.0, 1080.0)),
+        "probed 1280×720 at 1.5×"
+    );
+    assert_eq!(
+        scope[1].transform,
+        Some(tf(1520.0, 0.0, 400.0, 200.0)),
+        "top-right aligned"
+    );
+    assert_eq!(scope[1].alpha, 0.8, "the page's CSS opacity");
+    assert_eq!(
+        scope[2].crop,
+        Crop {
+            left: 0,
+            top: 0,
+            right: 1187,
+            bottom: 463
+        }
+    );
+    let alerts = scope[2].transform.as_ref().unwrap();
+    assert!(
+        (alerts.width - 733_f32 * 0.7).abs() < 0.01 && (alerts.height - 617_f32 * 0.7).abs() < 0.01,
+        "{alerts:?}"
+    );
+    assert!(!scope[3].visible, "hidden items stay hidden");
+
+    let terminal = &scene("terminal").items;
+    assert_eq!(terminal[0].scene, Some(Id::new("overhead-background")));
+    let window = terminal[1].transform.as_ref().unwrap();
+    assert_eq!(
+        (
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            window.fit,
+            window.anchor
+        ),
+        (870.0, 185.0, 1050.0, 895.0, Fit::Contain, Anchor::TopLeft)
+    );
+    assert_eq!(terminal[1].crop.top, 35);
+}
+
+#[test]
+fn scene_filters_go_to_their_items() {
+    let c = import(&collection(), canvas(), &FakeProbe).config;
+    let bg = c.scene(&Id::new("overhead-background")).unwrap();
+    assert!(matches!(
+        &bg.items[0].filters[..],
+        [Filter::Color { multiply: Some(m), opacity, .. }] if m == "#999999" && *opacity == 1.0
+    ));
+}
+
+#[test]
+fn notes_cover_the_gaps_without_leaking_urls() {
+    let notes = import(&collection(), canvas(), &FakeProbe).notes;
+    let all = notes.join("\n");
+    assert!(!all.contains(SECRET), "{all}");
+    assert!(!all.contains("http"), "no URLs at all: {all}");
+    for expect in [
+        "`Caption`",
+        "`HUD Meter`: OBS's custom CSS",
+        "`Terminal Window`: window capture",
+        "`Mevo SRT`: network stream",
+        "`Stream Music`: OBS volume 0.30",
+        "`Stream Music`: OBS plays it in 1 of 5 scenes",
+        "`Mevo SRT`: no known picture size",
+        "DesktopAudioDevice1",
+    ] {
+        assert!(all.contains(expect), "missing {expect:?} in:\n{all}");
+    }
+}

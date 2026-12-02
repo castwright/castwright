@@ -418,6 +418,7 @@ dependencies = [
  "memmap2",
  "pretty_assertions",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
 ]

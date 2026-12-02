@@ -32,8 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [] => {}
         ["set-stream-key", account] => return set_stream_key(account),
         ["control-url"] => return control_url(),
+        ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         _ => {
-            eprintln!("usage: castwright-engine [set-stream-key <name> | control-url]");
+            eprintln!(
+                "usage: castwright-engine [set-stream-key <name> | control-url | import-obs <collection.json> …]"
+            );
             std::process::exit(2);
         }
     }
@@ -396,6 +399,12 @@ fn scene_placements(
         .layers(scene)
         .into_iter()
         .map(|l| {
+            let contain = l
+                .item
+                .transform
+                .as_ref()
+                .filter(|t| t.fit == castwright_core::model::Fit::Contain)
+                .map(|t| t.anchor.fractions());
             let (x, y, width, height) = l
                 .item
                 .transform
@@ -463,6 +472,8 @@ fn scene_placements(
                     }),
                     _ => None,
                 }),
+                rotation: l.item.rotation,
+                contain,
             }
         })
         .collect()

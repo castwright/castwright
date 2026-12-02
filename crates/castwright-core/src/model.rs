@@ -117,7 +117,8 @@ pub enum SourceKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fps: Option<u32>,
     },
-    /// An SRT caller, e.g. a network camera. Offline after `stall_timeout_s` without frames.
+    /// An SRT caller, e.g. a network camera, or (with a `udp://` uri) MPEG-TS from a local relay.
+    /// Offline after `stall_timeout_s` without frames.
     Srt {
         uri: String,
         /// What the sender encodes. Mevo cameras send HEVC.
@@ -268,6 +269,9 @@ pub struct SceneItem {
     pub transform: Option<Transform>,
     #[serde(default, skip_serializing_if = "Crop::is_zero")]
     pub crop: Crop,
+    /// Clockwise rotation in degrees: 0, 90, 180 or 270. Applied after the crop.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub rotation: u16,
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub alpha: f32,
     #[serde(default = "yes", skip_serializing_if = "is_true")]
@@ -302,6 +306,9 @@ fn one() -> f32 {
 fn is_one(v: &f32) -> bool {
     *v == 1.0
 }
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
 fn yes() -> bool {
     true
 }
@@ -316,6 +323,67 @@ pub struct Transform {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// How the source fills the box.
+    #[serde(default, skip_serializing_if = "Fit::is_stretch")]
+    pub fit: Fit,
+    /// Where a `contain`ed source sits inside the box.
+    #[serde(default, skip_serializing_if = "Anchor::is_center")]
+    pub anchor: Anchor,
+}
+
+/// How a source fills its transform's box.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Fit {
+    /// Stretched to the box exactly.
+    #[default]
+    Stretch,
+    /// Scaled to fit inside the box, keeping its aspect ratio (OBS "scale to inner bounds").
+    Contain,
+}
+
+impl Fit {
+    fn is_stretch(&self) -> bool {
+        *self == Fit::Stretch
+    }
+}
+
+/// A point of a box: where a fitted source is pinned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Anchor {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    #[default]
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl Anchor {
+    fn is_center(&self) -> bool {
+        *self == Anchor::Center
+    }
+
+    /// Horizontal and vertical position, 0 (left/top) to 1 (right/bottom).
+    pub fn fractions(self) -> (f32, f32) {
+        use Anchor::*;
+        let x = match self {
+            TopLeft | Left | BottomLeft => 0.0,
+            Top | Center | Bottom => 0.5,
+            TopRight | Right | BottomRight => 1.0,
+        };
+        let y = match self {
+            TopLeft | Top | TopRight => 0.0,
+            Left | Center | Right => 0.5,
+            BottomLeft | Bottom | BottomRight => 1.0,
+        };
+        (x, y)
+    }
 }
 
 /// Pixels trimmed from each edge of the source before it's placed.

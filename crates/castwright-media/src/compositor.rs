@@ -46,6 +46,54 @@ pub struct Placement {
     pub mask: Option<PathBuf>,
     /// Colour adjustment applied on the GPU.
     pub color: Option<ColorAdjust>,
+    /// Clockwise rotation in degrees (0, 90, 180, 270), after the crop.
+    pub rotation: u16,
+    /// Fit the source inside the box, keeping its aspect ratio, pinned at these fractions of
+    /// the spare room (0.5, 0.5 = centred). `None` stretches it to the box.
+    pub contain: Option<(f32, f32)>,
+}
+
+impl Placement {
+    /// Where a `contain` layer lands for a `width`×`height` source: x, y, width, height.
+    /// `None` for a stretched layer or one without a box.
+    pub fn fitted(&self, width: u32, height: u32) -> Option<(i32, i32, i32, i32)> {
+        let (ax, ay) = self.contain?;
+        if self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        let [cl, ct, cr, cb] = self.crop;
+        let (w, h) = (
+            width.saturating_sub(cl + cr) as f32,
+            height.saturating_sub(ct + cb) as f32,
+        );
+        if w == 0.0 || h == 0.0 {
+            return None;
+        }
+        let (w, h) = if self.rotation % 180 == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        let (bw, bh) = (self.width as f32, self.height as f32);
+        let scale = (bw / w).min(bh / h);
+        let (fw, fh) = ((w * scale).round(), (h * scale).round());
+        Some((
+            self.x + ((bw - fw) * ax).round() as i32,
+            self.y + ((bh - fh) * ay).round() as i32,
+            fw as i32,
+            fh as i32,
+        ))
+    }
+
+    /// The `video-direction` for this layer's rotation, if it has one.
+    fn direction(&self) -> Option<&'static str> {
+        match self.rotation {
+            90 => Some("90r"),
+            180 => Some("180"),
+            270 => Some("90l"),
+            _ => None,
+        }
+    }
 }
 
 /// A layer's colour adjustment. Neutral: multiply 1, brightness 0, contrast 1, saturation 1.
@@ -378,7 +426,14 @@ impl CompositorUnit {
             if l.crop != [0; 4] {
                 d += &format!("videocrop left={cl} top={ct} right={cr} bottom={cb} ! ");
             }
-            d += &format!("{upload} ! ");
+            match l.direction() {
+                // Rotated on the GPU after the upload; on the CPU before it.
+                Some(dir) if self.caps.gl => {
+                    d += &format!("{upload} ! glvideoflip video-direction={dir} ! ")
+                }
+                Some(dir) => d += &format!("videoflip video-direction={dir} ! {upload} ! "),
+                None => d += &format!("{upload} ! "),
+            }
             if !self.caps.gl {
                 // Shaders and masks need the GL compositor; the software path shows the layer plain.
                 d += &format!("comp.sink_{pad} ");
@@ -466,16 +521,25 @@ fn at_canvas_rate(caps: &gst::Caps, fps: u32) -> gst::Caps {
     c
 }
 
+/// Send one frame. Returns the source's size when its caps changed (the first frame
+/// included), so a `contain` layer can be re-fitted.
 fn push(
     src: &gst_app::AppSrc,
     feed: &mut LayerFeed,
     buffer: &gst::Buffer,
     caps: &gst::Caps,
     fps: u32,
-) {
+) -> Option<(u32, u32)> {
+    let mut resized = None;
     if feed.source_caps.as_ref() != Some(caps) {
         src.set_caps(Some(&at_canvas_rate(caps, fps)));
         feed.source_caps = Some(caps.clone());
+        resized = caps.structure(0).and_then(|s| {
+            Some((
+                s.get::<i32>("width").ok()? as u32,
+                s.get::<i32>("height").ok()? as u32,
+            ))
+        });
     }
     let mut b = buffer.copy(); // shallow: shares memory, own timestamps
     {
@@ -487,6 +551,19 @@ fn push(
     }
     let _ = src.push_buffer(b);
     feed.last_push = Some(Instant::now());
+    resized
+}
+
+/// Re-fit a `contain` layer's pad to its source's new size.
+fn refit(pad: Option<&gst::Pad>, layer: &Placement, size: Option<(u32, u32)>) {
+    if let (Some(pad), Some((w, h))) = (pad, size)
+        && let Some((x, y, fw, fh)) = layer.fitted(w, h)
+    {
+        pad.set_property("xpos", x);
+        pad.set_property("ypos", y);
+        pad.set_property("width", fw);
+        pad.set_property("height", fh);
+    }
 }
 
 /// Re-send a layer's frame at least this often even when the source hasn't changed it, in
@@ -543,7 +620,8 @@ fn run_pusher(
                             .as_ref()
                             .is_none_or(|b| b.as_ptr() != buf.as_ptr());
                         if due(feed, fresh) {
-                            push(src, feed, &buf, &caps, fps);
+                            let size = push(src, feed, &buf, &caps, fps);
+                            refit(pads.get(i).and_then(Option::as_ref), layer, size);
                             feed.last_source = Some(buf);
                         }
                     }
@@ -577,7 +655,8 @@ fn run_pusher(
                                 .field("height", r.height as i32)
                                 .field("framerate", gst::Fraction::new(fps as i32, 1))
                                 .build();
-                            push(src, feed, &buf, &caps, fps);
+                            let size = push(src, feed, &buf, &caps, fps);
+                            refit(pads.get(i).and_then(Option::as_ref), layer, size);
                         }
                     }
                 }
@@ -703,7 +782,47 @@ mod tests {
             crop: [0; 4],
             mask: None,
             color: None,
+            rotation: 0,
+            contain: None,
         }
+    }
+
+    #[test]
+    fn rotation_flips_on_the_gpu_or_the_cpu() {
+        let mut mevo = layer("mevo", 0, 0, 1920, 1080, 1.0, false);
+        mevo.rotation = 180;
+        let gl = unit(true, vec![mevo.clone()]).description();
+        assert!(
+            gl.contains(
+                "glupload ! glcolorconvert ! glvideoflip video-direction=180 ! comp.sink_1"
+            ),
+            "{gl}"
+        );
+        let sw = unit(false, vec![mevo]).description();
+        assert!(
+            sw.contains("videoflip video-direction=180 ! videoconvert ! comp.sink_1"),
+            "{sw}"
+        );
+    }
+
+    #[test]
+    fn contain_fits_inside_the_box_at_its_anchor() {
+        // OBS "scale to inner bounds", 1050×895 box pinned top-left, a 1920×1080 window.
+        let mut w = layer("terminal", 870, 185, 1050, 895, 1.0, true);
+        w.contain = Some((0.0, 0.0));
+        assert_eq!(w.fitted(1920, 1080), Some((870, 185, 1050, 591)));
+        // Centred, cropped 35 off the top: 1920×1045 into a full-canvas box.
+        w = layer("boardview", 0, 0, 1920, 1080, 1.0, true);
+        w.contain = Some((0.5, 0.5));
+        w.crop = [0, 35, 0, 0];
+        assert_eq!(w.fitted(1920, 1080), Some((0, 18, 1920, 1045)));
+        // A quarter turn swaps the source's sides.
+        w = layer("phone", 0, 0, 1920, 1080, 1.0, false);
+        w.contain = Some((0.5, 0.5));
+        w.rotation = 90;
+        assert_eq!(w.fitted(1280, 720), Some((656, 0, 608, 1080)));
+        w.contain = None;
+        assert_eq!(w.fitted(1280, 720), None, "stretched layers keep their box");
     }
 
     #[test]
