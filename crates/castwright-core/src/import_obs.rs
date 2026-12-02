@@ -335,7 +335,7 @@ impl Importer<'_> {
                             uri: uri.into(),
                             codec: Codec::Hevc,
                             latency_ms: 300,
-                            stall_timeout_s: 3,
+                            stall_timeout_s: crate::model::DEFAULT_STALL_TIMEOUT_S,
                         }
                     } else {
                         self.note(format!(

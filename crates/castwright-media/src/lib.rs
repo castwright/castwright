@@ -371,7 +371,9 @@ pub fn source_unit_in(
         SourceKind::Srt {
             stall_timeout_s, ..
         } => std::time::Duration::from_secs(u64::from(*stall_timeout_s)),
-        _ => std::time::Duration::from_secs(3),
+        _ => std::time::Duration::from_secs(u64::from(
+            castwright_core::model::DEFAULT_STALL_TIMEOUT_S,
+        )),
     };
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
     let unit = pipeline::PipelineUnit::new(desc, stall).looping(looping);
