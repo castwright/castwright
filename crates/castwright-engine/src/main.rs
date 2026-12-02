@@ -91,7 +91,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn source_unit(
     source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
-    castwright_media::source_unit(source)
+    use std::sync::OnceLock;
+    static CAPS: OnceLock<castwright_media::MediaCaps> = OnceLock::new();
+    castwright_media::source_unit(
+        source,
+        *CAPS.get_or_init(castwright_media::MediaCaps::detect),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
