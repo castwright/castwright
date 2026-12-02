@@ -18,6 +18,10 @@ impl Probe for FakeProbe {
             _ => None,
         }
     }
+
+    fn stable_device(&self, device: &str) -> Option<String> {
+        (device == "/dev/video0").then(|| "/dev/v4l/by-id/usb-Cam-video-index0".into())
+    }
 }
 
 const SECRET: &str = "s3cr3t-token";
@@ -151,7 +155,7 @@ fn sources_map_to_their_castwright_kinds() {
     assert_eq!(
         kind("pixy"),
         &SourceKind::V4l2 {
-            device: "/dev/video0".into(),
+            device: "/dev/v4l/by-id/usb-Cam-video-index0".into(),
             format: Some(V4l2Format::Mjpeg),
             width: Some(1280),
             height: Some(720),
@@ -276,6 +280,7 @@ fn notes_cover_the_gaps_without_leaking_urls() {
     assert!(!all.contains("http"), "no URLs at all: {all}");
     for expect in [
         "`Caption`",
+        "`PIXY`: /dev/video0 imported as /dev/v4l/by-id/usb-Cam-video-index0",
         "`HUD Meter`: OBS's custom CSS",
         "`Terminal Window`: window capture",
         "`Mevo SRT`: network stream",

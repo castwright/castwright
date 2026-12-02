@@ -21,6 +21,12 @@ use crate::model::{
 pub trait Probe {
     /// Width and height of the frames `kind` produces, if it can be found.
     fn video_size(&self, kind: &SourceKind) -> Option<(u32, u32)>;
+
+    /// A name for `device` (`/dev/videoN`) that survives a replug, like its
+    /// `/dev/v4l/by-id/` link.
+    fn stable_device(&self, _device: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A probe that only reads files: PNG headers for images.
@@ -267,7 +273,14 @@ impl Importer<'_> {
         let mut css_alpha = None;
         let kind = match kind_id {
             "v4l2_input" => {
-                let device = st["device_id"].as_str().unwrap_or_default().to_string();
+                let mut device = st["device_id"].as_str().unwrap_or_default().to_string();
+                // `/dev/videoN` can change number when the camera is replugged.
+                if let Some(stable) = self.probe.stable_device(&device) {
+                    self.note(format!(
+                        "`{name}`: {device} imported as {stable}, which survives a replug"
+                    ));
+                    device = stable;
+                }
                 // Resolution packs width into the high 32 bits: (w << 32) | h.
                 let (width, height) = match st["resolution"].as_u64() {
                     Some(r) if r > 0 => (Some((r >> 32) as u32), Some(r as u32)),
