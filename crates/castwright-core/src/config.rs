@@ -59,6 +59,7 @@ pub enum Problem {
     SceneCycle { path: Vec<Id> },
     Alpha { scene: Id, index: usize, alpha: f32 },
     UnknownEncoder { output: Id, encoder: Id },
+    BadColor { source: Id, color: String },
 }
 
 impl fmt::Display for Problem {
@@ -112,6 +113,12 @@ impl fmt::Display for Problem {
             Problem::UnknownEncoder { output, encoder } => {
                 write!(f, "output `{output}` uses unknown encoder `{encoder}`")
             }
+            Problem::BadColor { source, color } => {
+                write!(
+                    f,
+                    "source `{source}` has colour `{color}`; use #rrggbb or #rrggbbaa"
+                )
+            }
         }
     }
 }
@@ -151,9 +158,40 @@ impl Config {
         Ok(toml::to_string_pretty(self)?)
     }
 
+    /// Load from a file. Relative media, image and mask paths are resolved against the
+    /// config file's folder.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| io_err(path, source))?;
-        Self::from_toml(&text)
+        let mut config = Self::from_toml(&text)?;
+        if let Some(dir) = path.parent() {
+            config.resolve_paths(dir);
+        }
+        Ok(config)
+    }
+
+    /// Make every relative file path absolute against `base`.
+    pub fn resolve_paths(&mut self, base: &Path) {
+        use crate::model::{Filter, SourceKind};
+        let fix = |p: &mut std::path::PathBuf| {
+            if p.is_relative() {
+                *p = base.join(&*p);
+            }
+        };
+        for s in &mut self.sources {
+            match &mut s.kind {
+                SourceKind::Media { path, .. } | SourceKind::Image { path } => fix(path),
+                _ => {}
+            }
+        }
+        for scene in &mut self.scenes {
+            for item in &mut scene.items {
+                for f in &mut item.filters {
+                    if let Filter::ImageMask { path } = f {
+                        fix(path);
+                    }
+                }
+            }
+        }
     }
 
     /// Write atomically: a crash mid-save never leaves a half-written config.
@@ -234,6 +272,17 @@ impl Config {
         }
         if let Some(path) = self.find_scene_cycle() {
             problems.push(Problem::SceneCycle { path });
+        }
+
+        for src in &self.sources {
+            if let crate::model::SourceKind::Color { color } = &src.kind
+                && crate::model::parse_color(color).is_none()
+            {
+                problems.push(Problem::BadColor {
+                    source: src.id.clone(),
+                    color: color.clone(),
+                });
+            }
         }
 
         let encoder_ids: BTreeSet<&Id> = self.encoders.iter().map(|e| &e.id).collect();

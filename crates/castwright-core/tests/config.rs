@@ -124,10 +124,12 @@ fn defaults_are_omitted_when_saving() {
 
 #[test]
 fn save_and_load_round_trip_on_disk() {
+    // `load` resolves relative paths, so compare against a config resolved the same way.
     let dir = std::env::temp_dir().join(format!("cw-config-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("castwright.toml");
-    let c = Config::from_toml(BENCH).unwrap();
+    let mut c = Config::from_toml(BENCH).unwrap();
+    c.resolve_paths(&dir);
     c.save(&path).unwrap();
     assert!(
         !path.with_extension("toml.tmp").exists(),
@@ -325,4 +327,36 @@ fn problems_read_as_plain_english() {
         err,
         "config has 1 problem(s):\n  - scene `a` item 0 uses unknown source `ghost`"
     );
+}
+
+#[test]
+fn bad_colours_are_reported() {
+    let p = problems(
+        "schema_version = 1\n[[source]]\nid = \"bg\"\nname = \"BG\"\nkind = \"color\"\ncolor = \"red\"\n",
+    );
+    assert_eq!(
+        p,
+        vec![Problem::BadColor {
+            source: id("bg"),
+            color: "red".into()
+        }]
+    );
+}
+
+#[test]
+fn load_resolves_relative_paths_against_the_config_folder() {
+    let dir = std::env::temp_dir().join(format!("cw-paths-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("castwright.toml");
+    std::fs::write(&path, BENCH).unwrap();
+    let c = Config::load(&path).unwrap();
+    match &c.source(&id("music")).unwrap().kind {
+        SourceKind::Media { path, .. } => assert_eq!(path, &dir.join("music/chill.wav")),
+        k => panic!("{k:?}"),
+    }
+    match &c.scene(&id("scope")).unwrap().items[1].filters[0] {
+        Filter::ImageMask { path } => assert_eq!(path, &dir.join("masks/rounded.png")),
+        f => panic!("{f:?}"),
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

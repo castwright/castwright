@@ -180,6 +180,20 @@ fn default_pattern_fps() -> u32 {
     30
 }
 
+/// Parse `#rrggbb` or `#rrggbbaa` into `0xAARRGGBB` (GStreamer's colour layout).
+pub fn parse_color(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        6 => Some(0xFF00_0000 | v),
+        8 => Some(v.rotate_right(8)), // RRGGBBAA → AARRGGBB
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum V4l2Format {
@@ -401,4 +415,19 @@ pub enum OutputKind {
     Srt { uri: String },
     /// A local recording.
     Recording { dir: PathBuf },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_color;
+
+    #[test]
+    fn colours_parse_to_gstreamer_argb() {
+        assert_eq!(parse_color("#ff8000"), Some(0xFFFF_8000));
+        assert_eq!(parse_color("#ff800080"), Some(0x80FF_8000));
+        assert_eq!(parse_color("#00000000"), Some(0));
+        for bad in ["ff8000", "#ff80", "#gg0000", "#ff800080ff", ""] {
+            assert_eq!(parse_color(bad), None, "{bad}");
+        }
+    }
 }
