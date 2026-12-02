@@ -443,25 +443,59 @@ impl CompositorUnit {
 /// Per-layer state the pusher keeps between canvas frames.
 #[derive(Default)]
 struct LayerFeed {
-    caps: Option<gst::Caps>,
+    /// The caps the source last sent (the appsrc gets them re-stamped to the canvas rate).
+    source_caps: Option<gst::Caps>,
     shm: Option<FrameReader>,
     shm_seq: u64,
     shm_buffer: Option<gst::Buffer>,
+    shm_fresh: bool,
+    /// The source buffer last sent, to tell a new frame from a repeat.
+    last_source: Option<gst::Buffer>,
+    last_push: Option<Instant>,
 }
 
-fn push(src: &gst_app::AppSrc, feed: &mut LayerFeed, buffer: &gst::Buffer, caps: &gst::Caps) {
-    if feed.caps.as_ref() != Some(caps) {
-        src.set_caps(Some(caps));
-        feed.caps = Some(caps.clone());
+/// The pusher re-sends every layer once per canvas frame, so each buffer lasts one canvas frame
+/// — whatever rate the source runs at. A 15 fps source's caps say each frame lasts 66 ms; pushed
+/// every 16.7 ms, those frames overlap and the mixer waits out its timeout instead of producing
+/// output (the program fell to ~30 fps with real cameras).
+fn at_canvas_rate(caps: &gst::Caps, fps: u32) -> gst::Caps {
+    let mut c = caps.copy();
+    if let Some(s) = c.make_mut().structure_mut(0) {
+        s.set("framerate", gst::Fraction::new(fps as i32, 1));
+    }
+    c
+}
+
+fn push(
+    src: &gst_app::AppSrc,
+    feed: &mut LayerFeed,
+    buffer: &gst::Buffer,
+    caps: &gst::Caps,
+    fps: u32,
+) {
+    if feed.source_caps.as_ref() != Some(caps) {
+        src.set_caps(Some(&at_canvas_rate(caps, fps)));
+        feed.source_caps = Some(caps.clone());
     }
     let mut b = buffer.copy(); // shallow: shares memory, own timestamps
     {
         let b = b.make_mut();
         b.set_pts(gst::ClockTime::NONE);
         b.set_dts(gst::ClockTime::NONE);
+        // No duration: the mixer keeps showing this frame until a newer one replaces it.
         b.set_duration(gst::ClockTime::NONE);
     }
     let _ = src.push_buffer(b);
+    feed.last_push = Some(Instant::now());
+}
+
+/// Re-send a layer's frame at least this often even when the source hasn't changed it, in
+/// case the mixer let it go.
+const KEEPALIVE: Duration = Duration::from_secs(1);
+
+/// Whether a layer should be (re)sent now: a new source frame, or the keepalive is due.
+fn due(feed: &LayerFeed, fresh: bool) -> bool {
+    fresh || feed.last_push.is_none_or(|t| t.elapsed() >= KEEPALIVE)
 }
 
 fn run_pusher(
@@ -476,6 +510,8 @@ fn run_pusher(
     let mut feeds: BTreeMap<usize, LayerFeed> = BTreeMap::new();
     let mut applied: Vec<Option<(f64, u32)>> = vec![None; srcs.len()];
     let mut next = Instant::now();
+    let debug = std::env::var_os("CW_DEBUG_PUSHER").is_some();
+    let (mut ticks, mut worst, mut window) = (0u32, Duration::ZERO, Instant::now());
     while !stop.load(Ordering::Relaxed) {
         // Scene state first: alpha and z-order on the mixer's pads, only when they change.
         let state = control.pad_state(Instant::now());
@@ -499,7 +535,17 @@ fn run_pusher(
                     if let Some(s) = sample
                         && let (Some(buf), Some(caps)) = (s.buffer_owned(), s.caps_owned())
                     {
-                        push(src, feed, &buf, &caps);
+                        // Only a new frame (or the keepalive) is sent: re-sending the same
+                        // frame every canvas tick re-uploaded it to the GPU each time and held
+                        // the program well under 60 fps with real cameras.
+                        let fresh = feed
+                            .last_source
+                            .as_ref()
+                            .is_none_or(|b| b.as_ptr() != buf.as_ptr());
+                        if due(feed, fresh) {
+                            push(src, feed, &buf, &caps, fps);
+                            feed.last_source = Some(buf);
+                        }
                     }
                 }
                 Some(FrameSource::Shm(path)) => {
@@ -514,24 +560,41 @@ fn run_pusher(
                             if r.read(&mut pixels).is_some() {
                                 feed.shm_buffer = Some(gst::Buffer::from_mut_slice(pixels));
                                 feed.shm_seq = seq;
+                                feed.shm_fresh = true;
                             }
                         }
                         if r.heartbeat_age_ms() > 2000 {
                             feed.shm = None; // helper gone or restarted: reopen next time
                             feed.shm_buffer = None;
                         }
-                        if let (Some(buf), Some(r)) = (feed.shm_buffer.clone(), &feed.shm) {
+                        let fresh = std::mem::take(&mut feed.shm_fresh);
+                        if let (Some(buf), Some(r)) = (feed.shm_buffer.clone(), &feed.shm)
+                            && due(feed, fresh)
+                        {
                             let caps = gst::Caps::builder("video/x-raw")
                                 .field("format", "BGRA")
                                 .field("width", r.width as i32)
                                 .field("height", r.height as i32)
                                 .field("framerate", gst::Fraction::new(fps as i32, 1))
                                 .build();
-                            push(src, feed, &buf, &caps);
+                            push(src, feed, &buf, &caps, fps);
                         }
                     }
                 }
                 None => {}
+            }
+        }
+        if debug {
+            let took = Instant::now().duration_since(next);
+            ticks += 1;
+            worst = worst.max(took);
+            if window.elapsed() >= Duration::from_secs(3) {
+                eprintln!(
+                    "pusher: {:.1} ticks/s, slowest tick {:?}",
+                    f64::from(ticks) / window.elapsed().as_secs_f64(),
+                    worst
+                );
+                (ticks, worst, window) = (0, Duration::ZERO, Instant::now());
             }
         }
         next += tick;
