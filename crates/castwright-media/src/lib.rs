@@ -4,7 +4,9 @@
 //!
 //! GStreamer support is behind the `gst` feature (on for Linux builds of the engine).
 
-use castwright_core::model::{Codec, Source, SourceKind, V4l2Format};
+use std::path::Path;
+
+use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color};
 
 #[cfg(feature = "gst")]
 pub mod pipeline;
@@ -29,14 +31,68 @@ impl MediaCaps {
     }
 }
 
-/// The frame that ends every source pipeline: a tap the unit counts frames at, then (for now)
-/// a sink. The compositor (castwright/castwright#37) replaces the sink with an `appsink`.
-fn tail(caps: MediaCaps) -> &'static str {
-    if caps.va {
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! identity name=cw-tap silent=true ! fakesink sync=false"
+/// How a pipeline ends: a tap the unit counts frames at, then (for now) a sink. The compositor
+/// (castwright/castwright#37) replaces the sink with an `appsink`.
+#[derive(Clone, Copy)]
+struct Tail {
+    /// Keep an alpha channel (logos, overlays, colours) — BGRA instead of NV12.
+    alpha: bool,
+    /// Play in real time (files). Live sources already arrive in real time.
+    sync: bool,
+}
+
+fn tail(caps: MediaCaps, t: Tail) -> String {
+    let format = if t.alpha { "BGRA" } else { "NV12" };
+    let convert = if caps.va {
+        format!("vapostproc ! video/x-raw(memory:VAMemory),format={format}")
     } else {
-        "videoconvert ! video/x-raw,format=NV12 ! identity name=cw-tap silent=true ! fakesink sync=false"
+        format!("videoconvert ! video/x-raw,format={format}")
+    };
+    format!(
+        "{convert} ! identity name=cw-tap silent=true ! fakesink sync={}",
+        t.sync
+    )
+}
+
+const LIVE: Tail = Tail {
+    alpha: false,
+    sync: false,
+};
+const LIVE_ALPHA: Tail = Tail {
+    alpha: true,
+    sync: false,
+};
+const FILE: Tail = Tail {
+    alpha: false,
+    sync: true,
+};
+
+/// File extensions treated as audio-only media.
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac"];
+
+fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A `file://` URI for an absolute path, percent-encoding anything outside the unreserved set.
+pub fn file_uri(path: &Path) -> String {
+    let mut out = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
     }
+    out
+}
+
+/// Quote a value for `gst-launch` syntax.
+fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn raw_caps(width: Option<u32>, height: Option<u32>, fps: Option<u32>) -> String {
@@ -64,7 +120,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             fps,
         } => Some(format!(
             "videotestsrc is-live=true pattern={pattern} ! video/x-raw,width={width},height={height},framerate={fps}/1 ! {}",
-            tail(MediaCaps { va: false })
+            tail(MediaCaps { va: false }, LIVE)
         )),
         SourceKind::V4l2 {
             device,
@@ -85,7 +141,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             };
             Some(format!(
                 "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {}",
-                tail(caps)
+                tail(caps, LIVE)
             ))
         }
         SourceKind::Srt {
@@ -105,9 +161,28 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             // mixer (castwright/castwright#40).
             Some(format!(
                 "srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\" ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
-                tail(caps)
+                tail(caps, LIVE)
             ))
         }
+        SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
+            "uridecodebin3 uri={} ! audioconvert ! audioresample ! identity name=cw-tap silent=true ! fakesink sync=true",
+            quoted(&file_uri(path))
+        )),
+        SourceKind::Media { path, .. } => Some(format!(
+            "uridecodebin3 uri={} ! queue ! videoconvert ! {}",
+            quoted(&file_uri(path)),
+            tail(caps, FILE)
+        )),
+        SourceKind::Image { path } => Some(format!(
+            "filesrc location={} ! decodebin3 ! videoconvert ! imagefreeze is-live=true ! video/x-raw,framerate=30/1 ! {}",
+            quoted(&path.to_string_lossy()),
+            tail(caps, LIVE_ALPHA)
+        )),
+        SourceKind::Color { color } => Some(format!(
+            "videotestsrc is-live=true pattern=solid-color foreground-color={} ! video/x-raw,format=BGRA,width=64,height=64,framerate=30/1 ! {}",
+            parse_color(color)?,
+            tail(caps, LIVE_ALPHA)
+        )),
         _ => None,
     }
 }
@@ -125,7 +200,10 @@ pub fn source_unit(
         } => std::time::Duration::from_secs(u64::from(*stall_timeout_s)),
         _ => std::time::Duration::from_secs(3),
     };
-    Some(Box::new(pipeline::PipelineUnit::new(desc, stall)))
+    let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
+    Some(Box::new(
+        pipeline::PipelineUnit::new(desc, stall).looping(looping),
+    ))
 }
 
 #[cfg(test)]
@@ -244,6 +322,93 @@ mod tests {
             d.contains(r#"uri="srt://h:1?streamid=x&mode=caller&latency=120""#)
                 && d.contains("vah264dec"),
             "{d}"
+        );
+    }
+
+    #[test]
+    fn audio_files_tap_audio_and_play_in_real_time() {
+        let music = src(SourceKind::Media {
+            path: "/srv/music/chill song.wav".into(),
+            looping: true,
+        });
+        let d = source_pipeline(&music, VA).unwrap();
+        assert!(
+            d.starts_with(
+                r#"uridecodebin3 uri="file:///srv/music/chill%20song.wav" ! audioconvert"#
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains("cw-tap") && d.ends_with("fakesink sync=true") && !d.contains("video"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn video_files_sync_to_the_clock() {
+        let intro = src(SourceKind::Media {
+            path: "/srv/intro.mp4".into(),
+            looping: false,
+        });
+        let d = source_pipeline(&intro, VA).unwrap();
+        assert!(
+            d.contains(r#"uri="file:///srv/intro.mp4""#) && d.contains("format=NV12"),
+            "{d}"
+        );
+        assert!(
+            d.ends_with("fakesink sync=true"),
+            "a file must play at its own rate, not as fast as it decodes: {d}"
+        );
+    }
+
+    #[test]
+    fn images_keep_alpha_and_freeze_into_a_live_stream() {
+        let logo = src(SourceKind::Image {
+            path: "/srv/logos/logo.png".into(),
+        });
+        let d = source_pipeline(&logo, VA).unwrap();
+        assert!(
+            d.starts_with(r#"filesrc location="/srv/logos/logo.png" ! decodebin3"#),
+            "{d}"
+        );
+        assert!(
+            d.contains("imagefreeze is-live=true") && d.contains("VAMemory),format=BGRA"),
+            "{d}"
+        );
+        let sw = source_pipeline(&logo, SW).unwrap();
+        assert!(
+            sw.contains("video/x-raw,format=BGRA") && !sw.contains("VAMemory"),
+            "{sw}"
+        );
+    }
+
+    #[test]
+    fn colours_become_solid_test_patterns() {
+        let bg = src(SourceKind::Color {
+            color: "#10203080".into(),
+        });
+        let d = source_pipeline(&bg, SW).unwrap();
+        assert!(
+            d.contains(&format!("foreground-color={}", 0x8010_2030u32))
+                && d.contains("format=BGRA"),
+            "{d}"
+        );
+        assert!(
+            source_pipeline(
+                &src(SourceKind::Color {
+                    color: "nope".into()
+                }),
+                SW
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn file_uris_escape_odd_characters() {
+        assert_eq!(
+            file_uri(Path::new("/a b/c#d.png")),
+            "file:///a%20b/c%23d.png"
         );
     }
 

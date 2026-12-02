@@ -21,6 +21,7 @@ pub struct PipelineUnit {
     started: Option<Instant>,
     window: Option<(Instant, u64)>,
     fps: Option<f32>,
+    looping: bool,
 }
 
 impl PipelineUnit {
@@ -34,7 +35,14 @@ impl PipelineUnit {
             started: None,
             window: None,
             fps: None,
+            looping: false,
         }
+    }
+
+    /// Seek back to the start at end-of-stream instead of failing (looping media files).
+    pub fn looping(mut self, yes: bool) -> Self {
+        self.looping = yes;
+        self
     }
 
     /// An element of the running pipeline, by name — for failure-injection tests.
@@ -92,6 +100,13 @@ impl Unit for PipelineUnit {
                     Some(d) => format!("{} ({d})", e.error()),
                     None => e.error().to_string(),
                 }),
+                _ if self.looping => match pipeline.seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                    gst::ClockTime::ZERO,
+                ) {
+                    Ok(()) => UnitHealth::Live { fps: self.fps },
+                    Err(e) => UnitHealth::Failed(format!("couldn't loop: {e}")),
+                },
                 _ => UnitHealth::Failed("stream ended".into()),
             };
         }
