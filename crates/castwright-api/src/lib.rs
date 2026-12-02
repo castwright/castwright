@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Castwright's control API: health, status and program-scene switching over HTTP. The native
-//! WebSocket API (castwright/castwright#44) and the obs-websocket subset (#45) land here too.
+//! Castwright's control API. Every operation is reachable two ways: plain HTTP (`/program`,
+//! `/live`, …) for scripts, and the WebSocket API at `/ws` for UIs, which also pushes every
+//! change and a status heartbeat. See [`ws`] for the protocol. The obs-websocket subset
+//! (castwright/castwright#45) lands here too.
+
+mod auth;
+pub mod ws;
 
 use std::sync::Arc;
 
@@ -71,7 +76,7 @@ pub struct StripChange {
 }
 
 #[derive(Debug, Deserialize)]
-struct SwitchRequest {
+pub(crate) struct SwitchRequest {
     scene: String,
     #[serde(default = "cut")]
     transition: TransitionKind,
@@ -86,12 +91,54 @@ fn default_fade_ms() -> u32 {
     300
 }
 
+/// Something that changed, pushed to every WebSocket client.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Event {
+    pub event: &'static str,
+    pub data: serde_json::Value,
+}
+
+/// A failed operation: the HTTP status it maps to and a message for people.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub code: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    fn new(code: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+}
+
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        (
+            self.code,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+type Reply = Result<serde_json::Value, ApiError>;
+
+/// Shared by the HTTP routes and every WebSocket session: the engine's controls, the event
+/// channel, and the token clients must present.
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     status: StatusFn,
     program: Option<Arc<dyn Program>>,
     audio: Option<Arc<dyn Audio>>,
     live: Option<Arc<dyn Live>>,
+    events: tokio::sync::broadcast::Sender<Event>,
+    token: Option<Arc<str>>,
 }
 
 /// What the engine offers the API beyond health and status.
@@ -100,6 +147,113 @@ pub struct Controls {
     pub program: Option<Arc<dyn Program>>,
     pub audio: Option<Arc<dyn Audio>>,
     pub live: Option<Arc<dyn Live>>,
+    /// When set, every control route and the WebSocket need this token
+    /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
+    pub token: Option<String>,
+}
+
+/// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
+impl AppState {
+    fn emit(&self, event: &'static str, data: serde_json::Value) {
+        // No receivers is fine: nobody's connected.
+        let _ = self.events.send(Event { event, data });
+    }
+
+    fn status(&self) -> serde_json::Value {
+        (self.status)()
+    }
+
+    fn get_program(&self) -> Reply {
+        let p = self
+            .program
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no program running"))?;
+        Ok(serde_json::json!({ "scene": p.current(), "scenes": p.scenes() }))
+    }
+
+    fn switch(&self, req: SwitchRequest) -> Reply {
+        let p = self
+            .program
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no program running"))?;
+        let transition = match req.transition {
+            TransitionKind::Cut => Transition::Cut,
+            TransitionKind::Fade => Transition::Fade {
+                duration_ms: req.duration_ms.min(10_000),
+            },
+        };
+        p.switch(&req.scene, transition).map_err(|e| match e {
+            SwitchError::UnknownScene(name) => ApiError::not_found(format!("no scene `{name}`")),
+        })?;
+        let data = serde_json::json!({ "scene": p.current() });
+        self.emit("program.scene", data.clone());
+        Ok(data)
+    }
+
+    fn get_live(&self) -> Reply {
+        let l = self
+            .live
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        Ok(live_json(l.as_ref()))
+    }
+
+    /// Going live resolves stream keys and builds pipelines, so it blocks: run it off the
+    /// async workers, and refuse cleanly (409) when it fails.
+    async fn set_live(&self, live: bool) -> Reply {
+        let l = self
+            .live
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let done =
+            tokio::task::spawn_blocking(move || l.set_live(live).map(|()| live_json(l.as_ref())))
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.emit("live", data.clone());
+        Ok(data)
+    }
+
+    fn get_audio(&self) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        Ok(serde_json::json!({ "strips": a.strips() }))
+    }
+
+    fn set_strip(&self, source: &str, change: StripChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let strip = a.set(source, change).map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(strip).unwrap_or_default();
+        self.emit("audio.strip", data.clone());
+        Ok(data)
+    }
+
+    /// Everything a client needs to draw itself, sent when it connects.
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "version": castwright_core::VERSION,
+            "program": self.get_program().ok(),
+            "live": self.get_live().ok(),
+            "audio": self.get_audio().ok(),
+            "status": self.status(),
+        })
+    }
+
+    /// Peaks only, for meters.
+    fn meters(&self) -> Option<serde_json::Value> {
+        let a = self.audio.as_ref()?;
+        let peaks: serde_json::Map<String, serde_json::Value> = a
+            .strips()
+            .into_iter()
+            .map(|s| (s.source, s.peak_db.into()))
+            .collect();
+        Some(peaks.into())
+    }
 }
 
 /// The engine's HTTP router with nothing to report beyond health.
@@ -115,26 +269,63 @@ pub fn router_with_status(status: StatusFn) -> Router {
     router_with(status, Controls::default())
 }
 
-/// The full router: health, status, and — when the engine has them — scene switching and the
-/// audio mixer.
+/// The full router: health, status, the WebSocket API at `/ws`, and — when the engine has
+/// them — scene switching, the audio mixer and going live.
 pub fn router_with(status: StatusFn, controls: Controls) -> Router {
+    let state = AppState {
+        status,
+        program: controls.program,
+        audio: controls.audio,
+        live: controls.live,
+        events: tokio::sync::broadcast::channel(64).0,
+        token: controls.token.map(Arc::from),
+    };
     Router::new()
         .route("/health", get(|| async { Json(Health::ok()) }))
         .route(
             "/status",
-            get(|State(s): State<AppState>| async move { Json((s.status)()) }),
+            get(|State(s): State<AppState>| async move { Json(s.status()) }),
         )
-        .route("/program", get(get_program))
-        .route("/program/scene", post(switch_scene))
-        .route("/audio", get(get_audio))
-        .route("/audio/{source}", post(set_strip))
-        .route("/live", get(get_live).post(set_live))
-        .with_state(AppState {
-            status,
-            program: controls.program,
-            audio: controls.audio,
-            live: controls.live,
-        })
+        .route(
+            "/program",
+            get(|State(s): State<AppState>| async move { s.get_program().map(Json) }),
+        )
+        .route(
+            "/program/scene",
+            post(
+                |State(s): State<AppState>, Json(req): Json<SwitchRequest>| async move {
+                    s.switch(req).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/audio",
+            get(|State(s): State<AppState>| async move { s.get_audio().map(Json) }),
+        )
+        .route(
+            "/audio/{source}",
+            post(
+                |State(s): State<AppState>,
+                 axum::extract::Path(source): axum::extract::Path<String>,
+                 Json(change): Json<StripChange>| async move {
+                    s.set_strip(&source, change).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/live",
+            get(|State(s): State<AppState>| async move { s.get_live().map(Json) }).post(
+                |State(s): State<AppState>, Json(req): Json<LiveRequest>| async move {
+                    s.set_live(req.live).await.map(Json)
+                },
+            ),
+        )
+        .route("/ws", get(ws::upgrade))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_token,
+        ))
+        .with_state(state)
 }
 
 fn live_json(l: &dyn Live) -> serde_json::Value {
@@ -145,83 +336,9 @@ fn live_json(l: &dyn Live) -> serde_json::Value {
     serde_json::json!({ "live": since.is_some(), "since_unix": since })
 }
 
-async fn get_live(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
-    let l = s.live.ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(live_json(l.as_ref())))
-}
-
 #[derive(Deserialize)]
 struct LiveRequest {
     live: bool,
-}
-
-async fn set_live(
-    State(s): State<AppState>,
-    Json(req): Json<LiveRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let l = s.live.ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "no outputs configured" })),
-        )
-    })?;
-    // Going live resolves stream keys and builds pipelines: refuse cleanly when that fails.
-    l.set_live(req.live).map_err(|e| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": e })),
-        )
-    })?;
-    Ok(Json(live_json(l.as_ref())))
-}
-
-async fn get_audio(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
-    let a = s.audio.ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(serde_json::json!({ "strips": a.strips() })))
-}
-
-async fn set_strip(
-    State(s): State<AppState>,
-    axum::extract::Path(source): axum::extract::Path<String>,
-    Json(change): Json<StripChange>,
-) -> Result<Json<StripInfo>, (StatusCode, Json<serde_json::Value>)> {
-    let not_found = |msg: String| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": msg })),
-        )
-    };
-    let a = s
-        .audio
-        .ok_or_else(|| not_found("no mixer running".into()))?;
-    a.set(&source, change).map(Json).map_err(not_found)
-}
-
-async fn get_program(State(s): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
-    let p = s.program.ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(
-        serde_json::json!({ "scene": p.current(), "scenes": p.scenes() }),
-    ))
-}
-
-async fn switch_scene(
-    State(s): State<AppState>,
-    Json(req): Json<SwitchRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let err = |code, msg: String| (code, Json(serde_json::json!({ "error": msg })));
-    let p = s
-        .program
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no program running".into()))?;
-    let transition = match req.transition {
-        TransitionKind::Cut => Transition::Cut,
-        TransitionKind::Fade => Transition::Fade {
-            duration_ms: req.duration_ms.min(10_000),
-        },
-    };
-    p.switch(&req.scene, transition).map_err(|e| match e {
-        SwitchError::UnknownScene(name) => err(StatusCode::NOT_FOUND, format!("no scene `{name}`")),
-    })?;
-    Ok(Json(serde_json::json!({ "scene": p.current() })))
 }
 
 #[cfg(test)]

@@ -20,20 +20,54 @@ const TICK: Duration = Duration::from_millis(250);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [cmd, account] = args.as_slice()
-        && cmd == "set-stream-key"
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
     {
-        return set_stream_key(account);
-    }
-    if !args.is_empty() {
-        eprintln!("usage: castwright-engine [set-stream-key <name>]");
-        std::process::exit(2);
+        [] => {}
+        ["set-stream-key", account] => return set_stream_key(account),
+        ["control-url"] => return control_url(),
+        _ => {
+            eprintln!("usage: castwright-engine [set-stream-key <name> | control-url]");
+            std::process::exit(2);
+        }
     }
     headless_gl_if_no_display();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+fn api_token_path() -> std::path::PathBuf {
+    std::env::var_os("CASTWRIGHT_API_TOKEN_FILE")
+        .map(std::path::PathBuf::from)
+        .or_else(castwright_engine::api_token::default_path)
+        .unwrap_or_else(|| "api-token".into())
+}
+
+/// `castwright-engine control-url`: print the control page's address with the API token in
+/// its fragment, for a bookmark or a tablet. The fragment never leaves the browser.
+fn control_url() -> Result<(), Box<dyn std::error::Error>> {
+    let token = castwright_engine::api_token::load_or_create(&api_token_path())?;
+    let bind: SocketAddr = std::env::var("CASTWRIGHT_BIND")
+        .unwrap_or_else(|_| DEFAULT_BIND.into())
+        .parse()?;
+    let host = if bind.ip().is_unspecified() {
+        std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "localhost".into())
+    } else {
+        bind.ip().to_string()
+    };
+    println!("http://{host}:{}/#token={token}", bind.port());
+    Ok(())
 }
 
 /// `castwright-engine set-stream-key <name>`: read a key from stdin (one line, nothing echoed
@@ -181,8 +215,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = std::env::var("CASTWRIGHT_BIND")
         .unwrap_or_else(|_| DEFAULT_BIND.into())
         .parse()?;
+    let token_path = api_token_path();
+    let token = castwright_engine::api_token::load_or_create(&token_path)
+        .map_err(|e| format!("API token at {}: {e}", token_path.display()))?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    info!(version = castwright_core::VERSION, %bind, "castwright engine listening");
+    info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
     let report = status.clone();
     axum::serve(
@@ -193,6 +230,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 program,
                 audio,
                 live,
+                token: Some(token),
             },
         ),
     )

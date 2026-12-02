@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The WebSocket API at `/ws`: JSON text frames, one request → one response, plus events.
+//!
+//! ```text
+//! → {"id": 1, "method": "program.switch", "params": {"scene": "overhead", "transition": "fade"}}
+//! ← {"id": 1, "result": {"scene": "overhead"}}
+//! ← {"id": 2, "error": {"code": 404, "message": "no scene `nope`"}}
+//! ← {"event": "program.scene", "data": {"scene": "overhead"}}
+//! ```
+//!
+//! Methods: `status.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
+//! `live.get`, `live.set` {live}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?}.
+//! Errors carry the HTTP status the same call would get over HTTP.
+//!
+//! Events: `hello` (a full snapshot, first thing after connecting), `program.scene`, `live`,
+//! `audio.strip` (whoever made the change, HTTP or WebSocket), `status` every second
+//! (units, destination health, stats), and `audio.meters` ten times a second ({source: peak dBFS}).
+
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde::Deserialize;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::{ApiError, AppState, LiveRequest, Reply, StripChange};
+
+const STATUS_EVERY: Duration = Duration::from_secs(1);
+const METERS_EVERY: Duration = Duration::from_millis(100);
+
+pub(crate) async fn upgrade(State(s): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| session(socket, s))
+}
+
+#[derive(Deserialize)]
+struct Call {
+    #[serde(default)]
+    id: serde_json::Value,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct StripParams {
+    source: String,
+    #[serde(flatten)]
+    change: StripChange,
+}
+
+fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
+    let p = if p.is_null() {
+        serde_json::json!({})
+    } else {
+        p
+    };
+    serde_json::from_value(p).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+impl AppState {
+    async fn dispatch(&self, method: &str, p: serde_json::Value) -> Reply {
+        match method {
+            "status.get" => Ok(self.status()),
+            "program.get" => self.get_program(),
+            "program.switch" => self.switch(params(p)?),
+            "live.get" => self.get_live(),
+            "live.set" => self.set_live(params::<LiveRequest>(p)?.live).await,
+            "audio.get" => self.get_audio(),
+            "audio.set" => {
+                let StripParams { source, change } = params(p)?;
+                self.set_strip(&source, change)
+            }
+            other => Err(ApiError::not_found(format!("no method `{other}`"))),
+        }
+    }
+
+    /// One text frame in, one reply out.
+    pub(crate) async fn handle(&self, text: &str) -> serde_json::Value {
+        let call: Call = match serde_json::from_str(text) {
+            Ok(c) => c,
+            Err(e) => {
+                return error_json(
+                    serde_json::Value::Null,
+                    ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
+                );
+            }
+        };
+        match self.dispatch(&call.method, call.params).await {
+            Ok(result) => serde_json::json!({ "id": call.id, "result": result }),
+            Err(e) => error_json(call.id, e),
+        }
+    }
+}
+
+fn error_json(id: serde_json::Value, e: ApiError) -> serde_json::Value {
+    serde_json::json!({ "id": id, "error": { "code": e.code.as_u16(), "message": e.message } })
+}
+
+fn event(name: &str, data: serde_json::Value) -> Message {
+    Message::text(serde_json::json!({ "event": name, "data": data }).to_string())
+}
+
+async fn session(mut socket: WebSocket, s: AppState) {
+    let mut events = s.events.subscribe();
+    if socket.send(event("hello", s.snapshot())).await.is_err() {
+        return;
+    }
+    let mut status = tokio::time::interval(STATUS_EVERY);
+    let mut meters = tokio::time::interval(METERS_EVERY);
+    for t in [&mut status, &mut meters] {
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    }
+    loop {
+        let out = tokio::select! {
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) => Message::text(s.handle(&t).await.to_string()),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => continue,
+            },
+            ev = events.recv() => match ev {
+                Ok(e) => event(e.event, e.data),
+                // Too slow to keep up: start it over from a fresh snapshot.
+                Err(RecvError::Lagged(_)) => event("hello", s.snapshot()),
+                Err(RecvError::Closed) => break,
+            },
+            _ = status.tick() => event("status", s.status()),
+            _ = meters.tick(), if s.audio.is_some() => match s.meters() {
+                Some(m) => event("audio.meters", m),
+                None => continue,
+            },
+        };
+        if socket.send(out).await.is_err() {
+            break;
+        }
+    }
+}
