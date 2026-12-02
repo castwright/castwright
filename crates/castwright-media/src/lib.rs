@@ -14,6 +14,8 @@ pub mod compositor;
 #[cfg(feature = "gst")]
 pub mod frames;
 #[cfg(feature = "gst")]
+pub mod mixer;
+#[cfg(feature = "gst")]
 pub mod pipeline;
 #[cfg(feature = "gst")]
 pub mod window_capture;
@@ -66,6 +68,27 @@ fn gl_context_works() -> bool {
     });
     let _ = p.set_state(gstreamer::State::Null);
     ok
+}
+
+/// The inter-pipeline channel a source's audio goes out on. The mixer reads it with
+/// `interaudiosrc`, which plays silence while nothing's sending — a dead mic is a silent strip,
+/// never a stalled mix.
+pub fn audio_channel(source_id: &str) -> String {
+    format!("cw-audio-{source_id}")
+}
+
+/// The channel the finished mix goes out on, for the encoders.
+pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
+
+/// The mixer's one format: 32-bit float stereo at 48 kHz.
+pub const MIX_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2";
+
+/// How an audio source ends: the mix format, a tap, then the source's inter-pipeline channel.
+fn audio_tail(source: &Source) -> String {
+    format!(
+        "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink channel={}",
+        audio_channel(source.id.as_str())
+    )
 }
 
 /// How a source pipeline ends: a tap the unit counts frames at, then `cw-out`, which keeps
@@ -212,8 +235,9 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             ))
         }
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
-            "uridecodebin3 uri={} ! audioconvert ! audioresample ! identity name=cw-tap silent=true ! fakesink sync=true",
-            quoted(&file_uri(path))
+            "uridecodebin3 uri={} ! {}",
+            quoted(&file_uri(path)),
+            audio_tail(source)
         )),
         SourceKind::Media { path, .. } => Some(format!(
             "uridecodebin3 uri={} ! queue ! {}",
@@ -234,8 +258,9 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             // dont-fallback: a missing mic must fail, not silently capture the default one.
             "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
              stream-properties=\"props,node.dont-fallback=true,node.dont-reconnect=true\" \
-             ! audio/x-raw ! audioconvert ! audioresample ! identity name=cw-tap silent=true ! fakesink sync=false",
-            quoted(node)
+             ! audio/x-raw ! {}",
+            quoted(node),
+            audio_tail(source)
         )),
         SourceKind::Color { color } => Some(format!(
             "videotestsrc is-live=true pattern=solid-color foreground-color={} ! video/x-raw,format=BGRA,width=64,height=64,framerate=30/1 ! {}",
@@ -486,7 +511,10 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("cw-tap") && d.ends_with("fakesink sync=true") && !d.contains("video"),
+            d.contains("cw-tap")
+                && d.ends_with("interaudiosink channel=cw-audio-s")
+                && d.contains("rate=48000,channels=2")
+                && !d.contains("video"),
             "{d}"
         );
     }
