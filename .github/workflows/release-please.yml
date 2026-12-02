@@ -14,6 +14,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: googleapis/release-please-action@v5
+        id: rp
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+      # release-please bumps the workspace version in Cargo.toml but can't edit Cargo.lock's
+      # [[package]] entries, and CI builds with --locked. Re-sync the lock on the release PR.
+      - name: Check out the release PR
+        if: steps.rp.outputs.prs_created == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ fromJSON(steps.rp.outputs.pr).headBranchName }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.rp.outputs.prs_created == 'true'
+      - name: Sync Cargo.lock with the bumped workspace version
+        if: steps.rp.outputs.prs_created == 'true'
+        run: |
+          cargo update --workspace
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock already in sync"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -s -m "chore(release): sync Cargo.lock" Cargo.lock
+          git push
