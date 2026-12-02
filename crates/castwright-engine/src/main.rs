@@ -95,6 +95,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let live: Option<Arc<dyn castwright_api::Live>> = (!config.outputs.is_empty()).then(|| {
+        Arc::new(LiveControl {
+            supervisor: supervisor.clone(),
+            config: config.clone(),
+            since: Mutex::default(),
+            units: Mutex::default(),
+        }) as Arc<dyn castwright_api::Live>
+    });
+    #[cfg(not(target_os = "linux"))]
+    let live: Option<Arc<dyn castwright_api::Live>> = None;
+
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     {
         let (supervisor, status) = (supervisor.clone(), status.clone());
@@ -126,8 +138,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         castwright_api::router_with(
             Arc::new(move || report.lock().unwrap().clone()),
-            program,
-            audio,
+            castwright_api::Controls {
+                program,
+                audio,
+                live,
+            },
         ),
     )
     .with_graceful_shutdown(async {
@@ -407,4 +422,127 @@ fn mixer_unit(
         Box::new(MixerUnit::new(control.clone())),
         Arc::new(Mixer(control)),
     )
+}
+
+/// Going live and back: starts the encoders, destinations and recordings, and removes them
+/// again. Nothing streams just because the engine started.
+#[cfg(target_os = "linux")]
+struct LiveControl {
+    supervisor: Arc<Mutex<Supervisor>>,
+    config: Config,
+    since: Mutex<Option<std::time::SystemTime>>,
+    units: Mutex<Vec<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveControl {
+    /// Resolve a `stream_key_ref`: `env:VAR` reads an environment variable (tests, CI);
+    /// `keyring:service/account` reads the system keyring (castwright/castwright#43).
+    fn stream_key(reference: &str) -> Result<String, String> {
+        if let Some(var) = reference.strip_prefix("env:") {
+            return std::env::var(var).map_err(|_| format!("stream key variable {var} isn't set"));
+        }
+        if reference.starts_with("keyring:") {
+            return Err("keyring stream keys arrive with castwright/castwright#43".into());
+        }
+        Err(format!("unknown stream key reference `{reference}`"))
+    }
+
+    fn start(&self) -> Result<Vec<String>, String> {
+        use castwright_core::model::OutputKind;
+        use castwright_media::output::{
+            DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
+        };
+
+        let ctx = media_context();
+        let canvas = (
+            self.config.canvas.width,
+            self.config.canvas.height,
+            self.config.canvas.fps,
+        );
+        let spec = |id: &castwright_core::model::Id| -> Result<EncoderSpec, String> {
+            let e = self
+                .config
+                .encoders
+                .iter()
+                .find(|e| &e.id == id)
+                .ok_or(format!("no encoder `{id}`"))?;
+            Ok(EncoderSpec {
+                codec: e.codec,
+                width: e.width,
+                height: e.height,
+                fps: e.fps,
+                bitrate_kbps: e.bitrate_kbps,
+            })
+        };
+        // Resolve everything first, so a missing key fails before anything starts.
+        let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
+        let mut hubs = std::collections::BTreeMap::new();
+        for o in self.config.outputs.iter().filter(|o| o.enabled) {
+            match &o.kind {
+                OutputKind::Rtmp {
+                    url,
+                    stream_key_ref,
+                } => {
+                    let key = Self::stream_key(stream_key_ref)
+                        .map_err(|e| format!("output `{}`: {e}", o.id))?;
+                    if !hubs.contains_key(&o.encoder) {
+                        let enc = StreamEncoderUnit::new(spec(&o.encoder)?, canvas, ctx.caps);
+                        hubs.insert(o.encoder.clone(), enc.hub());
+                        planned.push((format!("encoder:{}", o.encoder), Box::new(enc)));
+                    }
+                    let location = format!("{}/{}", url.trim_end_matches('/'), key);
+                    planned.push((
+                        o.id.as_str().into(),
+                        Box::new(DestinationUnit::new(location, hubs[&o.encoder].clone())),
+                    ));
+                }
+                OutputKind::Recording { dir } => {
+                    planned.push((
+                        o.id.as_str().into(),
+                        Box::new(RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, dir)),
+                    ));
+                }
+                OutputKind::Srt { .. } => {
+                    warn!(output = %o.id, "SRT outputs arrive with the Venue profile; skipping")
+                }
+            }
+        }
+        let mut sup = self.supervisor.lock().unwrap();
+        let now = Instant::now();
+        let ids: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
+        for (id, unit) in planned {
+            sup.add(id, unit, now);
+        }
+        Ok(ids)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl castwright_api::Live for LiveControl {
+    fn live_since(&self) -> Option<std::time::SystemTime> {
+        *self.since.lock().unwrap()
+    }
+
+    fn set_live(&self, live: bool) -> Result<(), String> {
+        let mut since = self.since.lock().unwrap();
+        match (live, since.is_some()) {
+            (true, false) => {
+                let ids = self.start()?;
+                info!(outputs = ?ids, "live");
+                *self.units.lock().unwrap() = ids;
+                *since = Some(std::time::SystemTime::now());
+            }
+            (false, true) => {
+                let mut sup = self.supervisor.lock().unwrap();
+                for id in self.units.lock().unwrap().drain(..) {
+                    sup.remove(&id);
+                }
+                info!("off air");
+                *since = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }

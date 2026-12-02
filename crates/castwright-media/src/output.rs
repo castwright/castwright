@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Outputs: one encode of the program, fanned out to destinations that can't take each other
+//! down (Phase 0 R4), plus a separate recording encode.
+//!
+//! - The compositor publishes the program on an inter-pipeline video channel and the mixer the
+//!   mix on an audio one; encoders read those, so an encoder restart never touches the program.
+//! - [`StreamEncoderUnit`] encodes once (H.264 + AAC) and muxes FLV once into an [`FlvHub`].
+//! - Each [`DestinationUnit`] is its own small pipeline fed from the hub: it joins on a
+//!   keyframe (the FLV stream headers ride in the caps), and a watchdog restarts it when the
+//!   server stops taking data. One platform failing never touches another, or the encode.
+//! - [`RecordingUnit`] encodes the program again at recording quality into hour-long MKV files.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use castwright_core::model::Codec;
+use castwright_core::unit::{Unit, UnitHealth};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+
+use crate::pipeline::PipelineUnit;
+use crate::{MediaCaps, PROGRAM_AUDIO_CHANNEL};
+
+/// The channel the compositor publishes the program on.
+pub const PROGRAM_VIDEO_CHANNEL: &str = "cw-program-video";
+
+/// One encode's settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncoderSpec {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+/// The program, as the encoders read it: raw NV12 at the canvas size, scaled to the encode.
+fn program_video(spec: &EncoderSpec, canvas: (u32, u32, u32), caps: MediaCaps) -> String {
+    let (cw, ch, cfps) = canvas;
+    let scale = if caps.va {
+        format!(
+            "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width={},height={}",
+            spec.width, spec.height
+        )
+    } else {
+        format!(
+            "videoscale ! video/x-raw,format=NV12,width={},height={}",
+            spec.width, spec.height
+        )
+    };
+    format!(
+        "intervideosrc channel={PROGRAM_VIDEO_CHANNEL} ! video/x-raw,format=NV12,width={cw},height={ch},framerate={cfps}/1 \
+         ! videorate ! video/x-raw,framerate={}/1 ! queue max-size-buffers=4 leaky=downstream ! {scale}",
+        spec.fps
+    )
+}
+
+fn program_audio() -> String {
+    format!(
+        "interaudiosrc channel={PROGRAM_AUDIO_CHANNEL} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+         ! avenc_aac bitrate=160000 ! aacparse ! queue max-size-time=1000000000"
+    )
+}
+
+fn video_encoder(spec: &EncoderSpec, caps: MediaCaps) -> String {
+    let gop = spec.fps * 2; // 2 s keyframes: what Twitch and YouTube ask for
+    match (spec.codec, caps.va) {
+        // b-frames=0: Phase 0 R5a measured 720p60 at ~100 fps on Vega 8 without them.
+        (Codec::H264, true) => format!(
+            "vah264enc bitrate={} rate-control=cbr key-int-max={gop} b-frames=0 ! h264parse",
+            spec.bitrate_kbps
+        ),
+        (Codec::H264, false) => format!(
+            "videoconvert ! x264enc bitrate={} tune=zerolatency speed-preset=veryfast key-int-max={gop} ! h264parse",
+            spec.bitrate_kbps
+        ),
+        (Codec::Hevc, true) => format!(
+            "vah265enc bitrate={} rate-control=cbr key-int-max={gop} ! h265parse",
+            spec.bitrate_kbps
+        ),
+        (Codec::Hevc, false) => format!(
+            "videoconvert ! x265enc bitrate={} speed-preset=veryfast key-int-max={gop} ! h265parse",
+            spec.bitrate_kbps
+        ),
+    }
+}
+
+// ---- FLV hub -----------------------------------------------------------------------------
+
+/// The muxed FLV stream, handed to every destination. A slow destination drops tags (its
+/// channel is bounded) rather than slowing the encode.
+#[derive(Default)]
+pub struct FlvHub {
+    caps: Mutex<Option<gst::Caps>>,
+    subscribers: Mutex<Vec<SyncSender<gst::Buffer>>>,
+}
+
+impl FlvHub {
+    fn publish(&self, caps: Option<gst::Caps>, buffer: gst::Buffer) {
+        if let Some(c) = caps {
+            let mut cur = self.caps.lock().unwrap();
+            if cur.as_ref() != Some(&c) {
+                *cur = Some(c);
+            }
+        }
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|tx| match tx.try_send(buffer.clone()) {
+                Ok(()) | Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Disconnected(_)) => false,
+            });
+    }
+
+    fn subscribe(&self) -> Receiver<gst::Buffer> {
+        // ~5 s of tags at 60 fps video + audio.
+        let (tx, rx) = mpsc::sync_channel(600);
+        self.subscribers.lock().unwrap().push(tx);
+        rx
+    }
+
+    /// The FLV caps, including the stream headers a late joiner needs.
+    pub fn caps(&self) -> Option<gst::Caps> {
+        self.caps.lock().unwrap().clone()
+    }
+}
+
+/// An FLV video tag carrying a keyframe: tag type 9, frame type 1 (high nibble of the first
+/// video-data byte, after the 11-byte tag header).
+fn is_flv_keyframe(tag: &[u8]) -> bool {
+    tag.len() > 11 && tag[0] == 9 && tag[11] >> 4 == 1
+}
+
+// ---- Stream encoder ------------------------------------------------------------------------
+
+pub struct StreamEncoderUnit {
+    spec: EncoderSpec,
+    canvas: (u32, u32, u32),
+    caps: MediaCaps,
+    hub: Arc<FlvHub>,
+    inner: Option<PipelineUnit>,
+}
+
+impl StreamEncoderUnit {
+    pub fn new(spec: EncoderSpec, canvas: (u32, u32, u32), caps: MediaCaps) -> Self {
+        Self {
+            spec,
+            canvas,
+            caps,
+            hub: Arc::default(),
+            inner: None,
+        }
+    }
+
+    /// Where destinations take the stream from. The same hub survives encoder restarts.
+    pub fn hub(&self) -> Arc<FlvHub> {
+        self.hub.clone()
+    }
+
+    pub fn description(&self) -> String {
+        format!(
+            "{} ! {} ! queue ! mux.video \
+             {} ! mux.audio \
+             flvmux name=mux streamable=true latency=100000000 ! identity name=cw-tap silent=true \
+             ! appsink name=flv max-buffers=64 drop=false sync=false emit-signals=false",
+            program_video(&self.spec, self.canvas, self.caps),
+            video_encoder(&self.spec, self.caps),
+            program_audio()
+        )
+    }
+}
+
+impl Unit for StreamEncoderUnit {
+    fn start(&mut self) -> Result<(), String> {
+        let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(3));
+        inner.start()?;
+        let sink = inner
+            .element("flv")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("encoder has no FLV appsink")?;
+        let hub = self.hub.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    if let Ok(sample) = s.pull_sample()
+                        && let Some(buf) = sample.buffer_owned()
+                    {
+                        hub.publish(sample.caps_owned(), buf);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        self.inner = Some(inner);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            inner.stop();
+        }
+    }
+
+    fn health(&mut self) -> UnitHealth {
+        self.inner
+            .as_mut()
+            .map_or(UnitHealth::Failed("not running".into()), |i| i.health())
+    }
+}
+
+// ---- Destination ---------------------------------------------------------------------------
+
+/// How long a destination may go without the server taking bytes before it's stalled.
+const SEND_STALL: Duration = Duration::from_secs(3);
+/// How much may back up in front of the sink before it's stalled (the server stopped reading).
+const BACKLOG_STALL: Duration = Duration::from_millis(1500);
+
+pub struct DestinationUnit {
+    location: String,
+    hub: Arc<FlvHub>,
+    inner: Option<PipelineUnit>,
+    feeder: Option<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>)>,
+    /// (last out-bytes-total, when it last grew)
+    progress: Option<(u64, Instant)>,
+}
+
+impl DestinationUnit {
+    /// `location` is the full RTMP(S) URL including the stream key. It never appears in logs.
+    pub fn new(location: impl Into<String>, hub: Arc<FlvHub>) -> Self {
+        Self {
+            location: location.into(),
+            hub,
+            inner: None,
+            feeder: None,
+            progress: None,
+        }
+    }
+
+    fn description() -> &'static str {
+        "appsrc name=src is-live=true format=time do-timestamp=false max-bytes=0 max-buffers=0 \
+         ! queue name=backlog max-size-time=2000000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream \
+         ! identity name=cw-tap silent=true ! rtmp2sink name=sink async-connect=true sync=false"
+    }
+}
+
+impl Unit for DestinationUnit {
+    fn start(&mut self) -> Result<(), String> {
+        let location = self.location.clone();
+        let mut inner = PipelineUnit::new(Self::description(), Duration::from_secs(5)).with_setup(
+            Box::new(move |p: &gst::Pipeline| {
+                p.by_name("sink")
+                    .ok_or("no rtmp2sink")?
+                    .set_property("location", &location);
+                Ok(())
+            }),
+        );
+        inner.start()?;
+        let src = inner
+            .element("src")
+            .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            .ok_or("destination has no appsrc")?;
+        let rx = self.hub.subscribe();
+        let hub = self.hub.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("cw-destination".into())
+            .spawn(move || {
+                let mut joined = false;
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(buf) = rx.recv_timeout(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    if !joined {
+                        // Join on a keyframe, with the stream headers from the caps.
+                        let key = buf.map_readable().is_ok_and(|m| is_flv_keyframe(&m));
+                        let Some(caps) = hub.caps().filter(|_| key) else {
+                            continue;
+                        };
+                        src.set_caps(Some(&caps));
+                        joined = true;
+                    }
+                    if src.push_buffer(buf).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("feeder thread: {e}"))?;
+        self.feeder = Some((stop, thread));
+        self.inner = Some(inner);
+        self.progress = None;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some((stop, thread)) = self.feeder.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = thread.join();
+        }
+        if let Some(mut inner) = self.inner.take() {
+            inner.stop();
+        }
+    }
+
+    fn health(&mut self) -> UnitHealth {
+        let Some(inner) = &mut self.inner else {
+            return UnitHealth::Failed("not running".into());
+        };
+        let h = inner.health();
+        if !matches!(h, UnitHealth::Live { .. }) {
+            return h;
+        }
+        // A server that stops reading backs data up in front of the sink: stalled.
+        let backlog = inner
+            .element("backlog")
+            .map(|q| q.property::<u64>("current-level-time"))
+            .unwrap_or(0);
+        if backlog >= BACKLOG_STALL.as_nanos() as u64 {
+            return UnitHealth::Stalled;
+        }
+        // Live means the server is taking bytes, not just that we're queueing them.
+        let sent = inner
+            .element("sink")
+            .and_then(|s| s.property::<Option<gst::Structure>>("stats"))
+            .and_then(|st| st.get::<u64>("out-bytes-total").ok())
+            .unwrap_or(0);
+        let now = Instant::now();
+        match self.progress {
+            Some((last, _)) if sent > last => self.progress = Some((sent, now)),
+            Some((_, since)) if now.duration_since(since) >= SEND_STALL => {
+                return UnitHealth::Stalled;
+            }
+            Some(_) => {}
+            None => self.progress = Some((sent, now)),
+        }
+        h
+    }
+}
+
+impl Drop for DestinationUnit {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---- Recording -----------------------------------------------------------------------------
+
+pub struct RecordingUnit {
+    spec: EncoderSpec,
+    canvas: (u32, u32, u32),
+    caps: MediaCaps,
+    dir: PathBuf,
+    inner: Option<PipelineUnit>,
+}
+
+impl RecordingUnit {
+    pub fn new(
+        spec: EncoderSpec,
+        canvas: (u32, u32, u32),
+        caps: MediaCaps,
+        dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            spec,
+            canvas,
+            caps,
+            dir: dir.into(),
+            inner: None,
+        }
+    }
+
+    /// Hour-long Matroska segments named by start time (still playable if a crash cuts one off).
+    pub fn description(&self, started: &str) -> String {
+        let location = self.dir.join(format!("castwright-{started}-%03d.mkv"));
+        format!(
+            "{} ! {} ! queue ! mux.video \
+             {} ! mux.audio_0 \
+             splitmuxsink name=mux muxer=matroskamux max-size-time=3600000000000 location=\"{}\" \
+             identity name=cw-tap silent=true",
+            program_video(&self.spec, self.canvas, self.caps),
+            video_encoder(&self.spec, self.caps),
+            program_audio(),
+            location.display()
+        )
+    }
+}
+
+impl Unit for RecordingUnit {
+    fn start(&mut self) -> Result<(), String> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("recording folder {}: {e}", self.dir.display()))?;
+        let started = time_stamp();
+        let mut desc = self.description(&started);
+        // The tap counts encoded video frames: put it before the muxer.
+        desc = desc.replacen(
+            " ! queue ! mux.video",
+            " ! identity name=cw-tap silent=true ! queue ! mux.video",
+            1,
+        );
+        desc = desc
+            .trim_end_matches(" identity name=cw-tap silent=true")
+            .to_string();
+        let mut inner = PipelineUnit::new(desc, Duration::from_secs(5));
+        inner.start()?;
+        self.inner = Some(inner);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(inner) = &self.inner
+            && let Some(p) = inner
+                .element("mux")
+                .and_then(|m| m.parent())
+                .and_then(|p| p.downcast::<gst::Pipeline>().ok())
+        {
+            // Finish the file properly: EOS through the muxer, then stop.
+            p.send_event(gst::event::Eos::new());
+            let _ = p.bus().map(|b| {
+                b.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos])
+            });
+        }
+        if let Some(mut inner) = self.inner.take() {
+            inner.stop();
+        }
+    }
+
+    fn health(&mut self) -> UnitHealth {
+        self.inner
+            .as_mut()
+            .map_or(UnitHealth::Failed("not running".into()), |i| i.health())
+    }
+}
+
+impl Drop for RecordingUnit {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Local time as `YYYYmmdd-HHMMSS` for file names.
+fn time_stamp() -> String {
+    std::process::Command::new("date")
+        .arg("+%Y%m%d-%H%M%S")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STREAM: EncoderSpec = EncoderSpec {
+        codec: Codec::H264,
+        width: 1280,
+        height: 720,
+        fps: 60,
+        bitrate_kbps: 4500,
+    };
+    const VA: MediaCaps = MediaCaps { va: true, gl: true };
+
+    #[test]
+    fn stream_encoder_encodes_once_and_muxes_flv() {
+        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), VA).description();
+        assert!(d.starts_with("intervideosrc channel=cw-program-video ! video/x-raw,format=NV12,width=1920,height=1080"), "{d}");
+        assert!(
+            d.contains("VAMemory),format=NV12,width=1280,height=720"),
+            "scaled to the encode: {d}"
+        );
+        assert!(
+            d.contains("vah264enc bitrate=4500 rate-control=cbr key-int-max=120 b-frames=0"),
+            "{d}"
+        );
+        assert!(
+            d.contains("interaudiosrc channel=cw-program-audio") && d.contains("avenc_aac"),
+            "{d}"
+        );
+        assert!(d.contains("flvmux name=mux streamable=true"), "{d}");
+    }
+
+    #[test]
+    fn software_fallback_uses_x264() {
+        let d =
+            StreamEncoderUnit::new(STREAM, (1920, 1080, 60), MediaCaps::default()).description();
+        assert!(
+            d.contains("x264enc bitrate=4500")
+                && !d.contains("vah264enc")
+                && d.contains("videoscale"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn recording_is_hevc_in_hourly_mkv() {
+        let spec = EncoderSpec {
+            codec: Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_kbps: 12000,
+        };
+        let d =
+            RecordingUnit::new(spec, (1920, 1080, 60), VA, "/rec").description("20261201-180000");
+        assert!(d.contains("vah265enc bitrate=12000"), "{d}");
+        assert!(
+            d.contains("splitmuxsink name=mux muxer=matroskamux max-size-time=3600000000000"),
+            "{d}"
+        );
+        assert!(
+            d.contains("location=\"/rec/castwright-20261201-180000-%03d.mkv\""),
+            "{d}"
+        );
+        assert!(
+            d.contains("framerate=30/1"),
+            "recorded at its own rate: {d}"
+        );
+    }
+
+    #[test]
+    fn flv_keyframes_are_recognised() {
+        let mut tag = vec![9u8, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0x17, 0];
+        assert!(is_flv_keyframe(&tag));
+        tag[11] = 0x27; // inter frame
+        assert!(!is_flv_keyframe(&tag));
+        tag[0] = 8; // audio
+        tag[11] = 0x17;
+        assert!(!is_flv_keyframe(&tag));
+    }
+
+    #[test]
+    fn the_stream_key_is_set_as_a_property_not_in_the_description() {
+        assert!(!DestinationUnit::description().contains("location"));
+    }
+
+    #[test]
+    fn destinations_send_without_clock_sync() {
+        // A rejoining destination's FLV timestamps are already far along; with sync it would
+        // wait for the clock to catch up and send nothing.
+        assert!(
+            DestinationUnit::description()
+                .contains("rtmp2sink name=sink async-connect=true sync=false")
+        );
+        assert!(DestinationUnit::description().contains("queue name=backlog"));
+    }
+}
