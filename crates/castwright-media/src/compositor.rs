@@ -39,7 +39,47 @@ pub struct Placement {
     /// The source has an alpha channel (browser pages, images, colours, windows): upload as
     /// BGRA. Cameras stay NV12.
     pub transparent: bool,
+    /// Pixels trimmed off each edge of the source first: left, top, right, bottom.
+    pub crop: [u32; 4],
+    /// An image whose alpha cuts the layer's shape (a rounded picture-in-picture), stretched
+    /// to the layer. Needs an explicit width and height.
+    pub mask: Option<PathBuf>,
+    /// Colour adjustment applied on the GPU.
+    pub color: Option<ColorAdjust>,
 }
+
+/// A layer's colour adjustment. Neutral: multiply 1, brightness 0, contrast 1, saturation 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorAdjust {
+    pub multiply: [f32; 3],
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+/// GLSL (ES 2.0) for [`ColorAdjust`]: multiply, contrast around mid-grey, brightness, then
+/// saturation against Rec. 709 luma. Alpha passes through.
+const COLOR_SHADER: &str = "#version 100
+#ifdef GL_ES
+precision mediump float;
+#endif
+varying vec2 v_texcoord;
+uniform sampler2D tex;
+uniform float mul_r;
+uniform float mul_g;
+uniform float mul_b;
+uniform float brightness;
+uniform float contrast;
+uniform float saturation;
+void main () {
+  vec4 c = texture2D(tex, v_texcoord);
+  vec3 rgb = c.rgb * vec3(mul_r, mul_g, mul_b);
+  rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
+  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  rgb = mix(vec3(luma), rgb, saturation);
+  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), c.a);
+}
+";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Canvas {
@@ -143,14 +183,75 @@ impl CompositorUnit {
             "videotestsrc is-live=true pattern=black ! video/x-raw,{raw} ! {upload} ! comp.sink_0 "
         );
         for (i, l) in self.layers.iter().enumerate() {
-            let _ = l; // every layer arrives in system memory (NV12 or BGRA) and uploads the same way
+            let pad = i + 1;
+            // Every layer arrives in system memory (NV12 or BGRA).
             d += &format!(
                 "appsrc name=layer{i} is-live=true format=time do-timestamp=true max-buffers=2 leaky-type=downstream block=false \
-                 ! queue max-size-buffers=2 leaky=downstream ! {upload} ! comp.sink_{} ",
-                i + 1
+                 ! queue max-size-buffers=2 leaky=downstream ! "
             );
+            let [cl, ct, cr, cb] = l.crop;
+            if l.crop != [0; 4] {
+                d += &format!("videocrop left={cl} top={ct} right={cr} bottom={cb} ! ");
+            }
+            d += &format!("{upload} ! ");
+            if !self.caps.gl {
+                // Shaders and masks need the GL compositor; the software path shows the layer plain.
+                d += &format!("comp.sink_{pad} ");
+                continue;
+            }
+            if l.color.is_some() {
+                d += &format!("glshader name=color{i} ! ");
+            }
+            match &l.mask {
+                Some(mask) if l.width > 0 && l.height > 0 => {
+                    // Draw the mask, then the video with "keep where the mask is": the result is
+                    // the video, shaped and with the mask's alpha.
+                    d += &format!(
+                        "mask{i}.sink_1 \
+                         glvideomixer name=mask{i} background=transparent sink_0::zorder=0 sink_1::zorder=1 \
+                         sink_0::width={w} sink_0::height={h} sink_1::width={w} sink_1::height={h} \
+                         sink_1::blend-function-src-rgb=dst-alpha sink_1::blend-function-dst-rgb=zero \
+                         sink_1::blend-function-src-alpha=zero sink_1::blend-function-dst-alpha=one \
+                         ! video/x-raw(memory:GLMemory),width={w},height={h},framerate={fps}/1 ! comp.sink_{pad} \
+                         filesrc location=\"{path}\" ! decodebin3 ! videoconvert ! imagefreeze is-live=true \
+                         ! video/x-raw,framerate={fps}/1 ! glupload ! glcolorconvert ! mask{i}.sink_0 ",
+                        w = l.width,
+                        h = l.height,
+                        path = mask.display()
+                    );
+                }
+                _ => d += &format!("comp.sink_{pad} "),
+            }
         }
         d
+    }
+
+    /// Sets each colour shader's source and uniforms on a freshly parsed pipeline.
+    fn setup(&self) -> crate::pipeline::Setup {
+        let shaders: Vec<(String, ColorAdjust)> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.color.map(|c| (format!("color{i}"), c)))
+            .collect();
+        Box::new(move |pipeline: &gst::Pipeline| {
+            for (name, c) in &shaders {
+                let Some(shader) = pipeline.by_name(name) else {
+                    continue;
+                };
+                shader.set_property("fragment", COLOR_SHADER);
+                let uniforms = gst::Structure::builder("uniforms")
+                    .field("mul_r", c.multiply[0])
+                    .field("mul_g", c.multiply[1])
+                    .field("mul_b", c.multiply[2])
+                    .field("brightness", c.brightness)
+                    .field("contrast", c.contrast)
+                    .field("saturation", c.saturation)
+                    .build();
+                shader.set_property("uniforms", uniforms);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -244,7 +345,8 @@ fn run_pusher(
 impl Unit for CompositorUnit {
     fn start(&mut self) -> Result<(), String> {
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(2))
-            .with_mailbox(self.program.clone());
+            .with_mailbox(self.program.clone())
+            .with_setup(self.setup());
         inner.start()?;
         let srcs = (0..self.layers.len())
             .map(|i| {
@@ -324,7 +426,50 @@ mod tests {
             height: h,
             alpha,
             transparent,
+            crop: [0; 4],
+            mask: None,
+            color: None,
         }
+    }
+
+    #[test]
+    fn crop_color_and_mask_build_their_branches() {
+        let mut pixy = layer("pixy", 12, 10, 427, 240, 1.0, false);
+        pixy.mask = Some("/srv/mask-rounded.png".into());
+        let mut bg = layer("mevo", 0, 0, 1920, 1080, 1.0, false);
+        bg.color = Some(ColorAdjust {
+            multiply: [0.6; 3],
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        });
+        let mut alerts = layer("alerts", 0, 0, 0, 0, 1.0, true);
+        alerts.crop = [0, 0, 1187, 463];
+        let d = unit(true, vec![bg, pixy, alerts]).description();
+        assert!(
+            d.contains("glupload ! glcolorconvert ! glshader name=color0 ! comp.sink_1"),
+            "{d}"
+        );
+        assert!(
+            d.contains("glupload ! glcolorconvert ! mask1.sink_1 glvideomixer name=mask1 background=transparent"),
+            "{d}"
+        );
+        assert!(
+            d.contains("sink_1::blend-function-src-rgb=dst-alpha"),
+            "{d}"
+        );
+        assert!(
+            d.contains("filesrc location=\"/srv/mask-rounded.png\""),
+            "{d}"
+        );
+        assert!(
+            d.contains("width=427,height=240,framerate=60/1 ! comp.sink_2"),
+            "{d}"
+        );
+        assert!(
+            d.contains("videocrop left=0 top=0 right=1187 bottom=463 ! glupload"),
+            "{d}"
+        );
     }
 
     #[test]
