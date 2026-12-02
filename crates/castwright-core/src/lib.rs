@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod model;
+pub mod unit;
 
 pub use config::{Config, ConfigError, Problem, SCHEMA_VERSION};
 

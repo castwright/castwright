@@ -10,4 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# GStreamer-backed units. Off by default so the workspace builds on machines without GStreamer;
+# the engine turns it on for Linux.
+gst = ["dep:gstreamer"]
+
 [dependencies]
+castwright-core.workspace = true
+gstreamer = { workspace = true, optional = true }
