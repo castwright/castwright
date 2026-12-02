@@ -88,9 +88,164 @@ pub struct Canvas {
     pub fps: u32,
 }
 
+// ---- Scenes on one compositor -----------------------------------------------------------
+//
+// Every scene's layers share one pipeline: the pads are the union of all scenes' placements
+// (identical placements share a pad, so the overlays that sit in every BENCH scene cost one
+// pad). Switching scenes changes pad alpha and z-order on the running pipeline — nothing is
+// rebuilt, so a switch can't glitch a source.
+
+/// One scene's layers, bottom to top.
+#[derive(Debug, Clone)]
+pub struct SceneLayers {
+    pub id: String,
+    pub layers: Vec<Placement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Transition {
+    Cut,
+    Fade(Duration),
+}
+
+/// Pads (deduplicated placements) and, per scene, which pads it shows in which order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadPlan {
+    pub pads: Vec<Placement>,
+    pub scenes: Vec<(String, Vec<usize>)>,
+}
+
+impl PadPlan {
+    pub fn new(scenes: &[SceneLayers]) -> Self {
+        let mut pads: Vec<Placement> = Vec::new();
+        let scenes = scenes
+            .iter()
+            .map(|s| {
+                let order = s
+                    .layers
+                    .iter()
+                    .map(|l| match pads.iter().position(|p| p == l) {
+                        Some(i) => i,
+                        None => {
+                            pads.push(l.clone());
+                            pads.len() - 1
+                        }
+                    })
+                    .collect();
+                (s.id.clone(), order)
+            })
+            .collect();
+        Self { pads, scenes }
+    }
+
+    pub fn scene_index(&self, id: &str) -> Option<usize> {
+        self.scenes.iter().position(|(s, _)| s == id)
+    }
+
+    /// Each pad's alpha and z-order with `current` on program, mid-way (`progress` 0..1) through a
+    /// fade from `from`, if any. Pads shown in both scenes stay solid through the fade.
+    pub fn pad_state(&self, current: usize, from: Option<(usize, f64)>) -> Vec<(f64, u32)> {
+        let rank = |scene: usize, pad: usize| self.scenes[scene].1.iter().position(|&p| p == pad);
+        (0..self.pads.len())
+            .map(|pad| {
+                let full = self.pads[pad].alpha;
+                let in_new = rank(current, pad);
+                let in_old = from.and_then(|(s, _)| rank(s, pad));
+                let alpha = match (in_old, in_new, from) {
+                    (_, Some(_), None) => full,
+                    (Some(_), Some(_), Some(_)) => full,
+                    (None, Some(_), Some((_, p))) => full * p,
+                    (Some(_), None, Some((_, p))) => full * (1.0 - p),
+                    _ => 0.0,
+                };
+                // The incoming scene's order wins; fading-out layers sit just below it.
+                let z = match (in_new, in_old) {
+                    (Some(r), _) => 1000 + r as u32,
+                    (None, Some(r)) => 1 + r as u32,
+                    _ => 1,
+                };
+                (alpha, z)
+            })
+            .collect()
+    }
+}
+
+/// Switches the program scene. Shared between the compositor and the API.
+pub struct ProgramControl {
+    plan: PadPlan,
+    state: std::sync::Mutex<SwitchState>,
+}
+
+#[derive(Clone, Copy)]
+struct SwitchState {
+    current: usize,
+    fade: Option<(usize, Instant, Duration)>,
+}
+
+impl ProgramControl {
+    pub fn new(plan: PadPlan, start: usize) -> Self {
+        Self {
+            plan,
+            state: std::sync::Mutex::new(SwitchState {
+                current: start,
+                fade: None,
+            }),
+        }
+    }
+
+    pub fn plan(&self) -> &PadPlan {
+        &self.plan
+    }
+
+    /// Put `scene` on program.
+    pub fn switch(&self, scene: &str, transition: Transition) -> Result<(), String> {
+        let next = self
+            .plan
+            .scene_index(scene)
+            .ok_or_else(|| format!("no scene `{scene}`"))?;
+        let mut st = self.state.lock().unwrap();
+        if next == st.current {
+            return Ok(());
+        }
+        st.fade = match transition {
+            Transition::Fade(d) if !d.is_zero() => Some((st.current, Instant::now(), d)),
+            _ => None,
+        };
+        st.current = next;
+        Ok(())
+    }
+
+    /// The scene on program.
+    pub fn current(&self) -> String {
+        self.plan.scenes[self.state.lock().unwrap().current]
+            .0
+            .clone()
+    }
+
+    /// Every scene, in config order.
+    pub fn scenes(&self) -> Vec<String> {
+        self.plan.scenes.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Pad alphas and z-orders right now.
+    pub fn pad_state(&self, now: Instant) -> Vec<(f64, u32)> {
+        let mut st = self.state.lock().unwrap();
+        let from = st.fade.and_then(|(from, start, dur)| {
+            let p = now.duration_since(start).as_secs_f64() / dur.as_secs_f64();
+            (p < 1.0).then_some((from, p))
+        });
+        if from.is_none() {
+            st.fade = None;
+        }
+        self.plan.pad_state(st.current, from)
+    }
+}
+
 pub struct CompositorUnit {
     canvas: Canvas,
+    /// One per pad: the union of every scene's placements.
     layers: Vec<Placement>,
+    control: Arc<ProgramControl>,
     frames: Arc<FrameRegistry>,
     caps: MediaCaps,
     preview: Option<PathBuf>,
@@ -100,22 +255,49 @@ pub struct CompositorUnit {
 }
 
 impl CompositorUnit {
+    /// A compositor showing one fixed set of layers.
     pub fn new(
         canvas: Canvas,
         layers: Vec<Placement>,
         frames: Arc<FrameRegistry>,
         caps: MediaCaps,
     ) -> Self {
-        Self {
-            canvas,
+        let scenes = [SceneLayers {
+            id: "program".into(),
             layers,
+        }];
+        Self::with_scenes(canvas, &scenes, "program", frames, caps).expect("one scene, named")
+    }
+
+    /// A compositor holding every scene, with `start` on program. Switch with
+    /// [`ProgramControl::switch`] on [`Self::control`].
+    pub fn with_scenes(
+        canvas: Canvas,
+        scenes: &[SceneLayers],
+        start: &str,
+        frames: Arc<FrameRegistry>,
+        caps: MediaCaps,
+    ) -> Result<Self, String> {
+        let plan = PadPlan::new(scenes);
+        let start = plan
+            .scene_index(start)
+            .ok_or_else(|| format!("no scene `{start}`"))?;
+        Ok(Self {
+            canvas,
+            layers: plan.pads.clone(),
+            control: Arc::new(ProgramControl::new(plan, start)),
             frames,
             caps,
             preview: None,
             program: Mailbox::default(),
             inner: None,
             pusher: None,
-        }
+        })
+    }
+
+    /// Scene switching, shared with the API. The same handle survives restarts.
+    pub fn control(&self) -> Arc<ProgramControl> {
+        self.control.clone()
     }
 
     /// Write a PNG of the program to `path` once a second (a cheap preview for testing).
@@ -140,11 +322,13 @@ impl CompositorUnit {
         } else {
             d += "compositor name=comp background=black sink_0::zorder=0 ";
         }
+        let initial = self.control.pad_state(Instant::now());
         for (i, l) in self.layers.iter().enumerate() {
             let pad = i + 1;
+            let (alpha, z) = initial[i];
             d += &format!(
-                "sink_{pad}::xpos={} sink_{pad}::ypos={} sink_{pad}::alpha={} sink_{pad}::zorder={pad} ",
-                l.x, l.y, l.alpha
+                "sink_{pad}::xpos={} sink_{pad}::ypos={} sink_{pad}::alpha={alpha} sink_{pad}::zorder={z} ",
+                l.x, l.y
             );
             if l.width > 0 && l.height > 0 {
                 d += &format!(
@@ -282,14 +466,31 @@ fn push(src: &gst_app::AppSrc, feed: &mut LayerFeed, buffer: &gst::Buffer, caps:
 fn run_pusher(
     stop: Arc<AtomicBool>,
     srcs: Vec<(gst_app::AppSrc, Placement)>,
+    pads: Vec<Option<gst::Pad>>,
+    control: Arc<ProgramControl>,
     frames: Arc<FrameRegistry>,
     fps: u32,
 ) {
     let tick = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
     let mut feeds: BTreeMap<usize, LayerFeed> = BTreeMap::new();
+    let mut applied: Vec<Option<(f64, u32)>> = vec![None; srcs.len()];
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        // Scene state first: alpha and z-order on the mixer's pads, only when they change.
+        let state = control.pad_state(Instant::now());
+        for (i, s) in state.iter().enumerate() {
+            if applied[i] != Some(*s)
+                && let Some(Some(pad)) = pads.get(i)
+            {
+                pad.set_property("alpha", s.0);
+                pad.set_property("zorder", s.1);
+                applied[i] = Some(*s);
+            }
+        }
         for (i, (src, layer)) in srcs.iter().enumerate() {
+            if state.get(i).is_some_and(|(alpha, _)| *alpha <= 0.0) {
+                continue; // not on program: don't spend a copy and an upload on it
+            }
             let feed = feeds.entry(i).or_default();
             match frames.get(&layer.source) {
                 Some(FrameSource::Mailbox(mb)) => {
@@ -357,11 +558,20 @@ impl Unit for CompositorUnit {
                     .ok_or_else(|| format!("compositor has no appsrc for layer {i}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let comp = inner.element("comp").ok_or("compositor has no mixer")?;
+        let pads = (0..self.layers.len())
+            .map(|i| comp.static_pad(&format!("sink_{}", i + 1)))
+            .collect::<Vec<_>>();
         let stop = Arc::new(AtomicBool::new(false));
-        let (frames, fps, flag) = (self.frames.clone(), self.canvas.fps, stop.clone());
+        let (frames, fps, flag, control) = (
+            self.frames.clone(),
+            self.canvas.fps,
+            stop.clone(),
+            self.control.clone(),
+        );
         let thread = std::thread::Builder::new()
             .name("cw-compositor".into())
-            .spawn(move || run_pusher(flag, srcs, frames, fps))
+            .spawn(move || run_pusher(flag, srcs, pads, control, frames, fps))
             .map_err(|e| format!("pusher thread: {e}"))?;
         self.pusher = Some((stop, thread));
         self.inner = Some(inner);
@@ -487,7 +697,10 @@ mod tests {
             d.starts_with("glvideomixer name=comp background=black sink_0::zorder=0 "),
             "{d}"
         );
-        assert!(d.contains("sink_2::xpos=1380 sink_2::ypos=640 sink_2::alpha=1 sink_2::zorder=2 sink_2::width=480"), "{d}");
+        assert!(
+            d.contains("sink_2::xpos=1380 sink_2::ypos=640 sink_2::alpha=1 sink_2::zorder=1001 sink_2::width=480"),
+            "{d}"
+        );
         assert!(
             d.contains("sink_3::alpha=0.8") && !d.contains("sink_3::width"),
             "natural size: {d}"
@@ -510,6 +723,98 @@ mod tests {
         assert!(
             !d.contains("vacompositor"),
             "VA compositing drops per-pixel alpha on radeonsi: {d}"
+        );
+    }
+
+    fn bench_scenes() -> Vec<SceneLayers> {
+        let meter = layer("hud-meter", 1543, 0, 377, 200, 1.0, true);
+        vec![
+            SceneLayers {
+                id: "scope".into(),
+                layers: vec![
+                    layer("benchhud", 0, 0, 1920, 1080, 1.0, false),
+                    meter.clone(),
+                ],
+            },
+            SceneLayers {
+                id: "overhead".into(),
+                layers: vec![layer("mevo", 0, 0, 1920, 1080, 1.0, false), meter],
+            },
+        ]
+    }
+
+    #[test]
+    fn shared_overlays_share_a_pad() {
+        let plan = PadPlan::new(&bench_scenes());
+        assert_eq!(plan.pads.len(), 3, "benchhud, meter, mevo — the meter once");
+        assert_eq!(
+            plan.scenes,
+            vec![
+                ("scope".into(), vec![0, 1]),
+                ("overhead".into(), vec![2, 1])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cut_shows_only_the_new_scene_in_its_order() {
+        let plan = PadPlan::new(&bench_scenes());
+        let st = plan.pad_state(1, None);
+        assert_eq!(st[0].0, 0.0, "benchhud hidden");
+        assert_eq!(st[2].0, 1.0, "mevo shown");
+        assert!(
+            st[1].0 == 1.0 && st[1].1 > st[2].1,
+            "meter shown, above mevo"
+        );
+    }
+
+    #[test]
+    fn a_fade_crosses_over_and_keeps_shared_layers_solid() {
+        let plan = PadPlan::new(&bench_scenes());
+        let st = plan.pad_state(1, Some((0, 0.25)));
+        assert_eq!(st[0].0, 0.75, "outgoing benchhud fading out");
+        assert_eq!(st[2].0, 0.25, "incoming mevo fading in");
+        assert_eq!(st[1].0, 1.0, "the meter is in both: no dip");
+    }
+
+    #[test]
+    fn control_switches_by_name_and_finishes_fades() {
+        let ctl = ProgramControl::new(PadPlan::new(&bench_scenes()), 0);
+        assert_eq!(ctl.current(), "scope");
+        assert!(ctl.switch("nope", Transition::Cut).is_err());
+        ctl.switch("overhead", Transition::Fade(Duration::from_millis(50)))
+            .unwrap();
+        assert_eq!(ctl.current(), "overhead");
+        let mid = ctl.pad_state(Instant::now());
+        assert!(mid[0].0 > 0.0, "still fading: {mid:?}");
+        std::thread::sleep(Duration::from_millis(80));
+        let done = ctl.pad_state(Instant::now());
+        assert_eq!((done[0].0, done[2].0), (0.0, 1.0));
+        assert_eq!(ctl.scenes(), ["scope", "overhead"]);
+    }
+
+    #[test]
+    fn description_starts_with_the_starting_scene_visible() {
+        let u = CompositorUnit::with_scenes(
+            Canvas {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+            &bench_scenes(),
+            "overhead",
+            Default::default(),
+            MediaCaps { va: true, gl: true },
+        )
+        .unwrap();
+        let d = u.description();
+        assert!(
+            d.contains("sink_1::xpos=0 sink_1::ypos=0 sink_1::alpha=0 "),
+            "benchhud starts hidden: {d}"
+        );
+        assert!(
+            d.contains("sink_3::xpos=0 sink_3::ypos=0 sink_3::alpha=1 "),
+            "mevo starts shown: {d}"
         );
     }
 

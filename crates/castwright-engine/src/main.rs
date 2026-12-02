@@ -61,6 +61,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
+    #[allow(unused_mut)] // only the Linux build has a program compositor yet
+    let mut program: Option<Arc<dyn castwright_api::Program>> = None;
     {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
@@ -75,7 +77,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         if let Some(scene) = config.starting_scene() {
             info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
-            sup.add("program", program_unit(&config, &scene.id), now);
+            match program_unit(&config, &scene.id) {
+                Ok((unit, switch)) => {
+                    sup.add("program", unit, now);
+                    program = Some(switch);
+                }
+                Err(e) => warn!("no program compositor: {e}"),
+            }
         }
     }
 
@@ -108,7 +116,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let report = status.clone();
     axum::serve(
         listener,
-        castwright_api::router_with_status(Arc::new(move || report.lock().unwrap().clone())),
+        castwright_api::router_with(Arc::new(move || report.lock().unwrap().clone()), program),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -165,14 +173,13 @@ fn media_context() -> &'static castwright_media::Context {
 
 /// The program compositor for a scene.
 #[cfg(target_os = "linux")]
-fn program_unit(
+fn scene_placements(
     config: &Config,
     scene: &castwright_core::model::Id,
-) -> Box<dyn castwright_core::unit::Unit> {
+) -> Vec<castwright_media::compositor::Placement> {
     use castwright_core::model::{Filter, SourceKind};
-    use castwright_media::compositor::{Canvas, ColorAdjust, CompositorUnit, Placement};
-    let ctx = media_context();
-    let layers = config
+    use castwright_media::compositor::{ColorAdjust, Placement};
+    config
         .layers(scene)
         .into_iter()
         .map(|l| {
@@ -245,22 +252,80 @@ fn program_unit(
                 }),
             }
         })
+        .collect()
+}
+
+/// The program compositor, and the handle the API switches scenes with.
+#[cfg(target_os = "linux")]
+type ProgramParts = (
+    Box<dyn castwright_core::unit::Unit>,
+    Arc<dyn castwright_api::Program>,
+);
+
+/// The program compositor holding every scene, `start` on program, and its switch for the API.
+#[cfg(target_os = "linux")]
+fn program_unit(
+    config: &Config,
+    start: &castwright_core::model::Id,
+) -> Result<ProgramParts, String> {
+    use castwright_media::compositor::{
+        Canvas, CompositorUnit, ProgramControl, SceneLayers, Transition,
+    };
+
+    /// The API's view of the compositor's scene switch.
+    struct Switch(Arc<ProgramControl>);
+    impl castwright_api::Program for Switch {
+        fn scenes(&self) -> Vec<String> {
+            self.0.scenes()
+        }
+        fn current(&self) -> String {
+            self.0.current()
+        }
+        fn switch(
+            &self,
+            scene: &str,
+            t: castwright_api::Transition,
+        ) -> Result<(), castwright_api::SwitchError> {
+            let t = match t {
+                castwright_api::Transition::Cut => Transition::Cut,
+                castwright_api::Transition::Fade { duration_ms } => {
+                    Transition::Fade(Duration::from_millis(u64::from(duration_ms)))
+                }
+            };
+            self.0
+                .switch(scene, t)
+                .map_err(|_| castwright_api::SwitchError::UnknownScene(scene.into()))?;
+            info!(%scene, "program scene");
+            Ok(())
+        }
+    }
+
+    let ctx = media_context();
+    let scenes: Vec<SceneLayers> = config
+        .scenes
+        .iter()
+        .map(|s| SceneLayers {
+            id: s.id.as_str().into(),
+            layers: scene_placements(config, &s.id),
+        })
         .collect();
     let c = &config.canvas;
-    let mut unit = CompositorUnit::new(
+    let mut unit = CompositorUnit::with_scenes(
         Canvas {
             width: c.width,
             height: c.height,
             fps: c.fps,
         },
-        layers,
+        &scenes,
+        start.as_str(),
         ctx.frames.clone(),
         ctx.caps,
-    );
+    )?;
     if let Some(png) = std::env::var_os("CASTWRIGHT_PROGRAM_PREVIEW") {
         unit = unit.preview_png(png);
     }
-    Box::new(unit)
+    let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(unit.control()));
+    Ok((Box::new(unit), switch))
 }
 
 #[cfg(not(target_os = "linux"))]
