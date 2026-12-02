@@ -98,10 +98,7 @@ fn strips_meter_mute_and_survive_a_dead_source() {
         if let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200))
             && let Some(map) = s.buffer().and_then(|b| b.map_readable().ok())
         {
-            heard = map
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
-                .fold(heard, f32::max);
+            heard = heard.max(castwright_media::mixer::peak_f32(&map));
         }
     }
     assert!(heard > 0.3, "the mix reaches the program channel: {heard}");
