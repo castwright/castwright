@@ -24,6 +24,24 @@ impl Probe for SystemProbe {
             other => FileProbe.video_size(other),
         }
     }
+
+    fn stable_device(&self, device: &str) -> Option<String> {
+        stable_link(Path::new("/dev/v4l/by-id"), Path::new(device))
+    }
+}
+
+/// The link in `dir` that points at `device`, preferring a camera's first interface
+/// (`-video-index0`).
+pub fn stable_link(dir: &Path, device: &Path) -> Option<String> {
+    let target = std::fs::canonicalize(device).ok()?;
+    let mut links: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| std::fs::canonicalize(p).is_ok_and(|t| t == target))
+        .collect();
+    links.sort_by_key(|p| !p.to_string_lossy().ends_with("-video-index0"));
+    links.first().map(|p| p.to_string_lossy().into_owned())
 }
 
 /// `Width/Height : 1280/720` from `v4l2-ctl --get-fmt-video`.
@@ -110,5 +128,27 @@ mod tests {
             "Format Video Capture:\n\tWidth/Height      : 1280/720\n\tPixel Format      : 'BGR3'\n";
         assert_eq!(super::v4l2_size(text), Some((1280, 720)));
         assert_eq!(super::v4l2_size("nothing"), None);
+    }
+
+    #[test]
+    fn finds_the_by_id_link_for_a_device() {
+        let dir = std::env::temp_dir().join(format!("cw-byid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("by-id")).unwrap();
+        std::fs::write(dir.join("video0"), b"").unwrap();
+        std::fs::write(dir.join("video1"), b"").unwrap();
+        let link = |name: &str, to: &str| {
+            std::os::unix::fs::symlink(dir.join(to), dir.join("by-id").join(name)).unwrap()
+        };
+        link("usb-Cam_1-video-index1", "video0");
+        link("usb-Cam_1-video-index0", "video0");
+        link("usb-Other-video-index0", "video1");
+        let got = super::stable_link(&dir.join("by-id"), &dir.join("video0")).unwrap();
+        assert!(got.ends_with("usb-Cam_1-video-index0"), "{got}");
+        assert_eq!(
+            super::stable_link(&dir.join("by-id"), &dir.join("nope")),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
