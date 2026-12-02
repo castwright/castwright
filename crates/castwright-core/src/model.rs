@@ -237,8 +237,13 @@ fn default_srt_codec() -> Codec {
 fn default_srt_latency_ms() -> u32 {
     300
 }
+/// Seconds without a frame before a source counts as offline. Detection adds up to one
+/// supervisor tick, and the target is offline within 3 s of a source dying, so this stays
+/// under it.
+pub const DEFAULT_STALL_TIMEOUT_S: u32 = 2;
+
 fn default_stall_timeout_s() -> u32 {
-    3
+    DEFAULT_STALL_TIMEOUT_S
 }
 fn default_browser_fps() -> u32 {
     30

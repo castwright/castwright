@@ -34,7 +34,7 @@ fn bench_fixture_loads_and_validates() {
         } => {
             assert_eq!(
                 (*latency_ms, *stall_timeout_s),
-                (300, 3),
+                (300, 2),
                 "SRT defaults apply"
             );
         }
