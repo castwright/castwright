@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+      - name: Engine smoke test
+        run: |
+          cargo build -p castwright-engine --locked
+          CASTWRIGHT_BIND=127.0.0.1:4466 ./target/debug/castwright-engine &
+          pid=$!
+          for i in $(seq 1 50); do curl -sf localhost:4466/health && break; sleep 0.2; done
+          curl -sf localhost:4466/health | grep -q '"status":"ok"'
+          kill -INT "$pid"
+          wait "$pid"
