@@ -19,11 +19,62 @@ const DEFAULT_BIND: &str = "127.0.0.1:4466";
 const TICK: Duration = Duration::from_millis(250);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, account] = args.as_slice()
+        && cmd == "set-stream-key"
+    {
+        return set_stream_key(account);
+    }
+    if !args.is_empty() {
+        eprintln!("usage: castwright-engine [set-stream-key <name>]");
+        std::process::exit(2);
+    }
     headless_gl_if_no_display();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// `castwright-engine set-stream-key <name>`: read a key from stdin (one line, nothing echoed
+/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`.
+fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        eprintln!("Paste the stream key for `{account}` and press Enter (it won't be shown):");
+    }
+    let key = if std::io::stdin().is_terminal() {
+        rpassword_line()?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("no key given".into());
+    }
+    castwright_engine::secrets::store(account, key)?;
+    eprintln!("stored — use stream_key_ref = \"keyring:castwright/{account}\"");
+    Ok(())
+}
+
+/// Read one line from the terminal with echo off.
+#[cfg(unix)]
+fn rpassword_line() -> std::io::Result<String> {
+    use std::io::BufRead;
+    let echo = |on: bool| {
+        std::process::Command::new("stty")
+            .arg(if on { "echo" } else { "-echo" })
+            .stdin(std::process::Stdio::inherit())
+            .status()
+    };
+    echo(false)?;
+    let mut line = String::new();
+    let r = std::io::stdin().lock().read_line(&mut line);
+    let _ = echo(true);
+    eprintln!();
+    r.map(|_| line)
 }
 
 /// The engine usually runs without a display (a service, or over SSH). Point GStreamer's
@@ -436,16 +487,9 @@ struct LiveControl {
 
 #[cfg(target_os = "linux")]
 impl LiveControl {
-    /// Resolve a `stream_key_ref`: `env:VAR` reads an environment variable (tests, CI);
-    /// `keyring:service/account` reads the system keyring (castwright/castwright#43).
+    /// Resolve a `stream_key_ref` (see [`castwright_engine::secrets`]).
     fn stream_key(reference: &str) -> Result<String, String> {
-        if let Some(var) = reference.strip_prefix("env:") {
-            return std::env::var(var).map_err(|_| format!("stream key variable {var} isn't set"));
-        }
-        if reference.starts_with("keyring:") {
-            return Err("keyring stream keys arrive with castwright/castwright#43".into());
-        }
-        Err(format!("unknown stream key reference `{reference}`"))
+        castwright_engine::secrets::resolve(reference)
     }
 
     fn start(&self) -> Result<Vec<String>, String> {
