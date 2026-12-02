@@ -151,6 +151,30 @@ pub enum SourceKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title_hint: Option<String>,
     },
+    /// A generated test picture — for slates, bring-up and failure-injection tests.
+    TestPattern {
+        #[serde(default = "default_pattern")]
+        pattern: String,
+        #[serde(default = "default_pattern_size")]
+        width: u32,
+        #[serde(default = "default_pattern_height")]
+        height: u32,
+        #[serde(default = "default_pattern_fps")]
+        fps: u32,
+    },
+}
+
+fn default_pattern() -> String {
+    "smpte".into()
+}
+fn default_pattern_size() -> u32 {
+    1280
+}
+fn default_pattern_height() -> u32 {
+    720
+}
+fn default_pattern_fps() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

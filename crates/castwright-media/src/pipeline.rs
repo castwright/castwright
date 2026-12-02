@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A GStreamer pipeline as a supervised unit.
+//!
+//! Frames are counted at an element named `cw-tap`. Bus errors and end-of-stream make the unit
+//! `Failed`; no frame for `stall_after` makes it `Stalled`. The supervisor decides what to do.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use castwright_core::unit::{Unit, UnitHealth};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+pub struct PipelineUnit {
+    desc: String,
+    stall_after: Duration,
+    pipeline: Option<gst::Pipeline>,
+    frames: Arc<AtomicU64>,
+    last_frame: Arc<Mutex<Option<Instant>>>,
+    started: Option<Instant>,
+    window: Option<(Instant, u64)>,
+    fps: Option<f32>,
+}
+
+impl PipelineUnit {
+    pub fn new(desc: impl Into<String>, stall_after: Duration) -> Self {
+        Self {
+            desc: desc.into(),
+            stall_after,
+            pipeline: None,
+            frames: Arc::new(AtomicU64::new(0)),
+            last_frame: Arc::new(Mutex::new(None)),
+            started: None,
+            window: None,
+            fps: None,
+        }
+    }
+
+    /// An element of the running pipeline, by name — for failure-injection tests.
+    pub fn element(&self, name: &str) -> Option<gst::Element> {
+        self.pipeline.as_ref()?.by_name(name)
+    }
+}
+
+impl Unit for PipelineUnit {
+    fn start(&mut self) -> Result<(), String> {
+        gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
+        let pipeline = gst::parse::launch(&self.desc)
+            .map_err(|e| format!("bad pipeline: {e}"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| "description isn't a pipeline".to_string())?;
+        let tap = pipeline
+            .by_name("cw-tap")
+            .ok_or("pipeline has no `cw-tap` element")?;
+        let pad = tap.static_pad("src").ok_or("`cw-tap` has no src pad")?;
+        self.frames.store(0, Ordering::Relaxed);
+        *self.last_frame.lock().unwrap() = None;
+        let (frames, last) = (self.frames.clone(), self.last_frame.clone());
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            frames.fetch_add(1, Ordering::Relaxed);
+            *last.lock().unwrap() = Some(Instant::now());
+            gst::PadProbeReturn::Ok
+        });
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| format!("won't play: {e}"))?;
+        self.pipeline = Some(pipeline);
+        self.started = Some(Instant::now());
+        self.window = None;
+        self.fps = None;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(p) = self.pipeline.take() {
+            let _ = p.set_state(gst::State::Null);
+        }
+        self.started = None;
+    }
+
+    fn health(&mut self) -> UnitHealth {
+        let Some(pipeline) = &self.pipeline else {
+            return UnitHealth::Failed("not running".into());
+        };
+        if let Some(msg) = pipeline
+            .bus()
+            .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]))
+        {
+            return match msg.view() {
+                gst::MessageView::Error(e) => UnitHealth::Failed(match e.debug() {
+                    Some(d) => format!("{} ({d})", e.error()),
+                    None => e.error().to_string(),
+                }),
+                _ => UnitHealth::Failed("stream ended".into()),
+            };
+        }
+        let now = Instant::now();
+        let frames = self.frames.load(Ordering::Relaxed);
+        let last = *self.last_frame.lock().unwrap();
+        let started = self.started.unwrap_or(now);
+        match last {
+            None if now.duration_since(started) < self.stall_after => UnitHealth::Starting,
+            None => UnitHealth::Stalled,
+            Some(t) if now.duration_since(t) >= self.stall_after => UnitHealth::Stalled,
+            Some(_) => {
+                // Re-measure over windows of at least half a second; report the latest value.
+                match self.window {
+                    Some((t, n)) if now.duration_since(t) >= Duration::from_millis(500) => {
+                        self.fps = Some((frames - n) as f32 / now.duration_since(t).as_secs_f32());
+                        self.window = Some((now, frames));
+                    }
+                    Some(_) => {}
+                    None => self.window = Some((now, frames)),
+                }
+                let fps = self.fps;
+                UnitHealth::Live { fps }
+            }
+        }
+    }
+}
+
+impl Drop for PipelineUnit {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::sleep;
+
+    const BARS: &str = "videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 \
+                        ! identity name=cw-tap silent=true ! fakesink name=sink sync=true";
+
+    fn wait_live(u: &mut PipelineUnit) -> UnitHealth {
+        let t0 = Instant::now();
+        loop {
+            let h = u.health();
+            if matches!(h, UnitHealth::Live { fps: Some(_) })
+                || t0.elapsed() > Duration::from_secs(5)
+            {
+                return h;
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn test_pattern_goes_live_at_its_frame_rate() {
+        let mut u = PipelineUnit::new(BARS, Duration::from_secs(2));
+        u.start().unwrap();
+        sleep(Duration::from_millis(600));
+        let _ = u.health();
+        sleep(Duration::from_millis(1000));
+        match u.health() {
+            UnitHealth::Live { fps: Some(f) } => assert!((25.0..=35.0).contains(&f), "fps {f}"),
+            h => panic!("expected live, got {h:?}"),
+        }
+        u.stop();
+    }
+
+    #[test]
+    fn a_bus_error_fails_the_unit() {
+        let mut u = PipelineUnit::new(BARS, Duration::from_secs(2));
+        u.start().unwrap();
+        assert!(matches!(wait_live(&mut u), UnitHealth::Live { .. }));
+        let sink = u.element("sink").unwrap();
+        gst::element_error!(
+            sink,
+            gst::ResourceError::Write,
+            ("injected failure"),
+            ["from the test"]
+        );
+        sleep(Duration::from_millis(100));
+        let h = u.health();
+        assert!(
+            matches!(&h, UnitHealth::Failed(m) if m.contains("injected failure") && m.contains("from the test")),
+            "{h:?}"
+        );
+    }
+
+    #[test]
+    fn no_frames_means_stalled() {
+        let mut u = PipelineUnit::new(BARS, Duration::from_millis(500));
+        u.start().unwrap();
+        assert!(matches!(wait_live(&mut u), UnitHealth::Live { .. }));
+        // Hold every buffer upstream of the tap: the pipeline runs, nothing arrives.
+        let src_pad = u.element("cw-tap").unwrap().static_pad("sink").unwrap();
+        let probe = src_pad
+            .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop)
+            .unwrap();
+        sleep(Duration::from_millis(900));
+        assert_eq!(u.health(), UnitHealth::Stalled);
+        src_pad.remove_probe(probe);
+        sleep(Duration::from_millis(300));
+        assert!(
+            matches!(u.health(), UnitHealth::Live { .. }),
+            "recovers when frames return"
+        );
+    }
+
+    #[test]
+    fn a_bad_description_fails_to_start() {
+        let mut u = PipelineUnit::new("nonexistentelement ! fakesink", Duration::from_secs(1));
+        assert!(u.start().unwrap_err().contains("bad pipeline"));
+    }
+
+    #[test]
+    fn a_pipeline_without_a_tap_is_refused() {
+        let mut u = PipelineUnit::new("videotestsrc ! fakesink", Duration::from_secs(1));
+        assert!(u.start().unwrap_err().contains("cw-tap"));
+    }
+}

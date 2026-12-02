@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Castwright engine's internals: the supervisor that keeps units running and the stats
+//! sampler. The binary in `main.rs` wires them to the config, the media layer and the API.
+
+pub mod stats;
+pub mod supervisor;
