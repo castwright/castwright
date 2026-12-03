@@ -140,6 +140,7 @@ fn spawn_handshake(token: Option<String>) -> Handshake {
                 }
             };
             rt.block_on(async move {
+                let mut stop_rx = stop_rx;
                 let run = async {
                     let proxy = Screencast::new()
                         .await
@@ -178,7 +179,15 @@ fn spawn_handshake(token: Option<String>) -> Handshake {
                         .map_err(|e| format!("PipeWire remote: {e}"))?;
                     Ok::<_, String>((Shared { fd, node, token }, session))
                 };
-                match run.await {
+                // The handshake can wait on the portal indefinitely (a window picker nobody
+                // answers), so a stop has to cut it short: `stop` joins this thread while the
+                // supervisor is locked, and a join that never returns froze every unit, the
+                // status API and going off air.
+                let outcome = tokio::select! {
+                    r = run => r,
+                    _ = &mut stop_rx => return,
+                };
+                match outcome {
                     Ok((shared, session)) => {
                         let _ = tx.send(Ok(shared));
                         let _ = stop_rx.await; // keep the session alive while capturing
