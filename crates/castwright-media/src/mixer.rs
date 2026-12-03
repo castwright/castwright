@@ -38,6 +38,12 @@ impl Strip {
             offset_ms: 0,
         }
     }
+
+    /// Starting at `volume` (clamped like [`MixerControl::set`]).
+    pub fn with_volume(mut self, volume: f64) -> Self {
+        self.volume = volume.clamp(0.0, MAX_VOLUME);
+        self
+    }
 }
 
 /// A strip's settings plus its current peak, for the API.
@@ -56,6 +62,9 @@ const PEAK_WINDOW: Duration = Duration::from_millis(300);
 pub struct MixerControl {
     strips: Mutex<Vec<Strip>>,
     peaks: Vec<Mutex<(f32, Instant)>>,
+    /// Per strip: whether its source is on program. A strip off program is silent whatever
+    /// its own mute says; the API's `mute` stays the operator's.
+    on_air: Mutex<Vec<bool>>,
     /// The running pipeline's per-strip `volume` and delay `queue`, while it runs.
     live: Mutex<Vec<(gst::Element, gst::Element)>>,
 }
@@ -67,6 +76,7 @@ impl MixerControl {
             .map(|_| Mutex::new((0.0, Instant::now())))
             .collect();
         Self {
+            on_air: Mutex::new(vec![true; strips.len()]),
             strips: Mutex::new(strips),
             peaks,
             live: Mutex::default(),
@@ -106,12 +116,37 @@ impl MixerControl {
             }
             s.clone()
         };
+        let silent = strip.mute || !self.on_air.lock().unwrap()[i];
         if let Some((vol, delay)) = self.live.lock().unwrap().get(i) {
             vol.set_property("volume", strip.volume);
-            vol.set_property("mute", strip.mute);
+            vol.set_property("mute", silent);
             delay.set_property("min-threshold-time", u64::from(strip.offset_ms) * 1_000_000);
         }
         Ok(strip)
+    }
+
+    /// Which sources are on program, by id. Strips not named keep their state.
+    pub fn set_on_air(&self, sources: &[(&str, bool)]) {
+        let strips = self.strips.lock().unwrap();
+        let mut on_air = self.on_air.lock().unwrap();
+        let live = self.live.lock().unwrap();
+        for (source, on) in sources {
+            let Some(i) = strips.iter().position(|s| s.source == *source) else {
+                continue;
+            };
+            if on_air[i] != *on {
+                on_air[i] = *on;
+                if let Some((vol, _)) = live.get(i) {
+                    vol.set_property("mute", strips[i].mute || !on);
+                }
+            }
+        }
+    }
+
+    /// Whether a strip's source is on program.
+    pub fn on_air(&self, source: &str) -> Option<bool> {
+        let i = self.index(source)?;
+        Some(self.on_air.lock().unwrap()[i])
     }
 
     /// Every strip with its current peak.
@@ -163,14 +198,16 @@ impl MixerUnit {
             "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink channel={PROGRAM_AUDIO_CHANNEL} \
              audiotestsrc is-live=true wave=silence ! {MIX_CAPS} ! mix. "
         );
+        let on_air = self.control.on_air.lock().unwrap().clone();
         for (i, s) in self.control.strips.lock().unwrap().iter().enumerate() {
+            let silent = s.mute || !on_air.get(i).copied().unwrap_or(true);
             d += &format!(
                 "interaudiosrc channel={} ! audioconvert ! audioresample ! {MIX_CAPS} \
                  ! volume name=vol{i} volume={} mute={} ! identity name=meter{i} silent=true \
                  ! queue name=delay{i} max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time={} ! mix. ",
                 audio_channel(&s.source),
                 s.volume,
-                s.mute,
+                silent,
                 u64::from(s.offset_ms) * 1_000_000
             );
         }
@@ -266,6 +303,29 @@ mod tests {
         );
         assert!(d.contains("volume name=vol0 volume=0.5 mute=false"), "{d}");
         assert!(d.contains("queue name=delay0 max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time=120000000"), "{d}");
+    }
+
+    #[test]
+    fn a_strip_off_program_is_silent_but_keeps_its_own_mute() {
+        let ctl = Arc::new(MixerControl::new(vec![
+            Strip::new("mic"),
+            Strip::new("music").with_volume(0.3),
+        ]));
+        ctl.set_on_air(&[("music", false), ("ghost", true)]);
+        assert_eq!(ctl.on_air("music"), Some(false));
+        let d = MixerUnit::new(ctl.clone()).description();
+        assert!(d.contains("volume name=vol0 volume=1 mute=false"), "{d}");
+        assert!(d.contains("volume name=vol1 volume=0.3 mute=true"), "{d}");
+        assert!(
+            !ctl.status()[1].strip.mute,
+            "the operator's mute is untouched"
+        );
+        ctl.set_on_air(&[("music", true)]);
+        assert!(
+            MixerUnit::new(ctl)
+                .description()
+                .contains("vol1 volume=0.3 mute=false")
+        );
     }
 
     #[test]

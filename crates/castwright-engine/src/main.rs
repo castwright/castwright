@@ -225,22 +225,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         #[cfg(target_os = "linux")]
+        let mix = {
+            let (unit, api, mix) = mixer_unit(&config);
+            sup.add("mixer", unit, now);
+            audio = Some(api);
+            mix
+        };
+        #[cfg(target_os = "linux")]
         if let Some(scene) = config.starting_scene() {
             info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
             match program_unit(&config, &scene.id) {
                 Ok((unit, switch, control)) => {
                     sup.add("program", unit, now);
                     program = Some(switch);
-                    tokio::spawn(follow_program_pages(config.clone(), control));
+                    tokio::spawn(follow_program(config.clone(), control, mix));
                 }
                 Err(e) => warn!("no program compositor: {e}"),
             }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let (unit, control) = mixer_unit(&config);
-            sup.add("mixer", unit, now);
-            audio = Some(control);
         }
     }
 
@@ -493,9 +494,10 @@ fn scene_placements(
 /// rest once a second. Sends on every change, and everything every few seconds so a restarted
 /// helper (whose pages open active) catches up.
 #[cfg(target_os = "linux")]
-async fn follow_program_pages(
+async fn follow_program(
     config: Config,
     control: Arc<castwright_media::compositor::ProgramControl>,
+    mix: Arc<castwright_media::mixer::MixerControl>,
 ) {
     const RESEND: Duration = Duration::from_secs(5);
     let host = media_context().browser.clone();
@@ -510,6 +512,13 @@ async fn follow_program_pages(
             .into_iter()
             .map(castwright_core::model::Id::new)
             .collect();
+        // Audio: a source is heard while a scene showing it is on program (both, mid-fade).
+        let heard: Vec<(&str, bool)> = config
+            .audio_activity(&showing)
+            .into_iter()
+            .map(|(id, on)| (id.as_str(), on))
+            .collect();
+        mix.set_on_air(&heard);
         let pages: Vec<(String, bool)> = config
             .browser_activity(&showing)
             .into_iter()
@@ -621,6 +630,7 @@ fn mixer_unit(
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
+    Arc<castwright_media::mixer::MixerControl>,
 ) {
     use castwright_core::model::{AudioPolicy, SourceKind};
     use castwright_media::mixer::{MixerControl, MixerUnit, Strip};
@@ -665,13 +675,14 @@ fn mixer_unit(
             SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
             _ => false,
         })
-        .map(|s| Strip::new(s.id.as_str()))
+        .map(|s| Strip::new(s.id.as_str()).with_volume(s.volume))
         .collect::<Vec<_>>();
     info!(strips = strips.len(), "audio mixer");
     let control = Arc::new(MixerControl::new(strips));
     (
         Box::new(MixerUnit::new(control.clone())),
-        Arc::new(Mixer(control)),
+        Arc::new(Mixer(control.clone())),
+        control,
     )
 }
 

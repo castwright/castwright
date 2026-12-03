@@ -397,6 +397,7 @@ mod tests {
             name: "S".into(),
             kind,
             audio: AudioPolicy::Use,
+            volume: 1.0,
             extra: Default::default(),
         }
     }

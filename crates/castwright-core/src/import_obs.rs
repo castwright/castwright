@@ -99,7 +99,6 @@ pub fn import(collection: &Value, canvas: Canvas, probe: &dyn Probe) -> ObsImpor
         sizes: BTreeMap::new(),
         source_filters: BTreeMap::new(),
         source_alpha: BTreeMap::new(),
-        audio_in: BTreeMap::new(),
         no_size: BTreeSet::new(),
     };
     let empty = Vec::new();
@@ -130,15 +129,6 @@ pub fn import(collection: &Value, canvas: Canvas, probe: &dyn Probe) -> ObsImpor
         im.note(format!(
             "`{name}`: no known picture size; placed as if it were the canvas size"
         ));
-    }
-    for (name, scenes) in std::mem::take(&mut im.audio_in) {
-        if scenes.len() < order.len() {
-            im.note(format!(
-                "`{name}`: OBS plays it in {} of {} scenes; Castwright plays audio sources in every scene",
-                scenes.len(),
-                order.len()
-            ));
-        }
     }
     // A scene's own filters apply wherever the scene shows: give them to each of its items.
     for s in all.iter().filter(|s| s["id"] == "scene") {
@@ -246,8 +236,6 @@ struct Importer<'a> {
     source_filters: BTreeMap<Id, Vec<Filter>>,
     /// Opacity a browser page's CSS gives the whole source.
     source_alpha: BTreeMap<Id, f32>,
-    /// Scenes each audio-only source is shown in, by OBS name.
-    audio_in: BTreeMap<String, BTreeSet<String>>,
     /// Sources placed without a known size, by OBS name.
     no_size: BTreeSet<String>,
 }
@@ -432,16 +420,11 @@ impl Importer<'_> {
                     | SourceKind::Srt { .. }
                     | SourceKind::Browser { .. }
             );
-        if heard
-            && s["volume"]
-                .as_f64()
-                .is_some_and(|v| (v - 1.0).abs() > 0.001)
-        {
-            self.note(format!(
-                "`{name}`: OBS volume {:.2} isn't carried over; set the strip's gain in the mixer",
-                s["volume"].as_f64().unwrap_or(1.0)
-            ));
-        }
+        // OBS's fader, linear like the mixer's. Only sources whose audio is heard keep it.
+        let volume = s["volume"]
+            .as_f64()
+            .filter(|v| heard && v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
         let id = unique(taken, &name);
         if size.is_none() {
             size = self.probe.video_size(&kind);
@@ -462,6 +445,7 @@ impl Importer<'_> {
             name,
             kind,
             audio,
+            volume,
             extra: toml::Table::new(),
         });
     }
@@ -593,13 +577,7 @@ impl Importer<'_> {
         let filters = self.source_filters.get(&id).cloned().unwrap_or_default();
         let alpha = self.source_alpha.get(&id).copied().unwrap_or(1.0);
         if !has_video {
-            // Audio-only: kept in the scene so the scene lists it; the mixer plays it always.
-            if visible {
-                self.audio_in
-                    .entry(target.to_string())
-                    .or_default()
-                    .insert(scene.to_string());
-            }
+            // Audio-only: kept in the scene, which decides when it's heard (as in OBS).
             return Some(SceneItem {
                 source: Some(id),
                 scene: None,
