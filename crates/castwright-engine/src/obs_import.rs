@@ -90,17 +90,27 @@ pub fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let out = import_obs::import(&json, canvas, &SystemProbe);
     let mut config = out.config;
+    let mut notes = out.notes;
     if let Some(b) = base {
         config.encoders = b.encoders;
         config.outputs = b.outputs;
         config.extra = b.extra;
+    }
+    for e in &mut config.encoders {
+        if e.fps > config.canvas.fps {
+            notes.push(format!(
+                "encoder `{}`: {} fps lowered to the canvas's {} fps (an encode can't outrun the canvas)",
+                e.id, e.fps, config.canvas.fps
+            ));
+            e.fps = config.canvas.fps;
+        }
     }
     let name = json["name"].as_str().unwrap_or("OBS");
     print!(
         "# Imported from the OBS scene collection \"{name}\" by `castwright-engine import-obs`.\n\n{}",
         config.to_toml()?
     );
-    for n in &out.notes {
+    for n in &notes {
         eprintln!("note: {n}");
     }
     let problems = config.validate();
@@ -111,7 +121,7 @@ pub fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
         "imported {} scenes and {} sources; {} notes",
         config.scenes.len(),
         config.sources.len(),
-        out.notes.len()
+        notes.len()
     );
     if problems.is_empty() {
         Ok(())

@@ -38,6 +38,15 @@ pub struct EncoderSpec {
     pub bitrate_kbps: u32,
 }
 
+/// An encode never runs faster than the canvas: the extra frames would only be repeats, each
+/// scaled, uploaded and encoded again, and when the encoder fell behind a leaky queue dropped
+/// them. On the bench a 60 fps encode of a 30 fps canvas came out at 13 real fps, and CBR
+/// (which budgets per frame at the declared rate) sent a third of the bitrate.
+fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec {
+    spec.fps = spec.fps.min(canvas.2.max(1));
+    spec
+}
+
 /// The program, as the encoders read it: raw NV12 at the canvas size, scaled to the encode.
 fn program_video(spec: &EncoderSpec, canvas: (u32, u32, u32), caps: MediaCaps) -> String {
     let (cw, ch, cfps) = canvas;
@@ -148,7 +157,7 @@ pub struct StreamEncoderUnit {
 impl StreamEncoderUnit {
     pub fn new(spec: EncoderSpec, canvas: (u32, u32, u32), caps: MediaCaps) -> Self {
         Self {
-            spec,
+            spec: at_most_canvas(spec, canvas),
             canvas,
             caps,
             hub: Arc::default(),
@@ -218,6 +227,18 @@ impl Unit for StreamEncoderUnit {
 const SEND_STALL: Duration = Duration::from_secs(3);
 /// How much may back up in front of the sink before it's stalled (the server stopped reading).
 const BACKLOG_STALL: Duration = Duration::from_millis(1500);
+/// Slack over the server's acknowledgement window before unacknowledged bytes mean a dead
+/// connection: covers what's in flight while an ack is on its way.
+const ACK_SLACK: u64 = 512 * 1024;
+
+/// Whether the server has stopped acknowledging. The kernel keeps accepting writes into its
+/// send buffer for seconds after a connection dies (12 s on the bench at 1.2 Mbit/s), so bytes
+/// written aren't proof of delivery. RTMP servers acknowledge every window of bytes they
+/// receive; more than a window outstanding means they aren't receiving. Only judged once the
+/// server has acknowledged something, so a server that never sends acks isn't failed for it.
+fn unacknowledged(sent: u64, acked: u64, window: u64) -> bool {
+    acked > 0 && window > 0 && sent.saturating_sub(acked) > window + ACK_SLACK
+}
 
 pub struct DestinationUnit {
     location: String,
@@ -357,11 +378,19 @@ impl Unit for DestinationUnit {
             return UnitHealth::Stalled;
         }
         // Live means the server is taking bytes, not just that we're queueing them.
-        let sent = inner
+        let stats = inner
             .element("sink")
-            .and_then(|s| s.property::<Option<gst::Structure>>("stats"))
-            .and_then(|st| st.get::<u64>("out-bytes-total").ok())
-            .unwrap_or(0);
+            .and_then(|s| s.property::<Option<gst::Structure>>("stats"));
+        let stat = |k: &str| stats.as_ref().and_then(|st| st.get::<u64>(k).ok());
+        let sent = stat("out-bytes-total").unwrap_or(0);
+        let acked = stat("out-bytes-acked").unwrap_or(0);
+        let window = stats
+            .as_ref()
+            .and_then(|st| st.get::<u32>("in-window-ack-size").ok())
+            .map_or(0, u64::from);
+        if unacknowledged(sent, acked, window) {
+            return UnitHealth::Stalled;
+        }
         let now = Instant::now();
         self.measure(sent, now);
         match self.progress {
@@ -371,6 +400,11 @@ impl Unit for DestinationUnit {
             }
             Some(_) => {}
             None => self.progress = Some((sent, now)),
+        }
+        if sent == 0 {
+            // Data is queueing for the sink but nothing has gone out: still connecting (or
+            // the connect is hanging, which the send stall above catches).
+            return UnitHealth::Starting;
         }
         h
     }
@@ -400,7 +434,7 @@ impl RecordingUnit {
         dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            spec,
+            spec: at_most_canvas(spec, canvas),
             canvas,
             caps,
             dir: dir.into(),
@@ -540,6 +574,48 @@ mod tests {
             "{d}"
         );
         assert!(d.contains("flvmux name=mux streamable=true"), "{d}");
+    }
+
+    #[test]
+    fn a_server_that_stops_acknowledging_is_stalled() {
+        const W: u64 = 2_500_000;
+        assert!(!unacknowledged(1_000_000, 0, W), "no ack yet: not judged");
+        assert!(
+            !unacknowledged(9_000_000, 0, W),
+            "a server that never acks isn't failed"
+        );
+        assert!(
+            !unacknowledged(5_000_000, 2_500_000, W),
+            "one window out: normal"
+        );
+        assert!(
+            !unacknowledged(5_500_000, 2_500_000, W),
+            "window + in flight: normal"
+        );
+        assert!(
+            unacknowledged(5_600_000, 2_500_000, W),
+            "past window + slack: dead"
+        );
+        assert!(
+            !unacknowledged(9_000_000, 2_500_000, 0),
+            "no window announced: not judged"
+        );
+    }
+
+    #[test]
+    fn encodes_never_outrun_the_canvas() {
+        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA).description();
+        assert!(d.contains("videorate ! video/x-raw,framerate=30/1"), "{d}");
+        assert!(
+            d.contains("key-int-max=60 "),
+            "2 s keyframes at 30 fps: {d}"
+        );
+        let r = RecordingUnit::new(STREAM, (1920, 1080, 30), VA, "/tmp").description("t");
+        assert!(r.contains("framerate=30/1"), "{r}");
+        // A slower encode than the canvas is fine.
+        let half = EncoderSpec { fps: 30, ..STREAM };
+        let d = StreamEncoderUnit::new(half, (1920, 1080, 60), VA).description();
+        assert!(d.contains("videorate ! video/x-raw,framerate=30/1"), "{d}");
     }
 
     #[test]
