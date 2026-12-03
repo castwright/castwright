@@ -12,6 +12,7 @@ permissions:
   issues: write
   actions: write # dispatch CI on the release PR
   checks: read
+  statuses: write # report the dispatched checks on the release PR
 
 # One release at a time: a second push waits rather than racing the merge.
 concurrency:
@@ -94,7 +95,18 @@ jobs:
             done
             [[ -n "$id" ]] || { echo "$wf never started on $head"; exit 1; }
             gh run watch "$id" -R "$GITHUB_REPOSITORY" --exit-status
+            [[ "$wf" == ci.yml ]] && run_ci=$id || run_commits=$id
           done
+          # Check runs from dispatched workflows don't count toward a PR's required checks;
+          # commit statuses do. Both runs passed, so report each required check as a status.
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs"
+          status() {
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$head" -f state=success \
+              -f context="$1" -f target_url="$url/$2" -f description="Passed on the release PR" >/dev/null
+          }
+          status "fmt, clippy, test" "$run_ci"
+          status "DCO + Conventional Commits" "$run_commits"
+          status "PR title is a Conventional Commit" "$run_commits"
       - name: Merge the release PR
         if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         env:
