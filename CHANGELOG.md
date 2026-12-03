@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.1](https://github.com/castwright/castwright/compare/castwright-v0.1.0...castwright-v0.1.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **config:** report parse errors without echoing the config ([d12c39e](https://github.com/castwright/castwright/commit/d12c39ed22a1c9cedcbe55657ff38ffdc84679ef))
+* **config:** report parse errors without echoing the config ([6d10c39](https://github.com/castwright/castwright/commit/6d10c393df4e388befa8299ef43eb9e3760e93bf))
+* **import:** import cameras by their stable by-id path ([3ad8d8c](https://github.com/castwright/castwright/commit/3ad8d8cd71a28ec9cbf557150e300ddcc509e5d7))
+* **import:** import cameras by their stable by-id path ([d755fd3](https://github.com/castwright/castwright/commit/d755fd3c627faf2c8f0cb1873e2d784baa63506a))
+* **outputs:** encode at the canvas rate and catch dead RTMP servers sooner ([e09208f](https://github.com/castwright/castwright/commit/e09208f1510d65352a14e0929e8553127984ee26))
+* **outputs:** encode at the canvas rate and catch dead RTMP servers sooner ([cce03cd](https://github.com/castwright/castwright/commit/cce03cdf3b0dc33858713340f595deb53becacb3))
+* **sources:** go offline within 3 s by default ([0cf110b](https://github.com/castwright/castwright/commit/0cf110b08a4e18d4cd8fdea07944e04facb5e646))
+* **sources:** go offline within 3 s by default ([06de426](https://github.com/castwright/castwright/commit/06de426f570434a3d8d7b1079e1c6d9386c6dbb7))
+
+
+### Performance Improvements
+
+* **browser:** repaint pages that aren't on program once a second ([4040353](https://github.com/castwright/castwright/commit/40403538b74697abb1421f1905337b10b39fda12))
+* **browser:** repaint pages that aren't on program once a second ([8c726b3](https://github.com/castwright/castwright/commit/8c726b3f3481a063158d43706f4578e6afccc33c))
+* **compositor:** shrink layers and masks before the GPU upload ([201dfde](https://github.com/castwright/castwright/commit/201dfde240d59f9518a67720bb169cf252dff481))
+* **compositor:** shrink layers and masks before the GPU upload ([f706bcf](https://github.com/castwright/castwright/commit/f706bcf8f77d85a6c8dcbaa27fe91fcd3dfe0203))
+* **outputs:** record the stream's encode instead of encoding twice ([2f2bd23](https://github.com/castwright/castwright/commit/2f2bd23d388baf8c38237d61b22de08837fbbdf1))
+* **outputs:** record the stream's encode instead of encoding twice ([6c2bb1b](https://github.com/castwright/castwright/commit/6c2bb1bc5d8254e7c2cf1181bc5ab85314e6440e))
+
 ## 0.1.0 (2026-12-02)
 
 
