@@ -66,7 +66,10 @@ impl AppState {
             "program.get" => self.get_program(),
             "program.switch" => self.switch(params(p)?),
             "live.get" => self.get_live(),
-            "live.set" => self.set_live(params::<LiveRequest>(p)?.live).await,
+            "live.set" => {
+                let r = params::<LiveRequest>(p)?;
+                self.set_live(r.live, r.end_broadcast).await
+            }
             "audio.get" => self.get_audio(),
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;

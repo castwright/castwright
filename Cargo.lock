@@ -428,16 +428,19 @@ name = "castwright-engine"
 version = "0.1.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "castwright-api",
  "castwright-core",
  "castwright-media",
  "keyring",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

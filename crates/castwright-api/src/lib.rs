@@ -49,7 +49,13 @@ pub enum SwitchError {
 /// Going live: starts every enabled output (encoders, platforms, recording) and stops them.
 pub trait Live: Send + Sync {
     fn live_since(&self) -> Option<std::time::SystemTime>;
-    fn set_live(&self, live: bool) -> Result<(), String>;
+    /// `end_broadcast: false` stops streaming but leaves platform broadcasts open (a QA stop):
+    /// a YouTube broadcast Castwright manages stays scheduled for the next go-live.
+    fn set_live(&self, live: bool, end_broadcast: bool) -> Result<(), String>;
+    /// More about the go-live, merged into `/live` (e.g. `{"youtube": {…}}`).
+    fn details(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
 }
 
 /// The audio mixer: strips and their settings. The engine implements this over the mixer.
@@ -225,15 +231,17 @@ impl AppState {
 
     /// Going live resolves stream keys and builds pipelines, so it blocks: run it off the
     /// async workers, and refuse cleanly (409) when it fails.
-    async fn set_live(&self, live: bool) -> Reply {
+    async fn set_live(&self, live: bool, end_broadcast: bool) -> Reply {
         let l = self
             .live
             .clone()
             .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
-        let done =
-            tokio::task::spawn_blocking(move || l.set_live(live).map(|()| live_json(l.as_ref())))
-                .await
-                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let done = tokio::task::spawn_blocking(move || {
+            l.set_live(live, end_broadcast)
+                .map(|()| live_json(l.as_ref()))
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.emit("live", data.clone());
         Ok(data)
@@ -373,7 +381,7 @@ fn native_router(state: AppState) -> Router {
             "/live",
             get(|State(s): State<AppState>| async move { s.get_live().map(Json) }).post(
                 |State(s): State<AppState>, Json(req): Json<LiveRequest>| async move {
-                    s.set_live(req.live).await.map(Json)
+                    s.set_live(req.live, req.end_broadcast).await.map(Json)
                 },
             ),
         )
@@ -407,12 +415,23 @@ fn live_json(l: &dyn Live) -> serde_json::Value {
         .live_since()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
-    serde_json::json!({ "live": since.is_some(), "since_unix": since })
+    let mut v = serde_json::json!({ "live": since.is_some(), "since_unix": since });
+    if let (Some(v), serde_json::Value::Object(more)) = (v.as_object_mut(), l.details()) {
+        v.extend(more);
+    }
+    v
 }
 
 #[derive(Deserialize)]
 struct LiveRequest {
     live: bool,
+    /// Going off air ends platform broadcasts unless this is `false`.
+    #[serde(default = "yes")]
+    end_broadcast: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -647,7 +666,7 @@ mod tests {
         fn live_since(&self) -> Option<std::time::SystemTime> {
             *self.0.lock().unwrap()
         }
-        fn set_live(&self, live: bool) -> Result<(), String> {
+        fn set_live(&self, live: bool, _end: bool) -> Result<(), String> {
             if live && !self.1 {
                 return Err("output `twitch`: stream key variable TWITCH_KEY isn't set".into());
             }
@@ -676,6 +695,64 @@ mod tests {
         assert!(json["since_unix"].as_u64().is_some());
         let (_, json) = call(app(), post("/live", serde_json::json!({"live": false}))).await;
         assert_eq!(json["live"], false);
+    }
+
+    /// Remembers whether the last off-air ended broadcasts, and reports a broadcast.
+    struct BroadcastLive(Mutex<(bool, Option<bool>)>);
+    impl Live for BroadcastLive {
+        fn live_since(&self) -> Option<std::time::SystemTime> {
+            self.0.lock().unwrap().0.then(std::time::SystemTime::now)
+        }
+        fn set_live(&self, live: bool, end: bool) -> Result<(), String> {
+            let mut s = self.0.lock().unwrap();
+            s.0 = live;
+            if !live {
+                s.1 = Some(end);
+            }
+            Ok(())
+        }
+        fn details(&self) -> serde_json::Value {
+            serde_json::json!({"youtube": [{"output": "youtube", "state": "waiting"}]})
+        }
+    }
+
+    #[tokio::test]
+    async fn off_air_ends_broadcasts_unless_told_to_keep_them() {
+        let live = Arc::new(BroadcastLive(Mutex::new((false, None))));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    live: Some(live.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (_, json) = call(app(), post("/live", serde_json::json!({"live": true}))).await;
+        assert_eq!(
+            json["youtube"][0]["state"], "waiting",
+            "details ride along: {json}"
+        );
+        call(app(), post("/live", serde_json::json!({"live": false}))).await;
+        assert_eq!(
+            live.0.lock().unwrap().1,
+            Some(true),
+            "a plain stop ends them"
+        );
+        call(app(), post("/live", serde_json::json!({"live": true}))).await;
+        call(
+            app(),
+            post(
+                "/live",
+                serde_json::json!({"live": false, "end_broadcast": false}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            live.0.lock().unwrap().1,
+            Some(false),
+            "a QA stop keeps them"
+        );
     }
 
     #[tokio::test]
