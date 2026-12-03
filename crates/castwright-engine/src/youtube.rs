@@ -99,6 +99,34 @@ impl Api {
         read(r, path)
     }
 
+    fn put(&self, path: &str, query: &[(&str, &str)], body: Value) -> Result<Value, String> {
+        let mut req = self
+            .agent
+            .put(&format!("{API}/{path}"))
+            .header("Authorization", &format!("Bearer {}", self.token));
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        read(req.send_json(body), path)
+    }
+
+    /// Turn a broadcast's auto-stop off, so only a real end completes it: with it on, YouTube
+    /// ends the broadcast whenever the stream stops — a QA stop or a dropped connection mid-show
+    /// — and the key has nothing to go live on until another is scheduled.
+    pub fn disable_auto_stop(&self, id: &str) -> Result<(), String> {
+        let l = self.get("liveBroadcasts", &[("part", "contentDetails"), ("id", id)])?;
+        let details = l["items"][0]["contentDetails"].clone();
+        if details.is_null() {
+            return Err(format!("broadcast {id} not found"));
+        }
+        self.put(
+            "liveBroadcasts",
+            &[("part", "contentDetails")],
+            json!({ "id": id, "contentDetails": without_auto_stop(details) }),
+        )
+        .map(|_| ())
+    }
+
     /// The `liveStream` whose key is `key`.
     fn stream_for(&self, key: &str) -> Result<String, String> {
         let list = self.get(
@@ -142,7 +170,15 @@ impl Api {
 
     /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
     pub fn prepare(&self, key: &str, template: &Template) -> Result<Broadcast, String> {
-        if let Some(b) = self.inspect(key)? {
+        if let Some(mut b) = self.inspect(key)? {
+            if b.auto_stop {
+                match self.disable_auto_stop(&b.id) {
+                    Ok(()) => b.auto_stop = false,
+                    Err(e) => {
+                        tracing::warn!(broadcast = %b.id, "youtube: couldn't turn auto-stop off: {e}")
+                    }
+                }
+            }
             return Ok(b);
         }
         let stream_id = self.stream_for(key)?;
@@ -356,6 +392,17 @@ fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
         source,
         auto_stop: b["contentDetails"]["enableAutoStop"].as_bool() == Some(true),
     })
+}
+
+/// A broadcast's `contentDetails` ready to send back with auto-stop off: the fields YouTube
+/// sets itself are dropped, everything else is kept as it was.
+fn without_auto_stop(mut details: Value) -> Value {
+    if let Some(d) = details.as_object_mut() {
+        d.remove("boundStreamId");
+        d.remove("boundStreamLastUpdateTimeMs");
+        d.insert("enableAutoStop".into(), Value::Bool(false));
+    }
+    details
 }
 
 /// The insert body for a new broadcast. Auto-start puts it on air as soon as video arrives;
@@ -669,6 +716,19 @@ mod tests {
                 fresh["status"]["privacyStatus"].as_str()
             ),
             (Some("Live"), Some("public"))
+        );
+    }
+
+    #[test]
+    fn auto_stop_is_turned_off_and_the_rest_kept() {
+        let d = json!({"boundStreamId": "s1", "boundStreamLastUpdateTimeMs": "x", "enableAutoStop": true,
+                       "enableAutoStart": true, "enableDvr": true, "monitorStream": {"enableMonitorStream": true}});
+        let out = without_auto_stop(d);
+        assert_eq!(out["enableAutoStop"], false);
+        assert_eq!(out["enableAutoStart"], true);
+        assert_eq!(out["monitorStream"]["enableMonitorStream"], true);
+        assert!(
+            out.get("boundStreamId").is_none() && out.get("boundStreamLastUpdateTimeMs").is_none()
         );
     }
 
