@@ -318,6 +318,9 @@ pub struct CompositorUnit {
     caps: MediaCaps,
     preview: Option<PathBuf>,
     program: Mailbox,
+    /// Sizes encoders take the program at, other than the canvas's: each gets its own
+    /// GPU-scaled copy on `scaled_program_channel`.
+    encode_sizes: Vec<(u32, u32)>,
     inner: Option<PipelineUnit>,
     pusher: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
@@ -357,6 +360,7 @@ impl CompositorUnit {
             frames,
             caps,
             preview: None,
+            encode_sizes: Vec::new(),
             program: Mailbox::default(),
             inner: None,
             pusher: None,
@@ -371,6 +375,18 @@ impl CompositorUnit {
     /// Write a PNG of the program to `path` once a second (a cheap preview for testing).
     pub fn preview_png(mut self, path: impl Into<PathBuf>) -> Self {
         self.preview = Some(path.into());
+        self
+    }
+
+    /// Also put out the program scaled to each of these sizes, for encoders that don't encode
+    /// at the canvas size. Scaling happens here, on the GPU, before the frame is downloaded.
+    pub fn encode_sizes(mut self, sizes: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        for s in sizes {
+            if s != (w, h) && s.0 > 0 && s.1 > 0 && !self.encode_sizes.contains(&s) {
+                self.encode_sizes.push(s);
+            }
+        }
         self
     }
 
@@ -408,7 +424,8 @@ impl CompositorUnit {
         let (out, upload) = if self.caps.gl {
             (
                 format!(
-                    "video/x-raw(memory:GLMemory),{raw} ! glcolorconvert ! gldownload ! video/x-raw,format=NV12"
+                    "video/x-raw(memory:GLMemory),{raw} ! tee name=gl \
+                     gl. ! queue max-size-buffers=2 leaky=downstream ! glcolorconvert ! gldownload ! video/x-raw,format=NV12"
                 ),
                 "glupload ! glcolorconvert",
             )
@@ -421,8 +438,28 @@ impl CompositorUnit {
         d += &format!(
             "! {out} ! identity name=cw-tap silent=true ! tee name=program \
              program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false \
-             program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink channel=cw-program-video "
+             program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink channel={} ",
+            crate::output::PROGRAM_VIDEO_CHANNEL
         );
+        // Encoder-size copies: scaled before download (GL), so each encoder gets a frame it
+        // can take as it is.
+        for &(w, h) in &self.encode_sizes {
+            let scaled = format!("width={w},height={h},framerate={fps}/1");
+            let from = if self.caps.gl {
+                format!(
+                    "gl. ! queue max-size-buffers=2 leaky=downstream ! glcolorscale \
+                     ! video/x-raw(memory:GLMemory),{scaled} ! glcolorconvert ! gldownload"
+                )
+            } else {
+                format!(
+                    "program. ! queue max-size-buffers=2 leaky=downstream ! videoscale ! video/x-raw,{scaled}"
+                )
+            };
+            d += &format!(
+                "{from} ! video/x-raw,format=NV12 ! intervideosink channel={} ",
+                crate::output::scaled_program_channel(w, h)
+            );
+        }
         if let Some(png) = &self.preview {
             d += &format!(
                 "program. ! queue max-size-buffers=1 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=1/1 \
@@ -776,6 +813,33 @@ impl Drop for CompositorUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_sizes_are_scaled_on_the_gpu_before_download() {
+        let d = unit(true, vec![])
+            .encode_sizes([(1280, 720), (1920, 1080), (1280, 720)])
+            .description();
+        assert_eq!(
+            d.matches("channel=cw-program-video-1280x720").count(),
+            1,
+            "{d}"
+        );
+        assert!(
+            !d.contains("cw-program-video-1920x1080"),
+            "canvas size needs no copy: {d}"
+        );
+        assert!(
+            d.contains("glcolorscale ! video/x-raw(memory:GLMemory),width=1280,height=720,framerate=60/1 ! glcolorconvert ! gldownload ! video/x-raw,format=NV12 ! intervideosink channel=cw-program-video-1280x720"),
+            "{d}"
+        );
+        let sw = unit(false, vec![])
+            .encode_sizes([(1280, 720)])
+            .description();
+        assert!(
+            sw.contains("videoscale ! video/x-raw,width=1280,height=720"),
+            "{sw}"
+        );
+    }
 
     fn unit(gl: bool, layers: Vec<Placement>) -> CompositorUnit {
         CompositorUnit::new(
