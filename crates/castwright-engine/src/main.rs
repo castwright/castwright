@@ -722,6 +722,16 @@ impl LiveControl {
         // Resolve everything first, so a missing key fails before anything starts.
         let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
         let mut hubs = std::collections::BTreeMap::new();
+        let mut encoders = std::collections::BTreeMap::new();
+        // Encoders a stream uses. A recording naming one of them records that stream rather
+        // than encoding the program a second time at the same settings.
+        let streamed: std::collections::BTreeSet<_> = self
+            .config
+            .outputs
+            .iter()
+            .filter(|o| o.enabled && matches!(o.kind, OutputKind::Rtmp { .. }))
+            .map(|o| o.encoder.clone())
+            .collect();
         for o in self.config.outputs.iter().filter(|o| o.enabled) {
             match &o.kind {
                 OutputKind::Rtmp {
@@ -733,12 +743,23 @@ impl LiveControl {
                     if !hubs.contains_key(&o.encoder) {
                         let enc = StreamEncoderUnit::new(spec(&o.encoder)?, canvas, ctx.caps);
                         hubs.insert(o.encoder.clone(), enc.hub());
-                        planned.push((format!("encoder:{}", o.encoder), Box::new(enc)));
+                        encoders.insert(o.encoder.clone(), enc);
                     }
                     let location = format!("{}/{}", url.trim_end_matches('/'), key);
                     planned.push((
                         o.id.as_str().into(),
                         Box::new(DestinationUnit::new(location, hubs[&o.encoder].clone())),
+                    ));
+                }
+                OutputKind::Recording { dir } if streamed.contains(&o.encoder) => {
+                    if !hubs.contains_key(&o.encoder) {
+                        let enc = StreamEncoderUnit::new(spec(&o.encoder)?, canvas, ctx.caps);
+                        hubs.insert(o.encoder.clone(), enc.hub());
+                        encoders.insert(o.encoder.clone(), enc);
+                    }
+                    planned.push((
+                        o.id.as_str().into(),
+                        Box::new(RecordingUnit::from_stream(&encoders[&o.encoder], dir)),
                     ));
                 }
                 OutputKind::Recording { dir } => {
@@ -752,6 +773,12 @@ impl LiveControl {
                 }
             }
         }
+        // Encoders start first, so their outputs have something to take from.
+        let encoders = encoders.into_iter().map(|(id, enc)| {
+            let unit: Box<dyn castwright_core::unit::Unit> = Box::new(enc);
+            (format!("encoder:{id}"), unit)
+        });
+        let planned: Vec<_> = encoders.chain(planned).collect();
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
         let ids: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
