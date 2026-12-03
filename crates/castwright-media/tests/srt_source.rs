@@ -51,6 +51,7 @@ fn srt_source(port: u16) -> Source {
             stall_timeout_s: 1,
         },
         audio: AudioPolicy::Drop,
+        volume: 1.0,
         extra: Default::default(),
     }
 }

@@ -194,6 +194,12 @@ fn sources_map_to_their_castwright_kinds() {
         kind("stream-music"),
         SourceKind::Media { looping: true, .. }
     ));
+    let vol = |id: &str| c.source(&Id::new(id)).unwrap().volume;
+    assert!(
+        (vol("stream-music") - 0.3).abs() < 1e-9,
+        "OBS fader carried over"
+    );
+    assert_eq!(vol("mic"), 1.0);
     assert!(
         matches!(kind("terminal-window"), SourceKind::WindowCapture { title_hint: Some(h) } if h == "Terminal")
     );
@@ -284,8 +290,6 @@ fn notes_cover_the_gaps_without_leaking_urls() {
         "`HUD Meter`: OBS's custom CSS",
         "`Terminal Window`: window capture",
         "`Mevo SRT`: network stream",
-        "`Stream Music`: OBS volume 0.30",
-        "`Stream Music`: OBS plays it in 1 of 5 scenes",
         "`Mevo SRT`: no known picture size",
         "DesktopAudioDevice1",
     ] {

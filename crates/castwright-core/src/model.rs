@@ -58,8 +58,19 @@ pub struct Source {
     /// Whether this source's audio reaches the mixer. `drop` never decodes it.
     #[serde(default, skip_serializing_if = "AudioPolicy::is_default")]
     pub audio: AudioPolicy,
+    /// The mixer strip's starting gain, linear (1.0 = unchanged). The control page can change
+    /// it while running.
+    #[serde(default = "unit_volume", skip_serializing_if = "is_unit_volume")]
+    pub volume: f64,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+fn unit_volume() -> f64 {
+    1.0
+}
+fn is_unit_volume(v: &f64) -> bool {
+    (v - 1.0).abs() < 1e-9
 }
 
 /// Same shape as [`Source`]. serde hands *every* leftover key to both flattened fields, so
@@ -72,6 +83,8 @@ struct RawSource {
     kind: SourceKind,
     #[serde(default)]
     audio: AudioPolicy,
+    #[serde(default = "unit_volume")]
+    volume: f64,
     #[serde(flatten)]
     extra: toml::Table,
 }
@@ -79,12 +92,13 @@ struct RawSource {
 impl From<RawSource> for Source {
     fn from(r: RawSource) -> Self {
         let mut extra = r.extra;
-        strip_keys_of(&mut extra, &r.kind, &["id", "name", "audio"]);
+        strip_keys_of(&mut extra, &r.kind, &["id", "name", "audio", "volume"]);
         Self {
             id: r.id,
             name: r.name,
             kind: r.kind,
             audio: r.audio,
+            volume: r.volume,
             extra,
         }
     }

@@ -319,6 +319,55 @@ impl Config {
             .collect()
     }
 
+    /// Every source whose audio is used, and whether it's heard with the `showing` scenes on
+    /// program: a source placed in scenes is heard only while one of them shows it (as in
+    /// OBS); one placed in none is always heard.
+    pub fn audio_activity(&self, showing: &[Id]) -> Vec<(&Id, bool)> {
+        let mut placed = std::collections::BTreeSet::new();
+        for scene in &self.scenes {
+            self.collect_sources(&scene.id, false, &mut placed, 0);
+        }
+        let mut on = std::collections::BTreeSet::new();
+        for scene in showing {
+            self.collect_sources(scene, true, &mut on, 0);
+        }
+        self.sources
+            .iter()
+            .filter(|s| s.audio == crate::model::AudioPolicy::Use)
+            .map(|s| (&s.id, on.contains(&s.id) || !placed.contains(&s.id)))
+            .collect()
+    }
+
+    /// The sources in a scene, nested scenes included; with `visible_only`, hidden items and
+    /// everything under them are left out.
+    fn collect_sources<'a>(
+        &'a self,
+        scene: &Id,
+        visible_only: bool,
+        out: &mut std::collections::BTreeSet<&'a Id>,
+        depth: usize,
+    ) {
+        let Some(scene) = self.scene(scene) else {
+            return;
+        };
+        if depth > 16 {
+            return; // validation rejects loops; this is a backstop
+        }
+        for item in scene.items.iter().filter(|i| i.visible || !visible_only) {
+            match item.target() {
+                Some(ItemTarget::Scene(id)) => {
+                    self.collect_sources(id, visible_only, out, depth + 1)
+                }
+                Some(ItemTarget::Source(id)) => {
+                    if let Some(s) = self.source(id) {
+                        out.insert(&s.id);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     fn collect_layers<'a>(&'a self, scene: &Id, out: &mut Vec<Layer<'a>>, depth: usize) {
         let Some(scene) = self.scene(scene) else {
             return;

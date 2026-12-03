@@ -422,3 +422,56 @@ fn browser_activity_follows_the_scenes_on_program() {
     // mid-fade both scenes count
     assert_eq!(act(&["logic-analyzer", "scope"]), pages(true, true));
 }
+
+#[test]
+fn audio_is_heard_only_in_scenes_that_place_it() {
+    let c = Config::from_toml(BENCH).unwrap();
+    let heard = |scenes: &[&str]| {
+        let ids: Vec<Id> = scenes.iter().map(|s| id(s)).collect();
+        c.audio_activity(&ids)
+            .into_iter()
+            .filter(|(s, _)| ["mic", "music"].contains(&s.as_str()))
+            .map(|(s, on)| (s.as_str().to_string(), on))
+            .collect::<Vec<_>>()
+    };
+    let pair =
+        |mic: bool, music: bool| vec![("mic".to_string(), mic), ("music".to_string(), music)];
+    assert_eq!(heard(&["scope"]), pair(true, false));
+    assert_eq!(heard(&["starting-soon"]), pair(false, true));
+    // mid-fade both scenes count
+    assert_eq!(heard(&["starting-soon", "scope"]), pair(true, true));
+}
+
+#[test]
+fn a_source_in_no_scene_is_always_heard() {
+    let mut c = Config::from_toml(BENCH).unwrap();
+    for scene in &mut c.scenes {
+        scene.items.retain(|i| !matches!(i.target(), Some(castwright_core::model::ItemTarget::Source(s)) if s.as_str() == "mic"));
+    }
+    let on = c
+        .audio_activity(&[id("starting-soon")])
+        .into_iter()
+        .find(|(s, _)| s.as_str() == "mic")
+        .map(|(_, on)| on);
+    assert_eq!(on, Some(true));
+}
+
+#[test]
+fn source_volume_round_trips_and_defaults_to_unity() {
+    let c = Config::from_toml(BENCH).unwrap();
+    assert_eq!(c.source(&id("mic")).unwrap().volume, 1.0);
+    let mut c2 = c.clone();
+    c2.sources
+        .iter_mut()
+        .find(|s| s.id.as_str() == "music")
+        .unwrap()
+        .volume = 0.305;
+    let text = c2.to_toml().unwrap();
+    assert!(text.contains("volume = 0.305"), "{text}");
+    assert!(
+        !text.contains("volume = 1.0"),
+        "unity isn't written: {text}"
+    );
+    let back = Config::from_toml(&text).unwrap();
+    assert_eq!(back.source(&id("music")).unwrap().volume, 0.305);
+}

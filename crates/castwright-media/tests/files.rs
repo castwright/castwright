@@ -18,6 +18,7 @@ fn source(kind: SourceKind) -> Source {
         name: "f".into(),
         kind,
         audio: AudioPolicy::Use,
+        volume: 1.0,
         extra: Default::default(),
     }
 }
