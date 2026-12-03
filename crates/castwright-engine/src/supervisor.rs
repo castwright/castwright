@@ -67,6 +67,7 @@ pub struct UnitStatus {
 }
 
 struct Slot {
+    id: String,
     unit: Box<dyn Unit>,
     phase: Phase,
     restarts: u32,
@@ -76,6 +77,23 @@ struct Slot {
     /// The unit's metrics from its last poll.
     metrics: Vec<(&'static str, f64)>,
 }
+
+impl Slot {
+    /// Stop the unit, and say so when that takes long: everything else waits on it — the
+    /// supervisor is locked while a unit stops, so a slow stop stalls the status API and going
+    /// off air.
+    fn stop(&mut self) {
+        let t = Instant::now();
+        self.unit.stop();
+        let took = t.elapsed();
+        if took > SLOW_STOP {
+            tracing::warn!(unit = %self.id, ?took, "slow to stop");
+        }
+    }
+}
+
+/// How long a unit may take to stop before the supervisor logs it.
+const SLOW_STOP: Duration = Duration::from_secs(2);
 
 enum Phase {
     Running {
@@ -105,7 +123,9 @@ impl Supervisor {
 
     /// Add a unit and start it now. A unit that fails to start goes straight into backoff.
     pub fn add(&mut self, id: impl Into<String>, unit: Box<dyn Unit>, now: Instant) {
+        let id: String = id.into();
         let mut slot = Slot {
+            id: id.clone(),
             unit,
             phase: Phase::Stopped,
             restarts: 0,
@@ -114,19 +134,19 @@ impl Supervisor {
             metrics: Vec::new(),
         };
         start(&mut slot, &self.policy, now, false);
-        self.slots.insert(id.into(), slot);
+        self.slots.insert(id, slot);
     }
 
     /// Stop and forget a unit.
     pub fn remove(&mut self, id: &str) {
         if let Some(mut slot) = self.slots.remove(id) {
-            slot.unit.stop();
+            slot.stop();
         }
     }
 
     pub fn stop_all(&mut self) {
         for slot in self.slots.values_mut() {
-            slot.unit.stop();
+            slot.stop();
             slot.phase = Phase::Stopped;
         }
     }
@@ -229,7 +249,7 @@ impl Supervisor {
 
 fn start(slot: &mut Slot, policy: &Backoff, now: Instant, restarting: bool) {
     if restarting {
-        slot.unit.stop();
+        slot.stop();
     }
     match slot.unit.start() {
         Ok(()) => {
@@ -244,7 +264,7 @@ fn start(slot: &mut Slot, policy: &Backoff, now: Instant, restarting: bool) {
 }
 
 fn fail(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
-    slot.unit.stop();
+    slot.stop();
     slot.down_since.get_or_insert(now);
     slot.phase = Phase::Waiting {
         until: now + slot.backoff,
