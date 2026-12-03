@@ -329,6 +329,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             since: Mutex::default(),
             units: Mutex::default(),
             youtube: Arc::default(),
+            generation: Arc::default(),
         }) as Arc<dyn castwright_api::Live>
     });
     #[cfg(not(target_os = "linux"))]
@@ -775,6 +776,8 @@ struct LiveControl {
     units: Mutex<Vec<String>>,
     /// The YouTube broadcasts this go-live uses, one per destination with `[output.youtube]`.
     youtube: Arc<Mutex<Vec<YouTubeLive>>>,
+    /// Bumped on every off-air, so YouTube work for an earlier go-live stops touching state.
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A destination's YouTube broadcast, as `/live` reports it.
@@ -784,7 +787,7 @@ struct YouTubeLive {
     output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     broadcast: Option<castwright_engine::youtube::Broadcast>,
-    /// `waiting` (bound, video on its way), `live`, `kept` (stopped, broadcast left open),
+    /// `preparing` (finding or creating the broadcast), `waiting` (bound, video on its way), `live`, `kept` (stopped, broadcast left open),
     /// `ended` or `error`.
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -797,89 +800,104 @@ const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
 
 #[cfg(target_os = "linux")]
 impl LiveControl {
-    /// Before going live: a broadcast bound to each `[output.youtube]` destination's key. A
-    /// failure here doesn't stop the go-live (the other platforms still go out); it's reported
-    /// on `/live` and in the log.
-    fn prepare_youtube(&self) -> Vec<YouTubeLive> {
+    /// Going live: for each `[output.youtube]` destination, a broadcast bound to its key, put
+    /// on air once the video arrives. Runs beside the go-live, never in front of it: the other
+    /// outputs start at once, and a slow or failing YouTube can't hold them up. Progress and
+    /// failures show on `/live` and in the log.
+    fn start_youtube(&self) {
         use castwright_core::model::OutputKind;
-        use castwright_engine::youtube::{Api, Template};
-        let mut api: Option<Result<Api, String>> = None;
-        let mut out = Vec::new();
-        for o in self.config.outputs.iter().filter(|o| o.enabled) {
-            let (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) = (&o.youtube, &o.kind) else {
-                continue;
-            };
-            let template = Template {
-                title: yt.title.clone(),
-                description: yt.description.clone(),
-                privacy: yt.privacy.clone(),
-            };
-            let api = api.get_or_insert_with(Api::connect);
-            let r = Self::stream_key(stream_key_ref).and_then(|key| match api {
-                Ok(api) => api.prepare(&key, &template),
-                Err(e) => Err(e.clone()),
-            });
-            let entry = match r {
-                Ok(b) => {
-                    info!(output = %o.id, broadcast = %b.id, source = b.source, "youtube broadcast");
-                    if b.auto_stop {
-                        warn!(output = %o.id, "this broadcast has auto-stop on: going off air ends it");
-                    }
-                    YouTubeLive {
-                        output: o.id.to_string(),
-                        broadcast: Some(b),
-                        state: "waiting",
-                        error: None,
-                    }
+        let wanted: Vec<_> = self
+            .config
+            .outputs
+            .iter()
+            .filter(|o| o.enabled)
+            .filter_map(|o| match (&o.youtube, &o.kind) {
+                (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) => {
+                    Some((o.id.to_string(), stream_key_ref.clone(), yt.clone()))
                 }
-                Err(e) => {
-                    warn!(output = %o.id, "youtube: {e}");
-                    YouTubeLive {
-                        output: o.id.to_string(),
-                        broadcast: None,
-                        state: "error",
-                        error: Some(e),
-                    }
-                }
-            };
-            out.push(entry);
+                _ => None,
+            })
+            .collect();
+        if wanted.is_empty() {
+            *self.youtube.lock().unwrap() = Vec::new();
+            return;
         }
-        out
-    }
-
-    /// After going live: put each broadcast on air once YouTube has the video.
-    fn watch_youtube(&self) {
-        let entries = self.youtube.lock().unwrap().clone();
-        for (i, e) in entries.into_iter().enumerate() {
-            let Some(b) = e.broadcast else { continue };
-            let shared = self.youtube.clone();
-            std::thread::spawn(move || {
-                let r = castwright_engine::youtube::Api::connect()
-                    .and_then(|api| api.bring_on_air(&b, YOUTUBE_ON_AIR_WITHIN));
-                let mut all = shared.lock().unwrap();
-                // A go-live that's already over (or replaced) isn't ours to update.
-                let Some(e) = all
-                    .get_mut(i)
-                    .filter(|e| e.broadcast.as_ref().map(|x| &x.id) == Some(&b.id))
-                else {
-                    return;
-                };
-                if e.state != "waiting" {
-                    return;
+        *self.youtube.lock().unwrap() = wanted
+            .iter()
+            .map(|(id, _, _)| YouTubeLive {
+                output: id.clone(),
+                broadcast: None,
+                state: "preparing",
+                error: None,
+            })
+            .collect();
+        let shared = self.youtube.clone();
+        let generation = self.generation.clone();
+        let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::spawn(move || {
+            use castwright_engine::youtube::{Api, Template};
+            let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
+            let update = |i: usize, f: &dyn Fn(&mut YouTubeLive)| {
+                if current()
+                    && let Some(e) = shared.lock().unwrap().get_mut(i)
+                {
+                    f(e);
                 }
-                match r {
+            };
+            let api = Api::connect();
+            for (i, (id, key_ref, yt)) in wanted.iter().enumerate() {
+                let template = Template {
+                    title: yt.title.clone(),
+                    description: yt.description.clone(),
+                    privacy: yt.privacy.clone(),
+                };
+                let r = LiveControl::stream_key(key_ref).and_then(|key| match &api {
+                    Ok(api) => api.prepare(&key, &template),
+                    Err(e) => Err(e.clone()),
+                });
+                let b = match r {
+                    Ok(b) => {
+                        info!(output = %id, broadcast = %b.id, source = b.source, "youtube broadcast");
+                        update(i, &|e| {
+                            e.broadcast = Some(b.clone());
+                            e.state = "waiting";
+                        });
+                        b
+                    }
+                    Err(err) => {
+                        warn!(output = %id, "youtube: {err}");
+                        update(i, &|e| {
+                            e.state = "error";
+                            e.error = Some(err.clone());
+                        });
+                        continue;
+                    }
+                };
+                if !current() {
+                    return; // off air already: the broadcast stays scheduled
+                }
+                let Ok(api) = &api else { continue };
+                match api.bring_on_air(&b, YOUTUBE_ON_AIR_WITHIN) {
                     Ok(_) => {
                         info!(broadcast = %b.id, "youtube broadcast on air");
-                        e.state = "live";
+                        update(i, &|e| {
+                            if e.state == "waiting" {
+                                e.state = "live";
+                            }
+                        });
                     }
                     Err(err) => {
                         warn!(broadcast = %b.id, "youtube: {err}");
-                        e.state = "error";
-                        e.error = Some(err);
+                        update(i, &|e| {
+                            if e.state == "waiting" {
+                                e.state = "error";
+                                e.error = Some(err.clone());
+                            }
+                        });
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     /// Off air: end the broadcasts (`end`), or leave them open for the next go-live.
@@ -1040,13 +1058,11 @@ impl castwright_api::Live for LiveControl {
         let mut since = self.since.lock().unwrap();
         match (live, since.is_some()) {
             (true, false) => {
-                let youtube = self.prepare_youtube();
-                *self.youtube.lock().unwrap() = youtube;
                 let ids = self.start()?;
                 info!(outputs = ?ids, "live");
                 *self.units.lock().unwrap() = ids;
                 *since = Some(std::time::SystemTime::now());
-                self.watch_youtube();
+                self.start_youtube();
             }
             (false, true) => {
                 {
@@ -1057,6 +1073,9 @@ impl castwright_api::Live for LiveControl {
                 }
                 info!("off air");
                 *since = None;
+                // Whatever is still setting up a broadcast stops here.
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.finish_youtube(end_broadcast);
             }
             _ => {}

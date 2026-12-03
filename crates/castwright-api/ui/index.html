@@ -427,7 +427,7 @@ function renderLive() {
 setInterval(() => { if (state.live?.live && !busy) renderLive(); }, 1000);
 
 // The YouTube broadcast each go-live uses: which one, and whether it's on air yet.
-const YT_STATE = { waiting: "waiting for the video", live: "on air", kept: "stopped, broadcast kept for next time",
+const YT_STATE = { preparing: "finding the broadcast…", waiting: "waiting for the video", live: "on air", kept: "stopped, broadcast kept for next time",
                    ended: "ended", error: "problem" };
 function renderYouTube() {
   const el = $("youtube"), yt = state.live?.youtube;
@@ -437,6 +437,7 @@ function renderYouTube() {
     const line = document.createElement("div");
     const b = y.broadcast;
     line.append("YouTube: ");
+    if (!b && y.state === "preparing") line.append(YT_STATE.preparing);
     if (b) {
       const t = document.createElement("b"); t.textContent = b.title || b.id; line.append(t);
       line.append(` (${b.source === "created" ? "new broadcast" : b.source}) — ${YT_STATE[y.state] || y.state}`);
@@ -448,7 +449,7 @@ function renderYouTube() {
 }
 // While a broadcast is still on its way, ask again so "waiting" turns into "on air".
 setInterval(async () => {
-  if (busy || !state.live?.youtube?.some(y => y.state === "waiting")) return;
+  if (busy || !state.live?.youtube?.some(y => y.state === "waiting" || y.state === "preparing")) return;
   try { state.live = await call("live.get"); renderLive(); } catch {}
 }, 5000);
 
