@@ -195,7 +195,7 @@ impl MixerUnit {
 
     pub fn description(&self) -> String {
         let mut d = format!(
-            "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink channel={PROGRAM_AUDIO_CHANNEL} \
+            "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false channel={PROGRAM_AUDIO_CHANNEL} \
              audiotestsrc is-live=true wave=silence ! {MIX_CAPS} ! mix. "
         );
         let on_air = self.control.on_air.lock().unwrap().clone();
@@ -294,7 +294,10 @@ mod tests {
             d.starts_with("audiomixer name=mix ! audio/x-raw,format=F32LE"),
             "{d}"
         );
-        assert!(d.contains("interaudiosink channel=cw-program-audio"), "{d}");
+        assert!(
+            d.contains("interaudiosink sync=false channel=cw-program-audio"),
+            "unsynced: {d}"
+        );
         assert!(d.contains("audiotestsrc is-live=true wave=silence"), "{d}");
         assert!(
             d.contains("interaudiosrc channel=cw-audio-mic")
