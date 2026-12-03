@@ -67,7 +67,7 @@ fn program_video(spec: &EncoderSpec, canvas: (u32, u32, u32), _caps: MediaCaps) 
         scaled_program_channel(spec.width, spec.height)
     };
     format!(
-        "intervideosrc channel={channel} ! video/x-raw,format=NV12,width={},height={},framerate={cfps}/1 \
+        "intervideosrc channel={channel} timeout=5000000000 ! video/x-raw,format=NV12,width={},height={},framerate={cfps}/1 \
          ! videorate ! video/x-raw,framerate={}/1 ! queue max-size-buffers=4 leaky=downstream",
         spec.width, spec.height, spec.fps
     )
@@ -745,7 +745,7 @@ mod tests {
     fn stream_encoder_encodes_once_and_muxes_flv() {
         let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), VA).description();
         assert!(
-            d.starts_with("intervideosrc channel=cw-program-video-1280x720 ! video/x-raw,format=NV12,width=1280,height=720"),
+            d.starts_with("intervideosrc channel=cw-program-video-1280x720 timeout=5000000000 ! video/x-raw,format=NV12,width=1280,height=720"),
             "takes the compositor's scaled program: {d}"
         );
         assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
@@ -817,7 +817,7 @@ mod tests {
         // 720p from a 1080p canvas: the compositor's GPU-scaled copy, no scaling here.
         let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA).description();
         assert!(
-            d.starts_with("intervideosrc channel=cw-program-video-1280x720 ! video/x-raw,format=NV12,width=1280,height=720"),
+            d.starts_with("intervideosrc channel=cw-program-video-1280x720 timeout=5000000000 ! video/x-raw,format=NV12,width=1280,height=720"),
             "{d}"
         );
         assert!(
@@ -832,7 +832,7 @@ mod tests {
         };
         let d = StreamEncoderUnit::new(full, (1920, 1080, 30), VA).description();
         assert!(
-            d.starts_with("intervideosrc channel=cw-program-video !"),
+            d.starts_with("intervideosrc channel=cw-program-video timeout=5000000000 !"),
             "{d}"
         );
     }

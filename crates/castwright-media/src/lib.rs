@@ -86,9 +86,11 @@ pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
 pub const MIX_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2";
 
 /// How an audio source ends: the mix format, a tap, then the source's inter-pipeline channel.
+/// Unsynced: a synced `interaudiosink` drops every buffer that arrives a little late, which
+/// chopped the bench mic into ~20 silent gaps a second.
 fn audio_tail(source: &Source) -> String {
     format!(
-        "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink channel={}",
+        "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false channel={}",
         audio_channel(source.id.as_str())
     )
 }
@@ -229,8 +231,14 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             let dec = if caps.va { hw } else { sw };
             // A `udp://` uri reads MPEG-TS from a local relay (the bench's mevo-watch copies the
             // camera's SRT feed to UDP for OBS); anything else is an SRT caller.
+            // A 4 MiB socket buffer and a queue straight after it: with the 208 KiB default the
+            // relay's keyframe bursts overflowed the socket (17k drops in a soak) and the
+            // decoder painted the lost packets as green blocks.
             let input = if uri.starts_with("udp://") {
-                format!("udpsrc uri=\"{uri}\"")
+                format!(
+                    "udpsrc uri=\"{uri}\" buffer-size=4194304 \
+                     ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=1000000000 leaky=downstream"
+                )
             } else {
                 let sep = if uri.contains('?') { '&' } else { '?' };
                 format!("srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\"")
@@ -515,7 +523,8 @@ mod tests {
         });
         let d = source_pipeline(&relay, VA).unwrap();
         assert!(
-            d.starts_with(r#"udpsrc uri="udp://127.0.0.1:4202" ! tsdemux"#),
+            d.starts_with(r#"udpsrc uri="udp://127.0.0.1:4202" buffer-size=4194304 ! queue"#)
+                && d.contains("leaky=downstream ! tsdemux"),
             "a udp relay is read as MPEG-TS without SRT options: {d}"
         );
     }
@@ -535,7 +544,7 @@ mod tests {
         );
         assert!(
             d.contains("cw-tap")
-                && d.ends_with("interaudiosink channel=cw-audio-s")
+                && d.ends_with("interaudiosink sync=false channel=cw-audio-s")
                 && d.contains("rate=48000,channels=2")
                 && !d.contains("video"),
             "{d}"

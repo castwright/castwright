@@ -438,7 +438,7 @@ impl CompositorUnit {
         d += &format!(
             "! {out} ! identity name=cw-tap silent=true ! tee name=program \
              program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false \
-             program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink channel={} ",
+             program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink sync=false channel={} ",
             crate::output::PROGRAM_VIDEO_CHANNEL
         );
         // Encoder-size copies: scaled before download (GL), so each encoder gets a frame it
@@ -456,7 +456,7 @@ impl CompositorUnit {
                 )
             };
             d += &format!(
-                "{from} ! video/x-raw,format=NV12 ! intervideosink channel={} ",
+                "{from} ! video/x-raw,format=NV12 ! intervideosink sync=false channel={} ",
                 crate::output::scaled_program_channel(w, h)
             );
         }
@@ -829,7 +829,7 @@ mod tests {
             "canvas size needs no copy: {d}"
         );
         assert!(
-            d.contains("glcolorscale ! video/x-raw(memory:GLMemory),width=1280,height=720,framerate=60/1 ! glcolorconvert ! gldownload ! video/x-raw,format=NV12 ! intervideosink channel=cw-program-video-1280x720"),
+            d.contains("glcolorscale ! video/x-raw(memory:GLMemory),width=1280,height=720,framerate=60/1 ! glcolorconvert ! gldownload ! video/x-raw,format=NV12 ! intervideosink sync=false channel=cw-program-video-1280x720"),
             "{d}"
         );
         let sw = unit(false, vec![])
