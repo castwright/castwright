@@ -8,7 +8,9 @@
 //! - Each [`DestinationUnit`] is its own small pipeline fed from the hub: it joins on a
 //!   keyframe (the FLV stream headers ride in the caps), and a watchdog restarts it when the
 //!   server stops taking data. One platform failing never touches another, or the encode.
-//! - [`RecordingUnit`] encodes the program again at recording quality into hour-long MKV files.
+//! - [`RecordingUnit`] writes hour-long MKV files. With its own encoder it encodes the program
+//!   again (e.g. HEVC at recording quality); when it names the same encoder as a stream it
+//!   records that stream's FLV from the hub instead, so the program is encoded once.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -138,6 +140,124 @@ impl FlvHub {
     }
 }
 
+/// Feed a hub subscription into an `appsrc`: join on a keyframe with the stream headers from
+/// the hub's caps, then pass every tag through. Stops when `stop` is set or the pipeline goes.
+fn spawn_feeder(
+    hub: Arc<FlvHub>,
+    src: gst_app::AppSrc,
+    name: &str,
+) -> Result<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>), String> {
+    let rx = hub.subscribe();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut joined = false;
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(buf) = rx.recv_timeout(Duration::from_millis(200)) else {
+                    continue;
+                };
+                if !joined {
+                    let key = buf.map_readable().is_ok_and(|m| is_flv_keyframe(&m));
+                    let Some(caps) = hub.caps().filter(|_| key) else {
+                        continue;
+                    };
+                    src.set_caps(Some(&caps));
+                    joined = true;
+                }
+                if src.push_buffer(buf).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| format!("feeder thread: {e}"))?;
+    Ok((stop, thread))
+}
+
+/// Feed a stream encoder's encoded video and audio into a recording's two `appsrc`s. Starts on
+/// a video keyframe, drops audio from before it, and shifts timestamps so the file starts at 0.
+fn spawn_es_feeder(
+    video: Arc<FlvHub>,
+    audio: Arc<FlvHub>,
+    vsrc: gst_app::AppSrc,
+    asrc: gst_app::AppSrc,
+) -> Result<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>), String> {
+    let (vrx, arx) = (video.subscribe(), audio.subscribe());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name("cw-recording".into())
+        .spawn(move || {
+            let mut start: Option<gst::ClockTime> = None;
+            let shift = |mut buf: gst::Buffer, by: gst::ClockTime| {
+                let b = buf.make_mut();
+                let (pts, dts) = (b.pts(), b.dts());
+                b.set_pts(pts.map(|t| t.saturating_sub(by)));
+                b.set_dts(dts.map(|t| t.saturating_sub(by)));
+                buf
+            };
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut idle = true;
+                while let Ok(buf) = vrx.try_recv() {
+                    idle = false;
+                    let s = match start {
+                        Some(s) => s,
+                        None => {
+                            if buf.flags().contains(gst::BufferFlags::DELTA_UNIT) {
+                                continue;
+                            }
+                            let (Some(vc), Some(ac), Some(t)) =
+                                (video.caps(), audio.caps(), buf.dts_or_pts())
+                            else {
+                                continue;
+                            };
+                            vsrc.set_caps(Some(&vc));
+                            asrc.set_caps(Some(&ac));
+                            *start.insert(t)
+                        }
+                    };
+                    if vsrc.push_buffer(shift(buf, s)).is_err() {
+                        return;
+                    }
+                }
+                while let Ok(buf) = arx.try_recv() {
+                    idle = false;
+                    let Some(s) = start else { continue };
+                    if buf.pts().is_none_or(|p| p < s) {
+                        continue;
+                    }
+                    if asrc.push_buffer(shift(buf, s)).is_err() {
+                        return;
+                    }
+                }
+                if idle {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })
+        .map_err(|e| format!("feeder thread: {e}"))?;
+    Ok((stop, thread))
+}
+
+/// A buffer's timestamps as running time. Video and audio arrive on different segments (the
+/// video encoder starts its at 1000 h, to leave room for DTS before PTS), so their raw
+/// timestamps don't compare.
+fn in_running_time(sample: &gst::Sample, mut buf: gst::Buffer) -> gst::Buffer {
+    let Some(seg) = sample
+        .segment()
+        .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+    else {
+        return buf;
+    };
+    let b = buf.make_mut();
+    let pts = b.pts().and_then(|t| seg.to_running_time(t));
+    let dts = b.dts().and_then(|t| seg.to_running_time(t)).or(pts);
+    b.set_pts(pts);
+    b.set_dts(dts);
+    buf
+}
+
 /// An FLV video tag carrying a keyframe: tag type 9, frame type 1 (high nibble of the first
 /// video-data byte, after the 11-byte tag header).
 fn is_flv_keyframe(tag: &[u8]) -> bool {
@@ -151,6 +271,8 @@ pub struct StreamEncoderUnit {
     canvas: (u32, u32, u32),
     caps: MediaCaps,
     hub: Arc<FlvHub>,
+    /// The encoded video and audio before muxing, for a recording of this stream.
+    es: (Arc<FlvHub>, Arc<FlvHub>),
     inner: Option<PipelineUnit>,
 }
 
@@ -161,8 +283,15 @@ impl StreamEncoderUnit {
             canvas,
             caps,
             hub: Arc::default(),
+            es: Default::default(),
             inner: None,
         }
+    }
+
+    /// The encoded video and audio before muxing, for [`RecordingUnit::from_stream`]. The same
+    /// hubs survive encoder restarts.
+    pub fn elementary(&self) -> (Arc<FlvHub>, Arc<FlvHub>) {
+        self.es.clone()
     }
 
     /// Where destinations take the stream from. The same hub survives encoder restarts.
@@ -171,9 +300,13 @@ impl StreamEncoderUnit {
     }
 
     pub fn description(&self) -> String {
+        // The encoded streams also go, unmuxed, to two appsinks for a recording of this stream.
+        // Leaky and dropping, so a stalled recording never holds up the stream.
+        let es = "queue max-size-buffers=120 max-size-bytes=0 max-size-time=0 leaky=downstream \
+                  ! appsink max-buffers=8 drop=true sync=false emit-signals=false";
         format!(
-            "{} ! {} ! queue ! mux.video \
-             {} ! mux.audio \
+            "{} ! {} ! tee name=vt vt. ! queue ! mux.video vt. ! {es} name=es-video \
+             {} ! tee name=at at. ! queue ! mux.audio at. ! {es} name=es-audio \
              flvmux name=mux streamable=true latency=100000000 ! identity name=cw-tap silent=true \
              ! appsink name=flv max-buffers=64 drop=false sync=false emit-signals=false",
             program_video(&self.spec, self.canvas, self.caps),
@@ -191,6 +324,25 @@ impl Unit for StreamEncoderUnit {
             .element("flv")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("encoder has no FLV appsink")?;
+        for (name, hub) in [("es-video", &self.es.0), ("es-audio", &self.es.1)] {
+            let sink = inner
+                .element(name)
+                .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+                .ok_or("encoder has no elementary appsink")?;
+            let hub = hub.clone();
+            sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |s| {
+                        if let Ok(sample) = s.pull_sample()
+                            && let Some(buf) = sample.buffer_owned()
+                        {
+                            hub.publish(sample.caps_owned(), in_running_time(&sample, buf));
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        }
         let hub = self.hub.clone();
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -307,34 +459,7 @@ impl Unit for DestinationUnit {
             .element("src")
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
             .ok_or("destination has no appsrc")?;
-        let rx = self.hub.subscribe();
-        let hub = self.hub.clone();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name("cw-destination".into())
-            .spawn(move || {
-                let mut joined = false;
-                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    let Ok(buf) = rx.recv_timeout(Duration::from_millis(200)) else {
-                        continue;
-                    };
-                    if !joined {
-                        // Join on a keyframe, with the stream headers from the caps.
-                        let key = buf.map_readable().is_ok_and(|m| is_flv_keyframe(&m));
-                        let Some(caps) = hub.caps().filter(|_| key) else {
-                            continue;
-                        };
-                        src.set_caps(Some(&caps));
-                        joined = true;
-                    }
-                    if src.push_buffer(buf).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| format!("feeder thread: {e}"))?;
-        self.feeder = Some((stop, thread));
+        self.feeder = Some(spawn_feeder(self.hub.clone(), src, "cw-destination")?);
         self.inner = Some(inner);
         self.progress = None;
         self.window = None;
@@ -419,11 +544,25 @@ impl Drop for DestinationUnit {
 // ---- Recording -----------------------------------------------------------------------------
 
 pub struct RecordingUnit {
-    spec: EncoderSpec,
-    canvas: (u32, u32, u32),
-    caps: MediaCaps,
+    from: RecordFrom,
     dir: PathBuf,
     inner: Option<PipelineUnit>,
+    feeder: Option<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>)>,
+}
+
+enum RecordFrom {
+    /// Its own encode of the program.
+    Encode {
+        spec: EncoderSpec,
+        canvas: (u32, u32, u32),
+        caps: MediaCaps,
+    },
+    /// A stream encoder's encoded video and audio, muxed as they are: no second encode.
+    Stream {
+        video: Arc<FlvHub>,
+        audio: Arc<FlvHub>,
+        codec: Codec,
+    },
 }
 
 impl RecordingUnit {
@@ -434,27 +573,61 @@ impl RecordingUnit {
         dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            spec: at_most_canvas(spec, canvas),
-            canvas,
-            caps,
+            from: RecordFrom::Encode {
+                spec: at_most_canvas(spec, canvas),
+                canvas,
+                caps,
+            },
             dir: dir.into(),
             inner: None,
+            feeder: None,
+        }
+    }
+
+    /// Record a stream encoder's output as it is. Encoding the program twice at the same
+    /// settings cost the bench a third of its frames (~18 fps out on Scope Camera).
+    pub fn from_stream(encoder: &StreamEncoderUnit, dir: impl Into<PathBuf>) -> Self {
+        let (video, audio) = encoder.elementary();
+        Self {
+            from: RecordFrom::Stream {
+                video,
+                audio,
+                codec: encoder.spec.codec,
+            },
+            dir: dir.into(),
+            inner: None,
+            feeder: None,
         }
     }
 
     /// Hour-long Matroska segments named by start time (still playable if a crash cuts one off).
+    /// The tap counts video frames, before the muxer.
     pub fn description(&self, started: &str) -> String {
         let location = self.dir.join(format!("castwright-{started}-%03d.mkv"));
-        format!(
-            "{} ! {} ! queue ! mux.video \
-             {} ! mux.audio_0 \
-             splitmuxsink name=mux muxer=matroskamux max-size-time=3600000000000 location=\"{}\" \
-             identity name=cw-tap silent=true",
-            program_video(&self.spec, self.canvas, self.caps),
-            video_encoder(&self.spec, self.caps),
-            program_audio(),
+        let sink = format!(
+            "splitmuxsink name=mux muxer=matroskamux max-size-time=3600000000000 location=\"{}\"",
             location.display()
-        )
+        );
+        let tap = "identity name=cw-tap silent=true";
+        match &self.from {
+            RecordFrom::Encode { spec, canvas, caps } => format!(
+                "{} ! {} ! {tap} ! queue ! mux.video {} ! mux.audio_0 {sink}",
+                program_video(spec, *canvas, *caps),
+                video_encoder(spec, *caps),
+                program_audio(),
+            ),
+            RecordFrom::Stream { codec, .. } => {
+                let parse = match codec {
+                    Codec::H264 => "h264parse",
+                    Codec::Hevc => "h265parse",
+                };
+                let src = "is-live=true format=time do-timestamp=false max-bytes=0 max-buffers=0";
+                format!(
+                    "appsrc name=vsrc {src} ! queue ! {parse} ! {tap} ! queue ! mux.video \
+                     appsrc name=asrc {src} ! queue ! aacparse ! mux.audio_0 {sink}"
+                )
+            }
+        }
     }
 }
 
@@ -463,23 +636,31 @@ impl Unit for RecordingUnit {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("recording folder {}: {e}", self.dir.display()))?;
         let started = time_stamp();
-        let mut desc = self.description(&started);
-        // The tap counts encoded video frames: put it before the muxer.
-        desc = desc.replacen(
-            " ! queue ! mux.video",
-            " ! identity name=cw-tap silent=true ! queue ! mux.video",
-            1,
-        );
-        desc = desc
-            .trim_end_matches(" identity name=cw-tap silent=true")
-            .to_string();
-        let mut inner = PipelineUnit::new(desc, Duration::from_secs(5));
+        let mut inner = PipelineUnit::new(self.description(&started), Duration::from_secs(5));
         inner.start()?;
+        if let RecordFrom::Stream { video, audio, .. } = &self.from {
+            let src = |n: &str| {
+                inner
+                    .element(n)
+                    .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+                    .ok_or("recording has no appsrc")
+            };
+            self.feeder = Some(spawn_es_feeder(
+                video.clone(),
+                audio.clone(),
+                src("vsrc")?,
+                src("asrc")?,
+            )?);
+        }
         self.inner = Some(inner);
         Ok(())
     }
 
     fn stop(&mut self) {
+        if let Some((stop, thread)) = self.feeder.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = thread.join();
+        }
         if let Some(inner) = &self.inner
             && let Some(p) = inner
                 .element("mux")
@@ -628,6 +809,32 @@ mod tests {
                 && d.contains("videoscale"),
             "{d}"
         );
+    }
+
+    #[test]
+    fn a_recording_of_the_stream_remuxes_instead_of_encoding() {
+        let enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA);
+        let d = enc.description();
+        assert!(
+            d.contains("tee name=vt") && d.contains("name=es-video"),
+            "{d}"
+        );
+        assert!(
+            d.contains("tee name=at") && d.contains("name=es-audio"),
+            "{d}"
+        );
+        let r = RecordingUnit::from_stream(&enc, "/rec").description("t");
+        assert!(
+            r.contains("appsrc name=vsrc") && r.contains("appsrc name=asrc"),
+            "{r}"
+        );
+        assert!(r.contains("h264parse ! identity name=cw-tap"), "{r}");
+        assert!(r.contains("aacparse ! mux.audio_0"), "{r}");
+        assert!(!r.contains("flvdemux"), "{r}");
+        assert!(r.contains("location=\"/rec/castwright-t-%03d.mkv\""), "{r}");
+        for encode in ["intervideosrc", "vah264enc", "x264enc", "avenc_aac"] {
+            assert!(!r.contains(encode), "no second encode ({encode}): {r}");
+        }
     }
 
     #[test]
