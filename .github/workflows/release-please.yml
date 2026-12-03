@@ -3,11 +3,20 @@ name: release-please
 on:
   push:
     branches: [main]
+  # Cut a release by hand: merges the open release PR whatever RELEASE_AUTO_MERGE says.
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write # dispatch CI on the release PR
+  checks: read
+
+# One release at a time: a second push waits rather than racing the merge.
+concurrency:
+  group: release-please
+  cancel-in-progress: false
 
 jobs:
   release-please:
@@ -49,3 +58,46 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -s -m "chore(release): sync Cargo.lock" Cargo.lock
           git push
+
+      # The release PR merges itself once its checks pass, and the release is cut right away.
+      # To batch changes into fewer releases, set the repo variable RELEASE_AUTO_MERGE to
+      # `false`: the PR then collects changes until someone runs this workflow by hand.
+      # The token's own events start no workflows, so this job dispatches the PR's required
+      # checks, waits for them, merges, and runs release-please again to tag and publish.
+      - name: Run the release PR's checks
+        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
+        id: checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.release_pr.outputs.branch }}
+        run: |
+          pr=$(gh pr view "$BRANCH" -R "$GITHUB_REPOSITORY" --json number,title,headRefOid)
+          head=$(jq -r .headRefOid <<<"$pr")
+          gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          gh workflow run commit-checks.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH" -f title="$(jq -r .title <<<"$pr")"
+          echo "number=$(jq -r .number <<<"$pr")" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          # Wait for both runs to start, then for them to finish.
+          for wf in ci.yml commit-checks.yml; do
+            for _ in $(seq 1 30); do
+              id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$wf" --event workflow_dispatch \
+                --commit "$head" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+              [[ -n "$id" ]] && break
+              sleep 5
+            done
+            [[ -n "$id" ]] || { echo "$wf never started on $head"; exit 1; }
+            gh run watch "$id" -R "$GITHUB_REPOSITORY" --exit-status
+          done
+      - name: Merge the release PR
+        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr merge "${{ steps.checks.outputs.number }}" -R "$GITHUB_REPOSITORY" --merge \
+            --match-head-commit "${{ steps.checks.outputs.head }}"
+      - name: Tag and publish the release
+        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

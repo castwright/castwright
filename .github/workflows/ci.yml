@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # The release workflow dispatches this on the release PR: events from its token don't
+  # start workflows, so the PR would never get its required checks.
+  workflow_dispatch:
 
 permissions:
   contents: read
