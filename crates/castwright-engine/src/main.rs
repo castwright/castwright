@@ -41,11 +41,12 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         [] => {}
         ["set-stream-key", account] => return set_stream_key(account),
         ["youtube-login"] => return youtube_login(),
+        ["youtube-status"] => return youtube_status(),
         ["control-url"] => return control_url(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | control-url | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | control-url | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -191,6 +192,42 @@ fn youtube_login() -> Result<(), Box<dyn std::error::Error>> {
     }
     castwright_engine::youtube::login(client)?;
     eprintln!("signed in — add `[output.youtube]` to the YouTube destination in the config");
+    Ok(())
+}
+
+/// `castwright-engine youtube-status`: who Castwright is signed in as, and for each
+/// `[output.youtube]` destination in `CASTWRIGHT_CONFIG`, the broadcast the next go-live would
+/// use. Changes nothing.
+fn youtube_status() -> Result<(), Box<dyn std::error::Error>> {
+    use castwright_core::model::OutputKind;
+    let api = castwright_engine::youtube::Api::connect()?;
+    println!("signed in to YouTube as: {}", api.channel()?);
+    let path = std::env::var("CASTWRIGHT_CONFIG")
+        .map_err(|_| "set CASTWRIGHT_CONFIG to check the config's YouTube destinations")?;
+    let config = Config::load(path.as_ref())?;
+    for o in config.outputs.iter().filter(|o| o.youtube.is_some()) {
+        let OutputKind::Rtmp { stream_key_ref, .. } = &o.kind else {
+            continue;
+        };
+        let line =
+            castwright_engine::secrets::resolve(stream_key_ref).and_then(|key| api.inspect(&key));
+        match line {
+            Ok(Some(b)) => println!(
+                "{}: would use the {} broadcast \"{}\" ({}){}",
+                o.id,
+                b.source,
+                b.title,
+                b.id,
+                if b.auto_stop {
+                    " — auto-stop is on in Studio"
+                } else {
+                    ""
+                }
+            ),
+            Ok(None) => println!("{}: no broadcast waiting — going live creates one", o.id),
+            Err(e) => println!("{}: {e}", o.id),
+        }
+    }
     Ok(())
 }
 

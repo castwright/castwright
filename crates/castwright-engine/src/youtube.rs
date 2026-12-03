@@ -111,8 +111,18 @@ impl Api {
         })
     }
 
-    /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
-    pub fn prepare(&self, key: &str, template: &Template) -> Result<Broadcast, String> {
+    /// The signed-in channel's title.
+    pub fn channel(&self) -> Result<String, String> {
+        let l = self.get("channels", &[("part", "snippet"), ("mine", "true")])?;
+        Ok(l["items"][0]["snippet"]["title"]
+            .as_str()
+            .unwrap_or("(no channel)")
+            .to_string())
+    }
+
+    /// What a go-live would use for `key`, without changing anything: the bound broadcast, or
+    /// `None` when one would be created.
+    pub fn inspect(&self, key: &str) -> Result<Option<Broadcast>, String> {
         let stream_id = self.stream_for(key)?;
         let mut candidates = Vec::new();
         for status in ["active", "upcoming"] {
@@ -127,9 +137,15 @@ impl Api {
             )?;
             candidates.extend(list["items"].as_array().cloned().unwrap_or_default());
         }
-        if let Some(b) = pick_bound(&candidates, &stream_id) {
+        Ok(pick_bound(&candidates, &stream_id))
+    }
+
+    /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
+    pub fn prepare(&self, key: &str, template: &Template) -> Result<Broadcast, String> {
+        if let Some(b) = self.inspect(key)? {
             return Ok(b);
         }
+        let stream_id = self.stream_for(key)?;
         // Nothing waiting: make one from the template, falling back on the latest broadcast's
         // settings (what Studio's "Reuse settings" does).
         let latest = self
@@ -448,19 +464,28 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn();
 
-    let (mut conn, _) = listener.accept().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    std::io::BufReader::new(conn.try_clone().map_err(|e| e.to_string())?)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = conn.read(&mut [0u8; 4096]);
-    let query = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|p| p.split_once('?'))
-        .map(|(_, q)| q.to_string())
-        .unwrap_or_default();
+    // Wait for the redirect itself; anything else that connects (a port check, a favicon
+    // request) is turned away rather than ending the sign-in.
+    let (mut conn, query) = loop {
+        let (mut conn, _) = listener.accept().map_err(|e| e.to_string())?;
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(conn.try_clone().map_err(|e| e.to_string())?)
+            .read_line(&mut line);
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = conn.read(&mut [0u8; 4096]);
+        let query = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|p| p.split_once('?'))
+            .map(|(_, q)| q.to_string())
+            .unwrap_or_default();
+        if query.contains("state=") {
+            break (conn, query);
+        }
+        let _ = conn
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    };
     let param = |name: &str| {
         query.split('&').find_map(|kv| {
             let (k, v) = kv.split_once('=')?;
