@@ -3,6 +3,8 @@ name: release-please
 on:
   push:
     branches: [main]
+  # Cut a release by hand: merges the open release PR whatever RELEASE_AUTO_MERGE says.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -57,11 +59,13 @@ jobs:
           git commit -s -m "chore(release): sync Cargo.lock" Cargo.lock
           git push
 
-      # Every release PR merges itself once its checks pass, and the release is cut right away.
+      # The release PR merges itself once its checks pass, and the release is cut right away.
+      # To batch changes into fewer releases, set the repo variable RELEASE_AUTO_MERGE to
+      # `false`: the PR then collects changes until someone runs this workflow by hand.
       # The token's own events start no workflows, so this job dispatches the PR's required
       # checks, waits for them, merges, and runs release-please again to tag and publish.
       - name: Run the release PR's checks
-        if: steps.release_pr.outputs.branch != ''
+        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         id: checks
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,14 +89,14 @@ jobs:
             gh run watch "$id" -R "$GITHUB_REPOSITORY" --exit-status
           done
       - name: Merge the release PR
-        if: steps.release_pr.outputs.branch != ''
+        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh pr merge "${{ steps.checks.outputs.number }}" -R "$GITHUB_REPOSITORY" --merge \
             --match-head-commit "${{ steps.checks.outputs.head }}"
       - name: Tag and publish the release
-        if: steps.release_pr.outputs.branch != ''
+        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         uses: googleapis/release-please-action@v5
         with:
           config-file: release-please-config.json
