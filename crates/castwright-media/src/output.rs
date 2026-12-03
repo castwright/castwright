@@ -30,6 +30,12 @@ use crate::{MediaCaps, PROGRAM_AUDIO_CHANNEL};
 /// The channel the compositor publishes the program on.
 pub const PROGRAM_VIDEO_CHANNEL: &str = "cw-program-video";
 
+/// The program, already scaled to `width`×`height` by the compositor for an encoder that
+/// doesn't encode at the canvas size (see `CompositorUnit::encode_sizes`).
+pub fn scaled_program_channel(width: u32, height: u32) -> String {
+    format!("{PROGRAM_VIDEO_CHANNEL}-{width}x{height}")
+}
+
 /// One encode's settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncoderSpec {
@@ -50,23 +56,20 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 }
 
 /// The program, as the encoders read it: raw NV12 at the canvas size, scaled to the encode.
-fn program_video(spec: &EncoderSpec, canvas: (u32, u32, u32), caps: MediaCaps) -> String {
+/// The program at the encoder's size and rate, in system memory as NV12. When the encoder's
+/// size isn't the canvas's, the compositor has already scaled it on the GPU: scaling here
+/// (`vapostproc` uploading every 1080p frame) held the bench to ~12 fps encoded under load.
+fn program_video(spec: &EncoderSpec, canvas: (u32, u32, u32), _caps: MediaCaps) -> String {
     let (cw, ch, cfps) = canvas;
-    let scale = if caps.va {
-        format!(
-            "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width={},height={}",
-            spec.width, spec.height
-        )
+    let channel = if (spec.width, spec.height) == (cw, ch) {
+        PROGRAM_VIDEO_CHANNEL.to_string()
     } else {
-        format!(
-            "videoscale ! video/x-raw,format=NV12,width={},height={}",
-            spec.width, spec.height
-        )
+        scaled_program_channel(spec.width, spec.height)
     };
     format!(
-        "intervideosrc channel={PROGRAM_VIDEO_CHANNEL} ! video/x-raw,format=NV12,width={cw},height={ch},framerate={cfps}/1 \
-         ! videorate ! video/x-raw,framerate={}/1 ! queue max-size-buffers=4 leaky=downstream ! {scale}",
-        spec.fps
+        "intervideosrc channel={channel} ! video/x-raw,format=NV12,width={},height={},framerate={cfps}/1 \
+         ! videorate ! video/x-raw,framerate={}/1 ! queue max-size-buffers=4 leaky=downstream",
+        spec.width, spec.height, spec.fps
     )
 }
 
@@ -741,11 +744,11 @@ mod tests {
     #[test]
     fn stream_encoder_encodes_once_and_muxes_flv() {
         let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), VA).description();
-        assert!(d.starts_with("intervideosrc channel=cw-program-video ! video/x-raw,format=NV12,width=1920,height=1080"), "{d}");
         assert!(
-            d.contains("VAMemory),format=NV12,width=1280,height=720"),
-            "scaled to the encode: {d}"
+            d.starts_with("intervideosrc channel=cw-program-video-1280x720 ! video/x-raw,format=NV12,width=1280,height=720"),
+            "takes the compositor's scaled program: {d}"
         );
+        assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
         assert!(
             d.contains("vah264enc bitrate=4500 rate-control=cbr key-int-max=120 b-frames=0"),
             "{d}"
@@ -804,9 +807,32 @@ mod tests {
         let d =
             StreamEncoderUnit::new(STREAM, (1920, 1080, 60), MediaCaps::default()).description();
         assert!(
-            d.contains("x264enc bitrate=4500")
-                && !d.contains("vah264enc")
-                && d.contains("videoscale"),
+            d.contains("x264enc bitrate=4500") && !d.contains("vah264enc"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn encoders_take_the_compositors_scaled_program() {
+        // 720p from a 1080p canvas: the compositor's GPU-scaled copy, no scaling here.
+        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA).description();
+        assert!(
+            d.starts_with("intervideosrc channel=cw-program-video-1280x720 ! video/x-raw,format=NV12,width=1280,height=720"),
+            "{d}"
+        );
+        assert!(
+            !d.contains("vapostproc") && !d.contains("videoscale"),
+            "{d}"
+        );
+        // At the canvas size: the program itself.
+        let full = EncoderSpec {
+            width: 1920,
+            height: 1080,
+            ..STREAM
+        };
+        let d = StreamEncoderUnit::new(full, (1920, 1080, 30), VA).description();
+        assert!(
+            d.starts_with("intervideosrc channel=cw-program-video !"),
             "{d}"
         );
     }
