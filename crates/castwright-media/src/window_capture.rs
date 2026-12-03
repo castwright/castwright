@@ -141,7 +141,11 @@ fn spawn_handshake(token: Option<String>) -> Handshake {
             };
             rt.block_on(async move {
                 let mut stop_rx = stop_rx;
-                let run = async {
+                // The handshake can wait on the portal indefinitely (a window picker nobody
+                // answers), so a stop has to cut it short at every step: `stop` joins this
+                // thread while the supervisor is locked, and a join that never returns froze
+                // every unit, the status API and going off air.
+                let opened = async {
                     let proxy = Screencast::new()
                         .await
                         .map_err(|e| format!("screen-cast portal unavailable: {e}"))?;
@@ -149,6 +153,19 @@ fn spawn_handshake(token: Option<String>) -> Handshake {
                         .create_session(Default::default())
                         .await
                         .map_err(|e| format!("portal session: {e}"))?;
+                    Ok::<_, String>((proxy, session))
+                };
+                let (proxy, session) = tokio::select! {
+                    r = opened => match r {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    },
+                    _ = &mut stop_rx => return,
+                };
+                let run = async {
                     proxy
                         .select_sources(
                             &session,
@@ -177,26 +194,26 @@ fn spawn_handshake(token: Option<String>) -> Handshake {
                         .open_pipe_wire_remote(&session, Default::default())
                         .await
                         .map_err(|e| format!("PipeWire remote: {e}"))?;
-                    Ok::<_, String>((Shared { fd, node, token }, session))
+                    Ok::<_, String>(Shared { fd, node, token })
                 };
-                // The handshake can wait on the portal indefinitely (a window picker nobody
-                // answers), so a stop has to cut it short: `stop` joins this thread while the
-                // supervisor is locked, and a join that never returns froze every unit, the
-                // status API and going off air.
                 let outcome = tokio::select! {
-                    r = run => r,
-                    _ = &mut stop_rx => return,
+                    r = run => Some(r),
+                    _ = &mut stop_rx => None,
                 };
                 match outcome {
-                    Ok((shared, session)) => {
+                    Some(Ok(shared)) => {
                         let _ = tx.send(Ok(shared));
                         let _ = stop_rx.await; // keep the session alive while capturing
-                        let _ = session.close().await;
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         let _ = tx.send(Err(e));
                     }
+                    None => {}
                 }
+                // Every way out closes the session. One left open keeps its window picker and
+                // its window streams alive in the portal: retries piled up 40 of them on the
+                // bench and the portal's GPU use climbed with them.
+                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
             });
         })
         .expect("spawn portal thread");
