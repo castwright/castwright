@@ -40,11 +40,12 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     {
         [] => {}
         ["set-stream-key", account] => return set_stream_key(account),
+        ["youtube-login"] => return youtube_login(),
         ["control-url"] => return control_url(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | control-url | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | control-url | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -155,6 +156,44 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `castwright-engine youtube-login`: sign in to YouTube so going live can find or make the
+/// broadcast (see [`castwright_engine::youtube`]). Asks for the OAuth client's id and secret
+/// unless a sign-in is already stored (its client is reused); from a pipe, reads them as two
+/// lines.
+fn youtube_login() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let stored = castwright_engine::secrets::resolve(&format!(
+        "keyring:castwright/{}",
+        castwright_engine::youtube::KEYRING_ACCOUNT
+    ))
+    .is_ok();
+    let client = if stored {
+        None
+    } else if std::io::stdin().is_terminal() {
+        eprintln!(
+            "OAuth client ID (a Google Cloud \"Desktop app\" client with the YouTube Data API enabled):"
+        );
+        let mut id = String::new();
+        std::io::stdin().lock().read_line(&mut id)?;
+        eprintln!("Client secret (it won't be shown):");
+        let secret = rpassword_line()?;
+        Some((id.trim().to_string(), secret.trim().to_string()))
+    } else {
+        let mut lines = std::io::stdin().lock().lines();
+        let id = lines.next().transpose()?.unwrap_or_default();
+        let secret = lines.next().transpose()?.unwrap_or_default();
+        Some((id.trim().to_string(), secret.trim().to_string()))
+    };
+    if let Some((id, secret)) = &client
+        && (id.is_empty() || secret.is_empty())
+    {
+        return Err("both the client ID and the client secret are needed".into());
+    }
+    castwright_engine::youtube::login(client)?;
+    eprintln!("signed in — add `[output.youtube]` to the YouTube destination in the config");
+    Ok(())
+}
+
 /// Read one line from the terminal with echo off.
 #[cfg(unix)]
 fn rpassword_line() -> std::io::Result<String> {
@@ -252,6 +291,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             config: config.clone(),
             since: Mutex::default(),
             units: Mutex::default(),
+            youtube: Arc::default(),
         }) as Arc<dyn castwright_api::Live>
     });
     #[cfg(not(target_os = "linux"))]
@@ -696,10 +736,161 @@ struct LiveControl {
     config: Config,
     since: Mutex<Option<std::time::SystemTime>>,
     units: Mutex<Vec<String>>,
+    /// The YouTube broadcasts this go-live uses, one per destination with `[output.youtube]`.
+    youtube: Arc<Mutex<Vec<YouTubeLive>>>,
 }
+
+/// A destination's YouTube broadcast, as `/live` reports it.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, serde::Serialize)]
+struct YouTubeLive {
+    output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    broadcast: Option<castwright_engine::youtube::Broadcast>,
+    /// `waiting` (bound, video on its way), `live`, `kept` (stopped, broadcast left open),
+    /// `ended` or `error`.
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// How long after going live the broadcast may take to go on air.
+#[cfg(target_os = "linux")]
+const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
 
 #[cfg(target_os = "linux")]
 impl LiveControl {
+    /// Before going live: a broadcast bound to each `[output.youtube]` destination's key. A
+    /// failure here doesn't stop the go-live (the other platforms still go out); it's reported
+    /// on `/live` and in the log.
+    fn prepare_youtube(&self) -> Vec<YouTubeLive> {
+        use castwright_core::model::OutputKind;
+        use castwright_engine::youtube::{Api, Template};
+        let mut api: Option<Result<Api, String>> = None;
+        let mut out = Vec::new();
+        for o in self.config.outputs.iter().filter(|o| o.enabled) {
+            let (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) = (&o.youtube, &o.kind) else {
+                continue;
+            };
+            let template = Template {
+                title: yt.title.clone(),
+                description: yt.description.clone(),
+                privacy: yt.privacy.clone(),
+            };
+            let api = api.get_or_insert_with(Api::connect);
+            let r = Self::stream_key(stream_key_ref).and_then(|key| match api {
+                Ok(api) => api.prepare(&key, &template),
+                Err(e) => Err(e.clone()),
+            });
+            let entry = match r {
+                Ok(b) => {
+                    info!(output = %o.id, broadcast = %b.id, source = b.source, "youtube broadcast");
+                    if b.auto_stop {
+                        warn!(output = %o.id, "this broadcast has auto-stop on: going off air ends it");
+                    }
+                    YouTubeLive {
+                        output: o.id.to_string(),
+                        broadcast: Some(b),
+                        state: "waiting",
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    warn!(output = %o.id, "youtube: {e}");
+                    YouTubeLive {
+                        output: o.id.to_string(),
+                        broadcast: None,
+                        state: "error",
+                        error: Some(e),
+                    }
+                }
+            };
+            out.push(entry);
+        }
+        out
+    }
+
+    /// After going live: put each broadcast on air once YouTube has the video.
+    fn watch_youtube(&self) {
+        let entries = self.youtube.lock().unwrap().clone();
+        for (i, e) in entries.into_iter().enumerate() {
+            let Some(b) = e.broadcast else { continue };
+            let shared = self.youtube.clone();
+            std::thread::spawn(move || {
+                let r = castwright_engine::youtube::Api::connect()
+                    .and_then(|api| api.bring_on_air(&b, YOUTUBE_ON_AIR_WITHIN));
+                let mut all = shared.lock().unwrap();
+                // A go-live that's already over (or replaced) isn't ours to update.
+                let Some(e) = all
+                    .get_mut(i)
+                    .filter(|e| e.broadcast.as_ref().map(|x| &x.id) == Some(&b.id))
+                else {
+                    return;
+                };
+                if e.state != "waiting" {
+                    return;
+                }
+                match r {
+                    Ok(_) => {
+                        info!(broadcast = %b.id, "youtube broadcast on air");
+                        e.state = "live";
+                    }
+                    Err(err) => {
+                        warn!(broadcast = %b.id, "youtube: {err}");
+                        e.state = "error";
+                        e.error = Some(err);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Off air: end the broadcasts (`end`), or leave them open for the next go-live.
+    fn finish_youtube(&self, end: bool) {
+        let mut all = self.youtube.lock().unwrap();
+        if all.iter().all(|e| e.broadcast.is_none()) {
+            return;
+        }
+        let api = if end {
+            Some(castwright_engine::youtube::Api::connect())
+        } else {
+            None
+        };
+        for e in all.iter_mut() {
+            let Some(b) = &e.broadcast else { continue };
+            match &api {
+                None => e.state = "kept",
+                Some(Err(err)) => {
+                    warn!(broadcast = %b.id, "youtube: couldn't end the broadcast: {err}");
+                    e.state = "error";
+                    e.error = Some(err.clone());
+                }
+                Some(Ok(api)) => match api.life_cycle(&b.id) {
+                    Ok(s) if s == "complete" => e.state = "ended",
+                    Ok(s) if matches!(s.as_str(), "live" | "liveStarting" | "testing") => {
+                        match api.transition(&b.id, "complete") {
+                            Ok(()) => {
+                                info!(broadcast = %b.id, "youtube broadcast ended");
+                                e.state = "ended";
+                            }
+                            Err(err) => {
+                                warn!(broadcast = %b.id, "youtube: {err}");
+                                e.state = "error";
+                                e.error = Some(err);
+                            }
+                        }
+                    }
+                    // Never went on air: leave it scheduled for next time.
+                    Ok(_) => e.state = "kept",
+                    Err(err) => {
+                        e.state = "error";
+                        e.error = Some(err);
+                    }
+                },
+            }
+        }
+    }
+
     /// Resolve a `stream_key_ref` (see [`castwright_engine::secrets`]).
     fn stream_key(reference: &str) -> Result<String, String> {
         castwright_engine::secrets::resolve(reference)
@@ -808,25 +999,40 @@ impl castwright_api::Live for LiveControl {
         *self.since.lock().unwrap()
     }
 
-    fn set_live(&self, live: bool) -> Result<(), String> {
+    fn set_live(&self, live: bool, end_broadcast: bool) -> Result<(), String> {
         let mut since = self.since.lock().unwrap();
         match (live, since.is_some()) {
             (true, false) => {
+                let youtube = self.prepare_youtube();
+                *self.youtube.lock().unwrap() = youtube;
                 let ids = self.start()?;
                 info!(outputs = ?ids, "live");
                 *self.units.lock().unwrap() = ids;
                 *since = Some(std::time::SystemTime::now());
+                self.watch_youtube();
             }
             (false, true) => {
-                let mut sup = self.supervisor.lock().unwrap();
-                for id in self.units.lock().unwrap().drain(..) {
-                    sup.remove(&id);
+                {
+                    let mut sup = self.supervisor.lock().unwrap();
+                    for id in self.units.lock().unwrap().drain(..) {
+                        sup.remove(&id);
+                    }
                 }
                 info!("off air");
                 *since = None;
+                self.finish_youtube(end_broadcast);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn details(&self) -> serde_json::Value {
+        let yt = self.youtube.lock().unwrap();
+        if yt.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({ "youtube": *yt })
+        }
     }
 }

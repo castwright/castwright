@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! YouTube broadcasts (castwright/castwright#98). YouTube only shows a stream key's video when
+//! a broadcast is bound to that key, and a scheduled broadcast is single-use: once it ends,
+//! the key goes nowhere until someone schedules another in Studio. So before going live,
+//! Castwright finds the broadcast bound to the destination's key — the one already live, or
+//! the next scheduled one — or creates and binds a new one, and once the video arrives it puts
+//! the broadcast on air itself if auto-start didn't.
+//!
+//! Signing in: `castwright-engine youtube-login` (an installed-app OAuth flow with PKCE on a
+//! loopback port). The client id, secret and refresh token are kept together in the keyring as
+//! `castwright/youtube-oauth`; nothing is written to the config.
+//!
+//! Everything here blocks; it runs on the go-live path, which is already off the async workers.
+
+use serde_json::{Value, json};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const API: &str = "https://www.googleapis.com/youtube/v3";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+/// Manage broadcasts and streams. (`youtube.force-ssl` would do too; there's nothing narrower.)
+const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
+/// Where the sign-in lives in the keyring.
+pub const KEYRING_ACCOUNT: &str = "youtube-oauth";
+
+/// The sign-in kept in the keyring.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Credentials {
+    pub client_id: String,
+    pub client_secret: String,
+    pub refresh_token: String,
+}
+
+/// The broadcast a go-live uses.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Broadcast {
+    pub id: String,
+    pub title: String,
+    /// The `liveStream` it's bound to (the destination's key).
+    #[serde(skip)]
+    pub stream_id: String,
+    /// `created` (made by Castwright for this go-live), `scheduled` or `live`.
+    pub source: &'static str,
+    /// The broadcast ends when the stream stops (set in Studio). A short test stop then uses
+    /// the broadcast up.
+    pub auto_stop: bool,
+}
+
+/// What to use for a broadcast Castwright creates.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Template {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub privacy: Option<String>,
+}
+
+pub struct Api {
+    agent: ureq::Agent,
+    token: String,
+}
+
+impl Api {
+    /// Sign in with the stored credentials.
+    pub fn connect() -> Result<Self, String> {
+        let creds = load()?;
+        let agent = agent();
+        let token = refresh(&agent, &creds)?;
+        Ok(Self { agent, token })
+    }
+
+    fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+        let mut req = self
+            .agent
+            .get(&format!("{API}/{path}"))
+            .header("Authorization", &format!("Bearer {}", self.token));
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        read(req.call(), path)
+    }
+
+    fn post(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut req = self
+            .agent
+            .post(&format!("{API}/{path}"))
+            .header("Authorization", &format!("Bearer {}", self.token));
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        let r = match body {
+            Some(b) => req.send_json(b),
+            None => req.header("Content-Length", "0").send_empty(),
+        };
+        read(r, path)
+    }
+
+    /// The `liveStream` whose key is `key`.
+    fn stream_for(&self, key: &str) -> Result<String, String> {
+        let list = self.get(
+            "liveStreams",
+            &[("part", "id,cdn"), ("mine", "true"), ("maxResults", "50")],
+        )?;
+        stream_with_key(&list, key).ok_or_else(|| {
+            "no YouTube stream key matches this destination's key — was it deleted in Studio?"
+                .into()
+        })
+    }
+
+    /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
+    pub fn prepare(&self, key: &str, template: &Template) -> Result<Broadcast, String> {
+        let stream_id = self.stream_for(key)?;
+        let mut candidates = Vec::new();
+        for status in ["active", "upcoming"] {
+            let list = self.get(
+                "liveBroadcasts",
+                &[
+                    ("part", "id,snippet,contentDetails,status"),
+                    ("broadcastStatus", status),
+                    ("broadcastType", "all"),
+                    ("maxResults", "50"),
+                ],
+            )?;
+            candidates.extend(list["items"].as_array().cloned().unwrap_or_default());
+        }
+        if let Some(b) = pick_bound(&candidates, &stream_id) {
+            return Ok(b);
+        }
+        // Nothing waiting: make one from the template, falling back on the latest broadcast's
+        // settings (what Studio's "Reuse settings" does).
+        let latest = self
+            .get(
+                "liveBroadcasts",
+                &[
+                    ("part", "snippet,status"),
+                    ("broadcastStatus", "all"),
+                    ("broadcastType", "all"),
+                    ("maxResults", "1"),
+                ],
+            )
+            .ok()
+            .and_then(|l| l["items"].get(0).cloned());
+        let body = new_broadcast(template, latest.as_ref(), now_rfc3339());
+        let title = body["snippet"]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let made = self.post(
+            "liveBroadcasts",
+            &[("part", "id,snippet,contentDetails,status")],
+            Some(body),
+        )?;
+        let id = made["id"]
+            .as_str()
+            .ok_or("YouTube created a broadcast but sent no id")?
+            .to_string();
+        self.post(
+            "liveBroadcasts/bind",
+            &[
+                ("id", &id),
+                ("part", "id,contentDetails"),
+                ("streamId", &stream_id),
+            ],
+            None,
+        )?;
+        Ok(Broadcast {
+            id,
+            title,
+            stream_id,
+            source: "created",
+            auto_stop: false,
+        })
+    }
+
+    /// The broadcast's life-cycle status (`ready`, `testing`, `live`, `complete`, …).
+    pub fn life_cycle(&self, id: &str) -> Result<String, String> {
+        let l = self.get("liveBroadcasts", &[("part", "status"), ("id", id)])?;
+        Ok(l["items"][0]["status"]["lifeCycleStatus"]
+            .as_str()
+            .unwrap_or("gone")
+            .to_string())
+    }
+
+    /// Whether YouTube is receiving video on the stream.
+    pub fn stream_active(&self, stream_id: &str) -> Result<bool, String> {
+        let l = self.get("liveStreams", &[("part", "status"), ("id", stream_id)])?;
+        Ok(l["items"][0]["status"]["streamStatus"].as_str() == Some("active"))
+    }
+
+    pub fn transition(&self, id: &str, to: &str) -> Result<(), String> {
+        self.post(
+            "liveBroadcasts/transition",
+            &[("broadcastStatus", to), ("id", id), ("part", "status")],
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Once the video arrives, put the broadcast on air if auto-start hasn't. Returns the last
+    /// status seen. Gives up after `within`.
+    pub fn bring_on_air(&self, b: &Broadcast, within: Duration) -> Result<String, String> {
+        let until = std::time::Instant::now() + within;
+        let mut last = String::new();
+        while std::time::Instant::now() < until {
+            last = self.life_cycle(&b.id)?;
+            match last.as_str() {
+                "live" | "liveStarting" => return Ok(last),
+                "complete" | "revoked" | "gone" => {
+                    return Err(format!("the broadcast is {last} — schedule a new one"));
+                }
+                "ready" if self.stream_active(&b.stream_id)? => {
+                    // Straight to live works when the broadcast has no monitor stream; with one
+                    // YouTube wants a test phase first.
+                    if self.transition(&b.id, "live").is_err() {
+                        let _ = self.transition(&b.id, "testing");
+                    }
+                }
+                "testing" => {
+                    let _ = self.transition(&b.id, "live");
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        Err(format!("still `{last}` after {}s", within.as_secs()))
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// A response body as JSON, or YouTube's own error message.
+fn read(
+    r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    what: &str,
+) -> Result<Value, String> {
+    let mut resp = r.map_err(|e| format!("YouTube {what}: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(format!(
+            "YouTube {what}: {}",
+            api_error(&body, status.as_u16())
+        ))
+    }
+}
+
+fn api_error(body: &Value, status: u16) -> String {
+    body["error"]["message"]
+        .as_str()
+        .or_else(|| body["error_description"].as_str())
+        .or_else(|| body["error"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+fn refresh(agent: &ureq::Agent, c: &Credentials) -> Result<String, String> {
+    let r = agent.post(TOKEN_URL).send_form([
+        ("client_id", c.client_id.as_str()),
+        ("client_secret", c.client_secret.as_str()),
+        ("refresh_token", c.refresh_token.as_str()),
+        ("grant_type", "refresh_token"),
+    ]);
+    let body = read(r, "sign-in")
+        .map_err(|e| format!("{e} — sign in again with `castwright-engine youtube-login`"))?;
+    body["access_token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "YouTube sign-in: no access token in the answer".into())
+}
+
+fn load() -> Result<Credentials, String> {
+    let raw = crate::secrets::resolve(&format!("keyring:castwright/{KEYRING_ACCOUNT}")).map_err(
+        |_| "not signed in to YouTube — run `castwright-engine youtube-login`".to_string(),
+    )?;
+    serde_json::from_str(&raw).map_err(|_| {
+        "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
+    })
+}
+
+/// The id of the stream whose ingestion key is `key`.
+fn stream_with_key(list: &Value, key: &str) -> Option<String> {
+    list["items"].as_array()?.iter().find_map(|s| {
+        (s["cdn"]["ingestionInfo"]["streamName"].as_str() == Some(key))
+            .then(|| s["id"].as_str().map(str::to_string))
+            .flatten()
+    })
+}
+
+/// The broadcast to use from those listed: one already on air on this stream, else the
+/// soonest scheduled one bound to it.
+fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
+    let bound = |b: &&Value| b["contentDetails"]["boundStreamId"].as_str() == Some(stream_id);
+    let state = |b: &Value| {
+        b["status"]["lifeCycleStatus"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    let on_air = items.iter().filter(bound).find(|b| {
+        matches!(
+            state(b).as_str(),
+            "live" | "liveStarting" | "testing" | "testStarting"
+        )
+    });
+    let (b, source) = match on_air {
+        Some(b) => (b, "live"),
+        None => (
+            items
+                .iter()
+                .filter(bound)
+                .filter(|b| matches!(state(b).as_str(), "ready" | "created"))
+                .min_by_key(|b| {
+                    b["snippet"]["scheduledStartTime"]
+                        .as_str()
+                        .unwrap_or("~")
+                        .to_string()
+                })?,
+            "scheduled",
+        ),
+    };
+    Some(Broadcast {
+        id: b["id"].as_str()?.to_string(),
+        title: b["snippet"]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        stream_id: stream_id.to_string(),
+        source,
+        auto_stop: b["contentDetails"]["enableAutoStop"].as_bool() == Some(true),
+    })
+}
+
+/// The insert body for a new broadcast. Auto-start puts it on air as soon as video arrives;
+/// auto-stop is off, so only a real end (not a QA stop) completes it.
+fn new_broadcast(t: &Template, latest: Option<&Value>, start: String) -> Value {
+    let from_latest = |path: [&str; 2]| {
+        latest
+            .and_then(|l| l[path[0]][path[1]].as_str())
+            .map(str::to_string)
+    };
+    let title = t
+        .title
+        .clone()
+        .or_else(|| from_latest(["snippet", "title"]))
+        .unwrap_or_else(|| "Live".into());
+    let description = t
+        .description
+        .clone()
+        .or_else(|| from_latest(["snippet", "description"]))
+        .unwrap_or_default();
+    let privacy = t
+        .privacy
+        .clone()
+        .or_else(|| from_latest(["status", "privacyStatus"]))
+        .unwrap_or_else(|| "public".into());
+    json!({
+        "snippet": { "title": title, "description": description, "scheduledStartTime": start },
+        "status": { "privacyStatus": privacy, "selfDeclaredMadeForKids": false },
+        "contentDetails": {
+            "enableAutoStart": true,
+            "enableAutoStop": false,
+            "enableDvr": true,
+            "latencyPreference": "normal",
+            "monitorStream": { "enableMonitorStream": false }
+        }
+    })
+}
+
+/// Now as RFC 3339 UTC, to the second.
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    rfc3339(secs)
+}
+
+fn rfc3339(secs: u64) -> String {
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+// ---------- sign-in ----------
+
+/// `castwright-engine youtube-login`: sign in to YouTube once and keep the result in the
+/// keyring. Reads the OAuth client's id and secret (a Google Cloud "Desktop app" client with
+/// the YouTube Data API enabled) from stdin, one per line, unless a sign-in is already stored,
+/// whose client is reused. Opens the consent page and waits for Google to redirect back to a
+/// loopback port.
+pub fn login(client: Option<(String, String)>) -> Result<(), String> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    use std::io::{BufRead, Read, Write};
+
+    let (client_id, client_secret) =
+        match client.or_else(|| load().ok().map(|c| (c.client_id, c.client_secret))) {
+            Some(c) => c,
+            None => return Err("no OAuth client given".into()),
+        };
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let verifier = b64.encode(random(32)?);
+    let state = b64.encode(random(16)?);
+    let challenge = b64.encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let redirect = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().map_err(|e| e.to_string())?.port()
+    );
+    let url = format!(
+        "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+        enc(&client_id),
+        enc(&redirect),
+        enc(SCOPE)
+    );
+    eprintln!(
+        "Opening YouTube's sign-in page. If no browser opens, visit this on this computer:\n\n{url}\n"
+    );
+    let _ = std::process::Command::new("xdg-open")
+        .arg(&url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    let (mut conn, _) = listener.accept().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    std::io::BufReader::new(conn.try_clone().map_err(|e| e.to_string())?)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = conn.read(&mut [0u8; 4096]);
+    let query = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|p| p.split_once('?'))
+        .map(|(_, q)| q.to_string())
+        .unwrap_or_default();
+    let param = |name: &str| {
+        query.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == name).then(|| dec(v))
+        })
+    };
+    let reply = |conn: &mut std::net::TcpStream, msg: &str| {
+        let body = format!(
+            "<!doctype html><meta charset=utf-8><title>Castwright</title><p style=\"font:16px system-ui;margin:3rem\">{msg}</p>"
+        );
+        let _ = write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    };
+    if param("state").as_deref() != Some(state.as_str()) {
+        reply(
+            &mut conn,
+            "That sign-in didn't come from this request. Run it again.",
+        );
+        return Err("the redirect's state didn't match".into());
+    }
+    let Some(code) = param("code") else {
+        let why = param("error").unwrap_or_else(|| "no code".into());
+        reply(&mut conn, "YouTube sign-in was cancelled.");
+        return Err(format!("sign-in refused: {why}"));
+    };
+    let agent = agent();
+    let r = agent.post(TOKEN_URL).send_form([
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
+        ("code", code.as_str()),
+        ("code_verifier", verifier.as_str()),
+        ("redirect_uri", redirect.as_str()),
+        ("grant_type", "authorization_code"),
+    ]);
+    let body = read(r, "sign-in")?;
+    let Some(refresh_token) = body["refresh_token"].as_str() else {
+        reply(
+            &mut conn,
+            "YouTube didn't grant offline access. Run the sign-in again.",
+        );
+        return Err("no refresh token in the answer".into());
+    };
+    let creds = Credentials {
+        client_id,
+        client_secret,
+        refresh_token: refresh_token.to_string(),
+    };
+    crate::secrets::store(
+        KEYRING_ACCOUNT,
+        &serde_json::to_string(&creds).map_err(|e| e.to_string())?,
+    )?;
+    reply(
+        &mut conn,
+        "Castwright is signed in to YouTube. You can close this tab.",
+    );
+    Ok(())
+}
+
+fn random(n: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut b = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| e.to_string())?;
+    Ok(b)
+}
+
+/// Percent-encode a query value.
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Decode a percent-encoded query value.
+fn dec(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_rfc3339_utc() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_796_274_035), "2026-12-03T05:00:35Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn the_stream_is_found_by_its_key() {
+        let list = json!({"items": [
+            {"id": "s1", "cdn": {"ingestionInfo": {"streamName": "aaaa"}}},
+            {"id": "s2", "cdn": {"ingestionInfo": {"streamName": "bbbb"}}}
+        ]});
+        assert_eq!(stream_with_key(&list, "bbbb").as_deref(), Some("s2"));
+        assert_eq!(stream_with_key(&list, "cccc"), None);
+    }
+
+    fn b(id: &str, stream: &str, state: &str, start: &str, auto_stop: bool) -> Value {
+        json!({"id": id, "snippet": {"title": format!("t-{id}"), "scheduledStartTime": start},
+               "contentDetails": {"boundStreamId": stream, "enableAutoStop": auto_stop},
+               "status": {"lifeCycleStatus": state}})
+    }
+
+    #[test]
+    fn a_live_broadcast_wins_then_the_soonest_scheduled_one() {
+        let items = [
+            b("later", "s1", "ready", "2026-12-05T00:00:00Z", false),
+            b("soon", "s1", "ready", "2026-12-03T00:00:00Z", true),
+            b("other-key", "s2", "live", "2026-12-01T00:00:00Z", false),
+        ];
+        let got = pick_bound(&items, "s1").unwrap();
+        assert_eq!(
+            (got.id.as_str(), got.source, got.auto_stop),
+            ("soon", "scheduled", true)
+        );
+
+        let mut with_live = items.to_vec();
+        with_live.push(b("now", "s1", "live", "2026-12-02T00:00:00Z", false));
+        assert_eq!(pick_bound(&with_live, "s1").unwrap().source, "live");
+        assert_eq!(pick_bound(&items, "s3"), None, "nothing bound to this key");
+    }
+
+    #[test]
+    fn ended_broadcasts_are_never_picked() {
+        let items = [b("done", "s1", "complete", "2026-12-02T00:00:00Z", true)];
+        assert_eq!(pick_bound(&items, "s1"), None);
+    }
+
+    #[test]
+    fn a_new_broadcast_reuses_the_latest_settings_and_never_auto_stops() {
+        let latest = json!({"snippet": {"title": "Work from THE BENCH", "description": "repairs"},
+                            "status": {"privacyStatus": "unlisted"}});
+        let t = Template {
+            title: None,
+            description: None,
+            privacy: Some("public".into()),
+        };
+        let body = new_broadcast(&t, Some(&latest), "2026-12-03T05:00:00Z".into());
+        assert_eq!(body["snippet"]["title"], "Work from THE BENCH");
+        assert_eq!(body["snippet"]["description"], "repairs");
+        assert_eq!(
+            body["status"]["privacyStatus"], "public",
+            "the template wins"
+        );
+        assert_eq!(body["contentDetails"]["enableAutoStart"], true);
+        assert_eq!(body["contentDetails"]["enableAutoStop"], false);
+
+        let fresh = new_broadcast(&Template::default(), None, "x".into());
+        assert_eq!(
+            (
+                fresh["snippet"]["title"].as_str(),
+                fresh["status"]["privacyStatus"].as_str()
+            ),
+            (Some("Live"), Some("public"))
+        );
+    }
+
+    #[test]
+    fn query_values_round_trip() {
+        let s = "http://127.0.0.1:5555/a b&c";
+        assert_eq!(dec(&enc(s)), s);
+        assert_eq!(dec("4%2F0Ab-x"), "4/0Ab-x");
+    }
+}

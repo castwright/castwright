@@ -479,8 +479,28 @@ pub struct Output {
     pub enabled: bool,
     #[serde(flatten)]
     pub kind: OutputKind,
+    /// Castwright manages this destination's YouTube broadcast (castwright/castwright#98).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube: Option<YouTubeBroadcast>,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// `[output.youtube]` on an RTMP destination: before going live, Castwright makes sure a
+/// YouTube broadcast is bound to the destination's stream key — the next scheduled one, or a
+/// new one from these settings — and puts it on air. YouTube shows nothing for a key with no
+/// broadcast waiting.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct YouTubeBroadcast {
+    /// Title for a broadcast Castwright creates. Default: the latest broadcast's title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Description for a broadcast Castwright creates. Default: the latest broadcast's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `public`, `unlisted` or `private`. Default: the latest broadcast's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -492,6 +512,8 @@ struct RawOutput {
     enabled: bool,
     #[serde(flatten)]
     kind: OutputKind,
+    #[serde(default)]
+    youtube: Option<YouTubeBroadcast>,
     #[serde(flatten)]
     extra: toml::Table,
 }
@@ -499,13 +521,18 @@ struct RawOutput {
 impl From<RawOutput> for Output {
     fn from(r: RawOutput) -> Self {
         let mut extra = r.extra;
-        strip_keys_of(&mut extra, &r.kind, &["id", "name", "encoder", "enabled"]);
+        strip_keys_of(
+            &mut extra,
+            &r.kind,
+            &["id", "name", "encoder", "enabled", "youtube"],
+        );
         Self {
             id: r.id,
             name: r.name,
             encoder: r.encoder,
             enabled: r.enabled,
             kind: r.kind,
+            youtube: r.youtube,
             extra,
         }
     }

@@ -35,7 +35,7 @@ impl Live for FakeLive {
     fn live_since(&self) -> Option<std::time::SystemTime> {
         *self.0.lock().unwrap()
     }
-    fn set_live(&self, live: bool) -> Result<(), String> {
+    fn set_live(&self, live: bool, _end: bool) -> Result<(), String> {
         *self.0.lock().unwrap() = live.then(std::time::SystemTime::now);
         Ok(())
     }

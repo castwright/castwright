@@ -9,3 +9,4 @@ pub mod secrets;
 pub mod stats;
 pub mod supervisor;
 pub mod tokens;
+pub mod youtube;
