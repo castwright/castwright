@@ -20,7 +20,7 @@ ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "sc
 castwright-core.workspace = true
 serde_json.workspace = true
 gstreamer = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["rt"], optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
 gstreamer-app = { version = "0.24.5", optional = true }
 
 # Only the GStreamer-backed tests use it, and those only build with the `gst` feature (Linux).
