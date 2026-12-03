@@ -610,6 +610,8 @@ fn program_unit(
     if let Some(png) = std::env::var_os("CASTWRIGHT_PROGRAM_PREVIEW") {
         unit = unit.preview_png(png);
     }
+    // Every encoder's size, so the compositor scales on the GPU for the ones that differ.
+    unit = unit.encode_sizes(config.encoders.iter().map(|e| (e.width, e.height)));
     let control = unit.control();
     let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));
     Ok((Box::new(unit), switch, control))
