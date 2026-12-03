@@ -56,6 +56,7 @@ fn gl_context_works() -> bool {
         return false;
     };
     if p.set_state(gstreamer::State::Playing).is_err() {
+        let _ = p.set_state(gstreamer::State::Null);
         return false;
     }
     let ok = p.bus().is_some_and(|bus| {

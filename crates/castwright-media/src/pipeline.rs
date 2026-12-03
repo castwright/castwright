@@ -119,9 +119,13 @@ impl Unit for PipelineUnit {
             setup(&pipeline)?;
         }
         share_va_display(&pipeline);
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| format!("won't play: {e}"))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            // Half-started elements hold devices, sockets and threads. Dropped short of NULL,
+            // they're never released: a source retried every few seconds runs the process
+            // out of file descriptors.
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(format!("won't play: {e}"));
+        }
         self.pipeline = Some(pipeline);
         self.started = Some(Instant::now());
         self.window = None;
@@ -271,6 +275,26 @@ mod tests {
     fn a_bad_description_fails_to_start() {
         let mut u = PipelineUnit::new("nonexistentelement ! fakesink", Duration::from_secs(1));
         assert!(u.start().unwrap_err().contains("bad pipeline"));
+    }
+
+    #[test]
+    fn a_pipeline_that_wont_play_is_torn_down() {
+        let seen: Arc<Mutex<Option<gst::Pipeline>>> = Arc::default();
+        let keep = seen.clone();
+        let mut u = PipelineUnit::new(
+            "filesrc location=/nonexistent/castwright-test ! identity name=cw-tap ! fakesink",
+            Duration::from_secs(1),
+        )
+        .with_setup(Box::new(move |p| {
+            *keep.lock().unwrap() = Some(p.clone());
+            Ok(())
+        }));
+        assert!(u.start().unwrap_err().contains("won't play"));
+        let p = seen.lock().unwrap().take().unwrap();
+        assert_eq!(p.current_state(), gst::State::Null);
+        for e in p.iterate_recurse().into_iter().flatten() {
+            assert_eq!(e.current_state(), gst::State::Null, "{}", e.name());
+        }
     }
 
     #[test]
