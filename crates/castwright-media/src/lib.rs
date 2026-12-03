@@ -86,11 +86,16 @@ pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
 pub const MIX_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2";
 
 /// How an audio source ends: the mix format, a tap, then the source's inter-pipeline channel.
-/// Unsynced: a synced `interaudiosink` drops every buffer that arrives a little late, which
-/// chopped the bench mic into ~20 silent gaps a second.
-fn audio_tail(source: &Source) -> String {
+///
+/// A live source (a mic) is paced by its device, so its sink is unsynced: a synced
+/// `interaudiosink` drops every buffer that arrives a little late, which chopped the bench mic
+/// into ~20 silent gaps a second. A file has nothing pacing it but the clock, so its sink stays
+/// synced — unsynced, the bench's music decoded at ~400× real time, and the CPU it burned
+/// dragged the program down to 20 fps.
+fn audio_tail(source: &Source, live: bool) -> String {
     format!(
-        "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false channel={}",
+        "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync={} channel={}",
+        !live,
         audio_channel(source.id.as_str())
     )
 }
@@ -254,7 +259,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
             "uridecodebin3 uri={} ! {}",
             quoted(&file_uri(path)),
-            audio_tail(source)
+            audio_tail(source, false)
         )),
         SourceKind::Media { path, .. } => Some(format!(
             "uridecodebin3 uri={} ! queue ! {}",
@@ -277,7 +282,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
              stream-properties=\"props,node.dont-fallback=true,node.dont-reconnect=true\" \
              ! audio/x-raw ! {}",
             quoted(node),
-            audio_tail(source)
+            audio_tail(source, true)
         )),
         SourceKind::Color { color } => Some(format!(
             "videotestsrc is-live=true pattern=solid-color foreground-color={} ! video/x-raw,format=BGRA,width=64,height=64,framerate=30/1 ! {}",
@@ -543,10 +548,11 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("cw-tap")
-                && d.ends_with("interaudiosink sync=false channel=cw-audio-s")
-                && d.contains("rate=48000,channels=2")
-                && !d.contains("video"),
+            d.contains("cw-tap") && d.ends_with("interaudiosink sync=true channel=cw-audio-s"),
+            "a file is paced by the clock: {d}"
+        );
+        assert!(
+            d.contains("cw-tap") && d.contains("rate=48000,channels=2") && !d.contains("video"),
             "{d}"
         );
     }
@@ -625,6 +631,10 @@ mod tests {
         assert!(
             d.contains("on-disconnect=error") && d.contains("audioconvert") && d.contains("cw-tap"),
             "{d}"
+        );
+        assert!(
+            d.contains("interaudiosink sync=false"),
+            "a mic is paced by its device: {d}"
         );
     }
 
