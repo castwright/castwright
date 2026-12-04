@@ -365,3 +365,33 @@ fn reuploading_the_same_size_reuses_the_texture_and_bad_frames_are_refused() {
     d.rotation = 45;
     assert!(c.render(&[d]).is_err());
 }
+
+#[test]
+fn an_async_readback_matches_the_blocking_one() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let red = solid(&c, RED);
+    let blue = solid(&c, BLUE);
+    c.render(&[
+        Draw::new(&red, rect(0.0, 0.0, 32.0, 32.0)),
+        Draw::new(&blue, rect(32.0, 0.0, 32.0, 32.0)),
+    ])
+    .unwrap();
+    let t = c.nv12_target(W, H).unwrap();
+    c.convert(&[&t]);
+    let read = c.start_read_nv12(&t);
+    let mut got = Vec::new();
+    let mut tries = 0;
+    while !c.finish_read(&read, &mut got).unwrap() {
+        tries += 1;
+        assert!(tries < 2000, "the readback never finished");
+        c.poll();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut want = Vec::new();
+    c.read_nv12(&t, &mut want).unwrap();
+    assert_eq!(got.len(), (W * H * 3 / 2) as usize);
+    assert_eq!(got, want);
+    // Collected once: a second finish has nothing to give.
+    assert!(!c.finish_read(&read, &mut got).unwrap());
+}

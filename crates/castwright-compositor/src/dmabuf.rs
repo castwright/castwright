@@ -79,6 +79,47 @@ impl Compositor {
         })
     }
 
+    /// Import a linear NV12 DMA-BUF as an output target: [`Compositor::convert`] then
+    /// writes the frame straight into the buffer, for an encoder to read with no copy.
+    pub fn import_nv12_target_dmabuf(
+        &self,
+        fd: BorrowedFd<'_>,
+        width: u32,
+        height: u32,
+        planes: [Plane; 2],
+    ) -> Result<crate::Nv12Target, Error> {
+        if !self.can_import {
+            return Err(Error::Invalid("this GPU can't import DMA-BUFs".into()));
+        }
+        if width == 0 || height == 0 || width % 2 == 1 || height % 2 == 1 {
+            return Err(Error::Invalid(format!("NV12 output {width}×{height}")));
+        }
+        let y = self.import(
+            fd,
+            width,
+            height,
+            wgpu::TextureFormat::R8Unorm,
+            planes[0],
+            true,
+        )?;
+        let uv = self.import(
+            fd,
+            width / 2,
+            height / 2,
+            wgpu::TextureFormat::Rg8Unorm,
+            planes[1],
+            true,
+        )?;
+        Ok(crate::Nv12Target {
+            width,
+            height,
+            y_view: y.create_view(&Default::default()),
+            uv_view: uv.create_view(&Default::default()),
+            y,
+            uv,
+        })
+    }
+
     fn import_plane(
         &self,
         fd: BorrowedFd<'_>,
@@ -86,6 +127,18 @@ impl Compositor {
         height: u32,
         format: wgpu::TextureFormat,
         plane: Plane,
+    ) -> Result<wgpu::Texture, Error> {
+        self.import(fd, width, height, format, plane, false)
+    }
+
+    fn import(
+        &self,
+        fd: BorrowedFd<'_>,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        plane: Plane,
+        target: bool,
     ) -> Result<wgpu::Texture, Error> {
         use wgpu::hal::api::Vulkan;
         let owned = fd
@@ -103,7 +156,11 @@ impl Compositor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUses::RESOURCE,
+            usage: if target {
+                wgpu::TextureUses::COLOR_TARGET
+            } else {
+                wgpu::TextureUses::RESOURCE
+            },
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: vec![],
         };
@@ -125,7 +182,11 @@ impl Compositor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: if target {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            } else {
+                wgpu::TextureUsages::TEXTURE_BINDING
+            },
             view_formats: &[],
         };
         // SAFETY: `hal_tex` was made on this device with a matching descriptor.

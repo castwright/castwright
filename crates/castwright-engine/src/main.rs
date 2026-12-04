@@ -871,7 +871,7 @@ fn program_unit(
             if let Some(png) = preview {
                 unit = unit.preview_png(png);
             }
-            let unit = unit.encode_sizes(sizes);
+            let unit = unit.encode_sizes(sizes).to_feeds(ctx.program.clone());
             info!("program compositor: wgpu");
             let (control, still) = (unit.control(), unit.program());
             (Box::new(unit), control, still)
@@ -1209,6 +1209,8 @@ impl LiveControl {
                 bitrate_kbps: e.bitrate_kbps,
             })
         };
+        // The wgpu compositor hands encoders the program through feeds (VA frames, no copy).
+        let wgpu = self.config.canvas.compositor == castwright_core::model::CompositorKind::Wgpu;
         // Encoders a stream uses. A recording naming one of them records that stream rather
         // than encoding the program a second time at the same settings.
         let streamed: std::collections::BTreeSet<_> = self
@@ -1240,7 +1242,10 @@ impl LiveControl {
             if let Some((_, e)) = new_encoders.iter().find(|(i, _)| i == id) {
                 return Ok((e.hub(), e.tap()));
             }
-            let enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps);
+            let mut enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps);
+            if wgpu {
+                enc = enc.from_feeds(&ctx.program);
+            }
             let out = (enc.hub(), enc.tap());
             new_encoders.push((id.clone(), enc));
             Ok(out)
@@ -1271,10 +1276,11 @@ impl LiveControl {
                     ));
                 }
                 (OutputKind::Recording { dir }, Use::Record) => {
-                    planned.push((
-                        o.id.as_str().into(),
-                        Box::new(RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, dir)),
-                    ));
+                    let mut rec = RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, dir);
+                    if wgpu {
+                        rec = rec.from_feeds(&ctx.program);
+                    }
+                    planned.push((o.id.as_str().into(), Box::new(rec)));
                 }
                 (OutputKind::Srt { .. }, Use::Live) => {
                     warn!(output = %o.id, "SRT outputs arrive with the Venue profile; skipping")
