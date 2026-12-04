@@ -1,0 +1,889 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The wgpu program compositor (Phase 2 §2.5): every layer of the program in one render pass.
+//!
+//! Each layer is a textured quad. Its place, size, crop, rotation, alpha, mask and colour
+//! adjustment come from a per-layer uniform written every frame, so any of them can change on
+//! any frame without rebuilding anything. Layers are drawn in the order given, onto an RGBA
+//! canvas cleared to opaque black, with straight (not premultiplied) alpha, the way the GL
+//! compositor blends them.
+//!
+//! The canvas then goes to the encoders as NV12 (BT.709, limited range) at any number of output
+//! sizes, one small pass per plane. Sources come in as BGRA/RGBA (browser pages, images,
+//! windows) or NV12 (cameras), uploaded with [`Compositor::upload`]. This crate knows nothing of
+//! GStreamer or scenes: `castwright-media` decides what to draw where.
+
+use std::fmt;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("no GPU adapter: {0}")]
+    NoAdapter(String),
+    #[error("GPU device: {0}")]
+    Device(String),
+    #[error("GPU readback: {0}")]
+    Readback(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// The GPU everything renders on.
+pub struct Gpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    name: String,
+}
+
+impl Gpu {
+    /// The system's preferred high-performance adapter (Vulkan on Linux, Metal on macOS).
+    pub fn new() -> Result<Self, Error> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .map_err(|e| Error::NoAdapter(e.to_string()))?;
+        let name = adapter.get_info().name;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("castwright-compositor"),
+            ..Default::default()
+        }))
+        .map_err(|e| Error::Device(e.to_string()))?;
+        Ok(Self {
+            device,
+            queue,
+            name,
+        })
+    }
+
+    /// The adapter's name, for logs.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Debug for Gpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gpu").field("name", &self.name).finish()
+    }
+}
+
+/// How an NV12 source's YCbCr maps to RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum YuvMatrix {
+    /// HD video: H.264/H.265 cameras.
+    #[default]
+    Bt709Limited,
+    Bt709Full,
+    Bt601Limited,
+    /// JPEG: MJPEG webcams decode to this.
+    Bt601Full,
+}
+
+impl YuvMatrix {
+    /// (luma offset, luma scale, chroma scale) and (Cr→R, Cb→G, Cr→G, Cb→B).
+    fn coefficients(self) -> ([f32; 3], [f32; 4]) {
+        let (kr, kb, limited) = match self {
+            Self::Bt709Limited => (0.2126, 0.0722, true),
+            Self::Bt709Full => (0.2126, 0.0722, false),
+            Self::Bt601Limited => (0.299, 0.114, true),
+            Self::Bt601Full => (0.299, 0.114, false),
+        };
+        let kg = 1.0 - kr - kb;
+        let scale = if limited {
+            [16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0]
+        } else {
+            [0.0, 1.0, 1.0]
+        };
+        (
+            scale,
+            [
+                2.0 * (1.0 - kr),
+                2.0 * kb * (1.0 - kb) / kg,
+                2.0 * kr * (1.0 - kr) / kg,
+                2.0 * (1.0 - kb),
+            ],
+        )
+    }
+}
+
+/// A source frame in system memory. Strides are in bytes.
+#[derive(Debug, Clone, Copy)]
+pub enum Pixels<'a> {
+    Bgra {
+        data: &'a [u8],
+        stride: u32,
+    },
+    Rgba {
+        data: &'a [u8],
+        stride: u32,
+    },
+    Nv12 {
+        y: &'a [u8],
+        y_stride: u32,
+        uv: &'a [u8],
+        uv_stride: u32,
+        matrix: YuvMatrix,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Bgra,
+    Rgba,
+    Nv12(YuvMatrix),
+}
+
+/// A source's frame on the GPU. Re-uploading a frame of the same size and kind reuses it.
+#[derive(Debug)]
+pub struct SourceTexture {
+    kind: Kind,
+    width: u32,
+    height: u32,
+    a: wgpu::Texture,
+    a_view: wgpu::TextureView,
+    b_view: Option<wgpu::TextureView>,
+    b: Option<wgpu::Texture>,
+}
+
+impl SourceTexture {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+/// A layer's colour adjustment. [`Color::NEUTRAL`] leaves it unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub multiply: [f32; 3],
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+impl Color {
+    pub const NEUTRAL: Self = Self {
+        multiply: [1.0; 3],
+        brightness: 0.0,
+        contrast: 1.0,
+        saturation: 1.0,
+    };
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
+}
+
+/// A rectangle on the canvas, in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One layer to draw.
+#[derive(Debug, Clone, Copy)]
+pub struct Draw<'a> {
+    pub source: &'a SourceTexture,
+    /// Where the layer lands, after any rotation.
+    pub rect: Rect,
+    /// Source pixels trimmed off each edge before anything else: left, top, right, bottom.
+    pub crop: [u32; 4],
+    /// Clockwise degrees: 0, 90, 180 or 270.
+    pub rotation: u16,
+    pub alpha: f32,
+    pub color: Color,
+    /// An image whose alpha shapes the layer, stretched over [`Self::rect`].
+    pub mask: Option<&'a SourceTexture>,
+}
+
+impl<'a> Draw<'a> {
+    /// `source` stretched over `rect`, uncropped, unrotated, opaque.
+    pub fn new(source: &'a SourceTexture, rect: Rect) -> Self {
+        Self {
+            source,
+            rect,
+            crop: [0; 4],
+            rotation: 0,
+            alpha: 1.0,
+            color: Color::NEUTRAL,
+            mask: None,
+        }
+    }
+}
+
+/// Bytes of one layer's uniform (see `Layer` in the shader).
+const UNIFORM_SIZE: u64 = 128;
+
+const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// NV12 planes the canvas is converted into for one output size.
+#[derive(Debug)]
+pub struct Nv12Target {
+    width: u32,
+    height: u32,
+    y: wgpu::Texture,
+    uv: wgpu::Texture,
+    y_view: wgpu::TextureView,
+    uv_view: wgpu::TextureView,
+}
+
+impl Nv12Target {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+pub struct Compositor {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    width: u32,
+    height: u32,
+    canvas: wgpu::Texture,
+    canvas_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    layer_bgl: wgpu::BindGroupLayout,
+    p_rgba: wgpu::RenderPipeline,
+    p_nv12: wgpu::RenderPipeline,
+    out_bind: wgpu::BindGroup,
+    p_y: wgpu::RenderPipeline,
+    p_uv: wgpu::RenderPipeline,
+    uniforms: wgpu::Buffer,
+    uniform_stride: u64,
+    /// 1×1 opaque white: the mask of an unmasked layer, and the UV plane of an RGBA one.
+    white: SourceTexture,
+}
+
+impl fmt::Debug for Compositor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compositor")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+fn texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+/// Upload a `width`×`height` frame into `slot`, reusing its texture when the size and
+/// kind haven't changed.
+fn upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    slot: &mut Option<SourceTexture>,
+    width: u32,
+    height: u32,
+    pixels: Pixels<'_>,
+) -> Result<(), Error> {
+    if width == 0 || height == 0 {
+        return Err(Error::Invalid(format!("frame {width}×{height}")));
+    }
+    let kind = match pixels {
+        Pixels::Bgra { .. } => Kind::Bgra,
+        Pixels::Rgba { .. } => Kind::Rgba,
+        Pixels::Nv12 { matrix, .. } => Kind::Nv12(matrix),
+    };
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    // Check the data covers the frame before handing it to the GPU.
+    let need = |stride: u32, row: u32, rows: u32, len: usize, what: &str| {
+        let n = u64::from(stride) * u64::from(rows - 1) + u64::from(row);
+        if stride < row || (len as u64) < n {
+            Err(Error::Invalid(format!(
+                "{what}: {len} bytes at stride {stride} for {rows} rows of {row}"
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    match pixels {
+        Pixels::Bgra { data, stride } | Pixels::Rgba { data, stride } => {
+            need(stride, width * 4, height, data.len(), "RGBA frame")?
+        }
+        Pixels::Nv12 {
+            y,
+            y_stride,
+            uv,
+            uv_stride,
+            ..
+        } => {
+            need(y_stride, width, height, y.len(), "Y plane")?;
+            need(uv_stride, cw * 2, ch, uv.len(), "UV plane")?;
+        }
+    }
+    let reuse = slot
+        .as_ref()
+        .is_some_and(|t| (t.kind, t.width, t.height) == (kind, width, height));
+    if !reuse {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let (a, b) = match kind {
+            Kind::Bgra => (
+                texture(
+                    device,
+                    width,
+                    height,
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    usage,
+                ),
+                None,
+            ),
+            Kind::Rgba => (
+                texture(
+                    device,
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    usage,
+                ),
+                None,
+            ),
+            Kind::Nv12(_) => (
+                texture(device, width, height, wgpu::TextureFormat::R8Unorm, usage),
+                Some(texture(
+                    device,
+                    cw,
+                    ch,
+                    wgpu::TextureFormat::Rg8Unorm,
+                    usage,
+                )),
+            ),
+        };
+        *slot = Some(SourceTexture {
+            kind,
+            width,
+            height,
+            a_view: a.create_view(&Default::default()),
+            b_view: b.as_ref().map(|b| b.create_view(&Default::default())),
+            a,
+            b,
+        });
+    }
+    let t = slot.as_ref().expect("just filled");
+    let write = |tex: &wgpu::Texture, data: &[u8], stride: u32| {
+        queue.write_texture(
+            tex.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+            tex.size(),
+        );
+    };
+    match pixels {
+        Pixels::Bgra { data, stride } | Pixels::Rgba { data, stride } => write(&t.a, data, stride),
+        Pixels::Nv12 {
+            y,
+            y_stride,
+            uv,
+            uv_stride,
+            ..
+        } => {
+            write(&t.a, y, y_stride);
+            write(t.b.as_ref().expect("NV12 has a UV plane"), uv, uv_stride);
+        }
+    }
+    Ok(())
+}
+fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+impl Compositor {
+    /// A compositor with a `width`×`height` canvas.
+    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self, Error> {
+        if width == 0 || height == 0 {
+            return Err(Error::Invalid(format!("canvas {width}×{height}")));
+        }
+        let device = gpu.device.clone();
+        let canvas = texture(
+            &device,
+            width,
+            height,
+            CANVAS_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let canvas_view = canvas.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cw-linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders.wgsl"));
+        let layer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cw-layer"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(UNIFORM_SIZE),
+                    },
+                    count: None,
+                },
+                sampler_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
+            ],
+        });
+        let out_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cw-out"),
+            entries: &[sampler_entry(0), tex_entry(1)],
+        });
+        let pipe = |bgl: &wgpu::BindGroupLayout,
+                    vs: &str,
+                    fs: &str,
+                    format: wgpu::TextureFormat,
+                    blend: Option<wgpu::BlendState>| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(bgl)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let p_rgba = pipe(&layer_bgl, "vs_layer", "fs_rgba", CANVAS_FORMAT, blend);
+        let p_nv12 = pipe(&layer_bgl, "vs_layer", "fs_nv12", CANVAS_FORMAT, blend);
+        let p_y = pipe(
+            &out_bgl,
+            "vs_full",
+            "fs_y",
+            wgpu::TextureFormat::R8Unorm,
+            None,
+        );
+        let p_uv = pipe(
+            &out_bgl,
+            "vs_full",
+            "fs_uv",
+            wgpu::TextureFormat::Rg8Unorm,
+            None,
+        );
+        let out_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cw-out"),
+            layout: &out_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&canvas_view),
+                },
+            ],
+        });
+        let uniform_stride = UNIFORM_SIZE.max(u64::from(
+            device.limits().min_uniform_buffer_offset_alignment,
+        ));
+        let uniforms = Self::uniform_buffer(&device, uniform_stride, 32);
+        let mut white = None;
+        upload(
+            &device,
+            &gpu.queue,
+            &mut white,
+            1,
+            1,
+            Pixels::Rgba {
+                data: &[255; 4],
+                stride: 4,
+            },
+        )?;
+        let white = white.expect("uploaded");
+        Ok(Self {
+            device,
+            queue: gpu.queue.clone(),
+            width,
+            height,
+            canvas,
+            canvas_view,
+            sampler,
+            layer_bgl,
+            p_rgba,
+            p_nv12,
+            out_bind,
+            p_y,
+            p_uv,
+            uniforms,
+            uniform_stride,
+            white,
+        })
+    }
+
+    fn uniform_buffer(device: &wgpu::Device, stride: u64, layers: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cw-layers"),
+            size: stride * layers,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Upload a `width`×`height` frame into `slot`, reusing its texture when the size and
+    /// kind haven't changed.
+    pub fn upload(
+        &self,
+        slot: &mut Option<SourceTexture>,
+        width: u32,
+        height: u32,
+        pixels: Pixels<'_>,
+    ) -> Result<(), Error> {
+        upload(&self.device, &self.queue, slot, width, height, pixels)
+    }
+
+    fn layer_uniform(&self, d: &Draw<'_>) -> [u8; UNIFORM_SIZE as usize] {
+        let (sw, sh) = (d.source.width as f32, d.source.height as f32);
+        let [cl, ct, cr, cb] = d.crop.map(|c| c as f32);
+        let crop = [
+            (cl / sw).min(1.0),
+            (ct / sh).min(1.0),
+            (1.0 - cr / sw).max(0.0),
+            (1.0 - cb / sh).max(0.0),
+        ];
+        let (yuv0, yuv1) = match d.source.kind {
+            Kind::Nv12(m) => {
+                let (s, k) = m.coefficients();
+                ([s[0], s[1], s[2], 0.0], k)
+            }
+            _ => ([0.0; 4], [0.0; 4]),
+        };
+        let c = d.color;
+        let floats: [f32; 26] = [
+            d.rect.x,
+            d.rect.y,
+            d.rect.width,
+            d.rect.height,
+            crop[0],
+            crop[1],
+            crop[2],
+            crop[3],
+            c.multiply[0],
+            c.multiply[1],
+            c.multiply[2],
+            c.brightness,
+            c.contrast,
+            c.saturation,
+            d.alpha.clamp(0.0, 1.0),
+            0.0,
+            yuv0[0],
+            yuv0[1],
+            yuv0[2],
+            yuv0[3],
+            yuv1[0],
+            yuv1[1],
+            yuv1[2],
+            yuv1[3],
+            self.width as f32,
+            self.height as f32,
+        ];
+        let mut out = [0u8; UNIFORM_SIZE as usize];
+        for (i, f) in floats.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let rotation = u32::from(d.rotation % 360);
+        out[104..108].copy_from_slice(&rotation.to_le_bytes());
+        out
+    }
+
+    /// Draw `layers`, bottom first, onto a black canvas.
+    pub fn render(&mut self, layers: &[Draw<'_>]) -> Result<(), Error> {
+        for d in layers {
+            if d.rotation % 90 != 0 {
+                return Err(Error::Invalid(format!("rotation {}°", d.rotation)));
+            }
+        }
+        let layers: Vec<&Draw<'_>> = layers
+            .iter()
+            .filter(|d| d.alpha > 0.0 && d.rect.width > 0.0 && d.rect.height > 0.0)
+            .collect();
+        let needed = self.uniform_stride * layers.len().max(1) as u64;
+        if needed > self.uniforms.size() {
+            self.uniforms = Self::uniform_buffer(
+                &self.device,
+                self.uniform_stride,
+                (layers.len() as u64).next_power_of_two(),
+            );
+        }
+        let mut data = vec![0u8; needed as usize];
+        for (i, d) in layers.iter().enumerate() {
+            let at = i * self.uniform_stride as usize;
+            data[at..at + UNIFORM_SIZE as usize].copy_from_slice(&self.layer_uniform(d));
+        }
+        self.queue.write_buffer(&self.uniforms, 0, &data);
+        let binds: Vec<wgpu::BindGroup> = layers
+            .iter()
+            .map(|d| {
+                let b = d.source.b_view.as_ref().unwrap_or(&self.white.a_view);
+                let mask = d.mask.map_or(&self.white.a_view, |m| &m.a_view);
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.layer_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.uniforms,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(UNIFORM_SIZE),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&d.source.a_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(b),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(mask),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cw-composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.canvas_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            for (i, (d, bind)) in layers.iter().zip(&binds).enumerate() {
+                pass.set_pipeline(match d.source.kind {
+                    Kind::Nv12(_) => &self.p_nv12,
+                    _ => &self.p_rgba,
+                });
+                pass.set_bind_group(0, bind, &[(i as u64 * self.uniform_stride) as u32]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+        Ok(())
+    }
+
+    /// NV12 planes for a `width`×`height` output (even sides).
+    pub fn nv12_target(&self, width: u32, height: u32) -> Result<Nv12Target, Error> {
+        if width == 0 || height == 0 || width % 2 == 1 || height % 2 == 1 {
+            return Err(Error::Invalid(format!("NV12 output {width}×{height}")));
+        }
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let y = texture(
+            &self.device,
+            width,
+            height,
+            wgpu::TextureFormat::R8Unorm,
+            usage,
+        );
+        let uv = texture(
+            &self.device,
+            width / 2,
+            height / 2,
+            wgpu::TextureFormat::Rg8Unorm,
+            usage,
+        );
+        Ok(Nv12Target {
+            width,
+            height,
+            y_view: y.create_view(&Default::default()),
+            uv_view: uv.create_view(&Default::default()),
+            y,
+            uv,
+        })
+    }
+
+    /// Convert the canvas into `targets`, scaling to each one's size.
+    pub fn convert(&self, targets: &[&Nv12Target]) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for t in targets {
+            for (view, pipeline) in [(&t.y_view, &self.p_y), (&t.uv_view, &self.p_uv)] {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("cw-nv12"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.out_bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// Read an NV12 target back: the Y plane then the UV plane, rows `width` bytes apart.
+    pub fn read_nv12(&self, target: &Nv12Target, out: &mut Vec<u8>) -> Result<(), Error> {
+        out.clear();
+        self.read_texture(&target.y, 1, out)?;
+        self.read_texture(&target.uv, 2, out)
+    }
+
+    /// Read the canvas back as tightly packed RGBA.
+    pub fn read_canvas(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        self.read_texture(&self.canvas, 4, &mut out)?;
+        Ok(out)
+    }
+
+    /// Append `tex`'s texels to `out`, tightly packed (`bpp` bytes each).
+    fn read_texture(&self, tex: &wgpu::Texture, bpp: u32, out: &mut Vec<u8>) -> Result<(), Error> {
+        let (w, h) = (tex.width(), tex.height());
+        let row = w * bpp;
+        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cw-readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: None,
+                },
+            },
+            tex.size(),
+        );
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map_err(|e| Error::Readback(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| Error::Readback(e.to_string()))?
+            .map_err(|e| Error::Readback(e.to_string()))?;
+        {
+            let data = buf
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| Error::Readback(format!("{e:?}")))?;
+            out.reserve((row * h) as usize);
+            for r in data.chunks_exact(padded as usize) {
+                out.extend_from_slice(&r[..row as usize]);
+            }
+        }
+        buf.unmap();
+        Ok(())
+    }
+}

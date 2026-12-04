@@ -1,0 +1,17 @@
+[package]
+name = "castwright-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The wgpu program compositor: every layer of the program in one render pass."
+
+[lints]
+workspace = true
+
+[dependencies]
+pollster = "0.4"
+thiserror.workspace = true
+wgpu = "30"
