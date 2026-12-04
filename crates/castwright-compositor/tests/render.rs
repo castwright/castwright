@@ -4,9 +4,25 @@
 
 use castwright_compositor::{Color, Compositor, Draw, Gpu, Pixels, Rect, SourceTexture, YuvMatrix};
 
-fn gpu() -> Option<Gpu> {
+/// The GPU for one test, held alone: tests take turns, because lavapipe 26.2 has crashed
+/// with several devices working at once, and the engine only ever has one.
+struct TestGpu {
+    gpu: Gpu,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for TestGpu {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        &self.gpu
+    }
+}
+
+fn gpu() -> Option<TestGpu> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     match Gpu::new() {
-        Ok(g) => Some(g),
+        Ok(gpu) => Some(TestGpu { gpu, _turn: turn }),
         Err(e) if std::env::var_os("CW_REQUIRE_GPU").is_some() => panic!("{e}"),
         Err(e) => {
             eprintln!("skipping: {e}");
