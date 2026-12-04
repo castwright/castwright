@@ -38,6 +38,11 @@ pub struct Config {
 pub struct Layer<'a> {
     pub source: &'a Source,
     pub item: &'a crate::model::SceneItem,
+    /// Which of the scene's own items (0 = bottom) this layer comes from: the item itself, or
+    /// the nested scene that holds it.
+    pub top_item: usize,
+    /// That top-level item is shown. Always true from [`Config::layers`].
+    pub shown: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -300,7 +305,17 @@ impl Config {
     /// Audio-only sources and hidden items are left out. Call on a validated config (no loops).
     pub fn layers(&self, scene: &Id) -> Vec<Layer<'_>> {
         let mut out = Vec::new();
-        self.collect_layers(scene, &mut out, 0);
+        self.collect_layers(scene, &mut out, 0, None);
+        out.retain(|l| l.shown);
+        out
+    }
+
+    /// Like [`Config::layers`], but the scene's own hidden items are kept, marked not
+    /// [`Layer::shown`], so they can be shown while it runs. Hidden items inside nested scenes
+    /// still leave nothing.
+    pub fn all_layers(&self, scene: &Id) -> Vec<Layer<'_>> {
+        let mut out = Vec::new();
+        self.collect_layers(scene, &mut out, 0, None);
         out
     }
 
@@ -368,21 +383,41 @@ impl Config {
         }
     }
 
-    fn collect_layers<'a>(&'a self, scene: &Id, out: &mut Vec<Layer<'a>>, depth: usize) {
+    /// `top`: the top-level item (index, shown) everything collected here belongs to; `None`
+    /// at the top, where hidden items are kept and marked.
+    fn collect_layers<'a>(
+        &'a self,
+        scene: &Id,
+        out: &mut Vec<Layer<'a>>,
+        depth: usize,
+        top: Option<(usize, bool)>,
+    ) {
         let Some(scene) = self.scene(scene) else {
             return;
         };
         if depth > 16 {
             return; // validation rejects loops; this is a backstop
         }
-        for item in scene.items.iter().filter(|i| i.visible) {
+        for (i, item) in scene.items.iter().enumerate() {
+            let (top_item, shown) = match top {
+                Some(t) if item.visible => t,
+                Some(_) => continue,
+                None => (i, item.visible),
+            };
             match item.target() {
-                Some(ItemTarget::Scene(id)) => self.collect_layers(id, out, depth + 1),
+                Some(ItemTarget::Scene(id)) => {
+                    self.collect_layers(id, out, depth + 1, Some((top_item, shown)))
+                }
                 Some(ItemTarget::Source(id)) => {
                     if let Some(source) = self.source(id)
                         && source.kind.has_video()
                     {
-                        out.push(Layer { source, item });
+                        out.push(Layer {
+                            source,
+                            item,
+                            top_item,
+                            shown,
+                        });
                     }
                 }
                 None => {}

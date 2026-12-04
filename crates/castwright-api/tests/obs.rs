@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use castwright_api::{
-    Api, Catalog, CatalogUnit, Controls, Live, Named, Program, StripChange, StripInfo, SwitchError,
-    Transition,
+    Api, Catalog, CatalogUnit, Controls, Live, Named, Program, SceneItemInfo, SceneItems,
+    StripChange, StripInfo, SwitchError, Transition,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -58,6 +58,41 @@ impl castwright_api::Audio for FakeAudio {
     }
 }
 
+/// Scope Camera holds a camera, a nested background scene and two copies of a logo.
+struct FakeItems(Mutex<Vec<SceneItemInfo>>);
+impl FakeItems {
+    fn new() -> Self {
+        let item = |id, source: &str, name: &str, is_scene, enabled| SceneItemInfo {
+            id,
+            source: source.into(),
+            name: name.into(),
+            is_scene,
+            enabled,
+        };
+        Self(Mutex::new(vec![
+            item(1, "overhead", "Overhead Camera", true, true),
+            item(2, "pixy", "PIXY", false, true),
+            item(3, "logo", "Logo", false, false),
+            item(4, "logo", "Logo", false, true),
+        ]))
+    }
+}
+impl SceneItems for FakeItems {
+    fn items(&self, scene: &str) -> Option<Vec<SceneItemInfo>> {
+        (scene == "scope").then(|| self.0.lock().unwrap().clone())
+    }
+    fn set_enabled(&self, scene: &str, id: u32, enabled: bool) -> Result<(), String> {
+        let mut items = self.0.lock().unwrap();
+        match items.iter_mut().find(|i| scene == "scope" && i.id == id) {
+            Some(i) => {
+                i.enabled = enabled;
+                Ok(())
+            }
+            None => Err("no such item".into()),
+        }
+    }
+}
+
 const PASSWORD: &str = "bench-password";
 
 /// Both listeners over one set of controls; returns (native, obs) addresses.
@@ -80,6 +115,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                 offset_ms: 0,
                 peak_db: None,
             })))),
+            scene_items: Some(Arc::new(FakeItems::new())),
             token: None,
             catalog: Catalog {
                 scenes: vec![
@@ -341,4 +377,133 @@ async fn stream_inputs_stats_and_unknown_requests() {
     let results = b["results"].as_array().unwrap();
     assert_eq!(results.len(), 2, "halts at the failure");
     assert_eq!(results[1]["requestStatus"]["code"], 204);
+}
+
+#[tokio::test]
+async fn a_stream_deck_lists_and_toggles_scene_items() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+
+    let r = request(
+        &mut ws,
+        "GetSceneItemList",
+        json!({"sceneName": "Scope Camera"}),
+    )
+    .await;
+    let items = r["responseData"]["sceneItems"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["sceneItemId"], 1);
+    assert_eq!(
+        items[0]["sceneItemIndex"], 0,
+        "bottom first, as OBS lists them"
+    );
+    assert_eq!(items[0]["sourceName"], "Overhead Camera");
+    assert_eq!(items[0]["sourceType"], "OBS_SOURCE_TYPE_SCENE");
+    assert_eq!(items[1]["sourceName"], "PIXY");
+    assert_eq!(items[1]["sourceType"], "OBS_SOURCE_TYPE_INPUT");
+    assert_eq!(items[2]["sceneItemEnabled"], false);
+
+    let id = |r: Value| r["responseData"]["sceneItemId"].clone();
+    let find = |name: &str, offset: i64| json!({"sceneName": "Scope Camera", "sourceName": name, "searchOffset": offset});
+    assert_eq!(
+        id(request(&mut ws, "GetSceneItemId", find("PIXY", 0)).await),
+        2
+    );
+    assert_eq!(
+        id(request(&mut ws, "GetSceneItemId", find("Logo", 0)).await),
+        3
+    );
+    assert_eq!(
+        id(request(&mut ws, "GetSceneItemId", find("Logo", 1)).await),
+        4
+    );
+    assert_eq!(
+        id(request(&mut ws, "GetSceneItemId", find("Logo", -1)).await),
+        4
+    );
+    assert_eq!(
+        id(request(&mut ws, "GetSceneItemId", find("pixy", 0)).await),
+        2,
+        "by uuid"
+    );
+
+    let r = request(
+        &mut ws,
+        "SetSceneItemEnabled",
+        json!({"sceneUuid": "scope", "sceneItemId": 2, "sceneItemEnabled": false}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    let ev = next_op(&mut ws, 5, |d| {
+        d["eventType"] == "SceneItemEnableStateChanged"
+    })
+    .await;
+    assert_eq!(
+        ev["eventData"],
+        json!({"sceneName": "Scope Camera", "sceneUuid": "scope", "sceneItemId": 2, "sceneItemEnabled": false})
+    );
+    let r = request(
+        &mut ws,
+        "GetSceneItemEnabled",
+        json!({"sceneName": "Scope Camera", "sceneItemId": 2}),
+    )
+    .await;
+    assert_eq!(r["responseData"]["sceneItemEnabled"], false);
+}
+
+#[tokio::test]
+async fn scene_item_requests_that_cant_be_met_say_why() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let cases = [
+        ("GetSceneItemList", json!({}), 300),
+        ("GetSceneItemList", json!({"sceneName": "Nope"}), 600),
+        ("GetSceneItemId", json!({"sceneName": "Scope Camera"}), 300),
+        (
+            "GetSceneItemId",
+            json!({"sceneName": "Scope Camera", "sourceName": "Nope"}),
+            600,
+        ),
+        (
+            "GetSceneItemId",
+            json!({"sceneName": "Scope Camera", "sourceName": "Logo", "searchOffset": 5}),
+            600,
+        ),
+        (
+            "GetSceneItemId",
+            json!({"sceneName": "Scope Camera", "sourceName": "Logo", "searchOffset": -2}),
+            402,
+        ),
+        (
+            "GetSceneItemEnabled",
+            json!({"sceneName": "Scope Camera"}),
+            300,
+        ),
+        (
+            "GetSceneItemEnabled",
+            json!({"sceneName": "Scope Camera", "sceneItemId": "2"}),
+            401,
+        ),
+        (
+            "GetSceneItemEnabled",
+            json!({"sceneName": "Scope Camera", "sceneItemId": 9}),
+            600,
+        ),
+        (
+            "SetSceneItemEnabled",
+            json!({"sceneName": "Scope Camera", "sceneItemId": 2}),
+            300,
+        ),
+        (
+            "SetSceneItemEnabled",
+            json!({"sceneName": "Scope Camera", "sceneItemId": 2, "sceneItemEnabled": "no"}),
+            401,
+        ),
+    ];
+    for (kind, data, want) in cases {
+        let r = request(&mut ws, kind, data.clone()).await;
+        assert_eq!(r["requestStatus"]["code"], want, "{kind} {data} → {r}");
+    }
 }
