@@ -597,7 +597,8 @@ fn scene_layers(
 }
 
 /// Keeps the browser helper told which pages are on program: those repaint at their rate, the
-/// rest once a second. Sends on every change, and everything every few seconds so a restarted
+/// rest once a second. Also sets which sources the mixer hears. Both follow items shown or
+/// hidden while running. Sends on every change, and everything every few seconds so a restarted
 /// helper (whose pages open active) catches up.
 #[cfg(target_os = "linux")]
 async fn follow_program(
@@ -618,15 +619,19 @@ async fn follow_program(
             .into_iter()
             .map(castwright_core::model::Id::new)
             .collect();
+        // Items shown or hidden while running count, as the compositor has them.
+        let shown = |scene: &castwright_core::model::Id, item: usize| {
+            control.item_shown(scene.as_str(), item)
+        };
         // Audio: a source is heard while a scene showing it is on program (both, mid-fade).
         let heard: Vec<(&str, bool)> = config
-            .audio_activity(&showing)
+            .audio_activity_with(&showing, &shown)
             .into_iter()
             .map(|(id, on)| (id.as_str(), on))
             .collect();
         mix.set_on_air(&heard);
         let pages: Vec<(String, bool)> = config
-            .browser_activity(&showing)
+            .browser_activity_with(&showing, &shown)
             .into_iter()
             .map(|(id, on)| (id.as_str().to_string(), on))
             .collect();
