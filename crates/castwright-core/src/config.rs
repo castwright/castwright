@@ -33,6 +33,12 @@ pub struct Config {
     pub extra: toml::Table,
 }
 
+/// Whether item `index` of scene `id` is shown right now, when that differs from (or may
+/// differ from) the config: `None` keeps the config's visibility.
+pub type ItemShown<'a> = &'a dyn Fn(&Id, usize) -> Option<bool>;
+
+const NO_OVERRIDE: ItemShown<'static> = &|_, _| None;
+
 /// One layer of a flattened scene: a video source and the item that places it.
 #[derive(Debug, Clone, Copy)]
 pub struct Layer<'a> {
@@ -322,9 +328,20 @@ impl Config {
     /// Every browser source, and whether it's visible in one of the `showing` scenes. The
     /// engine lets pages that aren't on program repaint slowly.
     pub fn browser_activity(&self, showing: &[Id]) -> Vec<(&Id, bool)> {
+        self.browser_activity_with(showing, &|_, _| None)
+    }
+
+    /// [`Config::browser_activity`] with the scenes' own items shown or hidden as `shown` says
+    /// (scene id, item index → shown), for items toggled while running. `None` keeps the
+    /// config's visibility.
+    pub fn browser_activity_with(&self, showing: &[Id], shown: ItemShown<'_>) -> Vec<(&Id, bool)> {
         let on: std::collections::BTreeSet<&Id> = showing
             .iter()
-            .flat_map(|s| self.layers(s))
+            .flat_map(|s| {
+                self.all_layers(s)
+                    .into_iter()
+                    .filter(move |l| shown(s, l.top_item).unwrap_or(l.shown))
+            })
             .map(|l| &l.source.id)
             .collect();
         self.sources
@@ -338,13 +355,19 @@ impl Config {
     /// program: a source placed in scenes is heard only while one of them shows it (as in
     /// OBS); one placed in none is always heard.
     pub fn audio_activity(&self, showing: &[Id]) -> Vec<(&Id, bool)> {
+        self.audio_activity_with(showing, &|_, _| None)
+    }
+
+    /// [`Config::audio_activity`] with the scenes' own items shown or hidden as `shown` says,
+    /// as in [`Config::browser_activity_with`]. A hidden item isn't heard, as in OBS.
+    pub fn audio_activity_with(&self, showing: &[Id], shown: ItemShown<'_>) -> Vec<(&Id, bool)> {
         let mut placed = std::collections::BTreeSet::new();
         for scene in &self.scenes {
-            self.collect_sources(&scene.id, false, &mut placed, 0);
+            self.collect_sources(&scene.id, None, &mut placed, 0);
         }
         let mut on = std::collections::BTreeSet::new();
         for scene in showing {
-            self.collect_sources(scene, true, &mut on, 0);
+            self.collect_sources(scene, Some(shown), &mut on, 0);
         }
         self.sources
             .iter()
@@ -353,12 +376,13 @@ impl Config {
             .collect()
     }
 
-    /// The sources in a scene, nested scenes included; with `visible_only`, hidden items and
-    /// everything under them are left out.
+    /// The sources in a scene, nested scenes included. With `visible`, hidden items and
+    /// everything under them are left out; it can override the visibility of the scene's own
+    /// items (not those of nested scenes).
     fn collect_sources<'a>(
         &'a self,
         scene: &Id,
-        visible_only: bool,
+        visible: Option<ItemShown<'_>>,
         out: &mut std::collections::BTreeSet<&'a Id>,
         depth: usize,
     ) {
@@ -368,10 +392,21 @@ impl Config {
         if depth > 16 {
             return; // validation rejects loops; this is a backstop
         }
-        for item in scene.items.iter().filter(|i| i.visible || !visible_only) {
+        for (i, item) in scene.items.iter().enumerate() {
+            if let Some(shown) = visible {
+                let own = if depth == 0 {
+                    shown(&scene.id, i)
+                } else {
+                    None
+                };
+                if !own.unwrap_or(item.visible) {
+                    continue;
+                }
+            }
             match item.target() {
                 Some(ItemTarget::Scene(id)) => {
-                    self.collect_sources(id, visible_only, out, depth + 1)
+                    let nested: Option<ItemShown<'_>> = visible.map(|_| NO_OVERRIDE);
+                    self.collect_sources(id, nested, out, depth + 1)
                 }
                 Some(ItemTarget::Source(id)) => {
                     if let Some(s) = self.source(id) {

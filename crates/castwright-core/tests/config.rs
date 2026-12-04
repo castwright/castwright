@@ -498,3 +498,51 @@ fn source_volume_round_trips_and_defaults_to_unity() {
     let back = Config::from_toml(&text).unwrap();
     assert_eq!(back.source(&id("music")).unwrap().volume, 0.305);
 }
+
+#[test]
+fn items_toggled_while_running_decide_audio_and_page_rate() {
+    use castwright_core::model::ItemTarget;
+    let c = Config::from_toml(BENCH).unwrap();
+    // Item index of `source` among the scene's own items.
+    let index = |scene: &str, source: &str| {
+        c.scene(&id(scene))
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| matches!(i.target(), Some(ItemTarget::Source(s)) if s.as_str() == source))
+            .unwrap()
+    };
+    let on = |list: Vec<(&Id, bool)>, source: &str| {
+        list.into_iter()
+            .find(|(s, _)| s.as_str() == source)
+            .map(|(_, on)| on)
+            .unwrap()
+    };
+    let (mic, meter) = (index("scope", "mic"), index("scope", "hud-meter"));
+    let hide = move |scene: &Id, i: usize| {
+        (scene.as_str() == "scope" && (i == mic || i == meter)).then_some(false)
+    };
+    let scope = [id("scope")];
+    assert!(on(c.audio_activity(&scope), "mic"));
+    assert!(
+        !on(c.audio_activity_with(&scope, &hide), "mic"),
+        "hidden: not heard"
+    );
+    assert!(on(c.browser_activity(&scope), "hud-meter"));
+    assert!(
+        !on(c.browser_activity_with(&scope, &hide), "hud-meter"),
+        "hidden: repaints slowly"
+    );
+    // Another scene's toggles don't touch this one.
+    let other = |scene: &Id, _: usize| (scene.as_str() == "logic-analyzer").then_some(false);
+    assert!(on(c.audio_activity_with(&scope, &other), "mic"));
+
+    // logic-analyzer hides the meter in the config; showing it while running counts.
+    let la_meter = index("logic-analyzer", "hud-meter");
+    let show = move |scene: &Id, i: usize| {
+        (scene.as_str() == "logic-analyzer" && i == la_meter).then_some(true)
+    };
+    let la = [id("logic-analyzer")];
+    assert!(!on(c.browser_activity(&la), "hud-meter"));
+    assert!(on(c.browser_activity_with(&la, &show), "hud-meter"));
+}
