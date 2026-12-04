@@ -84,6 +84,7 @@ pub fn canvas_from_basic_ini(ini: &str) -> Option<Canvas> {
         width: num("BaseCX")? as u32,
         height: num("BaseCY")? as u32,
         fps: fps.round().max(1.0) as u32,
+        ..Canvas::default()
     })
 }
 
@@ -796,7 +797,8 @@ mod tests {
             Some(Canvas {
                 width: 1920,
                 height: 1080,
-                fps: 30
+                fps: 30,
+                ..Canvas::default()
             })
         );
         let common = ini.replace("FPSType=2", "FPSType=0");

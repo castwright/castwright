@@ -24,6 +24,8 @@ pub mod screenshot;
 #[cfg(feature = "gst")]
 pub mod srt;
 #[cfg(feature = "gst")]
+pub mod wgpu_compositor;
+#[cfg(feature = "gst")]
 pub mod window_capture;
 
 /// What this machine's GStreamer can do, which decides how pipelines are built.

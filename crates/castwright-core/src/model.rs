@@ -35,6 +35,26 @@ pub struct Canvas {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Which compositor draws the program. `gl` until the wgpu one is proven on the bench.
+    #[serde(default, skip_serializing_if = "CompositorKind::is_default")]
+    pub compositor: CompositorKind,
+}
+
+/// The program compositor's implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompositorKind {
+    /// GStreamer's `glvideomixer` (the software `compositor` without OpenGL).
+    #[default]
+    Gl,
+    /// Every layer in one wgpu render pass (`castwright-compositor`).
+    Wgpu,
+}
+
+impl CompositorKind {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for Canvas {
@@ -43,6 +63,7 @@ impl Default for Canvas {
             width: 1920,
             height: 1080,
             fps: 60,
+            compositor: CompositorKind::default(),
         }
     }
 }

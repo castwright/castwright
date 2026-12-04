@@ -59,20 +59,44 @@ fn adjust(rgb: vec3f) -> vec3f {
     return clamp(c, vec3f(0.0), vec3f(1.0));
 }
 
+// Half the offset between the four taps a shrunk layer is filtered with, along one screen
+// axis. `d` is how far the source coordinate moves per canvas pixel. At 1:1 or larger the
+// spread is zero (one plain bilinear sample, so text stays crisp); from 2:1 down the four
+// bilinear taps cover the footprint, so a camera shrunk to a corner doesn't shimmer.
+fn spread(d: vec2f, size: vec2f) -> vec2f {
+    let texels = length(d * size);
+    return d * 0.25 * clamp(texels - 1.0, 0.0, 1.0);
+}
+
 fn layer_alpha(a: f32, muv: vec2f) -> f32 {
     return a * L.adj.z * textureSample(mask_t, samp, muv).a;
 }
 
 @fragment
 fn fs_rgba(v: VOut) -> @location(0) vec4f {
-    let c = textureSample(tex_a, samp, v.uv);
+    let size = vec2f(textureDimensions(tex_a));
+    let ox = spread(dpdx(v.uv), size);
+    let oy = spread(dpdy(v.uv), size);
+    let c = 0.25 * (textureSample(tex_a, samp, v.uv - ox - oy) + textureSample(tex_a, samp, v.uv + ox - oy)
+        + textureSample(tex_a, samp, v.uv - ox + oy) + textureSample(tex_a, samp, v.uv + ox + oy));
     return vec4f(adjust(c.rgb), layer_alpha(c.a, v.muv));
 }
 
 @fragment
 fn fs_nv12(v: VOut) -> @location(0) vec4f {
-    let y = (textureSample(tex_a, samp, v.uv).r - L.yuv0.x) * L.yuv0.y;
-    let c = (textureSample(tex_b, samp, v.uv).rg - vec2f(128.0 / 255.0)) * L.yuv0.z;
+    let size = vec2f(textureDimensions(tex_a));
+    let ox = spread(dpdx(v.uv), size);
+    let oy = spread(dpdy(v.uv), size);
+    let a = v.uv - ox - oy;
+    let b = v.uv + ox - oy;
+    let e = v.uv - ox + oy;
+    let f = v.uv + ox + oy;
+    let ys = 0.25 * (textureSample(tex_a, samp, a).r + textureSample(tex_a, samp, b).r
+        + textureSample(tex_a, samp, e).r + textureSample(tex_a, samp, f).r);
+    let cs = 0.25 * (textureSample(tex_b, samp, a).rg + textureSample(tex_b, samp, b).rg
+        + textureSample(tex_b, samp, e).rg + textureSample(tex_b, samp, f).rg);
+    let y = (ys - L.yuv0.x) * L.yuv0.y;
+    let c = (cs - vec2f(128.0 / 255.0)) * L.yuv0.z;
     let rgb = vec3f(
         y + L.yuv1.x * c.y,
         y - L.yuv1.y * c.x - L.yuv1.z * c.y,
