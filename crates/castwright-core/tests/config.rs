@@ -387,6 +387,29 @@ fn layers_flatten_nested_scenes_and_skip_audio_and_hidden() {
 }
 
 #[test]
+fn all_layers_keep_the_scenes_own_hidden_items_to_show_later() {
+    let c = Config::from_toml(BENCH).unwrap();
+    let layers: Vec<_> = c
+        .all_layers(&id("logic-analyzer"))
+        .iter()
+        .map(|l| (l.source.id.as_str().to_string(), l.top_item, l.shown))
+        .collect();
+    // Item 0 is the nested overhead-bg scene (its mevo); item 2, hud-meter, is hidden.
+    assert_eq!(
+        layers,
+        [
+            ("mevo".to_string(), 0, true),
+            ("pulseview".to_string(), 1, true),
+            ("hud-meter".to_string(), 2, false),
+        ]
+    );
+    assert!(
+        c.layers(&id("logic-analyzer")).iter().all(|l| l.shown),
+        "layers() still leaves hidden items out"
+    );
+}
+
+#[test]
 fn program_scene_must_exist() {
     let p = problems("schema_version = 1\nprogram_scene = \"nope\"\n");
     assert_eq!(p, vec![Problem::UnknownProgramScene { scene: id("nope") }]);
