@@ -83,6 +83,7 @@ pub fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
                     width: w as u32,
                     height: h as u32,
                     fps,
+                    ..Canvas::default()
                 },
                 _ => base.as_ref().map(|b| b.canvas.clone()).unwrap_or_default(),
             }

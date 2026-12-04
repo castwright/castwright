@@ -236,6 +236,36 @@ fn bgra_pages_come_out_the_right_colour() {
     assert_px(&c.read_canvas().unwrap(), 32, 16, BLUE);
 }
 
+#[test]
+fn shrunk_layers_are_filtered_and_unscaled_ones_stay_sharp() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    // One-pixel black and white stripes shrunk 3:1. A single bilinear tap lands on one stripe
+    // per pixel and comes out as full black/white bars. Even an ideal 3-texel box leaves
+    // 85/170 bars (three texels can't average evenly); the four taps give 64/191.
+    let stripes = rgba(&c, 96, 16, |x, _| {
+        if x % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] }
+    });
+    let sharp = rgba(&c, 32, 16, |x, _| {
+        if x % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] }
+    });
+    c.render(&[
+        Draw::new(&stripes, rect(0.0, 0.0, 32.0, 16.0)),
+        Draw::new(&sharp, rect(32.0, 0.0, 32.0, 16.0)),
+    ])
+    .unwrap();
+    let px = c.read_canvas().unwrap();
+    for x in 2..30 {
+        let (v, next) = (at(&px, x, 8)[0], at(&px, x + 1, 8)[0]);
+        assert!((40..=215).contains(&v), "shrunk x={x}: {v}");
+        assert!(v.abs_diff(next) <= 150, "shrunk x={x}: {v} next to {next}");
+    }
+    for x in 32..64 {
+        let want = if x % 2 == 0 { 0 } else { 255 };
+        assert_px(&px, x, 8, [want, want, want, 255]);
+    }
+}
+
 /// A flat NV12 frame of one colour, with padded strides like a decoder's.
 fn nv12(c: &Compositor, y: u8, u: u8, v: u8, matrix: YuvMatrix) -> SourceTexture {
     let (w, h, stride) = (16u32, 16u32, 32u32);

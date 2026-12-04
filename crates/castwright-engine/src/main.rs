@@ -817,26 +817,53 @@ fn program_unit(
         .map(|s| scene_layers(config, &s.id))
         .collect();
     let c = &config.canvas;
-    let mut unit = CompositorUnit::with_scenes(
-        Canvas {
-            width: c.width,
-            height: c.height,
-            fps: c.fps,
-        },
-        &scenes,
-        start.as_str(),
-        ctx.frames.clone(),
-        ctx.caps,
-    )?;
-    if let Some(png) = std::env::var_os("CASTWRIGHT_PROGRAM_PREVIEW") {
-        unit = unit.preview_png(png);
-    }
+    let canvas = Canvas {
+        width: c.width,
+        height: c.height,
+        fps: c.fps,
+    };
+    let preview = std::env::var_os("CASTWRIGHT_PROGRAM_PREVIEW");
     // Every encoder's size, so the compositor scales on the GPU for the ones that differ.
-    unit = unit.encode_sizes(config.encoders.iter().map(|e| (e.width, e.height)));
-    let control = unit.control();
+    let sizes: Vec<(u32, u32)> = config
+        .encoders
+        .iter()
+        .map(|e| (e.width, e.height))
+        .collect();
+    let (unit, control, still): (Box<dyn castwright_core::unit::Unit>, _, _) = match c.compositor {
+        castwright_core::model::CompositorKind::Gl => {
+            let mut unit = CompositorUnit::with_scenes(
+                canvas,
+                &scenes,
+                start.as_str(),
+                ctx.frames.clone(),
+                ctx.caps,
+            )?;
+            if let Some(png) = preview {
+                unit = unit.preview_png(png);
+            }
+            let unit = unit.encode_sizes(sizes);
+            let (control, still) = (unit.control(), unit.program());
+            (Box::new(unit), control, still)
+        }
+        castwright_core::model::CompositorKind::Wgpu => {
+            use castwright_media::wgpu_compositor::WgpuCompositorUnit;
+            let mut unit = WgpuCompositorUnit::with_scenes(
+                canvas,
+                &scenes,
+                start.as_str(),
+                ctx.frames.clone(),
+            )?;
+            if let Some(png) = preview {
+                unit = unit.preview_png(png);
+            }
+            let unit = unit.encode_sizes(sizes);
+            info!("program compositor: wgpu");
+            let (control, still) = (unit.control(), unit.program());
+            (Box::new(unit), control, still)
+        }
+    };
     let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));
-    let still = unit.program();
-    Ok((Box::new(unit), switch, control, still))
+    Ok((unit, switch, control, still))
 }
 
 #[cfg(not(target_os = "linux"))]
