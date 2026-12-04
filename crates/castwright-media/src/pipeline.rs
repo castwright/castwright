@@ -103,6 +103,21 @@ impl Unit for PipelineUnit {
             .by_name("cw-out")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
         {
+            // A pipeline that hands over DMA-BUFs offers VideoMeta (per-plane offsets and
+            // strides) to whatever feeds its appsink: VA only exports to a peer that takes it.
+            // Other pipelines keep their buffers as they were.
+            if self.desc.contains("(memory:DMABuf)")
+                && let Some(pad) = out.static_pad("sink")
+            {
+                pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+                    if let Some(q) = info.query_mut()
+                        && let gst::QueryViewMut::Allocation(a) = q.view_mut()
+                    {
+                        a.add_allocation_meta::<gstreamer_video::VideoMeta>(None);
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
             let mailbox = self.mailbox.clone();
             out.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()

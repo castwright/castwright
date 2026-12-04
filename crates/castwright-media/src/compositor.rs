@@ -931,7 +931,11 @@ mod tests {
             },
             layers,
             Default::default(),
-            MediaCaps { va: true, gl },
+            MediaCaps {
+                va: true,
+                gl,
+                dmabuf: false,
+            },
         )
     }
 
@@ -1246,7 +1250,11 @@ mod tests {
             &bench_scenes(),
             "overhead",
             Default::default(),
-            MediaCaps { va: true, gl: true },
+            MediaCaps {
+                va: true,
+                gl: true,
+                dmabuf: false,
+            },
         )
         .unwrap();
         let d = u.description();

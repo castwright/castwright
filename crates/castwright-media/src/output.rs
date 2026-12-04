@@ -762,7 +762,11 @@ mod tests {
         fps: 60,
         bitrate_kbps: 4500,
     };
-    const VA: MediaCaps = MediaCaps { va: true, gl: true };
+    const VA: MediaCaps = MediaCaps {
+        va: true,
+        gl: true,
+        dmabuf: false,
+    };
 
     #[test]
     fn stream_encoder_encodes_once_and_muxes_flv() {

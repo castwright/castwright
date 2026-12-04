@@ -29,6 +29,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 
 use crate::compositor::{Canvas, ColorAdjust, Placement, ProgramControl, SceneLayers};
 use crate::frames::{FrameRegistry, FrameSource, Mailbox};
@@ -192,15 +193,91 @@ fn matrix(info: &gst_video::VideoInfo) -> YuvMatrix {
 /// One source's frame on the GPU, and how to tell a new frame from the one it holds.
 #[derive(Default)]
 struct Slot {
+    /// The uploaded frame, for sources in system memory.
     texture: Option<SourceTexture>,
-    /// The mailbox buffer last uploaded.
+    /// Decoder buffers imported as DMA-BUFs, by (inode, width, height). Decoders recycle a
+    /// small pool, so each buffer is imported once.
+    imported: std::collections::HashMap<(u64, u32, u32), SourceTexture>,
+    /// The imported buffer holding the current frame, if the source hands over DMA-BUFs.
+    current: Option<(u64, u32, u32)>,
+    /// The mailbox buffer last taken. Held until the next frame replaces it, so the decoder
+    /// can't write into an imported buffer while it's being drawn (the render waits for the
+    /// GPU each frame, so by the next update the GPU is done with it).
     last_buffer: Option<gst::Buffer>,
     shm: Option<FrameReader>,
     shm_seq: u64,
     shm_pixels: Vec<u8>,
 }
 
+/// Imported buffers kept per source before the cache is dropped and rebuilt (a decoder that
+/// restarted has a new pool).
+const MAX_IMPORTED: usize = 16;
+
 impl Slot {
+    /// The source's current frame on the GPU.
+    fn texture(&self) -> Option<&SourceTexture> {
+        match self.current {
+            Some(key) => self.imported.get(&key),
+            None => self.texture.as_ref(),
+        }
+    }
+
+    /// Import a linear NV12 DMA-BUF frame (once per decoder buffer) and make it current.
+    #[cfg(target_os = "linux")]
+    fn import(
+        &mut self,
+        comp: &Compositor,
+        buf: &gst::Buffer,
+        caps: &gst::CapsRef,
+    ) -> Result<(), String> {
+        use castwright_compositor::dmabuf::{self, Plane};
+        use gstreamer_allocators as gst_alloc;
+        let drm = gst_video::VideoInfoDmaDrm::from_caps(caps).map_err(|e| e.to_string())?;
+        let nv12 = u32::from_le_bytes(*b"NV12");
+        if drm.fourcc() != nv12 || drm.modifier() != dmabuf::MOD_LINEAR {
+            return Err(format!(
+                "DMA-BUF frames in fourcc {:#x} modifier {:#x}; the compositor imports linear NV12",
+                drm.fourcc(),
+                drm.modifier()
+            ));
+        }
+        let meta = buf
+            .meta::<gst_video::VideoMeta>()
+            .ok_or("DMA-BUF frame without VideoMeta")?;
+        if buf.n_memory() != 1 {
+            return Err(format!("DMA-BUF frame in {} memories", buf.n_memory()));
+        }
+        let mem = buf.peek_memory(0);
+        let fd = mem
+            .downcast_memory_ref::<gst_alloc::DmaBufMemory>()
+            .ok_or("frame caps say DMA-BUF but its memory isn't")?
+            .fd();
+        // SAFETY: the buffer (held in `buf` for this call) owns the fd and keeps it open.
+        #[allow(unsafe_code)]
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let (w, h) = (meta.width(), meta.height());
+        if !dmabuf::wait_written(fd, Duration::from_millis(100)) {
+            return Err("the decoder's write fence didn't signal within 100 ms".into());
+        }
+        let key = (dmabuf::inode(fd).map_err(|e| e.to_string())?, w, h);
+        if !self.imported.contains_key(&key) {
+            if self.imported.len() >= MAX_IMPORTED {
+                self.imported.clear();
+            }
+            let (off, st) = (meta.offset(), meta.stride());
+            let plane = |i: usize| Plane {
+                offset: off.get(i).copied().unwrap_or(0) as u64,
+                stride: st.get(i).copied().unwrap_or(0).max(0) as u64,
+            };
+            let tex = comp
+                .import_nv12_dmabuf(fd, w, h, [plane(0), plane(1)], matrix(&drm))
+                .map_err(|e| e.to_string())?;
+            self.imported.insert(key, tex);
+        }
+        self.current = Some(key);
+        Ok(())
+    }
+
     /// Upload the source's latest frame if it changed. Errors are logged once per kind by the
     /// caller; a source with a bad frame just keeps its last good one.
     fn update(&mut self, comp: &Compositor, src: FrameSource) -> Result<(), String> {
@@ -219,18 +296,23 @@ impl Slot {
                 {
                     return Ok(());
                 }
+                #[cfg(target_os = "linux")]
+                if caps
+                    .features(0)
+                    .is_some_and(|f| f.contains("memory:DMABuf"))
+                {
+                    self.import(comp, &buf, &caps)?;
+                    self.last_buffer = Some(buf);
+                    return Ok(());
+                }
                 let info = gst_video::VideoInfo::from_caps(&caps).map_err(|e| e.to_string())?;
-                let (offsets, strides) = match buf.meta::<gst_video::VideoMeta>() {
-                    Some(m) => (m.offset().to_vec(), m.stride().to_vec()),
-                    None => (info.offset().to_vec(), info.stride().to_vec()),
-                };
-                let map = buf.map_readable().map_err(|e| e.to_string())?;
-                let data = map.as_slice();
-                let plane = |i: usize| {
-                    data.get(offsets.get(i).copied().unwrap_or(0)..)
-                        .unwrap_or(&[])
-                };
-                let stride = |i: usize| strides.get(i).copied().unwrap_or(0).max(0) as u32;
+                // VideoFrame maps the buffer the way its own layout says (VideoMeta, several
+                // memories), so plane data and strides always agree.
+                let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buf.as_ref(), &info)
+                    .map_err(|_| "couldn't map the frame".to_string())?;
+                let plane = |i: u32| frame.plane_data(i).unwrap_or(&[]);
+                let stride =
+                    |i: usize| frame.plane_stride().get(i).copied().unwrap_or(0).max(0) as u32;
                 let pixels = match info.format() {
                     gst_video::VideoFormat::Nv12 => Pixels::Nv12 {
                         y: plane(0),
@@ -251,7 +333,8 @@ impl Slot {
                 };
                 comp.upload(&mut self.texture, info.width(), info.height(), pixels)
                     .map_err(|e| e.to_string())?;
-                drop(map);
+                self.current = None;
+                drop(frame);
                 self.last_buffer = Some(buf);
             }
             FrameSource::Shm(path) => {
@@ -273,6 +356,7 @@ impl Slot {
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    self.current = None;
                 }
                 if r.heartbeat_age_ms() > 2000 {
                     self.shm = None; // the helper is gone or restarting: reopen next time
@@ -439,7 +523,7 @@ fn render_loop(r: &Render) -> Result<(), String> {
             .iter()
             .filter_map(|&i| {
                 let p = &pads[i];
-                let tex = slots.get(&p.source)?.texture.as_ref()?;
+                let tex = slots.get(&p.source)?.texture()?;
                 let rect = layer_rect(p, tex.width(), tex.height())?;
                 Some(Draw {
                     source: tex,
@@ -464,10 +548,15 @@ fn render_loop(r: &Render) -> Result<(), String> {
             ticks += 1;
             worst = worst.max(started.elapsed());
             if window.elapsed() >= Duration::from_secs(3) {
+                let imported: Vec<&str> = slots
+                    .iter()
+                    .filter(|(_, s)| s.current.is_some())
+                    .map(|(id, _)| id.as_str())
+                    .collect();
                 eprintln!(
-                    "wgpu compositor: {:.1} frames/s, slowest {:?}",
+                    "wgpu compositor: {:.1} frames/s, slowest {:?}, imported as DMA-BUFs: {imported:?}",
                     f64::from(ticks) / window.elapsed().as_secs_f64(),
-                    worst
+                    worst,
                 );
                 (ticks, worst, window) = (0, Duration::ZERO, Instant::now());
             }
