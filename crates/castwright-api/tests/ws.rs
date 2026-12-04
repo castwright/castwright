@@ -68,6 +68,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
             offset_ms: 0,
             peak_db: Some(-18.0),
         })))),
+        scene_items: None,
         token: token.map(Into::into),
         catalog: castwright_api::Catalog {
             scenes: vec![castwright_api::Named {

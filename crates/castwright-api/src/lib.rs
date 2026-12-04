@@ -69,6 +69,27 @@ pub trait Live: Send + Sync {
     }
 }
 
+/// A scene's items and whether each is shown (obs-websocket's scene items, for Stream Deck
+/// and the like). The engine implements this over the compositor.
+pub trait SceneItems: Send + Sync {
+    /// A scene's own items, bottom first. `None`: no such scene.
+    fn items(&self, scene: &str) -> Option<Vec<SceneItemInfo>>;
+    /// Show or hide item `id` of `scene`.
+    fn set_enabled(&self, scene: &str, id: u32, enabled: bool) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SceneItemInfo {
+    /// Stable within its scene: 1 for the bottom item, counting up.
+    pub id: u32,
+    /// The source's id, or the nested scene's.
+    pub source: String,
+    pub name: String,
+    /// It's a nested scene, not a source.
+    pub is_scene: bool,
+    pub enabled: bool,
+}
+
 /// The audio mixer: strips and their settings. The engine implements this over the mixer.
 pub trait Audio: Send + Sync {
     fn strips(&self) -> Vec<StripInfo>;
@@ -155,6 +176,7 @@ pub(crate) struct AppState {
     program: Option<Arc<dyn Program>>,
     audio: Option<Arc<dyn Audio>>,
     live: Option<Arc<dyn Live>>,
+    scene_items: Option<Arc<dyn SceneItems>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
     catalog: Arc<Catalog>,
@@ -188,6 +210,7 @@ pub struct Controls {
     pub program: Option<Arc<dyn Program>>,
     pub audio: Option<Arc<dyn Audio>>,
     pub live: Option<Arc<dyn Live>>,
+    pub scene_items: Option<Arc<dyn SceneItems>>,
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
@@ -283,6 +306,33 @@ impl AppState {
         Ok(data)
     }
 
+    /// A scene's items. `Err` when there are no scene items or no such scene.
+    fn scene_items(&self, scene: &str) -> Result<Vec<SceneItemInfo>, ApiError> {
+        let items = self
+            .scene_items
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("this engine has no scenes"))?;
+        items
+            .items(scene)
+            .ok_or_else(|| ApiError::not_found(format!("no scene `{scene}`")))
+    }
+
+    /// Show or hide a scene item, and announce it.
+    fn set_scene_item(&self, scene: &str, id: u32, enabled: bool) -> Result<(), ApiError> {
+        let items = self
+            .scene_items
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("this engine has no scenes"))?;
+        items
+            .set_enabled(scene, id, enabled)
+            .map_err(ApiError::not_found)?;
+        self.emit(
+            "scene.item",
+            serde_json::json!({ "scene": scene, "item": id, "enabled": enabled }),
+        );
+        Ok(())
+    }
+
     fn get_audio(&self) -> Reply {
         let a = self
             .audio
@@ -360,6 +410,7 @@ impl Api {
                 program: controls.program,
                 audio: controls.audio,
                 live: controls.live,
+                scene_items: controls.scene_items,
                 events: tokio::sync::broadcast::channel(64).0,
                 token: controls.token.map(Arc::from),
                 catalog: Arc::new(controls.catalog),

@@ -13,11 +13,13 @@
 //! - Inputs: `GetInputMute`, `SetInputMute`, `ToggleInputMute`
 //! - Recording (every enabled recording output, on air or off): `GetRecordStatus`,
 //!   `StartRecord`, `StopRecord`, `ToggleRecord`. No pausing.
+//! - Scene items: `GetSceneItemList`, `GetSceneItemId`, `GetSceneItemEnabled`,
+//!   `SetSceneItemEnabled`. Item ids count up from 1 at the bottom of the scene.
 //!
 //! Anything else answers status 204 (unknown request type), as OBS does for requests it
 //! doesn't have. Events: `CurrentProgramSceneChanged` (Scenes), `StreamStateChanged`
-//! (Outputs), `RecordStateChanged` (Outputs), `InputMuteStateChanged` (Inputs) — whichever
-//! protocol made the change. Scene-item requests come later.
+//! (Outputs), `RecordStateChanged` (Outputs), `InputMuteStateChanged` (Inputs),
+//! `SceneItemEnableStateChanged` (SceneItems) — whichever protocol made the change.
 
 use std::sync::Arc;
 
@@ -32,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::{ApiError, AppState, StripChange, SwitchRequest, TransitionKind};
+use crate::{ApiError, AppState, SceneItemInfo, StripChange, SwitchRequest, TransitionKind};
 
 /// The obs-websocket version whose protocol this follows.
 const OBS_WEBSOCKET_VERSION: &str = "5.5.0";
@@ -66,6 +68,7 @@ mod status {
     pub const UNKNOWN_REQUEST_TYPE: u16 = 204;
     pub const MISSING_REQUEST_FIELD: u16 = 300;
     pub const INVALID_REQUEST_FIELD_TYPE: u16 = 401;
+    pub const REQUEST_FIELD_OUT_OF_RANGE: u16 = 402;
     pub const OUTPUT_RUNNING: u16 = 500;
     pub const OUTPUT_NOT_RUNNING: u16 = 501;
     pub const RESOURCE_NOT_FOUND: u16 = 600;
@@ -77,6 +80,7 @@ mod intent {
     pub const SCENES: u32 = 1 << 2;
     pub const INPUTS: u32 = 1 << 3;
     pub const OUTPUTS: u32 = 1 << 6;
+    pub const SCENE_ITEMS: u32 = 1 << 7;
     /// Every non-high-volume category, OBS's default when a client doesn't say.
     pub const ALL: u32 = (1 << 11) - 1;
 }
@@ -98,6 +102,10 @@ const REQUESTS: &[&str] = &[
     "StartRecord",
     "StopRecord",
     "ToggleRecord",
+    "GetSceneItemList",
+    "GetSceneItemId",
+    "GetSceneItemEnabled",
+    "SetSceneItemEnabled",
 ];
 
 #[derive(Clone)]
@@ -420,6 +428,46 @@ impl AppState {
         }
     }
 
+    /// The scene a scene-item request names (`sceneName` or `sceneUuid`), and its items.
+    fn item_scene(&self, data: &Value) -> Result<(String, Vec<SceneItemInfo>), (u16, String)> {
+        let name = data.get("sceneName").and_then(Value::as_str);
+        let uuid = data.get("sceneUuid").and_then(Value::as_str);
+        let Some(id) = self.scene_id(name, uuid) else {
+            return Err((
+                status::MISSING_REQUEST_FIELD,
+                "Your request is missing the `sceneName` field.".into(),
+            ));
+        };
+        let items = self.scene_items(&id).map_err(not_found)?;
+        Ok((id, items))
+    }
+
+    /// The `sceneItemId` a request names, checked against the scene's items.
+    fn item_id(&self, data: &Value, items: &[SceneItemInfo]) -> Result<u32, (u16, String)> {
+        let id = match data.get("sceneItemId") {
+            None => {
+                return Err((
+                    status::MISSING_REQUEST_FIELD,
+                    "Your request is missing the `sceneItemId` field.".into(),
+                ));
+            }
+            Some(v) => v.as_u64().ok_or((
+                status::INVALID_REQUEST_FIELD_TYPE,
+                "The field `sceneItemId` must be a whole number.".to_string(),
+            ))?,
+        };
+        items
+            .iter()
+            .find(|i| u64::from(i.id) == id)
+            .map(|i| i.id)
+            .ok_or_else(|| {
+                (
+                    status::RESOURCE_NOT_FOUND,
+                    format!("No scene item with id {id} in that scene."),
+                )
+            })
+    }
+
     async fn obs_dispatch(&self, kind: &str, data: &Value) -> ObsReply {
         match kind {
             "GetVersion" => Ok(Some(json!({
@@ -536,6 +584,78 @@ impl AppState {
                 self.set_record(on).await?;
                 Ok(Some(json!({ "outputActive": on })))
             }
+            "GetSceneItemList" => {
+                let (_, items) = self.item_scene(data)?;
+                let list: Vec<Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| {
+                        json!({
+                            "sceneItemId": it.id,
+                            "sceneItemIndex": i,
+                            "sourceName": it.name,
+                            "sourceUuid": it.source,
+                            "sourceType": if it.is_scene { "OBS_SOURCE_TYPE_SCENE" } else { "OBS_SOURCE_TYPE_INPUT" },
+                            "inputKind": null,
+                            "isGroup": if it.is_scene { json!(false) } else { Value::Null },
+                            "sceneItemEnabled": it.enabled,
+                            "sceneItemLocked": false,
+                            "sceneItemBlendMode": "OBS_BLEND_NORMAL",
+                            "sceneItemTransform": {},
+                        })
+                    })
+                    .collect();
+                Ok(Some(json!({ "sceneItems": list })))
+            }
+            "GetSceneItemId" => {
+                let (_, items) = self.item_scene(data)?;
+                let Some(source) = data.get("sourceName").and_then(Value::as_str) else {
+                    return Err((
+                        status::MISSING_REQUEST_FIELD,
+                        "Your request is missing the `sourceName` field.".into(),
+                    ));
+                };
+                let offset = data
+                    .get("searchOffset")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let matches: Vec<u32> = items
+                    .iter()
+                    .filter(|i| i.name == source || i.source == source)
+                    .map(|i| i.id)
+                    .collect();
+                let found = match offset {
+                    -1 => matches.last().copied(),
+                    n if n >= 0 => matches.get(n as usize).copied(),
+                    _ => {
+                        return Err((
+                            status::REQUEST_FIELD_OUT_OF_RANGE,
+                            "The field `searchOffset` must be -1 or more.".into(),
+                        ));
+                    }
+                };
+                let id = found.ok_or_else(|| {
+                    (
+                        status::RESOURCE_NOT_FOUND,
+                        format!("No scene item for source `{source}` in that scene."),
+                    )
+                })?;
+                Ok(Some(json!({ "sceneItemId": id })))
+            }
+            "GetSceneItemEnabled" => {
+                let (_, items) = self.item_scene(data)?;
+                let id = self.item_id(data, &items)?;
+                let enabled = items.iter().any(|i| i.id == id && i.enabled);
+                Ok(Some(json!({ "sceneItemEnabled": enabled })))
+            }
+            "SetSceneItemEnabled" => {
+                let (scene, items) = self.item_scene(data)?;
+                let id = self.item_id(data, &items)?;
+                let enabled = bool_field(data, "sceneItemEnabled")?;
+                self.set_scene_item(&scene, id, enabled)
+                    .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message))?;
+                Ok(None)
+            }
             _ => Err((
                 status::UNKNOWN_REQUEST_TYPE,
                 format!("Castwright doesn't support `{kind}` yet."),
@@ -610,6 +730,19 @@ impl AppState {
                         "outputActive": on,
                         "outputState": if on { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" },
                         "outputPath": if on { Value::Null } else { data["path"].clone() },
+                    }),
+                ))
+            }
+            "scene.item" => {
+                let id = data["scene"].as_str()?;
+                Some((
+                    "SceneItemEnableStateChanged",
+                    intent::SCENE_ITEMS,
+                    json!({
+                        "sceneName": self.scene_name(id),
+                        "sceneUuid": id,
+                        "sceneItemId": data["item"],
+                        "sceneItemEnabled": data["enabled"],
                     }),
                 ))
             }
