@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A still from a source: its latest frame, scaled and encoded as PNG or JPEG. For
+//! obs-websocket's `GetSourceScreenshot`, which tools such as an automatic scene switcher use
+//! to watch a camera.
+//!
+//! The frame is the one the compositor would take next (a mailbox sample, or a browser view's
+//! shared-memory frame), so a screenshot costs the source nothing. Encoding runs in a
+//! short-lived pipeline of its own.
+
+use std::time::Duration;
+
+use castwright_core::frame_shm::FrameReader;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+
+use crate::frames::{FrameSource, Mailbox};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    /// From an obs-websocket `imageFormat` (`png`, `jpg`, `jpeg`), case ignored.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            _ => None,
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// What to make. A missing width or height follows the frame's aspect ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shot {
+    pub format: ImageFormat,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// JPEG quality 0–100; `None` for the encoder's default. PNG ignores it.
+    pub quality: Option<u8>,
+}
+
+/// How long encoding one frame may take.
+const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The latest frame from `src`, encoded as `shot` asks.
+pub fn screenshot(src: &FrameSource, shot: Shot) -> Result<Vec<u8>, String> {
+    let sample = match src {
+        FrameSource::Mailbox(mb) => latest(mb)?,
+        FrameSource::Shm(path) => {
+            let r = FrameReader::open(path).map_err(|e| format!("no frame: {e}"))?;
+            let mut pixels = Vec::new();
+            // A writer that laps the read mid-copy leaves it torn: try again.
+            if !(0..3).any(|_| r.read(&mut pixels).is_some()) {
+                return Err("no frame yet".into());
+            }
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", "BGRA")
+                .field("width", r.width as i32)
+                .field("height", r.height as i32)
+                .field("framerate", gst::Fraction::new(0, 1))
+                .build();
+            gst::Sample::builder()
+                .buffer(&gst::Buffer::from_mut_slice(pixels))
+                .caps(&caps)
+                .build()
+        }
+    };
+    encode(&sample, shot)
+}
+
+fn latest(mb: &Mailbox) -> Result<gst::Sample, String> {
+    mb.lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "no frame yet".into())
+}
+
+/// The output size: what was asked, with a missing side following the frame's aspect ratio.
+pub fn fit(frame: (u32, u32), width: Option<u32>, height: Option<u32>) -> (u32, u32) {
+    let (fw, fh) = (frame.0.max(1) as u64, frame.1.max(1) as u64);
+    let even = |v: u64| (v.max(2) as u32 + 1) & !1;
+    match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, even(w as u64 * fh / fw)),
+        (None, Some(h)) => (even(h as u64 * fw / fh), h),
+        (None, None) => (frame.0, frame.1),
+    }
+}
+
+fn encode(sample: &gst::Sample, shot: Shot) -> Result<Vec<u8>, String> {
+    gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
+    let caps = sample.caps().ok_or("frame has no format")?.to_owned();
+    let s = caps.structure(0).ok_or("frame has no format")?;
+    let size = |f: &str| s.get::<i32>(f).ok().filter(|v| *v > 0).map(|v| v as u32);
+    let (w, h) = (
+        size("width").ok_or("frame has no width")?,
+        size("height").ok_or("frame has no height")?,
+    );
+    let (ow, oh) = fit((w, h), shot.width, shot.height);
+    let (format, encoder) = match shot.format {
+        ImageFormat::Png => ("RGB", "pngenc".to_string()),
+        ImageFormat::Jpeg => (
+            "I420",
+            match shot.quality {
+                Some(q) => format!("jpegenc quality={}", q.min(100)),
+                None => "jpegenc".into(),
+            },
+        ),
+    };
+    let desc = format!(
+        "appsrc name=src ! videoconvert ! videoscale \
+         ! video/x-raw,format={format},width={ow},height={oh},pixel-aspect-ratio=1/1 \
+         ! {encoder} ! appsink name=out sync=false"
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .map_err(|e| format!("encoder: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "encoder isn't a pipeline")?;
+    let result = run(&pipeline, sample, caps);
+    let _ = pipeline.set_state(gst::State::Null);
+    result
+}
+
+fn run(pipeline: &gst::Pipeline, sample: &gst::Sample, caps: gst::Caps) -> Result<Vec<u8>, String> {
+    let src = pipeline
+        .by_name("src")
+        .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+        .ok_or("encoder has no source")?;
+    let out = pipeline
+        .by_name("out")
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or("encoder has no sink")?;
+    src.set_caps(Some(&caps));
+    src.set_format(gst::Format::Time);
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| format!("encoder won't run: {e}"))?;
+    let mut buf = sample.buffer().ok_or("frame has no data")?.copy();
+    {
+        let b = buf.make_mut();
+        b.set_pts(gst::ClockTime::ZERO);
+        b.set_dts(gst::ClockTime::NONE);
+        b.set_duration(gst::ClockTime::NONE);
+    }
+    src.push_buffer(buf)
+        .map_err(|e| format!("encoder refused the frame: {e}"))?;
+    let _ = src.end_of_stream();
+    let encoded = out
+        .try_pull_sample(gst::ClockTime::from_mseconds(
+            ENCODE_TIMEOUT.as_millis() as u64
+        ))
+        .ok_or_else(|| {
+            pipeline
+                .bus()
+                .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]))
+                .and_then(|m| match m.view() {
+                    gst::MessageView::Error(e) => Some(format!("encoding failed: {}", e.error())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "encoding timed out".into())
+        })?;
+    let map = encoded
+        .buffer()
+        .ok_or("encoder gave no data")?
+        .map_readable()
+        .map_err(|_| "encoder data unreadable")?;
+    Ok(map.as_slice().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn mailbox(format: &str, w: i32, h: i32) -> FrameSource {
+        gst::init().unwrap();
+        let bpp = if format == "BGRA" { 4 } else { 3 };
+        let len = if format == "NV12" {
+            (w * h * 3 / 2) as usize
+        } else {
+            (w * h * bpp) as usize
+        };
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", format)
+            .field("width", w)
+            .field("height", h)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .build();
+        let sample = gst::Sample::builder()
+            .buffer(&gst::Buffer::from_mut_slice(vec![128u8; len]))
+            .caps(&caps)
+            .build();
+        FrameSource::Mailbox(Arc::new(Mutex::new(Some(sample))))
+    }
+
+    fn png_size(png: &[u8]) -> (u32, u32) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let be = |i: usize| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
+        (be(16), be(20))
+    }
+
+    #[test]
+    fn a_camera_frame_comes_out_as_a_png_at_the_size_asked() {
+        let shot = Shot {
+            format: ImageFormat::Png,
+            width: Some(320),
+            height: None,
+            quality: None,
+        };
+        let png = screenshot(&mailbox("NV12", 1920, 1080), shot).unwrap();
+        assert_eq!(png_size(&png), (320, 180));
+    }
+
+    #[test]
+    fn an_overlay_frame_comes_out_as_a_jpeg() {
+        let shot = Shot {
+            format: ImageFormat::Jpeg,
+            width: None,
+            height: None,
+            quality: Some(70),
+        };
+        let jpg = screenshot(&mailbox("BGRA", 64, 48), shot).unwrap();
+        assert_eq!(&jpg[..3], b"\xff\xd8\xff", "JPEG start-of-image");
+    }
+
+    #[test]
+    fn a_source_without_a_frame_says_so() {
+        let src = FrameSource::Mailbox(Arc::default());
+        let shot = Shot {
+            format: ImageFormat::Png,
+            width: None,
+            height: None,
+            quality: None,
+        };
+        assert_eq!(screenshot(&src, shot).unwrap_err(), "no frame yet");
+    }
+
+    #[test]
+    fn a_missing_side_keeps_the_aspect_ratio() {
+        assert_eq!(fit((1920, 1080), Some(640), None), (640, 360));
+        assert_eq!(fit((1920, 1080), None, Some(360)), (640, 360));
+        assert_eq!(fit((1920, 1080), Some(100), Some(100)), (100, 100));
+        assert_eq!(fit((1920, 1080), None, None), (1920, 1080));
+        assert_eq!(
+            fit((1920, 1080), Some(330), None),
+            (330, 186),
+            "even, for I420"
+        );
+    }
+
+    #[test]
+    fn formats_parse_like_obs() {
+        assert_eq!(ImageFormat::parse("PNG"), Some(ImageFormat::Png));
+        assert_eq!(ImageFormat::parse("jpg"), Some(ImageFormat::Jpeg));
+        assert_eq!(ImageFormat::parse("jpeg"), Some(ImageFormat::Jpeg));
+        assert_eq!(ImageFormat::parse("webp"), None);
+    }
+}

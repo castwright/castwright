@@ -289,6 +289,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
     #[allow(unused_mut, unused_assignments)] // set unconditionally on Linux
     let mut audio: Option<Arc<dyn castwright_api::Audio>> = None;
+    #[cfg(target_os = "linux")]
+    let mut program_frames: Option<castwright_media::frames::Mailbox> = None;
     {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
@@ -311,9 +313,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(scene) = config.starting_scene() {
             info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
             match program_unit(&config, &scene.id) {
-                Ok((unit, switch, control)) => {
+                Ok((unit, switch, control, still)) => {
                     sup.add("program", unit, now);
                     program = Some(switch);
+                    program_frames = Some(still);
                     tokio::spawn(follow_program(config.clone(), control, mix));
                 }
                 Err(e) => warn!("no program compositor: {e}"),
@@ -334,6 +337,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     #[cfg(not(target_os = "linux"))]
     let live: Option<Arc<dyn castwright_api::Live>> = None;
+    #[cfg(target_os = "linux")]
+    let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = Some(Arc::new(Stills {
+        program: program_frames,
+    }));
+    #[cfg(not(target_os = "linux"))]
+    let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = None;
 
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     {
@@ -371,6 +380,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             program,
             audio,
             live,
+            screenshots,
             token: Some(token),
             catalog,
         },
@@ -624,7 +634,45 @@ type ProgramParts = (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Program>,
     Arc<castwright_media::compositor::ProgramControl>,
+    castwright_media::frames::Mailbox,
 );
+
+/// Stills for obs-websocket's `GetSourceScreenshot`: a source's latest frame from the frame
+/// registry, or the program's.
+#[cfg(target_os = "linux")]
+struct Stills {
+    program: Option<castwright_media::frames::Mailbox>,
+}
+
+#[cfg(target_os = "linux")]
+impl castwright_api::Screenshots for Stills {
+    fn screenshot(
+        &self,
+        source: &str,
+        shot: castwright_api::Shot,
+    ) -> Result<Vec<u8>, castwright_api::ScreenshotError> {
+        use castwright_api::{ScreenshotError, ShotFormat};
+        use castwright_media::frames::FrameSource;
+        use castwright_media::screenshot::{ImageFormat, Shot, screenshot};
+
+        let src = if source == castwright_api::PROGRAM {
+            self.program.clone().map(FrameSource::Mailbox)
+        } else {
+            media_context().frames.get(source)
+        };
+        let src = src.ok_or(ScreenshotError::NoSuchSource)?;
+        let shot = Shot {
+            format: match shot.format {
+                ShotFormat::Png => ImageFormat::Png,
+                ShotFormat::Jpeg => ImageFormat::Jpeg,
+            },
+            width: shot.width,
+            height: shot.height,
+            quality: shot.quality,
+        };
+        screenshot(&src, shot).map_err(ScreenshotError::Failed)
+    }
+}
 
 /// The program compositor holding every scene, `start` on program, and its switch for the API.
 #[cfg(target_os = "linux")]
@@ -692,7 +740,8 @@ fn program_unit(
     unit = unit.encode_sizes(config.encoders.iter().map(|e| (e.width, e.height)));
     let control = unit.control();
     let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));
-    Ok((Box::new(unit), switch, control))
+    let still = unit.program();
+    Ok((Box::new(unit), switch, control, still))
 }
 
 #[cfg(not(target_os = "linux"))]

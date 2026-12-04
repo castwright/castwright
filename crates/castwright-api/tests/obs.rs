@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use castwright_api::{
-    Api, Catalog, CatalogUnit, Controls, Live, Named, Program, StripChange, StripInfo, SwitchError,
-    Transition,
+    Api, Catalog, CatalogUnit, Controls, Live, Named, Program, ScreenshotError, Screenshots, Shot,
+    StripChange, StripInfo, SwitchError, Transition,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -58,6 +58,22 @@ impl castwright_api::Audio for FakeAudio {
     }
 }
 
+/// Answers with a description of what was asked, so tests can check the request reached it.
+struct FakeShots;
+impl Screenshots for FakeShots {
+    fn screenshot(&self, source: &str, shot: Shot) -> Result<Vec<u8>, ScreenshotError> {
+        match source {
+            "cam" | "program" => Ok(format!(
+                "{source} {:?} {:?}x{:?} q{:?}",
+                shot.format, shot.width, shot.height, shot.quality
+            )
+            .into_bytes()),
+            "mic" => Err(ScreenshotError::NoSuchSource),
+            _ => Err(ScreenshotError::Failed("no frame yet".into())),
+        }
+    }
+}
+
 const PASSWORD: &str = "bench-password";
 
 /// Both listeners over one set of controls; returns (native, obs) addresses.
@@ -80,6 +96,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                 offset_ms: 0,
                 peak_db: None,
             })))),
+            screenshots: Some(Arc::new(FakeShots)),
             token: None,
             catalog: Catalog {
                 scenes: vec![
@@ -87,11 +104,23 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                     named("overhead", "Overhead Camera"),
                     named("brb", "Be Right Back"),
                 ],
-                units: vec![CatalogUnit {
-                    id: "mic".into(),
-                    name: "Mic".into(),
-                    role: "source",
-                }],
+                units: vec![
+                    CatalogUnit {
+                        id: "mic".into(),
+                        name: "Mic".into(),
+                        role: "source",
+                    },
+                    CatalogUnit {
+                        id: "cam".into(),
+                        name: "Overhead Cam".into(),
+                        role: "source",
+                    },
+                    CatalogUnit {
+                        id: "youtube".into(),
+                        name: "YouTube".into(),
+                        role: "output",
+                    },
+                ],
             },
         },
     );
@@ -321,6 +350,10 @@ async fn stream_inputs_stats_and_unknown_requests() {
             .unwrap()
             .contains(&json!("SetCurrentProgramScene"))
     );
+    assert_eq!(
+        r["responseData"]["supportedImageFormats"],
+        json!(["png", "jpg", "jpeg"])
+    );
     let r = request(&mut ws, "StartRecord", json!({})).await;
     assert_eq!(
         r["requestStatus"]["code"], 204,
@@ -341,4 +374,115 @@ async fn stream_inputs_stats_and_unknown_requests() {
     let results = b["results"].as_array().unwrap();
     assert_eq!(results.len(), 2, "halts at the failure");
     assert_eq!(results[1]["requestStatus"]["code"], 204);
+}
+
+fn decoded(r: &Value) -> String {
+    use base64::Engine;
+    let data = r["responseData"]["imageData"].as_str().unwrap();
+    let (head, b64) = data.split_once(',').unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    format!("{head},{}", String::from_utf8(bytes).unwrap())
+}
+
+#[tokio::test]
+async fn a_scene_switcher_screenshots_a_camera_and_the_program() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+
+    // By name, as OBS tools send it; a lone width keeps the aspect ratio.
+    let r = request(
+        &mut ws,
+        "GetSourceScreenshot",
+        json!({"sourceName": "Overhead Cam", "imageFormat": "jpg", "imageWidth": 320, "imageCompressionQuality": 70}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    assert_eq!(
+        decoded(&r),
+        "data:image/jpeg;base64,cam Jpeg Some(320)xNone qSome(70)"
+    );
+    // By UUID (the source id), PNG, default quality.
+    let r = request(
+        &mut ws,
+        "GetSourceScreenshot",
+        json!({"sourceUuid": "cam", "imageFormat": "png", "imageCompressionQuality": -1}),
+    )
+    .await;
+    assert_eq!(decoded(&r), "data:image/png;base64,cam Png NonexNone qNone");
+    // The scene on program is the program output.
+    let r = request(
+        &mut ws,
+        "GetSourceScreenshot",
+        json!({"sourceName": "Scope Camera", "imageFormat": "png"}),
+    )
+    .await;
+    assert_eq!(
+        decoded(&r),
+        "data:image/png;base64,program Png NonexNone qNone"
+    );
+}
+
+#[tokio::test]
+async fn screenshot_requests_that_cant_be_met_say_why() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let code = |r: Value| r["requestStatus"]["code"].as_u64().unwrap();
+    let cases = [
+        (json!({"imageFormat": "png"}), 300, "no source"),
+        (json!({"sourceName": "Overhead Cam"}), 300, "no format"),
+        (
+            json!({"sourceName": "Overhead Cam", "imageFormat": "webp"}),
+            400,
+            "format",
+        ),
+        (
+            json!({"sourceName": "Overhead Cam", "imageFormat": 3}),
+            401,
+            "format type",
+        ),
+        (
+            json!({"sourceName": "Overhead Cam", "imageFormat": "png", "imageWidth": 4}),
+            402,
+            "too small",
+        ),
+        (
+            json!({"sourceName": "Overhead Cam", "imageFormat": "png", "imageHeight": "big"}),
+            401,
+            "size type",
+        ),
+        (
+            json!({"sourceName": "Overhead Cam", "imageFormat": "jpg", "imageCompressionQuality": 101}),
+            402,
+            "quality",
+        ),
+        (
+            json!({"sourceName": "Nope", "imageFormat": "png"}),
+            600,
+            "unknown source",
+        ),
+        (
+            json!({"sourceName": "YouTube", "imageFormat": "png"}),
+            600,
+            "an output isn't a source",
+        ),
+        (
+            json!({"sourceName": "Mic", "imageFormat": "png"}),
+            600,
+            "audio only",
+        ),
+        (
+            json!({"sourceName": "Be Right Back", "imageFormat": "png"}),
+            702,
+            "scene not on program",
+        ),
+    ];
+    for (data, want, why) in cases {
+        let r = request(&mut ws, "GetSourceScreenshot", data.clone()).await;
+        assert_eq!(code(r.clone()), want, "{why}: {data} → {r}");
+        assert!(r["requestStatus"]["comment"].is_string(), "{why}: says why");
+    }
 }

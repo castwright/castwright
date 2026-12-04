@@ -11,6 +11,7 @@
 //! - Stream (Castwright's go-live: every enabled output): `GetStreamStatus`, `StartStream`,
 //!   `StopStream`, `ToggleStream`
 //! - Inputs: `GetInputMute`, `SetInputMute`, `ToggleInputMute`
+//! - Sources: `GetSourceScreenshot` (PNG or JPEG) of a video source, or of the program scene
 //!
 //! Anything else answers status 204 (unknown request type), as OBS does for requests it
 //! doesn't have. Events: `CurrentProgramSceneChanged` (Scenes), `StreamStateChanged`
@@ -30,7 +31,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::{ApiError, AppState, StripChange, SwitchRequest, TransitionKind};
+use crate::{
+    ApiError, AppState, PROGRAM, ScreenshotError, Shot, ShotFormat, StripChange, SwitchRequest,
+    TransitionKind,
+};
 
 /// The obs-websocket version whose protocol this follows.
 const OBS_WEBSOCKET_VERSION: &str = "5.5.0";
@@ -63,7 +67,9 @@ mod status {
     pub const SUCCESS: u16 = 100;
     pub const UNKNOWN_REQUEST_TYPE: u16 = 204;
     pub const MISSING_REQUEST_FIELD: u16 = 300;
+    pub const INVALID_REQUEST_FIELD: u16 = 400;
     pub const INVALID_REQUEST_FIELD_TYPE: u16 = 401;
+    pub const REQUEST_FIELD_OUT_OF_RANGE: u16 = 402;
     pub const OUTPUT_RUNNING: u16 = 500;
     pub const OUTPUT_NOT_RUNNING: u16 = 501;
     pub const RESOURCE_NOT_FOUND: u16 = 600;
@@ -92,6 +98,7 @@ const REQUESTS: &[&str] = &[
     "GetInputMute",
     "SetInputMute",
     "ToggleInputMute",
+    "GetSourceScreenshot",
 ];
 
 #[derive(Clone)]
@@ -385,6 +392,135 @@ impl AppState {
         }
     }
 
+    /// A source or scene by name or UUID, as a screenshot target: a video source's id, or
+    /// [`PROGRAM`] for the scene on program. Other scenes aren't rendered, so they can't be.
+    fn screenshot_target(&self, data: &Value) -> Result<String, (u16, String)> {
+        let name = data.get("sourceName").and_then(Value::as_str);
+        let uuid = data.get("sourceUuid").and_then(Value::as_str);
+        let Some(wanted) = name.or(uuid) else {
+            return Err((
+                status::MISSING_REQUEST_FIELD,
+                "Your request is missing the `sourceName` field.".into(),
+            ));
+        };
+        if let Some(scene) = self
+            .catalog
+            .scenes
+            .iter()
+            .find(|s| Some(s.name.as_str()) == name || Some(s.id.as_str()) == uuid.or(name))
+        {
+            return if self.program_scene()? == scene.id {
+                Ok(PROGRAM.into())
+            } else {
+                Err((
+                    status::REQUEST_PROCESSING_FAILED,
+                    format!(
+                        "Scene `{}` isn't on program. Castwright renders only the program scene.",
+                        scene.name
+                    ),
+                ))
+            };
+        }
+        self.catalog
+            .units
+            .iter()
+            .find(|u| {
+                u.role == "source"
+                    && (Some(u.name.as_str()) == name || Some(u.id.as_str()) == uuid.or(name))
+            })
+            .map(|u| u.id.clone())
+            .ok_or_else(|| {
+                (
+                    status::RESOURCE_NOT_FOUND,
+                    format!("No source named `{wanted}`."),
+                )
+            })
+    }
+
+    async fn source_screenshot(&self, data: &Value) -> ObsReply {
+        let Some(shots) = self.screenshots.clone() else {
+            return Err((
+                status::REQUEST_PROCESSING_FAILED,
+                "Screenshots aren't available.".into(),
+            ));
+        };
+        let source = self.screenshot_target(data)?;
+        let format = match data.get("imageFormat") {
+            None => {
+                return Err((
+                    status::MISSING_REQUEST_FIELD,
+                    "Your request is missing the `imageFormat` field.".into(),
+                ));
+            }
+            Some(v) => match v.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("png") => ShotFormat::Png,
+                Some("jpg" | "jpeg") => ShotFormat::Jpeg,
+                Some(other) => {
+                    return Err((
+                        status::INVALID_REQUEST_FIELD,
+                        format!("Image format `{other}` isn't supported: use png or jpg."),
+                    ));
+                }
+                None => {
+                    return Err((
+                        status::INVALID_REQUEST_FIELD_TYPE,
+                        "The field `imageFormat` must be a string.".into(),
+                    ));
+                }
+            },
+        };
+        let size = |f: &str| -> Result<Option<u32>, (u16, String)> {
+            match data.get(f) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_f64() {
+                    Some(n) if (8.0..=4096.0).contains(&n) => Ok(Some(n as u32)),
+                    Some(_) => Err((
+                        status::REQUEST_FIELD_OUT_OF_RANGE,
+                        format!("The field `{f}` must be between 8 and 4096."),
+                    )),
+                    None => Err((
+                        status::INVALID_REQUEST_FIELD_TYPE,
+                        format!("The field `{f}` must be a number."),
+                    )),
+                },
+            }
+        };
+        let quality = match data.get("imageCompressionQuality").and_then(Value::as_f64) {
+            None => None,
+            Some(-1.0) => None,
+            Some(q) if (0.0..=100.0).contains(&q) => Some(q as u8),
+            Some(_) => {
+                return Err((
+                    status::REQUEST_FIELD_OUT_OF_RANGE,
+                    "The field `imageCompressionQuality` must be between -1 and 100.".into(),
+                ));
+            }
+        };
+        let shot = Shot {
+            format,
+            width: size("imageWidth")?,
+            height: size("imageHeight")?,
+            quality,
+        };
+        let image = tokio::task::spawn_blocking(move || shots.screenshot(&source, shot))
+            .await
+            .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.to_string()))?
+            .map_err(|e| match e {
+                ScreenshotError::NoSuchSource => (
+                    status::RESOURCE_NOT_FOUND,
+                    "That source has no video.".to_string(),
+                ),
+                ScreenshotError::Failed(why) => (status::REQUEST_PROCESSING_FAILED, why),
+            })?;
+        let mime = match format {
+            ShotFormat::Png => "image/png",
+            ShotFormat::Jpeg => "image/jpeg",
+        };
+        Ok(Some(json!({
+            "imageData": format!("data:{mime};base64,{}", B64.encode(image)),
+        })))
+    }
+
     async fn obs_dispatch(&self, kind: &str, data: &Value) -> ObsReply {
         match kind {
             "GetVersion" => Ok(Some(json!({
@@ -392,7 +528,7 @@ impl AppState {
                 "obsWebSocketVersion": OBS_WEBSOCKET_VERSION,
                 "rpcVersion": RPC_VERSION,
                 "availableRequests": REQUESTS,
-                "supportedImageFormats": [],
+                "supportedImageFormats": ["png", "jpg", "jpeg"],
                 "platform": std::env::consts::OS,
                 "platformDescription": format!("Castwright {}", castwright_core::VERSION),
             }))),
@@ -490,6 +626,7 @@ impl AppState {
                 .map_err(not_found)?;
                 Ok((kind == "ToggleInputMute").then(|| json!({ "inputMuted": mute })))
             }
+            "GetSourceScreenshot" => self.source_screenshot(data).await,
             _ => Err((
                 status::UNKNOWN_REQUEST_TYPE,
                 format!("Castwright doesn't support `{kind}` yet."),
