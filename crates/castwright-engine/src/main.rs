@@ -327,7 +327,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             supervisor: supervisor.clone(),
             config: config.clone(),
             since: Mutex::default(),
-            units: Mutex::default(),
+            running: Mutex::default(),
             youtube: Arc::default(),
             generation: Arc::default(),
         }) as Arc<dyn castwright_api::Live>
@@ -773,11 +773,53 @@ struct LiveControl {
     supervisor: Arc<Mutex<Supervisor>>,
     config: Config,
     since: Mutex<Option<std::time::SystemTime>>,
-    units: Mutex<Vec<String>>,
+    /// The outputs running for going live and for recording, and the encoders they share.
+    running: Mutex<Running>,
     /// The YouTube broadcasts this go-live uses, one per destination with `[output.youtube]`.
     youtube: Arc<Mutex<Vec<YouTubeLive>>>,
     /// Bumped on every off-air, so YouTube work for an earlier go-live stops touching state.
     generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// What going live and recording each started: their output units, and the encoders they use.
+/// An encoder runs while anything uses it, so a recording of the stream and the stream itself
+/// share one encode whichever starts first.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Running {
+    encoders: std::collections::BTreeMap<castwright_core::model::Id, SharedEncoder>,
+    live: Option<Started>,
+    record: Option<Recording>,
+}
+
+#[cfg(target_os = "linux")]
+struct SharedEncoder {
+    hub: Arc<castwright_media::output::FlvHub>,
+    tap: castwright_media::output::StreamTap,
+    users: u32,
+}
+
+/// One use's units and the encoders it holds.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Started {
+    units: Vec<String>,
+    encoders: Vec<castwright_core::model::Id>,
+}
+
+#[cfg(target_os = "linux")]
+struct Recording {
+    started: Started,
+    since: std::time::SystemTime,
+    /// Started by going live, so going off air stops it too.
+    with_live: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Live,
+    Record,
 }
 
 /// A destination's YouTube broadcast, as `/live` reports it.
@@ -951,7 +993,9 @@ impl LiveControl {
         castwright_engine::secrets::resolve(reference)
     }
 
-    fn start(&self) -> Result<Vec<String>, String> {
+    /// Start `what`'s outputs (streams, or recordings) and any encoder they need that isn't
+    /// running yet. Everything is resolved first, so a missing key fails before anything starts.
+    fn start_use(&self, run: &mut Running, what: Use) -> Result<Started, String> {
         use castwright_core::model::OutputKind;
         use castwright_media::output::{
             DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
@@ -978,10 +1022,6 @@ impl LiveControl {
                 bitrate_kbps: e.bitrate_kbps,
             })
         };
-        // Resolve everything first, so a missing key fails before anything starts.
-        let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
-        let mut hubs = std::collections::BTreeMap::new();
-        let mut encoders = std::collections::BTreeMap::new();
         // Encoders a stream uses. A recording naming one of them records that stream rather
         // than encoding the program a second time at the same settings.
         let streamed: std::collections::BTreeSet<_> = self
@@ -991,60 +1031,156 @@ impl LiveControl {
             .filter(|o| o.enabled && matches!(o.kind, OutputKind::Rtmp { .. }))
             .map(|o| o.encoder.clone())
             .collect();
+        let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
+        // Encoders to start now, and every encoder this use holds.
+        let mut new_encoders: Vec<(castwright_core::model::Id, StreamEncoderUnit)> = Vec::new();
+        let mut held: Vec<castwright_core::model::Id> = Vec::new();
+        let mut tap = |id: &castwright_core::model::Id,
+                       held: &mut Vec<castwright_core::model::Id>|
+         -> Result<
+            (
+                Arc<castwright_media::output::FlvHub>,
+                castwright_media::output::StreamTap,
+            ),
+            String,
+        > {
+            if !held.contains(id) {
+                held.push(id.clone());
+            }
+            if let Some(e) = run.encoders.get(id) {
+                return Ok((e.hub.clone(), e.tap.clone()));
+            }
+            if let Some((_, e)) = new_encoders.iter().find(|(i, _)| i == id) {
+                return Ok((e.hub(), e.tap()));
+            }
+            let enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps);
+            let out = (enc.hub(), enc.tap());
+            new_encoders.push((id.clone(), enc));
+            Ok(out)
+        };
         for o in self.config.outputs.iter().filter(|o| o.enabled) {
-            match &o.kind {
-                OutputKind::Rtmp {
-                    url,
-                    stream_key_ref,
-                } => {
+            match (&o.kind, what) {
+                (
+                    OutputKind::Rtmp {
+                        url,
+                        stream_key_ref,
+                    },
+                    Use::Live,
+                ) => {
                     let key = Self::stream_key(stream_key_ref)
                         .map_err(|e| format!("output `{}`: {e}", o.id))?;
-                    if !hubs.contains_key(&o.encoder) {
-                        let enc = StreamEncoderUnit::new(spec(&o.encoder)?, canvas, ctx.caps);
-                        hubs.insert(o.encoder.clone(), enc.hub());
-                        encoders.insert(o.encoder.clone(), enc);
-                    }
+                    let (hub, _) = tap(&o.encoder, &mut held)?;
                     let location = format!("{}/{}", url.trim_end_matches('/'), key);
                     planned.push((
                         o.id.as_str().into(),
-                        Box::new(DestinationUnit::new(location, hubs[&o.encoder].clone())),
+                        Box::new(DestinationUnit::new(location, hub)),
                     ));
                 }
-                OutputKind::Recording { dir } if streamed.contains(&o.encoder) => {
-                    if !hubs.contains_key(&o.encoder) {
-                        let enc = StreamEncoderUnit::new(spec(&o.encoder)?, canvas, ctx.caps);
-                        hubs.insert(o.encoder.clone(), enc.hub());
-                        encoders.insert(o.encoder.clone(), enc);
-                    }
+                (OutputKind::Recording { dir }, Use::Record) if streamed.contains(&o.encoder) => {
+                    let (_, t) = tap(&o.encoder, &mut held)?;
                     planned.push((
                         o.id.as_str().into(),
-                        Box::new(RecordingUnit::from_stream(&encoders[&o.encoder], dir)),
+                        Box::new(RecordingUnit::from_tap(&t, dir)),
                     ));
                 }
-                OutputKind::Recording { dir } => {
+                (OutputKind::Recording { dir }, Use::Record) => {
                     planned.push((
                         o.id.as_str().into(),
                         Box::new(RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, dir)),
                     ));
                 }
-                OutputKind::Srt { .. } => {
+                (OutputKind::Srt { .. }, Use::Live) => {
                     warn!(output = %o.id, "SRT outputs arrive with the Venue profile; skipping")
                 }
+                _ => {}
             }
         }
         // Encoders start first, so their outputs have something to take from.
-        let encoders = encoders.into_iter().map(|(id, enc)| {
-            let unit: Box<dyn castwright_core::unit::Unit> = Box::new(enc);
-            (format!("encoder:{id}"), unit)
-        });
-        let planned: Vec<_> = encoders.chain(planned).collect();
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
-        let ids: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
+        for (id, enc) in new_encoders {
+            run.encoders.insert(
+                id.clone(),
+                SharedEncoder {
+                    hub: enc.hub(),
+                    tap: enc.tap(),
+                    users: 0,
+                },
+            );
+            sup.add(format!("encoder:{id}"), Box::new(enc), now);
+        }
+        for id in &held {
+            if let Some(e) = run.encoders.get_mut(id) {
+                e.users += 1;
+            }
+        }
+        let units: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
         for (id, unit) in planned {
             sup.add(id, unit, now);
         }
-        Ok(ids)
+        Ok(Started {
+            units,
+            encoders: held,
+        })
+    }
+
+    /// Stop what [`Self::start_use`] started, and any encoder nothing else uses.
+    fn stop_use(&self, run: &mut Running, started: Started) {
+        let mut sup = self.supervisor.lock().unwrap();
+        for id in &started.units {
+            sup.remove(id);
+        }
+        for id in started.encoders {
+            let unused = run.encoders.get_mut(&id).is_some_and(|e| {
+                e.users = e.users.saturating_sub(1);
+                e.users == 0
+            });
+            if unused {
+                run.encoders.remove(&id);
+                sup.remove(&format!("encoder:{id}"));
+            }
+        }
+    }
+
+    /// Start recording. `with_live`: going live started it, so going off air stops it.
+    fn start_recording(&self, run: &mut Running, with_live: bool) -> Result<(), String> {
+        let started = self.start_use(run, Use::Record)?;
+        if started.units.is_empty() {
+            return Err("no recording output is set up".into());
+        }
+        info!(outputs = ?started.units, "recording");
+        run.record = Some(Recording {
+            started,
+            since: std::time::SystemTime::now(),
+            with_live,
+        });
+        Ok(())
+    }
+
+    fn stop_recording(&self, run: &mut Running) {
+        if let Some(rec) = run.record.take() {
+            self.stop_use(run, rec.started);
+            info!("recording stopped");
+        }
+    }
+
+    /// The newest file in the recording directories: what OBS calls the output path.
+    fn last_recording(&self) -> Option<std::path::PathBuf> {
+        use castwright_core::model::OutputKind;
+        self.config
+            .outputs
+            .iter()
+            .filter(|o| o.enabled)
+            .filter_map(|o| match &o.kind {
+                OutputKind::Recording { dir } => std::fs::read_dir(dir).ok(),
+                _ => None,
+            })
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter(|(_, p)| p.extension().is_some_and(|x| x == "mkv"))
+            .max()
+            .map(|(_, p)| p)
     }
 }
 
@@ -1058,17 +1194,28 @@ impl castwright_api::Live for LiveControl {
         let mut since = self.since.lock().unwrap();
         match (live, since.is_some()) {
             (true, false) => {
-                let ids = self.start()?;
-                info!(outputs = ?ids, "live");
-                *self.units.lock().unwrap() = ids;
+                let mut run = self.running.lock().unwrap();
+                let started = self.start_use(&mut run, Use::Live)?;
+                info!(outputs = ?started.units, "live");
+                run.live = Some(started);
+                // Going live records too, unless a recording is already running.
+                if run.record.is_none()
+                    && let Err(e) = self.start_recording(&mut run, true)
+                    && e != "no recording output is set up"
+                {
+                    warn!("recording didn't start: {e}");
+                }
                 *since = Some(std::time::SystemTime::now());
                 self.start_youtube();
             }
             (false, true) => {
                 {
-                    let mut sup = self.supervisor.lock().unwrap();
-                    for id in self.units.lock().unwrap().drain(..) {
-                        sup.remove(&id);
+                    let mut run = self.running.lock().unwrap();
+                    if let Some(started) = run.live.take() {
+                        self.stop_use(&mut run, started);
+                    }
+                    if run.record.as_ref().is_some_and(|r| r.with_live) {
+                        self.stop_recording(&mut run);
                     }
                 }
                 info!("off air");
@@ -1081,6 +1228,25 @@ impl castwright_api::Live for LiveControl {
             _ => {}
         }
         Ok(())
+    }
+
+    fn recording_since(&self) -> Option<std::time::SystemTime> {
+        self.running
+            .lock()
+            .unwrap()
+            .record
+            .as_ref()
+            .map(|r| r.since)
+    }
+
+    fn set_recording(&self, on: bool) -> Result<Option<String>, String> {
+        let mut run = self.running.lock().unwrap();
+        match (on, run.record.is_some()) {
+            (true, false) => self.start_recording(&mut run, false)?,
+            (false, true) => self.stop_recording(&mut run),
+            _ => {}
+        }
+        Ok(self.last_recording().map(|p| p.display().to_string()))
     }
 
     fn details(&self) -> serde_json::Value {

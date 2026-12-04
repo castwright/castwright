@@ -52,6 +52,17 @@ pub trait Live: Send + Sync {
     /// `end_broadcast: false` stops streaming but leaves platform broadcasts open (a QA stop):
     /// a YouTube broadcast Castwright manages stays scheduled for the next go-live.
     fn set_live(&self, live: bool, end_broadcast: bool) -> Result<(), String>;
+    /// When the running recording started, if one is.
+    fn recording_since(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+    /// Start or stop recording, on air or off. Going live also records, unless a recording is
+    /// running already; going off air stops a recording that going live started. Returns the
+    /// newest recording file.
+    fn set_recording(&self, on: bool) -> Result<Option<String>, String> {
+        let _ = on;
+        Err("recording isn't available".into())
+    }
     /// More about the go-live, merged into `/live` (e.g. `{"youtube": {…}}`).
     fn details(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -236,6 +247,7 @@ impl AppState {
             .live
             .clone()
             .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let was_recording = l.recording_since().is_some();
         let done = tokio::task::spawn_blocking(move || {
             l.set_live(live, end_broadcast)
                 .map(|()| live_json(l.as_ref()))
@@ -244,6 +256,30 @@ impl AppState {
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.emit("live", data.clone());
+        // Going live records too, and going off air stops that recording: say so.
+        if data["recording"].as_bool() != Some(was_recording) {
+            self.emit("record", data.clone());
+        }
+        Ok(data)
+    }
+
+    /// Start or stop recording. Blocks like going live, so it runs off the async workers.
+    async fn set_recording(&self, on: bool) -> Reply {
+        let l = self
+            .live
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let done = tokio::task::spawn_blocking(move || {
+            l.set_recording(on).map(|path| {
+                let mut v = live_json(l.as_ref());
+                v["path"] = serde_json::json!(path);
+                v
+            })
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.emit("record", data.clone());
         Ok(data)
     }
 
@@ -385,6 +421,14 @@ fn native_router(state: AppState) -> Router {
                 },
             ),
         )
+        .route(
+            "/record",
+            axum::routing::post(
+                |State(s): State<AppState>, Json(req): Json<RecordRequest>| async move {
+                    s.set_recording(req.recording).await.map(Json)
+                },
+            ),
+        )
         .route("/ws", get(ws::upgrade))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -415,11 +459,25 @@ fn live_json(l: &dyn Live) -> serde_json::Value {
         .live_since()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
-    let mut v = serde_json::json!({ "live": since.is_some(), "since_unix": since });
+    let recording = l
+        .recording_since()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let mut v = serde_json::json!({
+        "live": since.is_some(),
+        "since_unix": since,
+        "recording": recording.is_some(),
+        "recording_since_unix": recording,
+    });
     if let (Some(v), serde_json::Value::Object(more)) = (v.as_object_mut(), l.details()) {
         v.extend(more);
     }
     v
+}
+
+#[derive(Deserialize)]
+struct RecordRequest {
+    recording: bool,
 }
 
 #[derive(Deserialize)]
@@ -695,6 +753,36 @@ mod tests {
         assert!(json["since_unix"].as_u64().is_some());
         let (_, json) = call(app(), post("/live", serde_json::json!({"live": false}))).await;
         assert_eq!(json["live"], false);
+    }
+
+    #[tokio::test]
+    async fn record_says_when_recording_isnt_available() {
+        let live = Arc::new(FakeLive(Mutex::new(None), true));
+        let app = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                live: Some(live),
+                ..Default::default()
+            },
+        );
+        let (code, json) = call(app, post("/record", serde_json::json!({"recording": true}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(json["error"], "recording isn't available");
+    }
+
+    #[tokio::test]
+    async fn live_reports_recording() {
+        let live = Arc::new(FakeLive(Mutex::new(None), true));
+        let app = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                live: Some(live),
+                ..Default::default()
+            },
+        );
+        let (_, json) = call(app, Request::get("/live").body(Body::empty()).unwrap()).await;
+        assert_eq!(json["recording"], false);
+        assert_eq!(json["recording_since_unix"], serde_json::Value::Null);
     }
 
     /// Remembers whether the last off-air ended broadcasts, and reports a broadcast.

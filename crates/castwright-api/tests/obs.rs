@@ -30,14 +30,34 @@ impl Program for FakeProgram {
     }
 }
 
-struct FakeLive(Mutex<Option<std::time::SystemTime>>);
+/// Live and recording, as the engine does them: going live records unless a recording is
+/// running; going off air stops the recording going live started.
+#[derive(Default)]
+struct FakeLive {
+    live: Mutex<Option<std::time::SystemTime>>,
+    /// When, and whether going live started it.
+    record: Mutex<Option<(std::time::SystemTime, bool)>>,
+}
 impl Live for FakeLive {
     fn live_since(&self) -> Option<std::time::SystemTime> {
-        *self.0.lock().unwrap()
+        *self.live.lock().unwrap()
     }
     fn set_live(&self, live: bool, _end: bool) -> Result<(), String> {
-        *self.0.lock().unwrap() = live.then(std::time::SystemTime::now);
+        *self.live.lock().unwrap() = live.then(std::time::SystemTime::now);
+        let mut rec = self.record.lock().unwrap();
+        match (live, *rec) {
+            (true, None) => *rec = Some((std::time::SystemTime::now(), true)),
+            (false, Some((_, true))) => *rec = None,
+            _ => {}
+        }
         Ok(())
+    }
+    fn recording_since(&self) -> Option<std::time::SystemTime> {
+        self.record.lock().unwrap().map(|(t, _)| t)
+    }
+    fn set_recording(&self, on: bool) -> Result<Option<String>, String> {
+        *self.record.lock().unwrap() = on.then(|| (std::time::SystemTime::now(), false));
+        Ok(Some("/rec/castwright-1.mkv".into()))
     }
 }
 
@@ -72,7 +92,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
         ),
         Controls {
             program: Some(Arc::new(FakeProgram(Mutex::new("scope".into())))),
-            live: Some(Arc::new(FakeLive(Mutex::new(None)))),
+            live: Some(Arc::new(FakeLive::default())),
             audio: Some(Arc::new(FakeAudio(Mutex::new(StripInfo {
                 source: "mic".into(),
                 volume: 1.0,
@@ -321,10 +341,10 @@ async fn stream_inputs_stats_and_unknown_requests() {
             .unwrap()
             .contains(&json!("SetCurrentProgramScene"))
     );
-    let r = request(&mut ws, "StartRecord", json!({})).await;
+    let r = request(&mut ws, "PauseRecord", json!({})).await;
     assert_eq!(
         r["requestStatus"]["code"], 204,
-        "not yet: OBS's answer for an unknown request"
+        "no pausing: OBS's answer for an unknown request"
     );
 
     ws.send(Message::text(
@@ -341,4 +361,55 @@ async fn stream_inputs_stats_and_unknown_requests() {
     let results = b["results"].as_array().unwrap();
     assert_eq!(results.len(), 2, "halts at the failure");
     assert_eq!(results[1]["requestStatus"]["code"], 204);
+}
+
+#[tokio::test]
+async fn recording_starts_and_stops_on_its_own_or_with_the_stream() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let active = |r: &Value| r["responseData"]["outputActive"].clone();
+
+    let r = request(&mut ws, "GetRecordStatus", json!({})).await;
+    assert_eq!(active(&r), false);
+    assert_eq!(r["responseData"]["outputPaused"], false);
+    let r = request(&mut ws, "StopRecord", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 501, "not recording");
+
+    // Off air, on its own.
+    let r = request(&mut ws, "StartRecord", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(ev["eventData"]["outputActive"], true);
+    assert_eq!(
+        ev["eventData"]["outputState"],
+        "OBS_WEBSOCKET_OUTPUT_STARTED"
+    );
+    let r = request(&mut ws, "StartRecord", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 500, "already recording");
+    let r = request(&mut ws, "GetRecordStatus", json!({})).await;
+    assert_eq!(active(&r), true);
+    let r = request(&mut ws, "StopRecord", json!({})).await;
+    assert_eq!(r["responseData"]["outputPath"], "/rec/castwright-1.mkv");
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(ev["eventData"]["outputActive"], false);
+    assert_eq!(ev["eventData"]["outputPath"], "/rec/castwright-1.mkv");
+
+    // Going live records too, and says so; going off air stops it.
+    request(&mut ws, "StartStream", json!({})).await;
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(ev["eventData"]["outputActive"], true);
+    request(&mut ws, "StopStream", json!({})).await;
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(ev["eventData"]["outputActive"], false);
+
+    // A recording started first keeps going after the stream ends.
+    let r = request(&mut ws, "ToggleRecord", json!({})).await;
+    assert_eq!(active(&r), true);
+    request(&mut ws, "StartStream", json!({})).await;
+    request(&mut ws, "StopStream", json!({})).await;
+    let r = request(&mut ws, "GetRecordStatus", json!({})).await;
+    assert_eq!(active(&r), true, "still recording");
+    let r = request(&mut ws, "ToggleRecord", json!({})).await;
+    assert_eq!(active(&r), false);
 }
