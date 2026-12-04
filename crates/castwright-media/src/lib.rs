@@ -14,6 +14,8 @@ pub mod compositor;
 #[cfg(feature = "gst")]
 pub mod frames;
 #[cfg(feature = "gst")]
+pub mod lut;
+#[cfg(feature = "gst")]
 pub mod mixer;
 #[cfg(feature = "gst")]
 pub mod output;

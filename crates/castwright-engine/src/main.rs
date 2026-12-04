@@ -505,6 +505,46 @@ fn media_context() -> &'static castwright_media::Context {
     })
 }
 
+/// `#rrggbb` as 0–1 RGB.
+#[cfg(target_os = "linux")]
+fn rgb(hex: &str) -> Option<[f32; 3]> {
+    castwright_core::model::parse_color(hex).map(|argb| {
+        let ch = |shift: u32| ((argb >> shift) & 0xFF) as f32 / 255.0;
+        [ch(16), ch(8), ch(0)]
+    })
+}
+
+/// The filters only the wgpu compositor draws. With several of one kind, the first counts.
+#[cfg(target_os = "linux")]
+fn effects(filters: &[castwright_core::model::Filter]) -> castwright_media::compositor::Effects {
+    use castwright_core::model::Filter;
+    use castwright_media::compositor::{Effects, KeySettings};
+    let mut e = Effects::default();
+    for f in filters {
+        match f {
+            Filter::ChromaKey {
+                color,
+                similarity,
+                smoothness,
+                spill,
+            } if e.key.is_none() => {
+                e.key = Some(KeySettings {
+                    color: rgb(color).unwrap_or([0.0, 1.0, 0.0]),
+                    similarity: *similarity,
+                    smoothness: *smoothness,
+                    spill: *spill,
+                })
+            }
+            Filter::Sharpen { amount } if e.sharpen <= 0.0 => e.sharpen = *amount,
+            Filter::Lut { path, amount } if e.lut.is_none() => {
+                e.lut = Some((path.clone(), *amount))
+            }
+            _ => {}
+        }
+    }
+    e
+}
+
 /// A scene's layers for the compositor, hidden items included (dark until shown), each
 /// tagged with the scene item it belongs to.
 #[cfg(target_os = "linux")]
@@ -598,6 +638,7 @@ fn scene_layers(
                     }),
                     _ => None,
                 }),
+                effects: effects(&l.item.filters),
                 rotation: l.item.rotation,
                 contain,
             }
@@ -846,6 +887,24 @@ fn program_unit(
         .collect();
     let (unit, control, still): (Box<dyn castwright_core::unit::Unit>, _, _) = match c.compositor {
         castwright_core::model::CompositorKind::Gl => {
+            use castwright_core::model::Filter;
+            let wgpu_only: std::collections::BTreeSet<&str> = config
+                .scenes
+                .iter()
+                .flat_map(|s| &s.items)
+                .flat_map(|i| &i.filters)
+                .filter_map(|f| match f {
+                    Filter::ChromaKey { .. } => Some("chroma-key"),
+                    Filter::Sharpen { .. } => Some("sharpen"),
+                    Filter::Lut { .. } => Some("lut"),
+                    _ => None,
+                })
+                .collect();
+            if !wgpu_only.is_empty() {
+                tracing::warn!(
+                    "filters {wgpu_only:?} are drawn only with compositor = \"wgpu\"; the GL compositor leaves them off"
+                );
+            }
             let mut unit = CompositorUnit::with_scenes(
                 canvas,
                 &scenes,

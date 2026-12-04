@@ -501,6 +501,43 @@ impl Importer<'_> {
                         opacity,
                     });
                 }
+                "chroma_key_filter" | "chroma_key_filter_v2" => {
+                    // OBS stores these as 1–1000.
+                    let per_mille = |k: &str, d: f64| (st[k].as_f64().unwrap_or(d) / 1000.0) as f32;
+                    let color = match st["key_color_type"].as_str().unwrap_or("green") {
+                        "blue" => "#0000ff".to_string(),
+                        "magenta" => "#ff00ff".to_string(),
+                        "custom" => {
+                            abgr_hex(st["key_color"].as_u64().unwrap_or(0x00FF00) as u32, false)
+                        }
+                        _ => "#00ff00".to_string(),
+                    };
+                    let tweaked = ["opacity", "contrast", "brightness", "gamma"]
+                        .iter()
+                        .any(|k| {
+                            st[*k]
+                                .as_f64()
+                                .is_some_and(|v| v != if *k == "opacity" { 1.0 } else { 0.0 })
+                        });
+                    if tweaked {
+                        self.note(format!(
+                            "`{owner}`: chroma key `{fname}` also adjusts colour; that part isn't imported"
+                        ));
+                    }
+                    out.push(Filter::ChromaKey {
+                        color,
+                        similarity: per_mille("similarity", 400.0),
+                        smoothness: per_mille("smoothness", 80.0),
+                        spill: per_mille("spill", 100.0),
+                    });
+                }
+                "sharpness_filter" | "sharpness_filter_v2" => out.push(Filter::Sharpen {
+                    amount: st["sharpness"].as_f64().unwrap_or(0.08) as f32,
+                }),
+                "clut_filter" => out.push(Filter::Lut {
+                    path: PathBuf::from(st["image_path"].as_str().unwrap_or_default()),
+                    amount: st["clut_amount"].as_f64().unwrap_or(1.0) as f32,
+                }),
                 other => self.note(format!(
                     "`{owner}`: filter `{fname}` ({other}) isn't supported; left off"
                 )),

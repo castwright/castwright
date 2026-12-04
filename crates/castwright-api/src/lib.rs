@@ -472,6 +472,7 @@ fn native_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(control_page))
         .route("/health", get(|| async { Json(Health::ok()) }))
+        .route("/filters", get(|| async { Json(filter_kinds()) }))
         .route(
             "/status",
             get(|State(s): State<AppState>| async move { Json(s.status()) }),
@@ -524,6 +525,11 @@ fn native_router(state: AppState) -> Router {
             auth::require_token,
         ))
         .with_state(state)
+}
+
+/// Every filter kind and its settings, so a client can offer and edit them.
+pub(crate) fn filter_kinds() -> serde_json::Value {
+    serde_json::json!({ "filters": castwright_core::model::Filter::kinds() })
 }
 
 /// The control page: one self-contained file, built in, so it works with no internet.
@@ -640,6 +646,30 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(json["status"], "ok");
         assert_eq!(json["version"], castwright_core::VERSION);
+    }
+
+    #[tokio::test]
+    async fn filters_list_each_kind_and_its_settings() {
+        let (code, json) = call(
+            router(),
+            Request::get("/filters").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let kinds = json["filters"].as_array().unwrap();
+        let key = kinds.iter().find(|k| k["type"] == "chroma-key").unwrap();
+        let similarity = key["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "similarity")
+            .unwrap();
+        assert_eq!(similarity["kind"], "number");
+        assert_eq!(
+            (similarity["min"].as_f64(), similarity["max"].as_f64()),
+            (Some(0.0), Some(1.0))
+        );
+        assert!((similarity["default"].as_f64().unwrap() - 0.4).abs() < 1e-6);
     }
 
     #[tokio::test]

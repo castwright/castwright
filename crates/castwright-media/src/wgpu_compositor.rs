@@ -21,7 +21,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use castwright_compositor::{
-    Color, Compositor, Draw, Gpu, Nv12Target, Pixels, Rect, SourceTexture, YuvMatrix,
+    ChromaKey, Color, Compositor, Draw, Gpu, Lut, Nv12Target, Pixels, Rect, SourceTexture,
+    YuvMatrix,
 };
 use castwright_core::frame_shm::FrameReader;
 use castwright_core::unit::{Unit, UnitHealth};
@@ -402,9 +403,18 @@ fn load_mask(
     width: i32,
     height: i32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_image(path, Some((width, height)))
+}
+
+/// Decode an image to tightly packed RGBA, scaled to `size` if given.
+pub(crate) fn decode_image(
+    path: &std::path::Path,
+    size: Option<(i32, i32)>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let scale = size.map_or(String::new(), |(w, h)| format!(",width={w},height={h}"));
     let desc = format!(
         "filesrc location=\"{}\" ! decodebin3 ! videoconvert ! videoscale \
-         ! video/x-raw,format=RGBA,width={width},height={height} ! appsink name=sink sync=false",
+         ! video/x-raw,format=RGBA{scale} ! appsink name=sink sync=false",
         path.display()
     );
     let pipeline = gst::parse::launch(&desc)
@@ -718,6 +728,25 @@ fn render_loop(r: &Render) -> Result<(), String> {
             }
         })
         .collect();
+    // LUTs, loaded once per layer.
+    let luts: Vec<Option<(Lut, f32)>> = pads
+        .iter()
+        .map(|p| {
+            let (path, amount) = p.effects.lut.as_ref()?;
+            match crate::lut::load(path)
+                .and_then(|(n, data)| comp.lut(n, &data).map_err(|e| e.to_string()))
+            {
+                Ok(l) => Some((l, *amount)),
+                Err(e) => {
+                    tracing_warn(&format!(
+                        "LUT {}: {e}; layer shown without it",
+                        path.display()
+                    ));
+                    None
+                }
+            }
+        })
+        .collect();
     let mut slots: BTreeMap<String, Slot> = BTreeMap::new();
     let mut complained: std::collections::BTreeSet<String> = Default::default();
     let tick = Duration::from_secs_f64(1.0 / f64::from(r.canvas.fps.max(1)));
@@ -770,6 +799,14 @@ fn render_loop(r: &Render) -> Result<(), String> {
                     alpha: state[i].0 as f32,
                     color: color(p.color),
                     mask: masks[i].as_ref(),
+                    sharpen: p.effects.sharpen,
+                    key: p.effects.key.map(|k| ChromaKey {
+                        color: k.color,
+                        similarity: k.similarity,
+                        smoothness: k.smoothness,
+                        spill: k.spill,
+                    }),
+                    lut: luts[i].as_ref().map(|(l, a)| (l, *a)),
                 })
             })
             .collect();
@@ -1011,6 +1048,7 @@ mod tests {
             crop: [0; 4],
             mask: None,
             color: None,
+            effects: Default::default(),
             rotation: 0,
             contain: None,
         }

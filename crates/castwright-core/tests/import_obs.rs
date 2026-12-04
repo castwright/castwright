@@ -297,3 +297,74 @@ fn notes_cover_the_gaps_without_leaking_urls() {
         assert!(all.contains(expect), "missing {expect:?} in:\n{all}");
     }
 }
+
+#[test]
+fn chroma_key_sharpen_and_lut_filters_import_with_obs_scales() {
+    let mut obs = collection();
+    let mevo = obs["sources"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["name"] == "Mevo SRT")
+        .unwrap();
+    mevo["filters"] = json!([
+        {"id": "chroma_key_filter_v2", "name": "Key", "enabled": true,
+         "settings": {"key_color_type": "custom", "key_color": 0x0000FF00u64 | 0xFF000000u64 | 0x40,
+                      "similarity": 250, "smoothness": 40}},
+        {"id": "sharpness_filter_v2", "name": "Sharp", "enabled": true, "settings": {"sharpness": 0.2}},
+        {"id": "clut_filter", "name": "Look", "enabled": true,
+         "settings": {"image_path": "/srv/look.cube", "clut_amount": 0.5}},
+        {"id": "chroma_key_filter_v2", "name": "Off", "enabled": false, "settings": {}}
+    ]);
+    let c = import(&obs, canvas(), &FakeProbe).config;
+    let filters: Vec<&Filter> = c
+        .scenes
+        .iter()
+        .flat_map(|s| &s.items)
+        .filter(|i| i.source == Some(Id::new("mevo-srt")))
+        .flat_map(|i| &i.filters)
+        .collect();
+    assert!(!filters.is_empty(), "the Mevo is placed somewhere");
+    assert_eq!(
+        filters[..3],
+        [
+            &Filter::ChromaKey {
+                color: "#40ff00".into(),
+                similarity: 0.25,
+                smoothness: 0.04,
+                spill: 0.1,
+            },
+            &Filter::Sharpen { amount: 0.2 },
+            &Filter::Lut {
+                path: "/srv/look.cube".into(),
+                amount: 0.5,
+            },
+        ]
+    );
+}
+
+#[test]
+fn every_filter_kind_lists_its_settings() {
+    let kinds = Filter::kinds();
+    let names: Vec<&str> = kinds.iter().map(|k| k.kind).collect();
+    assert_eq!(
+        names,
+        ["image-mask", "color", "chroma-key", "sharpen", "lut"]
+    );
+    // Each listed kind's defaults parse back as that filter.
+    for k in &kinds {
+        let mut t = toml::Table::new();
+        t.insert("type".into(), k.kind.into());
+        for p in &k.params {
+            let v = match (p.kind, &p.default) {
+                ("path", _) => toml::Value::from("/srv/x.png"),
+                (_, Some(d)) => toml::Value::try_from(d).unwrap(),
+                (_, None) => continue,
+            };
+            t.insert(p.name.into(), v);
+        }
+        let f: Filter = t.try_into().unwrap_or_else(|e| panic!("{}: {e}", k.kind));
+        let back = toml::Value::try_from(&f).unwrap();
+        assert_eq!(back["type"].as_str(), Some(k.kind));
+    }
+}
