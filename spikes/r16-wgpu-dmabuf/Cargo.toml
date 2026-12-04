@@ -1,0 +1,21 @@
+[package]
+name = "r16-wgpu-dmabuf"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# A spike, not part of the engine workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+gstreamer = "0.24"
+gstreamer-allocators = "0.24"
+gstreamer-app = "0.24"
+gstreamer-video = { version = "0.24", features = ["v1_24"] }
+libc = "0.2"
+pollster = "0.4"
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
