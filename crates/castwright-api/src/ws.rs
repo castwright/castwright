@@ -71,6 +71,10 @@ impl AppState {
                 let r = params::<LiveRequest>(p)?;
                 self.set_live(r.live, r.end_broadcast).await
             }
+            "edit.get" => self.get_edit(),
+            "edit.apply" => self.edit(crate::Edit::Apply(params(p)?)).await,
+            "edit.undo" => self.edit(crate::Edit::Undo).await,
+            "edit.redo" => self.edit(crate::Edit::Redo).await,
             "audio.get" => self.get_audio(),
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;

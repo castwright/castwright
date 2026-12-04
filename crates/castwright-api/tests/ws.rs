@@ -56,6 +56,50 @@ impl castwright_api::Audio for FakeAudio {
     }
 }
 
+/// The engine's editor without an engine: a document with nowhere to save.
+struct Editing(Mutex<castwright_core::edit::Document>);
+impl castwright_api::Editor for Editing {
+    fn state(&self) -> castwright_api::EditState {
+        let d = self.0.lock().unwrap();
+        castwright_api::EditState {
+            seq: d.seq(),
+            can_undo: d.can_undo(),
+            can_redo: d.can_redo(),
+        }
+    }
+    fn apply(
+        &self,
+        op: castwright_core::edit::Op,
+    ) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().apply(op).map_err(|e| e.to_string())
+    }
+    fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().undo().map_err(|e| e.to_string())
+    }
+    fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().redo().map_err(|e| e.to_string())
+    }
+}
+
+fn editing() -> Editing {
+    let config = castwright_core::Config::from_toml(
+        r#"
+schema_version = 1
+[[source]]
+id = "cam"
+name = "Camera"
+kind = "test-pattern"
+[[scene]]
+id = "scope"
+name = "Scope Camera"
+[[scene.items]]
+source = "cam"
+"#,
+    )
+    .unwrap();
+    Editing(Mutex::new(castwright_core::edit::Document::unsaved(config)))
+}
+
 /// An engine-shaped server on a free port; returns its address.
 async fn serve(token: Option<&str>) -> std::net::SocketAddr {
     let controls = Controls {
@@ -70,6 +114,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         })))),
         screenshots: None,
         scene_items: None,
+        editor: Some(Arc::new(editing())),
         token: token.map(Into::into),
         catalog: castwright_api::Catalog {
             scenes: vec![castwright_api::Named {
@@ -271,4 +316,58 @@ async fn http_post(
         ),
     )
     .await
+}
+
+#[tokio::test]
+async fn edits_apply_undo_and_reach_every_client_and_refusals_say_why() {
+    let addr = serve(None).await;
+    let (mut a, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let (mut b, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    next(&mut a, |v| v["event"] == "hello").await;
+    next(&mut b, |v| v["event"] == "hello").await;
+
+    let move_it = json!({"op": "set-item", "scene": "scope", "index": 0,
+        "transform": {"x": 10, "y": 20, "width": 640, "height": 360}});
+    let reply = call(&mut a, 1, "edit.apply", move_it).await;
+    assert_eq!(reply["result"]["change"]["seq"], 1, "{reply}");
+    assert_eq!(reply["result"]["change"]["kind"], "edit");
+    assert_eq!(reply["result"]["state"]["can_undo"], true);
+    let seen = next(&mut b, |v| v["event"] == "scene.edited").await;
+    assert_eq!(seen["data"]["change"]["op"]["transform"]["x"], 10.0);
+
+    let undo = call(&mut b, 2, "edit.undo", json!({})).await;
+    assert_eq!(undo["result"]["change"]["kind"], "undo");
+    assert_eq!(
+        undo["result"]["change"]["op"]["transform"],
+        Value::Null,
+        "the inverse clears the transform again: {undo}"
+    );
+    let state = call(&mut a, 3, "edit.get", json!({})).await;
+    assert_eq!(
+        state["result"],
+        json!({"seq": 2, "can_undo": false, "can_redo": true})
+    );
+
+    // The camera is on screen: removing it is refused, with the reason.
+    let (code, body) = http_post(
+        addr,
+        "/edit",
+        json!({"op": "remove-source", "id": "cam"}),
+        None,
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("cam"), "{body}");
+    let (code, _) = http_post(addr, "/edit/redo", json!({}), None).await;
+    assert_eq!(code, 200);
+    let (code, body) = http_post(addr, "/edit/redo", json!({}), None).await;
+    assert_eq!(
+        (code, body.contains("nothing to redo")),
+        (409, true),
+        "{body}"
+    );
 }

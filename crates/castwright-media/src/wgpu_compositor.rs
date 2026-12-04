@@ -75,7 +75,11 @@ impl WgpuCompositorUnit {
         }
         Ok(Self {
             canvas,
-            control: Arc::new(ProgramControl::new(plan, start)),
+            control: {
+                let c = ProgramControl::new(plan, start);
+                c.allow_replan();
+                Arc::new(c)
+            },
             frames,
             preview: None,
             program: Mailbox::default(),
@@ -675,6 +679,71 @@ fn publish_va(o: &Output, slot: &VaSlot, pts: gst::ClockTime) -> Result<(), Stri
     Ok(())
 }
 
+/// A mask decoded at a layer's size.
+type MaskKey = (PathBuf, i32, i32);
+
+fn mask_key(p: &Placement) -> Option<MaskKey> {
+    let path = p.mask.as_ref()?;
+    (p.width > 0 && p.height > 0).then(|| (path.clone(), p.width, p.height))
+}
+
+/// Decode the masks and LUTs `pads` use that aren't loaded yet. One that fails is
+/// remembered as missing, so it's reported once and the layer draws without it.
+fn load_extras(
+    comp: &Compositor,
+    pads: &[Placement],
+    masks: &mut BTreeMap<MaskKey, Option<SourceTexture>>,
+    luts: &mut BTreeMap<PathBuf, Option<Lut>>,
+) {
+    for p in pads {
+        if let Some(key) = mask_key(p)
+            && !masks.contains_key(&key)
+        {
+            let tex = match load_mask(&key.0, key.1, key.2) {
+                Ok((w, h, data)) => {
+                    let mut t = None;
+                    let pixels = Pixels::Rgba {
+                        data: &data,
+                        stride: w * 4,
+                    };
+                    match comp.upload(&mut t, w, h, pixels) {
+                        Ok(()) => t,
+                        Err(e) => {
+                            tracing_warn(&format!("mask {}: {e}", key.0.display()));
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing_warn(&format!(
+                        "mask {}: {e}; layer shown unmasked",
+                        key.0.display()
+                    ));
+                    None
+                }
+            };
+            masks.insert(key, tex);
+        }
+        if let Some((path, _)) = &p.effects.lut
+            && !luts.contains_key(path)
+        {
+            let lut = match crate::lut::load(path)
+                .and_then(|(n, data)| comp.lut(n, &data).map_err(|e| e.to_string()))
+            {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    tracing_warn(&format!(
+                        "LUT {}: {e}; layer shown without it",
+                        path.display()
+                    ));
+                    None
+                }
+            };
+            luts.insert(path.clone(), lut);
+        }
+    }
+}
+
 fn render_loop(r: &Render) -> Result<(), String> {
     let gpu = Gpu::new().map_err(|e| e.to_string())?;
     let mut comp =
@@ -694,59 +763,11 @@ fn render_loop(r: &Render) -> Result<(), String> {
     let mut pending: std::collections::VecDeque<Pending> = Default::default();
     // Monotonic, so frame timestamps never step backwards.
     let clock = gst::SystemClock::obtain();
-    let pads: Vec<Placement> = r.control.plan().pads.clone();
-    // Masks, decoded once at the layer's size.
-    let masks: Vec<Option<SourceTexture>> = pads
-        .iter()
-        .map(|p| {
-            let path = p.mask.as_ref()?;
-            if p.width <= 0 || p.height <= 0 {
-                return None;
-            }
-            match load_mask(path, p.width, p.height) {
-                Ok((w, h, data)) => {
-                    let mut t = None;
-                    comp.upload(
-                        &mut t,
-                        w,
-                        h,
-                        Pixels::Rgba {
-                            data: &data,
-                            stride: w * 4,
-                        },
-                    )
-                    .ok()?;
-                    t
-                }
-                Err(e) => {
-                    tracing_warn(&format!(
-                        "mask {}: {e}; layer shown unmasked",
-                        path.display()
-                    ));
-                    None
-                }
-            }
-        })
-        .collect();
-    // LUTs, loaded once per layer.
-    let luts: Vec<Option<(Lut, f32)>> = pads
-        .iter()
-        .map(|p| {
-            let (path, amount) = p.effects.lut.as_ref()?;
-            match crate::lut::load(path)
-                .and_then(|(n, data)| comp.lut(n, &data).map_err(|e| e.to_string()))
-            {
-                Ok(l) => Some((l, *amount)),
-                Err(e) => {
-                    tracing_warn(&format!(
-                        "LUT {}: {e}; layer shown without it",
-                        path.display()
-                    ));
-                    None
-                }
-            }
-        })
-        .collect();
+    // Masks and LUTs, decoded once each and kept across scene edits.
+    let mut masks: BTreeMap<MaskKey, Option<SourceTexture>> = BTreeMap::new();
+    let mut luts: BTreeMap<PathBuf, Option<Lut>> = BTreeMap::new();
+    let mut plan = r.control.plan();
+    load_extras(&comp, &plan.pads, &mut masks, &mut luts);
     let mut slots: BTreeMap<String, Slot> = BTreeMap::new();
     let mut complained: std::collections::BTreeSet<String> = Default::default();
     let tick = Duration::from_secs_f64(1.0 / f64::from(r.canvas.fps.max(1)));
@@ -760,7 +781,14 @@ fn render_loop(r: &Render) -> Result<(), String> {
         let started = Instant::now();
         // The tick's time, not when its render finished: frames stay on the canvas's grid.
         let pts = clock.time();
-        let state = r.control.pad_state(started);
+        let (now_plan, state) = r.control.frame_state(started);
+        if !Arc::ptr_eq(&now_plan, &plan) {
+            plan = now_plan;
+            load_extras(&comp, &plan.pads, &mut masks, &mut luts);
+            // Sources no layer shows any more give their frames back.
+            slots.retain(|id, _| plan.pads.iter().any(|p| &p.source == id));
+        }
+        let pads = &plan.pads;
         // Upload each visible source once, however many layers show it.
         let mut updated = std::collections::BTreeSet::new();
         for (i, p) in pads.iter().enumerate() {
@@ -798,7 +826,7 @@ fn render_loop(r: &Render) -> Result<(), String> {
                     rotation: p.rotation,
                     alpha: state[i].0 as f32,
                     color: color(p.color),
-                    mask: masks[i].as_ref(),
+                    mask: mask_key(p).and_then(|k| masks.get(&k)?.as_ref()),
                     sharpen: p.effects.sharpen,
                     key: p.effects.key.map(|k| ChromaKey {
                         color: k.color,
@@ -806,7 +834,11 @@ fn render_loop(r: &Render) -> Result<(), String> {
                         smoothness: k.smoothness,
                         spill: k.spill,
                     }),
-                    lut: luts[i].as_ref().map(|(l, a)| (l, *a)),
+                    lut: p
+                        .effects
+                        .lut
+                        .as_ref()
+                        .and_then(|(path, a)| Some((luts.get(path)?.as_ref()?, *a))),
                 })
             })
             .collect();

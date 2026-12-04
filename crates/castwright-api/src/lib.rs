@@ -125,6 +125,24 @@ pub struct SceneItemInfo {
     pub enabled: bool,
 }
 
+/// Live scene editing: ops on the config, shared undo and redo. The engine implements this
+/// over its document; every change is announced as a `scene.edited` event.
+pub trait Editor: Send + Sync {
+    fn state(&self) -> EditState;
+    fn apply(&self, op: castwright_core::edit::Op)
+    -> Result<castwright_core::edit::Change, String>;
+    fn undo(&self) -> Result<castwright_core::edit::Change, String>;
+    fn redo(&self) -> Result<castwright_core::edit::Change, String>;
+}
+
+/// Where the edit history stands: `seq` counts every change, undos and redos included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct EditState {
+    pub seq: u64,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
 /// The audio mixer: strips and their settings. The engine implements this over the mixer.
 pub trait Audio: Send + Sync {
     fn strips(&self) -> Vec<StripInfo>;
@@ -203,6 +221,13 @@ impl axum::response::IntoResponse for ApiError {
 
 type Reply = Result<serde_json::Value, ApiError>;
 
+/// One step of the edit history.
+pub(crate) enum Edit {
+    Apply(castwright_core::edit::Op),
+    Undo,
+    Redo,
+}
+
 /// Shared by the HTTP routes and every WebSocket session: the engine's controls, the event
 /// channel, and the token clients must present.
 #[derive(Clone)]
@@ -213,6 +238,7 @@ pub(crate) struct AppState {
     live: Option<Arc<dyn Live>>,
     screenshots: Option<Arc<dyn Screenshots>>,
     scene_items: Option<Arc<dyn SceneItems>>,
+    editor: Option<Arc<dyn Editor>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
     catalog: Arc<Catalog>,
@@ -248,6 +274,7 @@ pub struct Controls {
     pub live: Option<Arc<dyn Live>>,
     pub screenshots: Option<Arc<dyn Screenshots>>,
     pub scene_items: Option<Arc<dyn SceneItems>>,
+    pub editor: Option<Arc<dyn Editor>>,
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
@@ -290,6 +317,35 @@ impl AppState {
         let data = serde_json::json!({ "scene": p.current() });
         self.emit("program.scene", data.clone());
         Ok(data)
+    }
+
+    fn editor(&self) -> Result<Arc<dyn Editor>, ApiError> {
+        self.editor
+            .clone()
+            .ok_or_else(|| ApiError::not_found("this engine has no editable config"))
+    }
+
+    fn get_edit(&self) -> Reply {
+        Ok(serde_json::json!(self.editor()?.state()))
+    }
+
+    /// Edits start and stop sources, which blocks: run them off the async workers. A refused
+    /// edit is a 409 with the reason.
+    async fn edit(&self, what: Edit) -> Reply {
+        let e = self.editor()?;
+        let done = tokio::task::spawn_blocking(move || {
+            let change = match what {
+                Edit::Apply(op) => e.apply(op),
+                Edit::Undo => e.undo(),
+                Edit::Redo => e.redo(),
+            }?;
+            Ok::<_, String>(serde_json::json!({ "change": change, "state": e.state() }))
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.emit("scene.edited", done.clone());
+        Ok(done)
     }
 
     fn get_live(&self) -> Reply {
@@ -449,6 +505,7 @@ impl Api {
                 live: controls.live,
                 screenshots: controls.screenshots,
                 scene_items: controls.scene_items,
+                editor: controls.editor,
                 events: tokio::sync::broadcast::channel(64).0,
                 token: controls.token.map(Arc::from),
                 catalog: Arc::new(controls.catalog),
@@ -518,6 +575,22 @@ fn native_router(state: AppState) -> Router {
                     s.set_recording(req.recording).await.map(Json)
                 },
             ),
+        )
+        .route(
+            "/edit",
+            get(|State(s): State<AppState>| async move { s.get_edit().map(Json) }).post(
+                |State(s): State<AppState>, Json(op): Json<castwright_core::edit::Op>| async move {
+                    s.edit(Edit::Apply(op)).await.map(Json)
+                },
+            ),
+        )
+        .route(
+            "/edit/undo",
+            post(|State(s): State<AppState>| async move { s.edit(Edit::Undo).await.map(Json) }),
+        )
+        .route(
+            "/edit/redo",
+            post(|State(s): State<AppState>| async move { s.edit(Edit::Redo).await.map(Json) }),
         )
         .route("/ws", get(ws::upgrade))
         .layer(axum::middleware::from_fn_with_state(
