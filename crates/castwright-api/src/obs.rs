@@ -11,15 +11,16 @@
 //! - Stream (Castwright's go-live: every enabled output): `GetStreamStatus`, `StartStream`,
 //!   `StopStream`, `ToggleStream`
 //! - Inputs: `GetInputMute`, `SetInputMute`, `ToggleInputMute`
+//! - Recording (every enabled recording output, on air or off): `GetRecordStatus`,
+//!   `StartRecord`, `StopRecord`, `ToggleRecord`. No pausing.
 //! - Sources: `GetSourceScreenshot` (PNG or JPEG) of a video source, or of the program scene
 //! - Scene items: `GetSceneItemList`, `GetSceneItemId`, `GetSceneItemEnabled`,
 //!   `SetSceneItemEnabled`. Item ids count up from 1 at the bottom of the scene.
 //!
 //! Anything else answers status 204 (unknown request type), as OBS does for requests it
 //! doesn't have. Events: `CurrentProgramSceneChanged` (Scenes), `StreamStateChanged`
-//! (Outputs), `InputMuteStateChanged` (Inputs), `SceneItemEnableStateChanged` (SceneItems) —
-//! whichever protocol made the change. Recording requests come later: Castwright records as
-//! part of going live.
+//! (Outputs), `RecordStateChanged` (Outputs), `InputMuteStateChanged` (Inputs),
+//! `SceneItemEnableStateChanged` (SceneItems) — whichever protocol made the change.
 
 use std::sync::Arc;
 
@@ -102,6 +103,10 @@ const REQUESTS: &[&str] = &[
     "GetInputMute",
     "SetInputMute",
     "ToggleInputMute",
+    "GetRecordStatus",
+    "StartRecord",
+    "StopRecord",
+    "ToggleRecord",
     "GetSourceScreenshot",
     "GetSceneItemList",
     "GetSceneItemId",
@@ -400,6 +405,35 @@ impl AppState {
         }
     }
 
+    fn record_status(&self) -> Value {
+        let since = self
+            .live
+            .as_ref()
+            .and_then(|l| l.recording_since())
+            .and_then(|t| t.elapsed().ok());
+        let ms = since.map_or(0, |d| d.as_millis() as u64);
+        json!({
+            "outputActive": since.is_some(),
+            "outputPaused": false,
+            "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
+            "outputDuration": ms,
+            "outputBytes": 0,
+        })
+    }
+
+    /// Start or stop recording; the reply carries the newest recording file.
+    async fn set_record(&self, on: bool) -> Result<Value, (u16, String)> {
+        let active = self.record_status()["outputActive"].as_bool() == Some(true);
+        match (on, active) {
+            (true, true) => Err((status::OUTPUT_RUNNING, "Already recording.".into())),
+            (false, false) => Err((status::OUTPUT_NOT_RUNNING, "Not recording.".into())),
+            _ => self
+                .set_recording(on)
+                .await
+                .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message)),
+        }
+    }
+
     /// A source or scene by name or UUID, as a screenshot target: a video source's id, or
     /// [`PROGRAM`] for the scene on program. Other scenes aren't rendered, so they can't be.
     fn screenshot_target(&self, data: &Value) -> Result<String, (u16, String)> {
@@ -674,6 +708,17 @@ impl AppState {
                 .map_err(not_found)?;
                 Ok((kind == "ToggleInputMute").then(|| json!({ "inputMuted": mute })))
             }
+            "GetRecordStatus" => Ok(Some(self.record_status())),
+            "StartRecord" => self.set_record(true).await.map(|_| None),
+            "StopRecord" => {
+                let r = self.set_record(false).await?;
+                Ok(Some(json!({ "outputPath": r["path"] })))
+            }
+            "ToggleRecord" => {
+                let on = self.record_status()["outputActive"].as_bool() != Some(true);
+                self.set_record(on).await?;
+                Ok(Some(json!({ "outputActive": on })))
+            }
             "GetSourceScreenshot" => self.source_screenshot(data).await,
             "GetSceneItemList" => {
                 let (_, items) = self.item_scene(data)?;
@@ -809,6 +854,18 @@ impl AppState {
                     json!({
                         "outputActive": on,
                         "outputState": if on { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" },
+                    }),
+                ))
+            }
+            "record" => {
+                let on = data["recording"].as_bool()?;
+                Some((
+                    "RecordStateChanged",
+                    intent::OUTPUTS,
+                    json!({
+                        "outputActive": on,
+                        "outputState": if on { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" },
+                        "outputPath": if on { Value::Null } else { data["path"].clone() },
                     }),
                 ))
             }

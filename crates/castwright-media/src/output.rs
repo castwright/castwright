@@ -297,6 +297,16 @@ impl StreamEncoderUnit {
         self.es.clone()
     }
 
+    /// What a recording of this stream needs, kept apart from the unit so a recording can be
+    /// made while the encoder is already running under the supervisor.
+    pub fn tap(&self) -> StreamTap {
+        StreamTap {
+            video: self.es.0.clone(),
+            audio: self.es.1.clone(),
+            codec: self.spec.codec,
+        }
+    }
+
     /// Where destinations take the stream from. The same hub survives encoder restarts.
     pub fn hub(&self) -> Arc<FlvHub> {
         self.hub.clone()
@@ -553,6 +563,15 @@ pub struct RecordingUnit {
     feeder: Option<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>)>,
 }
 
+/// A stream encoder's encoded video and audio, for recordings of it. The same hubs survive
+/// encoder restarts.
+#[derive(Clone)]
+pub struct StreamTap {
+    video: Arc<FlvHub>,
+    audio: Arc<FlvHub>,
+    codec: Codec,
+}
+
 enum RecordFrom {
     /// Its own encode of the program.
     Encode {
@@ -590,12 +609,16 @@ impl RecordingUnit {
     /// Record a stream encoder's output as it is. Encoding the program twice at the same
     /// settings cost the bench a third of its frames (~18 fps out on Scope Camera).
     pub fn from_stream(encoder: &StreamEncoderUnit, dir: impl Into<PathBuf>) -> Self {
-        let (video, audio) = encoder.elementary();
+        Self::from_tap(&encoder.tap(), dir)
+    }
+
+    /// [`Self::from_stream`], from the encoder's [`StreamTap`].
+    pub fn from_tap(tap: &StreamTap, dir: impl Into<PathBuf>) -> Self {
         Self {
             from: RecordFrom::Stream {
-                video,
-                audio,
-                codec: encoder.spec.codec,
+                video: tap.video.clone(),
+                audio: tap.audio.clone(),
+                codec: tap.codec,
             },
             dir: dir.into(),
             inner: None,
