@@ -55,6 +55,12 @@ pub struct WgpuCompositorUnit {
     measured: Option<f32>,
 }
 
+/// The adapter the compositor would render on: its name, and whether it's a software
+/// renderer. An error means there's no adapter, so no wgpu compositor.
+pub fn probe() -> Result<(String, bool), String> {
+    castwright_compositor::probe().map_err(|e| e.to_string())
+}
+
 impl WgpuCompositorUnit {
     /// A compositor holding every scene, with `start` on program.
     pub fn with_scenes(

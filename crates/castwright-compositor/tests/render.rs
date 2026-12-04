@@ -481,3 +481,10 @@ fn a_lut_remaps_colours_and_its_amount_blends_it() {
     assert_px(&px, 16, 16, [0, 255, 255, 255]);
     assert_px(&px, 48, 16, [128, 128, 128, 255]);
 }
+
+#[test]
+fn the_probe_names_the_adapter_the_gpu_opens() {
+    let Some(gpu) = gpu() else { return };
+    let (name, _software) = castwright_compositor::probe().unwrap();
+    assert_eq!(name, gpu.name());
+}
