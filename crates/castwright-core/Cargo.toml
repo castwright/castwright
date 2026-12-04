@@ -19,3 +19,4 @@ toml.workspace = true
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
+proptest = { version = "1", default-features = false, features = ["std"] }

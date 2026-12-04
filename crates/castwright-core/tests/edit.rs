@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use castwright_core::Config;
+use castwright_core::edit::{ChangeKind, Document, EditError, ItemPatch, Op};
+use castwright_core::model::{Crop, Filter, Id, SceneItem, Transform};
+use pretty_assertions::assert_eq;
+use proptest::prelude::*;
+
+const BENCH: &str = include_str!("fixtures/bench.toml");
+
+fn bench() -> Config {
+    Config::from_toml(BENCH).unwrap()
+}
+
+fn id(s: &str) -> Id {
+    Id::new(s)
+}
+
+fn first_scene_with_items(c: &Config) -> (Id, usize) {
+    let s = c.scenes.iter().find(|s| s.items.len() >= 2).unwrap();
+    (s.id.clone(), s.items.len())
+}
+
+fn transform(x: f32) -> Transform {
+    toml::from_str(&format!("x = {x}\ny = 10\nwidth = 640\nheight = 360")).unwrap()
+}
+
+#[test]
+fn a_patch_changes_only_its_fields_and_its_inverse_restores_them() {
+    let mut c = bench();
+    let before = c.clone();
+    let (scene, _) = first_scene_with_items(&c);
+    let op = Op::SetItem {
+        scene: scene.clone(),
+        index: 0,
+        patch: ItemPatch {
+            transform: Some(Some(transform(100.0))),
+            crop: Some(Crop {
+                left: 8,
+                ..Crop::default()
+            }),
+            alpha: Some(0.5),
+            ..ItemPatch::default()
+        },
+    };
+    let inverse = op.apply(&mut c).unwrap();
+    let item = &c.scene(&scene).unwrap().items[0];
+    assert_eq!(item.transform, Some(transform(100.0)));
+    assert_eq!(item.crop.left, 8);
+    assert_eq!(item.alpha, 0.5);
+    let old = &before.scene(&scene).unwrap().items[0];
+    assert_eq!(item.visible, old.visible);
+    assert_eq!(item.filters, old.filters);
+
+    inverse.apply(&mut c).unwrap();
+    assert_eq!(c, before);
+}
+
+#[test]
+fn an_op_that_breaks_the_config_is_refused_and_changes_nothing() {
+    let mut c = bench();
+    let before = c.clone();
+    // The Mevo is on screen in several scenes.
+    match (Op::RemoveSource { id: id("mevo") }).apply(&mut c) {
+        Err(EditError::Invalid(p)) => assert!(!p.is_empty()),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let (scene, len) = first_scene_with_items(&c);
+    let bad = [
+        Op::SetItem {
+            scene: scene.clone(),
+            index: 0,
+            patch: ItemPatch {
+                alpha: Some(2.0),
+                ..ItemPatch::default()
+            },
+        },
+        Op::SetItem {
+            scene: scene.clone(),
+            index: len,
+            patch: ItemPatch::default(),
+        },
+        Op::MoveItem {
+            scene: scene.clone(),
+            from: 0,
+            to: len,
+        },
+        Op::RenameScene {
+            id: id("no-such-scene"),
+            name: "x".into(),
+        },
+        Op::DuplicateScene {
+            id: scene.clone(),
+            new_id: c.scenes[0].id.clone(),
+            name: "dup".into(),
+        },
+    ];
+    for op in bad {
+        assert!(op.clone().apply(&mut c).is_err(), "{op:?} applied");
+    }
+    assert_eq!(c, before);
+}
+
+#[test]
+fn a_scene_in_use_as_a_nested_item_or_program_cant_be_removed() {
+    let mut c = bench();
+    let target = c.scenes[0].id.clone();
+    c.program_scene = Some(target.clone());
+    assert!((Op::RemoveScene { id: target }).apply(&mut c).is_err());
+}
+
+#[test]
+fn ops_read_as_json_with_a_null_transform_clearing_it() {
+    let op: Op = serde_json::from_value(serde_json::json!({
+        "op": "set-item", "scene": "s", "index": 2, "transform": null, "visible": false
+    }))
+    .unwrap();
+    assert_eq!(
+        op,
+        Op::SetItem {
+            scene: id("s"),
+            index: 2,
+            patch: ItemPatch {
+                transform: Some(None),
+                visible: Some(false),
+                ..ItemPatch::default()
+            }
+        }
+    );
+    let op: Op = serde_json::from_value(serde_json::json!({
+        "op": "set-item", "scene": "s", "index": 2, "alpha": 0.25
+    }))
+    .unwrap();
+    let Op::SetItem { patch, .. } = &op else {
+        unreachable!()
+    };
+    assert_eq!(patch.transform, None);
+    let back: Op = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
+    assert_eq!(back, op);
+}
+
+#[test]
+fn a_document_saves_each_change_keeps_a_backup_and_leaves_relative_paths_alone() {
+    let dir = std::env::temp_dir().join(format!("cw-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench.toml");
+    let text = BENCH.to_string()
+        + "\n[[source]]\nid = \"slate\"\nname = \"Slate\"\nkind = \"image\"\npath = \"art/slate.png\"\n";
+    std::fs::write(&path, &text).unwrap();
+
+    let mut doc = Document::open(&path).unwrap();
+    let (scene, _) = first_scene_with_items(doc.config());
+    let change = doc
+        .apply(Op::RenameScene {
+            id: scene.clone(),
+            name: "Renamed".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        (change.seq, change.kind, change.save_error),
+        (1, ChangeKind::Edit, None)
+    );
+
+    let saved = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.scene(&scene).unwrap().name, "Renamed");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("bench.toml.bak")).unwrap(),
+        text
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("path = \"art/slate.png\"")
+    );
+    assert!(!dir.join("bench.toml.tmp").exists());
+
+    let resolved = doc.resolved();
+    let slate = resolved.source(&id("slate")).unwrap();
+    assert_eq!(
+        slate.kind,
+        castwright_core::model::SourceKind::Image {
+            path: dir.join("art/slate.png")
+        }
+    );
+
+    let undo = doc.undo().unwrap();
+    assert_eq!((undo.seq, undo.kind), (2, ChangeKind::Undo));
+    let saved = Config::from_toml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_ne!(saved.scene(&scene).unwrap().name, "Renamed");
+    assert!(matches!(doc.undo(), Err(EditError::Empty(_))));
+    assert_eq!(doc.redo().unwrap().kind, ChangeKind::Redo);
+    assert_eq!(doc.config().scene(&scene).unwrap().name, "Renamed");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_new_edit_clears_redo() {
+    let mut doc = Document::unsaved(bench());
+    let scene = doc.config().scenes[0].id.clone();
+    let rename = |n: &str| Op::RenameScene {
+        id: scene.clone(),
+        name: n.into(),
+    };
+    doc.apply(rename("a")).unwrap();
+    doc.undo().unwrap();
+    assert!(doc.can_redo());
+    doc.apply(rename("b")).unwrap();
+    assert!(!doc.can_redo());
+}
+
+/// Build a valid-looking op for the config's current state from random numbers. Some still
+/// fail (validation), which the properties below must survive too.
+fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
+    let scene = &c.scenes[a % c.scenes.len()];
+    let n = scene.items.len().max(1);
+    let item = |i: usize| i % n;
+    let sid = scene.id.clone();
+    match kind % 10 {
+        0 => Op::SetItem {
+            scene: sid,
+            index: item(b),
+            patch: ItemPatch {
+                transform: Some(if b.is_multiple_of(3) {
+                    None
+                } else {
+                    Some(transform(x))
+                }),
+                rotation: Some([0, 90, 180, 270][b % 4]),
+                ..ItemPatch::default()
+            },
+        },
+        1 => Op::SetItem {
+            scene: sid,
+            index: item(b),
+            patch: ItemPatch {
+                alpha: Some((x / 1000.0).clamp(0.0, 1.0)),
+                visible: Some(b.is_multiple_of(2)),
+                filters: Some(if b.is_multiple_of(2) {
+                    vec![]
+                } else {
+                    vec![Filter::Sharpen { amount: 0.2 }]
+                }),
+                ..ItemPatch::default()
+            },
+        },
+        2 => Op::MoveItem {
+            scene: sid,
+            from: item(a),
+            to: item(b),
+        },
+        3 => Op::AddItem {
+            scene: sid,
+            index: b % (scene.items.len() + 1),
+            item: SceneItem {
+                source: Some(c.sources[b % c.sources.len()].id.clone()),
+                scene: None,
+                transform: Some(transform(x)),
+                crop: Crop::default(),
+                rotation: 0,
+                alpha: 1.0,
+                visible: true,
+                filters: vec![],
+                extra: toml::Table::new(),
+            },
+        },
+        4 => Op::RemoveItem {
+            scene: sid,
+            index: item(b),
+        },
+        5 => Op::RenameScene {
+            id: sid,
+            name: format!("Scene {b}"),
+        },
+        6 => Op::DuplicateScene {
+            id: sid,
+            new_id: id(&format!("copy-{a}-{b}")),
+            name: "Copy".into(),
+        },
+        7 => Op::RemoveScene { id: sid },
+        8 => Op::RemoveSource {
+            id: c.sources[b % c.sources.len()].id.clone(),
+        },
+        _ => {
+            let mut source = c.sources[b % c.sources.len()].clone();
+            source.name = format!("Source {a}");
+            source.volume = (x / 1000.0).clamp(0.0, 2.0) as f64;
+            Op::SetSource { source }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Every op either applies and its inverse puts the config back exactly, or is refused
+    /// and leaves it untouched.
+    #[test]
+    fn each_op_and_its_inverse_round_trip(
+        steps in prop::collection::vec((any::<u8>(), any::<usize>(), any::<usize>(), 0f32..1000.0), 1..40)
+    ) {
+        let mut c = bench();
+        for (kind, a, b, x) in steps {
+            if c.scenes.is_empty() || c.sources.is_empty() {
+                break;
+            }
+            let before = c.clone();
+            let op = op_for(&c, kind, a, b, x);
+            match op.apply(&mut c) {
+                Ok(inverse) => {
+                    prop_assert!(c.validate().is_empty());
+                    let mut back = c.clone();
+                    inverse.apply(&mut back).unwrap();
+                    prop_assert_eq!(&back, &before);
+                }
+                Err(_) => prop_assert_eq!(&c, &before),
+            }
+        }
+    }
+
+    /// Undoing every edit returns the starting config; redoing them all returns the end.
+    #[test]
+    fn undo_all_then_redo_all(
+        steps in prop::collection::vec((any::<u8>(), any::<usize>(), any::<usize>(), 0f32..1000.0), 1..40)
+    ) {
+        let start = bench();
+        let mut doc = Document::unsaved(start.clone());
+        let mut done = 0;
+        for (kind, a, b, x) in steps {
+            let c = doc.config();
+            if c.scenes.is_empty() || c.sources.is_empty() {
+                break;
+            }
+            let op = op_for(c, kind, a, b, x);
+            if doc.apply(op).is_ok() {
+                done += 1;
+            }
+        }
+        let end = doc.config().clone();
+        for _ in 0..done {
+            doc.undo().unwrap();
+        }
+        prop_assert_eq!(doc.config(), &start);
+        prop_assert!(!doc.can_undo());
+        for _ in 0..done {
+            doc.redo().unwrap();
+        }
+        prop_assert_eq!(doc.config(), &end);
+        prop_assert_eq!(doc.seq(), 3 * done as u64);
+    }
+}
+
+#[test]
+fn a_change_the_engine_refuses_is_neither_kept_nor_saved() {
+    let mut doc = Document::unsaved(bench());
+    let before = doc.config().clone();
+    let scene = before.scenes[0].id.clone();
+    let rename = Op::RenameScene {
+        id: scene.clone(),
+        name: "x".into(),
+    };
+    let err = doc
+        .apply_with(rename.clone(), |next| {
+            assert_eq!(next.scene(&scene).unwrap().name, "x");
+            Err("busy".into())
+        })
+        .unwrap_err();
+    assert!(matches!(err, EditError::Refused(m) if m == "busy"));
+    assert_eq!(
+        (doc.config(), doc.seq(), doc.can_undo()),
+        (&before, 0, false)
+    );
+
+    doc.apply(rename).unwrap();
+    assert!(doc.undo_with(|_| Err("no".into())).is_err());
+    assert!(doc.can_undo() && !doc.can_redo());
+    doc.undo().unwrap();
+    assert!(doc.redo_with(|_| Err("no".into())).is_err());
+    assert!(doc.can_redo() && !doc.can_undo());
+    assert_eq!(doc.config(), &before);
+}

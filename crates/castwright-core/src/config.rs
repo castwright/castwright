@@ -283,12 +283,10 @@ impl Config {
         }
     }
 
-    /// Write atomically: a crash mid-save never leaves a half-written config.
+    /// Write atomically, keeping the file it replaces as `<path>.bak`: a crash mid-save never
+    /// leaves a half-written config.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let text = self.to_toml()?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).map_err(|source| io_err(&tmp, source))?;
-        std::fs::rename(&tmp, path).map_err(|source| io_err(path, source))
+        crate::edit::save(self, path)
     }
 
     pub fn source(&self, id: &Id) -> Option<&Source> {
