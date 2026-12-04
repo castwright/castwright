@@ -247,6 +247,10 @@ mod tests {
     #[test]
     fn a_caller_with_nobody_listening_isnt_connected() {
         gst::init().unwrap();
+        if gst::ElementFactory::find("srtsrc").is_none() {
+            eprintln!("skipping: this machine has no srtsrc");
+            return;
+        }
         let port = std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
