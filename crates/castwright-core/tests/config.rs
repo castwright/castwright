@@ -75,6 +75,20 @@ fn round_trip_is_lossless() {
 }
 
 #[test]
+fn the_compositor_is_wgpu_unless_the_config_asks_for_gl() {
+    use castwright_core::model::CompositorKind;
+    let c = Config::from_toml(BENCH).unwrap();
+    assert_eq!(c.canvas.compositor, CompositorKind::Wgpu);
+    assert!(!c.to_toml().unwrap().contains("compositor"));
+
+    let text = BENCH.replacen("[canvas]\n", "[canvas]\ncompositor = \"gl\"\n", 1);
+    let gl = Config::from_toml(&text).unwrap();
+    assert_eq!(gl.canvas.compositor, CompositorKind::Gl);
+    let again = Config::from_toml(&gl.to_toml().unwrap()).unwrap();
+    assert_eq!(again.canvas.compositor, CompositorKind::Gl);
+}
+
+#[test]
 fn unknown_keys_survive_a_round_trip() {
     let c = Config::from_toml(BENCH).unwrap();
     let text = c.to_toml().unwrap();
