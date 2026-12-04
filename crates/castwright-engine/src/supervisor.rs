@@ -4,8 +4,15 @@
 //!
 //! It's media-agnostic and clock-injected: the engine calls [`Supervisor::tick`] on a timer,
 //! tests call it with a fake clock.
+//!
+//! Starting and stopping a unit can block — a device that's gone, a portal that never answers.
+//! The engine holds the supervisor's lock while it ticks, and the status API and going off air
+//! wait on that lock, so those calls run on a thread of their own. The supervisor waits for
+//! one briefly ([`QUICK`]); one that takes longer leaves its unit busy, and a later tick picks
+//! up the result.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -68,7 +75,8 @@ pub struct UnitStatus {
 
 struct Slot {
     id: String,
-    unit: Box<dyn Unit>,
+    /// `None` while a start or stop runs on its own thread.
+    unit: Option<Box<dyn Unit>>,
     phase: Phase,
     restarts: u32,
     backoff: Duration,
@@ -78,22 +86,67 @@ struct Slot {
     metrics: Vec<(&'static str, f64)>,
 }
 
-impl Slot {
-    /// Stop the unit, and say so when that takes long: everything else waits on it — the
-    /// supervisor is locked while a unit stops, so a slow stop stalls the status API and going
-    /// off air.
-    fn stop(&mut self) {
-        let t = Instant::now();
-        self.unit.stop();
-        let took = t.elapsed();
-        if took > SLOW_STOP {
-            tracing::warn!(unit = %self.id, ?took, "slow to stop");
-        }
-    }
-}
+/// How long the supervisor waits for a start or stop before leaving it to finish on its own.
+pub const QUICK: Duration = Duration::from_millis(250);
 
 /// How long a unit may take to stop before the supervisor logs it.
 const SLOW_STOP: Duration = Duration::from_secs(2);
+
+/// What a unit's thread does.
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    /// Start it (stopping it first when it's a restart). A failed start is stopped again, so
+    /// nothing it half-opened stays held.
+    Start { restarting: bool },
+    /// Stop it: it failed or stalled.
+    Stop,
+}
+
+/// A finished [`Op`]: the unit back, and how a start went.
+struct Done {
+    unit: Box<dyn Unit>,
+    started: Option<Result<(), String>>,
+}
+
+fn stop_timed(id: &str, unit: &mut dyn Unit) {
+    let t = Instant::now();
+    unit.stop();
+    let took = t.elapsed();
+    if took > SLOW_STOP {
+        tracing::warn!(unit = %id, ?took, "slow to stop");
+    }
+}
+
+/// Run `op` on a thread of its own; the result comes back on the receiver.
+fn spawn_op(id: &str, mut unit: Box<dyn Unit>, op: Op) -> Receiver<Done> {
+    let (tx, rx) = mpsc::channel();
+    let id = id.to_string();
+    let thread = std::thread::Builder::new()
+        .name(format!("unit {id}"))
+        .spawn(move || {
+            let started = match op {
+                Op::Stop => {
+                    stop_timed(&id, unit.as_mut());
+                    None
+                }
+                Op::Start { restarting } => {
+                    if restarting {
+                        stop_timed(&id, unit.as_mut());
+                    }
+                    let r = unit.start();
+                    if r.is_err() {
+                        stop_timed(&id, unit.as_mut());
+                    }
+                    Some(r)
+                }
+            };
+            let _ = tx.send(Done { unit, started });
+        });
+    if let Err(e) = thread {
+        tracing::error!(%e, "couldn't start a unit thread");
+    }
+    rx
+}
 
 enum Phase {
     Running {
@@ -104,6 +157,13 @@ enum Phase {
     Waiting {
         until: Instant,
         reason: String,
+    },
+    /// A start or stop is still running on the unit's thread.
+    Busy {
+        rx: Receiver<Done>,
+        op: Op,
+        /// Why it's being stopped, for a stop.
+        reason: Option<String>,
     },
     Stopped,
 }
@@ -126,27 +186,67 @@ impl Supervisor {
         let id: String = id.into();
         let mut slot = Slot {
             id: id.clone(),
-            unit,
+            unit: Some(unit),
             phase: Phase::Stopped,
             restarts: 0,
             backoff: self.policy.initial,
             down_since: None,
             metrics: Vec::new(),
         };
-        start(&mut slot, &self.policy, now, false);
+        begin(
+            &mut slot,
+            &self.policy,
+            now,
+            Op::Start { restarting: false },
+            None,
+        );
         self.slots.insert(id, slot);
     }
 
-    /// Stop and forget a unit.
+    /// Stop and forget a unit. Waits for the stop only briefly: a unit that takes longer
+    /// finishes stopping on its own thread.
     pub fn remove(&mut self, id: &str) {
-        if let Some(mut slot) = self.slots.remove(id) {
-            slot.stop();
+        let Some(slot) = self.slots.remove(id) else {
+            return;
+        };
+        let id = slot.id;
+        let rx = match (slot.unit, slot.phase) {
+            (Some(unit), _) => spawn_op(&id, unit, Op::Stop),
+            // Mid start or stop: stop it once that's done.
+            (None, Phase::Busy { rx, .. }) => {
+                let (tx, out) = mpsc::channel();
+                let thread_id = id.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("unit {id}"))
+                    .spawn(move || {
+                        if let Ok(mut done) = rx.recv() {
+                            stop_timed(&thread_id, done.unit.as_mut());
+                            let _ = tx.send(Done {
+                                unit: done.unit,
+                                started: None,
+                            });
+                        }
+                    });
+                out
+            }
+            (None, _) => return,
+        };
+        if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(QUICK) {
+            tracing::info!(unit = %id, "still stopping; finishing in the background");
         }
     }
 
+    /// Stop every unit and wait for each — for shutting down.
     pub fn stop_all(&mut self) {
         for slot in self.slots.values_mut() {
-            slot.stop();
+            if let Phase::Busy { rx, .. } = &slot.phase
+                && let Ok(done) = rx.recv()
+            {
+                slot.unit = Some(done.unit);
+            }
+            if let Some(unit) = slot.unit.as_mut() {
+                stop_timed(&slot.id, unit.as_mut());
+            }
             slot.phase = Phase::Stopped;
         }
     }
@@ -157,15 +257,26 @@ impl Supervisor {
         for slot in self.slots.values_mut() {
             match &mut slot.phase {
                 Phase::Stopped => {}
+                Phase::Busy { rx, .. } => match rx.try_recv() {
+                    Ok(done) => finish(slot, &policy, now, done),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        tracing::error!(unit = %slot.id, "unit thread died");
+                        slot.phase = Phase::Stopped;
+                    }
+                },
                 Phase::Waiting { until, .. } => {
                     if now >= *until {
                         slot.restarts += 1;
-                        start(slot, &policy, now, true);
+                        begin(slot, &policy, now, Op::Start { restarting: true }, None);
                     }
                 }
                 Phase::Running { .. } => {
-                    let health = slot.unit.health();
-                    slot.metrics = slot.unit.metrics();
+                    let Some(unit) = slot.unit.as_mut() else {
+                        continue;
+                    };
+                    let health = unit.health();
+                    slot.metrics = unit.metrics();
                     let Phase::Running {
                         live_since,
                         stalled_since,
@@ -216,6 +327,13 @@ impl Supervisor {
                         reason: reason.clone(),
                         retry_in_ms: until.saturating_duration_since(now).as_millis() as u64,
                     },
+                    Phase::Busy {
+                        reason: Some(r), ..
+                    } => UnitState::Offline {
+                        reason: r.clone(),
+                        retry_in_ms: 0,
+                    },
+                    Phase::Busy { .. } => UnitState::Starting,
                     Phase::Running { last, .. } => match last {
                         UnitHealth::Starting => UnitState::Starting,
                         UnitHealth::Live { fps } => UnitState::Live { fps: *fps },
@@ -247,24 +365,47 @@ impl Supervisor {
     }
 }
 
-fn start(slot: &mut Slot, policy: &Backoff, now: Instant, restarting: bool) {
-    if restarting {
-        slot.stop();
+/// Hand the unit to its thread for `op`, and wait [`QUICK`] for it to finish.
+fn begin(slot: &mut Slot, policy: &Backoff, now: Instant, op: Op, reason: Option<String>) {
+    let Some(unit) = slot.unit.take() else {
+        return;
+    };
+    let rx = spawn_op(&slot.id, unit, op);
+    match rx.recv_timeout(QUICK) {
+        Ok(done) => {
+            slot.phase = Phase::Busy { rx, op, reason };
+            finish(slot, policy, now, done);
+        }
+        Err(_) => slot.phase = Phase::Busy { rx, op, reason },
     }
-    match slot.unit.start() {
-        Ok(()) => {
+}
+
+/// A unit's thread is done: take the unit back and move on.
+fn finish(slot: &mut Slot, policy: &Backoff, now: Instant, done: Done) {
+    let Phase::Busy { op, reason, .. } = std::mem::replace(&mut slot.phase, Phase::Stopped) else {
+        return;
+    };
+    slot.unit = Some(done.unit);
+    match (op, done.started) {
+        (Op::Start { .. }, Some(Ok(()))) => {
             slot.phase = Phase::Running {
                 live_since: None,
                 stalled_since: None,
                 last: UnitHealth::Starting,
             };
         }
-        Err(reason) => fail(slot, policy, now, reason),
+        (Op::Start { .. }, Some(Err(reason))) => wait(slot, policy, now, reason),
+        (_, _) => wait(slot, policy, now, reason.unwrap_or_default()),
     }
 }
 
+/// Stop a unit that failed, then back off before restarting it.
 fn fail(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
-    slot.stop();
+    slot.down_since.get_or_insert(now);
+    begin(slot, policy, now, Op::Stop, Some(reason));
+}
+
+fn wait(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
     slot.down_since.get_or_insert(now);
     slot.phase = Phase::Waiting {
         until: now + slot.backoff,
@@ -287,6 +428,8 @@ mod tests {
         fail_start: bool,
         starts: u32,
         stops: u32,
+        /// How long start and stop block.
+        slow: Duration,
     }
     impl Fake {
         fn set(&self, h: UnitHealth) {
@@ -301,9 +444,17 @@ mod tests {
         fn stops(&self) -> u32 {
             self.0.lock().unwrap().stops
         }
+        fn slow(&self, d: Duration) {
+            self.0.lock().unwrap().slow = d;
+        }
+        fn pause(&self) {
+            let d = self.0.lock().unwrap().slow;
+            std::thread::sleep(d);
+        }
     }
     impl Unit for Fake {
         fn start(&mut self) -> Result<(), String> {
+            self.pause();
             let mut s = self.0.lock().unwrap();
             s.starts += 1;
             if s.fail_start {
@@ -313,6 +464,7 @@ mod tests {
             }
         }
         fn stop(&mut self) {
+            self.pause();
             self.0.lock().unwrap().stops += 1;
         }
         fn health(&mut self) -> UnitHealth {
@@ -529,6 +681,84 @@ mod tests {
         assert_eq!(state(&sup, "a", t0), UnitState::Stopped);
         sup.tick(t0 + secs(60));
         assert_eq!(a.starts(), 1, "stopped units stay stopped");
+    }
+
+    #[test]
+    fn a_start_that_blocks_doesnt_hold_up_the_supervisor() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.slow(Duration::from_millis(800));
+        let t = Instant::now();
+        sup.add("mic", Box::new(u.clone()), t0);
+        sup.tick(t0);
+        assert!(
+            t.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(state(&sup, "mic", t0), UnitState::Starting);
+        // Once the start finishes, a tick picks it up.
+        std::thread::sleep(Duration::from_millis(900));
+        u.set(UnitHealth::Live { fps: None });
+        sup.tick(t0 + secs(1));
+        sup.tick(t0 + secs(1));
+        assert_eq!(
+            state(&sup, "mic", t0 + secs(1)),
+            UnitState::Live { fps: None }
+        );
+        assert_eq!(u.starts(), 1);
+    }
+
+    #[test]
+    fn a_failing_start_that_blocks_still_backs_off() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.fail_start(true);
+        u.slow(Duration::from_millis(400));
+        sup.add("mic", Box::new(u.clone()), t0);
+        std::thread::sleep(Duration::from_millis(1000));
+        sup.tick(t0 + secs(1));
+        assert_eq!(
+            state(&sup, "mic", t0 + secs(1)),
+            UnitState::Offline {
+                reason: "can't open device".into(),
+                retry_in_ms: 1000
+            }
+        );
+        assert_eq!(u.stops(), 1, "a failed start is cleaned up");
+    }
+
+    #[test]
+    fn removing_a_unit_that_blocks_on_stop_returns_quickly() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        sup.add("portal", Box::new(u.clone()), t0);
+        u.slow(Duration::from_millis(800));
+        let t = Instant::now();
+        sup.remove("portal");
+        assert!(
+            t.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(sup.snapshot(t0).is_empty());
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(u.stops(), 1, "it still stops, in the background");
+    }
+
+    #[test]
+    fn stop_all_waits_for_a_start_in_progress() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.slow(Duration::from_millis(500));
+        sup.add("mic", Box::new(u.clone()), t0);
+        sup.stop_all();
+        assert_eq!((u.starts(), u.stops()), (1, 1));
+        assert_eq!(state(&sup, "mic", t0), UnitState::Stopped);
     }
 
     #[test]

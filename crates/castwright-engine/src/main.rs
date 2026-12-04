@@ -291,6 +291,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio: Option<Arc<dyn castwright_api::Audio>> = None;
     #[cfg(target_os = "linux")]
     let mut program_frames: Option<castwright_media::frames::Mailbox> = None;
+    #[allow(unused_mut)] // only the Linux build has a compositor to show and hide items in
+    let mut scene_items: Option<Arc<dyn castwright_api::SceneItems>> = None;
     {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
@@ -317,6 +319,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sup.add("program", unit, now);
                     program = Some(switch);
                     program_frames = Some(still);
+                    scene_items = Some(Arc::new(Items::new(&config, control.clone())));
                     tokio::spawn(follow_program(config.clone(), control, mix));
                 }
                 Err(e) => warn!("no program compositor: {e}"),
@@ -381,6 +384,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             audio,
             live,
             screenshots,
+            scene_items,
             token: Some(token),
             catalog,
         },
@@ -486,16 +490,24 @@ fn media_context() -> &'static castwright_media::Context {
     })
 }
 
-/// The program compositor for a scene.
+/// A scene's layers for the compositor, hidden items included (dark until shown), each
+/// tagged with the scene item it belongs to.
 #[cfg(target_os = "linux")]
-fn scene_placements(
+fn scene_layers(
     config: &Config,
     scene: &castwright_core::model::Id,
-) -> Vec<castwright_media::compositor::Placement> {
+) -> castwright_media::compositor::SceneLayers {
     use castwright_core::model::{Filter, SourceKind};
-    use castwright_media::compositor::{ColorAdjust, Placement};
-    config
-        .layers(scene)
+    use castwright_media::compositor::{ColorAdjust, Placement, SceneLayers};
+    let all = config.all_layers(scene);
+    let items: Vec<usize> = all.iter().map(|l| l.top_item).collect();
+    let mut hidden: Vec<usize> = all
+        .iter()
+        .filter(|l| !l.shown)
+        .map(|l| l.top_item)
+        .collect();
+    hidden.dedup();
+    let layers = all
         .into_iter()
         .map(|l| {
             let contain = l
@@ -575,7 +587,13 @@ fn scene_placements(
                 contain,
             }
         })
-        .collect()
+        .collect();
+    SceneLayers {
+        id: scene.as_str().into(),
+        layers,
+        items,
+        hidden,
+    }
 }
 
 /// Keeps the browser helper told which pages are on program: those repaint at their rate, the
@@ -674,6 +692,81 @@ impl castwright_api::Screenshots for Stills {
     }
 }
 
+/// Scene items for the API: each scene's own items from the config, shown or hidden on the
+/// running compositor.
+#[cfg(target_os = "linux")]
+struct Items {
+    /// Per scene id: each item's index in the scene, its source or nested scene id, its name,
+    /// and whether it's a scene.
+    scenes: std::collections::BTreeMap<String, Vec<(usize, String, String, bool)>>,
+    control: Arc<castwright_media::compositor::ProgramControl>,
+}
+
+#[cfg(target_os = "linux")]
+impl Items {
+    fn new(config: &Config, control: Arc<castwright_media::compositor::ProgramControl>) -> Self {
+        use castwright_core::model::ItemTarget;
+        let scenes = config
+            .scenes
+            .iter()
+            .map(|scene| {
+                let items = scene
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| match item.target()? {
+                        ItemTarget::Source(id) => {
+                            let name = config.source(id).map_or(id.as_str(), |s| &s.name);
+                            Some((i, id.as_str().to_string(), name.to_string(), false))
+                        }
+                        ItemTarget::Scene(id) => {
+                            let name = config.scene(id).map_or(id.as_str(), |s| &s.name);
+                            Some((i, id.as_str().to_string(), name.to_string(), true))
+                        }
+                    })
+                    .collect();
+                (scene.id.as_str().to_string(), items)
+            })
+            .collect();
+        Self { scenes, control }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl castwright_api::SceneItems for Items {
+    fn items(&self, scene: &str) -> Option<Vec<castwright_api::SceneItemInfo>> {
+        let items = self.scenes.get(scene)?;
+        Some(
+            items
+                .iter()
+                .map(
+                    |(i, source, name, is_scene)| castwright_api::SceneItemInfo {
+                        id: *i as u32 + 1,
+                        source: source.clone(),
+                        name: name.clone(),
+                        is_scene: *is_scene,
+                        enabled: self.control.item_shown(scene, *i).unwrap_or(true),
+                    },
+                )
+                .collect(),
+        )
+    }
+
+    fn set_enabled(&self, scene: &str, id: u32, enabled: bool) -> Result<(), String> {
+        let known = self
+            .scenes
+            .get(scene)
+            .is_some_and(|items| items.iter().any(|(i, ..)| *i as u32 + 1 == id));
+        if !known {
+            return Err(format!("no item {id} in scene `{scene}`"));
+        }
+        self.control
+            .set_item_shown(scene, id as usize - 1, enabled)?;
+        info!(%scene, item = id, enabled, "scene item");
+        Ok(())
+    }
+}
+
 /// The program compositor holding every scene, `start` on program, and its switch for the API.
 #[cfg(target_os = "linux")]
 fn program_unit(
@@ -716,10 +809,7 @@ fn program_unit(
     let scenes: Vec<SceneLayers> = config
         .scenes
         .iter()
-        .map(|s| SceneLayers {
-            id: s.id.as_str().into(),
-            layers: scene_placements(config, &s.id),
-        })
+        .map(|s| scene_layers(config, &s.id))
         .collect();
     let c = &config.canvas;
     let mut unit = CompositorUnit::with_scenes(

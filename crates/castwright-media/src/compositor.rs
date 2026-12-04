@@ -11,6 +11,7 @@
 //! source drives the canvas clock, so the program keeps rolling with every source gone.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,6 +157,23 @@ pub struct Canvas {
 pub struct SceneLayers {
     pub id: String,
     pub layers: Vec<Placement>,
+    /// Which of the scene's items each layer belongs to (a nested scene's layers share its
+    /// item). Empty: each layer is its own item.
+    pub items: Vec<usize>,
+    /// Items hidden at start. Their layers get pads, so they can be shown while running.
+    pub hidden: Vec<usize>,
+}
+
+impl SceneLayers {
+    /// A scene whose layers are its items, all shown.
+    pub fn new(id: impl Into<String>, layers: Vec<Placement>) -> Self {
+        Self {
+            id: id.into(),
+            layers,
+            items: Vec::new(),
+            hidden: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,10 +187,15 @@ pub enum Transition {
 pub struct PadPlan {
     pub pads: Vec<Placement>,
     pub scenes: Vec<(String, Vec<usize>)>,
+    /// Per scene, the item each of its pad entries belongs to.
+    pub items: Vec<Vec<usize>>,
+    /// (scene, item) pairs hidden at start.
+    pub hidden: BTreeSet<(usize, usize)>,
 }
 
 impl PadPlan {
     pub fn new(scenes: &[SceneLayers]) -> Self {
+        let scenes_in = scenes;
         let mut pads: Vec<Placement> = Vec::new();
         let scenes = scenes
             .iter()
@@ -191,7 +214,27 @@ impl PadPlan {
                 (s.id.clone(), order)
             })
             .collect();
-        Self { pads, scenes }
+        let items = scenes_in
+            .iter()
+            .map(|s| {
+                if s.items.len() == s.layers.len() {
+                    s.items.clone()
+                } else {
+                    (0..s.layers.len()).collect()
+                }
+            })
+            .collect();
+        let hidden = scenes_in
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.hidden.iter().map(move |&item| (i, item)))
+            .collect();
+        Self {
+            pads,
+            scenes,
+            items,
+            hidden,
+        }
     }
 
     pub fn scene_index(&self, id: &str) -> Option<usize> {
@@ -201,7 +244,23 @@ impl PadPlan {
     /// Each pad's alpha and z-order with `current` on program, mid-way (`progress` 0..1) through a
     /// fade from `from`, if any. Pads shown in both scenes stay solid through the fade.
     pub fn pad_state(&self, current: usize, from: Option<(usize, f64)>) -> Vec<(f64, u32)> {
-        let rank = |scene: usize, pad: usize| self.scenes[scene].1.iter().position(|&p| p == pad);
+        self.pad_state_hiding(current, from, &self.hidden)
+    }
+
+    /// [`Self::pad_state`] with `hidden` (scene, item) pairs left out.
+    pub fn pad_state_hiding(
+        &self,
+        current: usize,
+        from: Option<(usize, f64)>,
+        hidden: &BTreeSet<(usize, usize)>,
+    ) -> Vec<(f64, u32)> {
+        let rank = |scene: usize, pad: usize| {
+            self.scenes[scene]
+                .1
+                .iter()
+                .zip(&self.items[scene])
+                .position(|(&p, &item)| p == pad && !hidden.contains(&(scene, item)))
+        };
         (0..self.pads.len())
             .map(|pad| {
                 let full = self.pads[pad].alpha;
@@ -230,6 +289,8 @@ impl PadPlan {
 pub struct ProgramControl {
     plan: PadPlan,
     state: std::sync::Mutex<SwitchState>,
+    /// (scene, item) pairs hidden now.
+    hidden: std::sync::Mutex<BTreeSet<(usize, usize)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -241,12 +302,34 @@ struct SwitchState {
 impl ProgramControl {
     pub fn new(plan: PadPlan, start: usize) -> Self {
         Self {
+            hidden: std::sync::Mutex::new(plan.hidden.clone()),
             plan,
             state: std::sync::Mutex::new(SwitchState {
                 current: start,
                 fade: None,
             }),
         }
+    }
+
+    /// Whether item `item` of `scene` is shown. `None`: no such scene.
+    pub fn item_shown(&self, scene: &str, item: usize) -> Option<bool> {
+        let s = self.plan.scene_index(scene)?;
+        Some(!self.hidden.lock().unwrap().contains(&(s, item)))
+    }
+
+    /// Show or hide item `item` of `scene`; it takes effect on the next frame, as a cut.
+    pub fn set_item_shown(&self, scene: &str, item: usize, shown: bool) -> Result<(), String> {
+        let s = self
+            .plan
+            .scene_index(scene)
+            .ok_or_else(|| format!("no scene `{scene}`"))?;
+        let mut hidden = self.hidden.lock().unwrap();
+        if shown {
+            hidden.remove(&(s, item));
+        } else {
+            hidden.insert((s, item));
+        }
+        Ok(())
     }
 
     pub fn plan(&self) -> &PadPlan {
@@ -305,7 +388,8 @@ impl ProgramControl {
         if from.is_none() {
             st.fade = None;
         }
-        self.plan.pad_state(st.current, from)
+        self.plan
+            .pad_state_hiding(st.current, from, &self.hidden.lock().unwrap())
     }
 }
 
@@ -333,10 +417,7 @@ impl CompositorUnit {
         frames: Arc<FrameRegistry>,
         caps: MediaCaps,
     ) -> Self {
-        let scenes = [SceneLayers {
-            id: "program".into(),
-            layers,
-        }];
+        let scenes = [SceneLayers::new("program", layers)];
         Self::with_scenes(canvas, &scenes, "program", frames, caps).expect("one scene, named")
     }
 
@@ -1027,17 +1108,17 @@ mod tests {
     fn bench_scenes() -> Vec<SceneLayers> {
         let meter = layer("hud-meter", 1543, 0, 377, 200, 1.0, true);
         vec![
-            SceneLayers {
-                id: "scope".into(),
-                layers: vec![
+            SceneLayers::new(
+                "scope",
+                vec![
                     layer("benchhud", 0, 0, 1920, 1080, 1.0, false),
                     meter.clone(),
                 ],
-            },
-            SceneLayers {
-                id: "overhead".into(),
-                layers: vec![layer("mevo", 0, 0, 1920, 1080, 1.0, false), meter],
-            },
+            ),
+            SceneLayers::new(
+                "overhead",
+                vec![layer("mevo", 0, 0, 1920, 1080, 1.0, false), meter],
+            ),
         ]
     }
 
@@ -1089,6 +1170,56 @@ mod tests {
         let done = ctl.pad_state(Instant::now());
         assert_eq!((done[0].0, done[2].0), (0.0, 1.0));
         assert_eq!(ctl.scenes(), ["scope", "overhead"]);
+    }
+
+    #[test]
+    fn hiding_an_item_hides_it_in_that_scene_only() {
+        let ctl = ProgramControl::new(PadPlan::new(&bench_scenes()), 1);
+        assert_eq!(ctl.item_shown("overhead", 1), Some(true));
+        // The meter is item 1 of overhead and of scope, on one shared pad.
+        ctl.set_item_shown("overhead", 1, false).unwrap();
+        assert_eq!(ctl.item_shown("overhead", 1), Some(false));
+        assert_eq!(ctl.item_shown("scope", 1), Some(true));
+        let st = ctl.pad_state(Instant::now());
+        assert_eq!((st[2].0, st[1].0), (1.0, 0.0), "mevo shown, meter hidden");
+        ctl.switch("scope", Transition::Cut).unwrap();
+        assert_eq!(ctl.pad_state(Instant::now())[1].0, 1.0, "still on in scope");
+        ctl.set_item_shown("overhead", 1, true).unwrap();
+        ctl.switch("overhead", Transition::Cut).unwrap();
+        assert_eq!(ctl.pad_state(Instant::now())[1].0, 1.0, "shown again");
+        assert!(ctl.set_item_shown("nope", 0, true).is_err());
+        assert_eq!(ctl.item_shown("nope", 0), None);
+    }
+
+    #[test]
+    fn items_hidden_at_start_have_pads_but_stay_dark() {
+        let mut scenes = bench_scenes();
+        scenes[1].hidden = vec![1];
+        let plan = PadPlan::new(&scenes);
+        assert_eq!(plan.pads.len(), 3, "the hidden meter still has its pad");
+        let ctl = ProgramControl::new(plan, 1);
+        assert_eq!(ctl.pad_state(Instant::now())[1].0, 0.0);
+        ctl.set_item_shown("overhead", 1, true).unwrap();
+        assert_eq!(ctl.pad_state(Instant::now())[1].0, 1.0);
+    }
+
+    #[test]
+    fn a_nested_scenes_layers_go_with_its_item() {
+        // Item 0 is a nested scene holding two layers; item 1 a logo.
+        let scenes = [SceneLayers {
+            id: "s".into(),
+            layers: vec![
+                layer("bg", 0, 0, 1920, 1080, 1.0, false),
+                layer("cam", 0, 0, 640, 360, 1.0, false),
+                layer("logo", 0, 0, 100, 100, 1.0, true),
+            ],
+            items: vec![0, 0, 1],
+            hidden: vec![],
+        }];
+        let ctl = ProgramControl::new(PadPlan::new(&scenes), 0);
+        ctl.set_item_shown("s", 0, false).unwrap();
+        let st = ctl.pad_state(Instant::now());
+        assert_eq!((st[0].0, st[1].0, st[2].0), (0.0, 0.0, 1.0));
     }
 
     #[test]
