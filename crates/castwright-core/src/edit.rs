@@ -130,6 +130,9 @@ pub enum EditError {
     Invalid(Vec<Problem>),
     #[error("nothing to {0}")]
     Empty(&'static str),
+    /// The running engine can't take the change.
+    #[error("{0}")]
+    Refused(String),
     #[error(transparent)]
     Config(#[from] ConfigError),
 }
@@ -348,7 +351,10 @@ impl Document {
 
     /// The config the engine runs: relative file paths resolved against the file's folder.
     pub fn resolved(&self) -> Config {
-        let mut c = self.config.clone();
+        self.resolve(self.config.clone())
+    }
+
+    fn resolve(&self, mut c: Config) -> Config {
         if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
             c.resolve_paths(dir);
         }
@@ -369,7 +375,29 @@ impl Document {
 
     /// Apply an edit, record it for undo and save. A new edit clears the redo stack.
     pub fn apply(&mut self, op: Op) -> Result<Change, EditError> {
-        let inverse = op.clone().apply(&mut self.config)?;
+        self.apply_with(op, |_| Ok(()))
+    }
+
+    /// Undo the latest edit.
+    pub fn undo(&mut self) -> Result<Change, EditError> {
+        self.undo_with(|_| Ok(()))
+    }
+
+    /// Redo the latest undone edit.
+    pub fn redo(&mut self) -> Result<Change, EditError> {
+        self.redo_with(|_| Ok(()))
+    }
+
+    /// [`Self::apply`], with `live` shown the resulting config (paths resolved) before
+    /// anything is kept. If it refuses, the document is unchanged. The engine applies the
+    /// change to what's running there.
+    pub fn apply_with(
+        &mut self,
+        op: Op,
+        live: impl FnOnce(&Config) -> Result<(), String>,
+    ) -> Result<Change, EditError> {
+        let (next, inverse) = self.trial(op.clone(), live)?;
+        self.config = next;
         self.redo.clear();
         self.undo.push((op.clone(), inverse));
         if self.undo.len() > HISTORY {
@@ -378,34 +406,42 @@ impl Document {
         Ok(self.changed(op, ChangeKind::Edit))
     }
 
-    /// Undo the latest edit.
-    pub fn undo(&mut self) -> Result<Change, EditError> {
-        let (op, inverse) = self.undo.pop().ok_or(EditError::Empty("undo"))?;
-        match inverse.clone().apply(&mut self.config) {
-            Ok(_) => {
-                self.redo.push((op, inverse.clone()));
-                Ok(self.changed(inverse, ChangeKind::Undo))
-            }
-            Err(e) => {
-                self.undo.push((op, inverse));
-                Err(e)
-            }
-        }
+    /// [`Self::undo`], checked by `live` like [`Self::apply_with`].
+    pub fn undo_with(
+        &mut self,
+        live: impl FnOnce(&Config) -> Result<(), String>,
+    ) -> Result<Change, EditError> {
+        let (op, inverse) = self.undo.last().cloned().ok_or(EditError::Empty("undo"))?;
+        let (next, _) = self.trial(inverse.clone(), live)?;
+        self.config = next;
+        self.undo.pop();
+        self.redo.push((op, inverse.clone()));
+        Ok(self.changed(inverse, ChangeKind::Undo))
     }
 
-    /// Redo the latest undone edit.
-    pub fn redo(&mut self) -> Result<Change, EditError> {
-        let (op, inverse) = self.redo.pop().ok_or(EditError::Empty("redo"))?;
-        match op.clone().apply(&mut self.config) {
-            Ok(_) => {
-                self.undo.push((op.clone(), inverse));
-                Ok(self.changed(op, ChangeKind::Redo))
-            }
-            Err(e) => {
-                self.redo.push((op, inverse));
-                Err(e)
-            }
-        }
+    /// [`Self::redo`], checked by `live` like [`Self::apply_with`].
+    pub fn redo_with(
+        &mut self,
+        live: impl FnOnce(&Config) -> Result<(), String>,
+    ) -> Result<Change, EditError> {
+        let (op, inverse) = self.redo.last().cloned().ok_or(EditError::Empty("redo"))?;
+        let (next, _) = self.trial(op.clone(), live)?;
+        self.config = next;
+        self.redo.pop();
+        self.undo.push((op.clone(), inverse));
+        Ok(self.changed(op, ChangeKind::Redo))
+    }
+
+    /// The config after `op`, and the op's inverse, once `live` has accepted it.
+    fn trial(
+        &self,
+        op: Op,
+        live: impl FnOnce(&Config) -> Result<(), String>,
+    ) -> Result<(Config, Op), EditError> {
+        let mut next = self.config.clone();
+        let inverse = op.apply(&mut next)?;
+        live(&self.resolve(next.clone())).map_err(EditError::Refused)?;
+        Ok((next, inverse))
     }
 
     fn changed(&mut self, op: Op, kind: ChangeKind) -> Change {

@@ -347,3 +347,33 @@ proptest! {
         prop_assert_eq!(doc.seq(), 3 * done as u64);
     }
 }
+
+#[test]
+fn a_change_the_engine_refuses_is_neither_kept_nor_saved() {
+    let mut doc = Document::unsaved(bench());
+    let before = doc.config().clone();
+    let scene = before.scenes[0].id.clone();
+    let rename = Op::RenameScene {
+        id: scene.clone(),
+        name: "x".into(),
+    };
+    let err = doc
+        .apply_with(rename.clone(), |next| {
+            assert_eq!(next.scene(&scene).unwrap().name, "x");
+            Err("busy".into())
+        })
+        .unwrap_err();
+    assert!(matches!(err, EditError::Refused(m) if m == "busy"));
+    assert_eq!(
+        (doc.config(), doc.seq(), doc.can_undo()),
+        (&before, 0, false)
+    );
+
+    doc.apply(rename).unwrap();
+    assert!(doc.undo_with(|_| Err("no".into())).is_err());
+    assert!(doc.can_undo() && !doc.can_redo());
+    doc.undo().unwrap();
+    assert!(doc.redo_with(|_| Err("no".into())).is_err());
+    assert!(doc.can_redo() && !doc.can_undo());
+    assert_eq!(doc.config(), &before);
+}
