@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Pixel tests for each kind of placement. They need a GPU adapter (lavapipe will do); without
+//! one they skip, unless `CW_REQUIRE_GPU` is set, as it is in CI.
+
+use castwright_compositor::{Color, Compositor, Draw, Gpu, Pixels, Rect, SourceTexture, YuvMatrix};
+
+fn gpu() -> Option<Gpu> {
+    match Gpu::new() {
+        Ok(g) => Some(g),
+        Err(e) if std::env::var_os("CW_REQUIRE_GPU").is_some() => panic!("{e}"),
+        Err(e) => {
+            eprintln!("skipping: {e}");
+            None
+        }
+    }
+}
+
+const W: u32 = 64;
+const H: u32 = 32;
+
+/// A `w`×`h` RGBA image filled by `f(x, y)`.
+fn image(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .flat_map(|(x, y)| f(x, y))
+        .collect()
+}
+
+fn rgba(c: &Compositor, w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> SourceTexture {
+    let data = image(w, h, f);
+    let mut t = None;
+    c.upload(
+        &mut t,
+        w,
+        h,
+        Pixels::Rgba {
+            data: &data,
+            stride: w * 4,
+        },
+    )
+    .unwrap();
+    t.unwrap()
+}
+
+fn solid(c: &Compositor, px: [u8; 4]) -> SourceTexture {
+    rgba(c, 8, 8, |_, _| px)
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn at(canvas: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * W + x) * 4) as usize;
+    canvas[i..i + 4].try_into().unwrap()
+}
+
+fn near(got: [u8; 4], want: [u8; 4], tol: u8) -> bool {
+    got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= tol)
+}
+
+#[track_caller]
+fn assert_px(canvas: &[u8], x: u32, y: u32, want: [u8; 4]) {
+    let got = at(canvas, x, y);
+    assert!(near(got, want, 3), "({x}, {y}): got {got:?}, want {want:?}");
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+#[test]
+fn a_layer_lands_in_its_rect_on_black() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let red = solid(&c, RED);
+    c.render(&[Draw::new(&red, rect(16.0, 8.0, 16.0, 8.0))])
+        .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 20, 10, RED);
+    assert_px(&px, 31, 15, RED);
+    assert_px(&px, 15, 10, BLACK);
+    assert_px(&px, 32, 10, BLACK);
+    assert_px(&px, 20, 16, BLACK);
+}
+
+#[test]
+fn later_layers_draw_on_top() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let (red, blue) = (solid(&c, RED), solid(&c, BLUE));
+    c.render(&[
+        Draw::new(&red, rect(0.0, 0.0, 40.0, 32.0)),
+        Draw::new(&blue, rect(24.0, 0.0, 40.0, 32.0)),
+    ])
+    .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 10, 10, RED);
+    assert_px(&px, 30, 10, BLUE);
+}
+
+#[test]
+fn crop_trims_the_source_before_it_is_stretched() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    // Left half red, right half blue; cropping the right half leaves red across the box.
+    let src = rgba(&c, 32, 16, |x, _| if x < 16 { RED } else { BLUE });
+    let mut d = Draw::new(&src, rect(0.0, 0.0, 64.0, 32.0));
+    d.crop = [0, 0, 16, 0];
+    c.render(&[d]).unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 2, 16, RED);
+    assert_px(&px, 61, 16, RED);
+}
+
+#[test]
+fn rotation_is_clockwise_after_the_crop() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    // Top half red, bottom half blue. Turned 90° clockwise, the top ends up on the right.
+    let src = rgba(&c, 16, 16, |_, y| if y < 8 { RED } else { BLUE });
+    let mut d = Draw::new(&src, rect(0.0, 0.0, 32.0, 32.0));
+    d.rotation = 90;
+    let mut e = Draw::new(&src, rect(32.0, 0.0, 32.0, 32.0));
+    e.rotation = 270;
+    c.render(&[d, e]).unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 4, 16, BLUE);
+    assert_px(&px, 28, 16, RED);
+    assert_px(&px, 36, 16, RED);
+    assert_px(&px, 60, 16, BLUE);
+
+    let mut d = Draw::new(&src, rect(0.0, 0.0, 64.0, 32.0));
+    d.rotation = 180;
+    c.render(&[d]).unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 32, 4, BLUE);
+    assert_px(&px, 32, 28, RED);
+}
+
+#[test]
+fn alpha_blends_straight_over_what_is_below() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let white = solid(&c, [255; 4]);
+    // A page pixel at half alpha, drawn at full layer alpha.
+    let glass = solid(&c, [255, 255, 255, 128]);
+    let mut d = Draw::new(&white, rect(0.0, 0.0, 32.0, 32.0));
+    d.alpha = 0.5;
+    c.render(&[d, Draw::new(&glass, rect(32.0, 0.0, 32.0, 32.0))])
+        .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 16, 16, [128, 128, 128, 255]);
+    assert_px(&px, 48, 16, [128, 128, 128, 255]);
+}
+
+#[test]
+fn transparent_pixels_show_the_layer_below() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let red = solid(&c, RED);
+    let page = rgba(&c, 16, 16, |x, _| if x < 8 { [0, 0, 0, 0] } else { BLUE });
+    c.render(&[
+        Draw::new(&red, rect(0.0, 0.0, 64.0, 32.0)),
+        Draw::new(&page, rect(0.0, 0.0, 64.0, 32.0)),
+    ])
+    .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 8, 16, RED);
+    assert_px(&px, 56, 16, BLUE);
+}
+
+#[test]
+fn a_mask_shapes_the_layer() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let red = solid(&c, RED);
+    let mask = rgba(&c, 16, 16, |x, _| {
+        if x < 8 { [0, 0, 0, 0] } else { [0, 0, 0, 255] }
+    });
+    let mut d = Draw::new(&red, rect(0.0, 0.0, 64.0, 32.0));
+    d.mask = Some(&mask);
+    c.render(&[d]).unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 8, 16, BLACK);
+    assert_px(&px, 56, 16, RED);
+}
+
+#[test]
+fn colour_adjust_matches_the_gl_shader() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let grey = solid(&c, [200, 200, 200, 255]);
+    let mut d = Draw::new(&grey, rect(0.0, 0.0, 32.0, 32.0));
+    // The BENCH dim: multiply by 0.5.
+    d.color = Color {
+        multiply: [0.5; 3],
+        ..Color::NEUTRAL
+    };
+    let red = solid(&c, RED);
+    let mut e = Draw::new(&red, rect(32.0, 0.0, 32.0, 32.0));
+    e.color = Color {
+        saturation: 0.0,
+        ..Color::NEUTRAL
+    };
+    c.render(&[d, e]).unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 16, 16, [100, 100, 100, 255]);
+    // Fully desaturated red is its Rec. 709 luma: 0.2126.
+    assert_px(&px, 48, 16, [54, 54, 54, 255]);
+}
+
+#[test]
+fn bgra_pages_come_out_the_right_colour() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let bgra = [255u8, 0, 0, 255].repeat(64); // blue, in BGRA order
+    let mut t = None;
+    c.upload(
+        &mut t,
+        8,
+        8,
+        Pixels::Bgra {
+            data: &bgra,
+            stride: 32,
+        },
+    )
+    .unwrap();
+    c.render(&[Draw::new(t.as_ref().unwrap(), rect(0.0, 0.0, 64.0, 32.0))])
+        .unwrap();
+    assert_px(&c.read_canvas().unwrap(), 32, 16, BLUE);
+}
+
+/// A flat NV12 frame of one colour, with padded strides like a decoder's.
+fn nv12(c: &Compositor, y: u8, u: u8, v: u8, matrix: YuvMatrix) -> SourceTexture {
+    let (w, h, stride) = (16u32, 16u32, 32u32);
+    let yp = vec![y; (stride * h) as usize];
+    let uvp = [u, v].repeat((stride / 2 * h / 2) as usize);
+    let mut t = None;
+    c.upload(
+        &mut t,
+        w,
+        h,
+        Pixels::Nv12 {
+            y: &yp,
+            y_stride: stride,
+            uv: &uvp,
+            uv_stride: stride,
+            matrix,
+        },
+    )
+    .unwrap();
+    t.unwrap()
+}
+
+#[test]
+fn nv12_cameras_convert_with_their_own_matrix() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    // BT.709 limited red, and BT.601 full-range (JPEG) red.
+    let hd = nv12(&c, 63, 102, 240, YuvMatrix::Bt709Limited);
+    let jpeg = nv12(&c, 76, 85, 255, YuvMatrix::Bt601Full);
+    let white = nv12(&c, 235, 128, 128, YuvMatrix::Bt709Limited);
+    c.render(&[
+        Draw::new(&hd, rect(0.0, 0.0, 21.0, 32.0)),
+        Draw::new(&jpeg, rect(21.0, 0.0, 21.0, 32.0)),
+        Draw::new(&white, rect(42.0, 0.0, 22.0, 32.0)),
+    ])
+    .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert!(near(at(&px, 10, 16), RED, 4), "{:?}", at(&px, 10, 16));
+    assert!(near(at(&px, 31, 16), RED, 4), "{:?}", at(&px, 31, 16));
+    assert_px(&px, 53, 16, [255; 4]);
+}
+
+#[test]
+fn the_canvas_converts_to_limited_range_nv12_at_each_output_size() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let white = solid(&c, [255; 4]);
+    c.render(&[Draw::new(&white, rect(0.0, 0.0, 32.0, 32.0))])
+        .unwrap();
+    let full = c.nv12_target(W, H).unwrap();
+    let half = c.nv12_target(W / 2, H / 2).unwrap();
+    c.convert(&[&full, &half]);
+    let mut out = Vec::new();
+    c.read_nv12(&full, &mut out).unwrap();
+    assert_eq!(out.len(), (W * H * 3 / 2) as usize);
+    let y = |x: u32, row: u32| out[(row * W + x) as usize];
+    assert!(y(8, 8).abs_diff(235) <= 1, "white Y {}", y(8, 8));
+    assert!(y(56, 8).abs_diff(16) <= 1, "black Y {}", y(56, 8));
+    let uv = &out[(W * H) as usize..];
+    assert!(uv[0].abs_diff(128) <= 1 && uv[1].abs_diff(128) <= 1);
+
+    c.read_nv12(&half, &mut out).unwrap();
+    assert_eq!(out.len(), (W / 2 * H / 2 * 3 / 2) as usize);
+    assert!(out[4 * 32 + 4].abs_diff(235) <= 1);
+    assert!(out[4 * 32 + 28].abs_diff(16) <= 1);
+}
+
+#[test]
+fn reuploading_the_same_size_reuses_the_texture_and_bad_frames_are_refused() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let mut t = None;
+    let red = image(8, 8, |_, _| RED);
+    let blue = image(8, 8, |_, _| BLUE);
+    for data in [&red, &blue] {
+        c.upload(&mut t, 8, 8, Pixels::Rgba { data, stride: 32 })
+            .unwrap();
+    }
+    c.render(&[Draw::new(t.as_ref().unwrap(), rect(0.0, 0.0, 64.0, 32.0))])
+        .unwrap();
+    assert_px(&c.read_canvas().unwrap(), 32, 16, BLUE);
+    // Too few bytes for the frame.
+    assert!(
+        c.upload(
+            &mut t,
+            8,
+            8,
+            Pixels::Rgba {
+                data: &red[..100],
+                stride: 32
+            }
+        )
+        .is_err()
+    );
+    assert!(c.nv12_target(63, 32).is_err());
+    let mut d = Draw::new(t.as_ref().unwrap(), rect(0.0, 0.0, 8.0, 8.0));
+    d.rotation = 45;
+    assert!(c.render(&[d]).is_err());
+}
