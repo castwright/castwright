@@ -11,6 +11,8 @@
 //! - Stream (Castwright's go-live: every enabled output): `GetStreamStatus`, `StartStream`,
 //!   `StopStream`, `ToggleStream`
 //! - Inputs: `GetInputMute`, `SetInputMute`, `ToggleInputMute`
+//! - Outputs: `GetOutputList` (every enabled stream and recording output, and whether it's
+//!   running)
 //! - Recording (every enabled recording output, on air or off): `GetRecordStatus`,
 //!   `StartRecord`, `StopRecord`, `ToggleRecord`. No pausing.
 //! - Sources: `GetSourceScreenshot` (PNG or JPEG) of a video source, or of the program scene
@@ -103,6 +105,7 @@ const REQUESTS: &[&str] = &[
     "GetInputMute",
     "SetInputMute",
     "ToggleInputMute",
+    "GetOutputList",
     "GetRecordStatus",
     "StartRecord",
     "StopRecord",
@@ -403,6 +406,37 @@ impl AppState {
                 .map(|_| None)
                 .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message)),
         }
+    }
+
+    /// Every enabled output, streaming or recording, as OBS lists its outputs. Active means
+    /// the engine is running it: streams while live, recordings while recording.
+    fn output_list(&self) -> Value {
+        let units = self.status();
+        let outputs: Vec<Value> = self
+            .catalog
+            .units
+            .iter()
+            .filter(|u| matches!(u.role, "output" | "recording"))
+            .map(|u| {
+                let state = units["units"][&u.id]["state"].as_str();
+                let recording = u.role == "recording";
+                json!({
+                    "outputName": u.name,
+                    "outputKind": if recording { "ffmpeg_muxer" } else { "rtmp_output" },
+                    "outputWidth": 0,
+                    "outputHeight": 0,
+                    "outputActive": state.is_some_and(|s| s != "stopped"),
+                    "outputFlags": {
+                        "OBS_OUTPUT_AUDIO": true,
+                        "OBS_OUTPUT_VIDEO": true,
+                        "OBS_OUTPUT_ENCODED": true,
+                        "OBS_OUTPUT_MULTI_TRACK": false,
+                        "OBS_OUTPUT_SERVICE": !recording,
+                    },
+                })
+            })
+            .collect();
+        json!({ "outputs": outputs })
     }
 
     fn record_status(&self) -> Value {
@@ -708,6 +742,7 @@ impl AppState {
                 .map_err(not_found)?;
                 Ok((kind == "ToggleInputMute").then(|| json!({ "inputMuted": mute })))
             }
+            "GetOutputList" => Ok(Some(self.output_list())),
             "GetRecordStatus" => Ok(Some(self.record_status())),
             "StartRecord" => self.set_record(true).await.map(|_| None),
             "StopRecord" => {
