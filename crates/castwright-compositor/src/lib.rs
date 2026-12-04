@@ -32,6 +32,27 @@ pub enum Error {
     Invalid(String),
 }
 
+/// The adapter [`Gpu::new`] would render on, without opening a device: its name, and whether
+/// it's a software renderer (lavapipe, llvmpipe).
+pub fn probe() -> Result<(String, bool), Error> {
+    let info = adapter()?.get_info();
+    Ok((info.name, info.device_type == wgpu::DeviceType::Cpu))
+}
+
+/// The system's preferred high-performance adapter (Vulkan on Linux, Metal on macOS).
+fn adapter() -> Result<wgpu::Adapter, Error> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::PRIMARY;
+    let instance = wgpu::Instance::new(desc);
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        ..Default::default()
+    }))
+    .map_err(|e| Error::NoAdapter(e.to_string()))
+}
+
 /// The GPU everything renders on.
 pub struct Gpu {
     pub device: wgpu::Device,
@@ -43,16 +64,7 @@ pub struct Gpu {
 impl Gpu {
     /// The system's preferred high-performance adapter (Vulkan on Linux, Metal on macOS).
     pub fn new() -> Result<Self, Error> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            ..Default::default()
-        }))
-        .map_err(|e| Error::NoAdapter(e.to_string()))?;
+        let adapter = adapter()?;
         let name = adapter.get_info().name;
         // DMA-BUF import where the adapter has it (Vulkan on Linux): decoded camera frames
         // then go in with no copy.

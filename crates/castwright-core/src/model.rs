@@ -35,7 +35,7 @@ pub struct Canvas {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Which compositor draws the program. `gl` until the wgpu one is proven on the bench.
+    /// Which compositor draws the program: `wgpu` unless the config asks for the old `gl` one.
     #[serde(default, skip_serializing_if = "CompositorKind::is_default")]
     pub compositor: CompositorKind,
 }
@@ -44,10 +44,11 @@ pub struct Canvas {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompositorKind {
-    /// GStreamer's `glvideomixer` (the software `compositor` without OpenGL).
-    #[default]
+    /// GStreamer's `glvideomixer` (the software `compositor` without OpenGL). Deprecated: the
+    /// engine also falls back to it when there's no wgpu adapter. Goes away next release.
     Gl,
     /// Every layer in one wgpu render pass (`castwright-compositor`).
+    #[default]
     Wgpu,
 }
 

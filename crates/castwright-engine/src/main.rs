@@ -285,7 +285,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => castwright_core::edit::Document::unsaved(Config::new()),
     };
-    let config = doc.resolved();
+    #[allow(unused_mut)] // only Linux settles the compositor
+    let mut config = doc.resolved();
+    #[cfg(target_os = "linux")]
+    choose_compositor(&mut config.canvas);
     #[cfg(not(target_os = "linux"))]
     drop(doc);
     #[cfg(target_os = "linux")]
@@ -491,6 +494,29 @@ fn source_unit(
         return castwright_media::source_unit_in(source, &ctx);
     }
     castwright_media::source_unit_in(source, ctx)
+}
+
+/// Settle which compositor draws the program. wgpu needs an adapter; without one the engine
+/// falls back to GL rather than starting with no program.
+#[cfg(target_os = "linux")]
+fn choose_compositor(canvas: &mut castwright_core::model::Canvas) {
+    use castwright_core::model::CompositorKind;
+    match canvas.compositor {
+        CompositorKind::Gl => warn!(
+            "compositor = \"gl\" is deprecated and goes away in the next release; drop it to use wgpu"
+        ),
+        CompositorKind::Wgpu => match castwright_media::wgpu_compositor::probe() {
+            Ok((name, false)) => info!(adapter = %name, "program compositor: wgpu"),
+            Ok((name, true)) => warn!(
+                adapter = %name,
+                "the wgpu compositor is on a software renderer; expect a low frame rate"
+            ),
+            Err(e) => {
+                warn!("the wgpu compositor can't start ({e}); falling back to GL");
+                canvas.compositor = CompositorKind::Gl;
+            }
+        },
+    }
 }
 
 /// The engine's one media context: capabilities, restore tokens, browser host, frame registry.
@@ -1064,7 +1090,6 @@ fn program_unit(
                 unit = unit.preview_png(png);
             }
             let unit = unit.encode_sizes(sizes).to_feeds(ctx.program.clone());
-            info!("program compositor: wgpu");
             let (control, still) = (unit.control(), unit.program());
             (Box::new(unit), control, still)
         }
