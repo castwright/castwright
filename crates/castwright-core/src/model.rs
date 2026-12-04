@@ -467,6 +467,149 @@ pub enum Filter {
         #[serde(default = "one")]
         opacity: f32,
     },
+    /// Make one colour see-through: a green screen. Measured on chroma, so shadows on the
+    /// screen key out too. OBS's chroma key v2, without its box blur.
+    ChromaKey {
+        /// The screen's colour, `#rrggbb`.
+        #[serde(default = "key_green")]
+        color: String,
+        /// How far from the key colour (in chroma) still keys out fully, 0–1.
+        #[serde(default = "key_similarity")]
+        similarity: f32,
+        /// How far beyond that the edge fades back in, 0–1.
+        #[serde(default = "key_smoothness")]
+        smoothness: f32,
+        /// How far beyond `similarity` the key colour's spill is desaturated, 0–1.
+        #[serde(default = "key_spill")]
+        spill: f32,
+    },
+    /// Unsharp mask against the four neighbouring source pixels. 0 leaves it alone.
+    Sharpen {
+        #[serde(default = "sharpen_amount")]
+        amount: f32,
+    },
+    /// Remap colours through a 3D lookup table: a `.cube` file, or a PNG in OBS's layout
+    /// (64 slices of 64×64 in an 8×8 grid, 512×512).
+    Lut {
+        path: PathBuf,
+        /// Blend with the original: 1 is the full LUT.
+        #[serde(default = "one")]
+        amount: f32,
+    },
+}
+
+fn key_green() -> String {
+    "#00ff00".into()
+}
+fn key_similarity() -> f32 {
+    0.4
+}
+fn key_smoothness() -> f32 {
+    0.08
+}
+fn key_spill() -> f32 {
+    0.1
+}
+fn sharpen_amount() -> f32 {
+    0.08
+}
+
+/// A filter kind and the settings it takes, so a client can list and edit them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FilterKind {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub about: &'static str,
+    pub params: Vec<FilterParam>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FilterParam {
+    pub name: &'static str,
+    /// `number`, `color` (`#rrggbb`) or `path`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f32>,
+}
+
+impl FilterParam {
+    fn number(name: &'static str, default: f32, min: f32, max: f32) -> Self {
+        Self {
+            name,
+            kind: "number",
+            default: Some(serde_json::json!(default)),
+            min: Some(min),
+            max: Some(max),
+        }
+    }
+    fn color(name: &'static str, default: Option<&str>) -> Self {
+        Self {
+            name,
+            kind: "color",
+            default: default.map(|d| serde_json::json!(d)),
+            min: None,
+            max: None,
+        }
+    }
+    fn path(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: "path",
+            default: None,
+            min: None,
+            max: None,
+        }
+    }
+}
+
+impl Filter {
+    /// Every filter kind, with its settings, defaults and ranges.
+    pub fn kinds() -> Vec<FilterKind> {
+        use FilterParam as P;
+        vec![
+            FilterKind {
+                kind: "image-mask",
+                about: "Cut the layer's shape from an image's alpha, stretched over the layer.",
+                params: vec![P::path("path")],
+            },
+            FilterKind {
+                kind: "color",
+                about: "Multiply, brightness, contrast and saturation; opacity multiplies the layer's alpha.",
+                params: vec![
+                    P::color("multiply", None),
+                    P::number("brightness", 0.0, -1.0, 1.0),
+                    P::number("contrast", 1.0, 0.0, 4.0),
+                    P::number("saturation", 1.0, 0.0, 4.0),
+                    P::number("hue", 0.0, -180.0, 180.0),
+                    P::number("opacity", 1.0, 0.0, 1.0),
+                ],
+            },
+            FilterKind {
+                kind: "chroma-key",
+                about: "Make one colour see-through (a green screen). wgpu compositor only.",
+                params: vec![
+                    P::color("color", Some("#00ff00")),
+                    P::number("similarity", key_similarity(), 0.0, 1.0),
+                    P::number("smoothness", key_smoothness(), 0.0, 1.0),
+                    P::number("spill", key_spill(), 0.0, 1.0),
+                ],
+            },
+            FilterKind {
+                kind: "sharpen",
+                about: "Unsharp mask. wgpu compositor only.",
+                params: vec![P::number("amount", sharpen_amount(), 0.0, 1.0)],
+            },
+            FilterKind {
+                kind: "lut",
+                about: "Remap colours through a .cube or OBS-layout PNG LUT. wgpu compositor only.",
+                params: vec![P::path("path"), P::number("amount", 1.0, 0.0, 1.0)],
+            },
+        ]
+    }
 }
 
 /// One encode of the program. Outputs share an encoder: encode once, fan out.

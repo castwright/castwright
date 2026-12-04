@@ -47,6 +47,8 @@ pub struct Placement {
     pub mask: Option<PathBuf>,
     /// Colour adjustment applied on the GPU.
     pub color: Option<ColorAdjust>,
+    /// Chroma key, sharpen and LUT: drawn by the wgpu compositor only.
+    pub effects: Effects,
     /// Clockwise rotation in degrees (0, 90, 180, 270), after the crop.
     pub rotation: u16,
     /// Fit the source inside the box, keeping its aspect ratio, pinned at these fractions of
@@ -103,6 +105,31 @@ impl Placement {
             _ => None,
         }
     }
+}
+
+/// The filters only the wgpu compositor draws.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Effects {
+    /// Unsharp-mask amount; 0 is off.
+    pub sharpen: f32,
+    pub key: Option<KeySettings>,
+    /// A `.cube` or OBS-layout PNG LUT, and how much of it to blend in.
+    pub lut: Option<(PathBuf, f32)>,
+}
+
+impl Effects {
+    pub fn is_empty(&self) -> bool {
+        self.sharpen <= 0.0 && self.key.is_none() && self.lut.is_none()
+    }
+}
+
+/// A chroma key: the screen's colour (0–1 RGB) and how far around it keys out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeySettings {
+    pub color: [f32; 3],
+    pub similarity: f32,
+    pub smoothness: f32,
+    pub spill: f32,
 }
 
 /// A layer's colour adjustment. Neutral: multiply 1, brightness 0, contrast 1, saturation 1.
@@ -959,6 +986,7 @@ mod tests {
             crop: [0; 4],
             mask: None,
             color: None,
+            effects: Effects::default(),
             rotation: 0,
             contain: None,
         }

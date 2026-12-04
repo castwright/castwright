@@ -204,6 +204,44 @@ impl Default for Color {
     }
 }
 
+/// Keys one colour out of a layer (a green screen), measured on BT.709 chroma.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChromaKey {
+    /// The screen's colour, 0–1 RGB.
+    pub color: [f32; 3],
+    /// Chroma distance that keys out fully.
+    pub similarity: f32,
+    /// How far beyond that the edge fades back in.
+    pub smoothness: f32,
+    /// How far beyond `similarity` the screen's spill is desaturated.
+    pub spill: f32,
+}
+
+impl ChromaKey {
+    /// The key colour's Cb and Cr, as the shader computes them.
+    fn chroma(&self) -> [f32; 2] {
+        let [r, g, b] = self.color;
+        [
+            -0.100644 * r - 0.338572 * g + 0.439216 * b,
+            0.439216 * r - 0.398942 * g - 0.040274 * b,
+        ]
+    }
+}
+
+/// A 3D colour lookup table on the GPU, from [`Compositor::lut`].
+#[derive(Debug)]
+pub struct Lut {
+    size: u32,
+    view: wgpu::TextureView,
+}
+
+impl Lut {
+    /// Entries along each axis.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+}
+
 /// A rectangle on the canvas, in canvas pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -227,6 +265,11 @@ pub struct Draw<'a> {
     pub color: Color,
     /// An image whose alpha shapes the layer, stretched over [`Self::rect`].
     pub mask: Option<&'a SourceTexture>,
+    /// Filters, applied in this order: sharpen, chroma key, LUT, then [`Self::color`].
+    pub sharpen: f32,
+    pub key: Option<ChromaKey>,
+    /// A LUT and how much of it to blend in (1 = all).
+    pub lut: Option<(&'a Lut, f32)>,
 }
 
 impl<'a> Draw<'a> {
@@ -240,12 +283,15 @@ impl<'a> Draw<'a> {
             alpha: 1.0,
             color: Color::NEUTRAL,
             mask: None,
+            sharpen: 0.0,
+            key: None,
+            lut: None,
         }
     }
 }
 
 /// Bytes of one layer's uniform (see `Layer` in the shader).
-const UNIFORM_SIZE: u64 = 128;
+const UNIFORM_SIZE: u64 = 144;
 
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -295,6 +341,8 @@ pub struct Compositor {
     uniform_stride: u64,
     /// 1×1 opaque white: the mask of an unmasked layer, and the UV plane of an RGBA one.
     white: SourceTexture,
+    /// A 1×1×1 stand-in for layers without a LUT.
+    no_lut: Lut,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     can_import: bool,
 }
@@ -451,6 +499,50 @@ fn upload(
     }
     Ok(())
 }
+fn make_lut(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: u32,
+    rgba: &[u8],
+) -> Result<Lut, Error> {
+    if !(1..=256).contains(&size) || rgba.len() != (size as usize).pow(3) * 4 {
+        return Err(Error::Invalid(format!(
+            "a {size}³ LUT needs {} bytes, not {}",
+            (size as usize).pow(3) * 4,
+            rgba.len()
+        )));
+    }
+    let extent = wgpu::Extent3d {
+        width: size,
+        height: size,
+        depth_or_array_layers: size,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cw-lut"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size * 4),
+            rows_per_image: Some(size),
+        },
+        extent,
+    );
+    Ok(Lut {
+        size,
+        view: tex.create_view(&Default::default()),
+    })
+}
+
 fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -514,6 +606,16 @@ impl Compositor {
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let out_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -604,6 +706,7 @@ impl Compositor {
             },
         )?;
         let white = white.expect("uploaded");
+        let no_lut = make_lut(&device, &gpu.queue, 1, &[255; 4])?;
         Ok(Self {
             device,
             queue: gpu.queue.clone(),
@@ -621,6 +724,7 @@ impl Compositor {
             uniforms,
             uniform_stride,
             white,
+            no_lut,
             can_import: gpu.dmabuf,
         })
     }
@@ -639,6 +743,11 @@ impl Compositor {
     }
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// A `size`³ LUT from RGBA texels, red fastest, then green, then blue.
+    pub fn lut(&self, size: u32, rgba: &[u8]) -> Result<Lut, Error> {
+        make_lut(&self.device, &self.queue, size, rgba)
     }
 
     /// Upload a `width`×`height` frame into `slot`, reusing its texture when the size and
@@ -670,6 +779,16 @@ impl Compositor {
             _ => ([0.0; 4], [0.0; 4]),
         };
         let c = d.color;
+        let key = d.key.map_or([0.0; 4], |k| {
+            let [cb, cr] = k.chroma();
+            [cb, cr, k.similarity, k.smoothness.max(1e-4)]
+        });
+        let fx = [
+            d.key.map_or(1.0, |k| k.spill.max(1e-4)),
+            d.sharpen.max(0.0),
+            d.lut.map_or(0.0, |(_, a)| a.clamp(0.0, 1.0)),
+            if d.key.is_some() { 1.0 } else { 0.0 },
+        ];
         let floats: [f32; 26] = [
             d.rect.x,
             d.rect.y,
@@ -704,6 +823,9 @@ impl Compositor {
         }
         let rotation = u32::from(d.rotation % 360);
         out[104..108].copy_from_slice(&rotation.to_le_bytes());
+        for (i, f) in key.iter().chain(&fx).enumerate() {
+            out[112 + i * 4..116 + i * 4].copy_from_slice(&f.to_le_bytes());
+        }
         out
     }
 
@@ -737,6 +859,7 @@ impl Compositor {
             .map(|d| {
                 let b = d.source.b_view.as_ref().unwrap_or(&self.white.a_view);
                 let mask = d.mask.map_or(&self.white.a_view, |m| &m.a_view);
+                let lut = d.lut.map_or(&self.no_lut.view, |(l, _)| &l.view);
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &self.layer_bgl,
@@ -764,6 +887,10 @@ impl Compositor {
                         wgpu::BindGroupEntry {
                             binding: 4,
                             resource: wgpu::BindingResource::TextureView(mask),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(lut),
                         },
                     ],
                 })

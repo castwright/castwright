@@ -63,6 +63,7 @@ impl AppState {
     async fn dispatch(&self, method: &str, p: serde_json::Value) -> Reply {
         match method {
             "status.get" => Ok(self.status()),
+            "filters.list" => Ok(crate::filter_kinds()),
             "program.get" => self.get_program(),
             "program.switch" => self.switch(params(p)?),
             "live.get" => self.get_live(),

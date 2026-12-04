@@ -275,7 +275,7 @@ impl Config {
         for scene in &mut self.scenes {
             for item in &mut scene.items {
                 for f in &mut item.filters {
-                    if let Filter::ImageMask { path } = f {
+                    if let Filter::ImageMask { path } | Filter::Lut { path, .. } = f {
                         fix(path);
                     }
                 }

@@ -12,6 +12,8 @@ struct Layer {
     canvas: vec2f,
     rotation: u32,   // clockwise degrees: 0, 90, 180, 270
     _pad: u32,
+    key: vec4f,      // chroma key: key Cb, key Cr, similarity, smoothness
+    fx: vec4f,       // key spill, sharpen amount, LUT amount, key on (1) / off (0)
 };
 
 @group(0) @binding(0) var<uniform> L: Layer;
@@ -19,6 +21,7 @@ struct Layer {
 @group(0) @binding(2) var tex_a: texture_2d<f32>; // the RGBA/BGRA layer, or the Y plane
 @group(0) @binding(3) var tex_b: texture_2d<f32>; // the UV plane (a 1×1 stand-in otherwise)
 @group(0) @binding(4) var mask_t: texture_2d<f32>; // the mask (1×1 opaque white without one)
+@group(0) @binding(5) var lut_t: texture_3d<f32>;  // the LUT (1×1×1 without one)
 
 struct VOut {
     @builtin(position) pos: vec4f,
@@ -69,7 +72,52 @@ fn spread(d: vec2f, size: vec2f) -> vec2f {
 }
 
 fn layer_alpha(a: f32, muv: vec2f) -> f32 {
-    return a * L.adj.z * textureSample(mask_t, samp, muv).a;
+    return a * L.adj.z * textureSampleLevel(mask_t, samp, muv, 0.0).a;
+}
+
+// One bilinear tap of each kind of source, as straight RGBA.
+fn tap_rgba(uv: vec2f) -> vec4f {
+    return textureSampleLevel(tex_a, samp, uv, 0.0);
+}
+
+fn tap_nv12(uv: vec2f) -> vec4f {
+    let y = (textureSampleLevel(tex_a, samp, uv, 0.0).r - L.yuv0.x) * L.yuv0.y;
+    let c = (textureSampleLevel(tex_b, samp, uv, 0.0).rg - vec2f(128.0 / 255.0)) * L.yuv0.z;
+    let rgb = vec3f(
+        y + L.yuv1.x * c.y,
+        y - L.yuv1.y * c.x - L.yuv1.z * c.y,
+        y + L.yuv1.w * c.x,
+    );
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), 1.0);
+}
+
+// Unsharp mask against the four neighbouring source pixels.
+fn sharpened(c: vec4f, n: vec4f) -> vec4f {
+    let rgb = c.rgb + L.fx.y * (4.0 * c.rgb - n.rgb);
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), c.a);
+}
+
+// The filters after sampling: chroma key, LUT, colour adjust, then alpha and the mask.
+// OBS's chroma key v2 maths, on BT.709 chroma.
+fn finish(src: vec4f, muv: vec2f) -> vec4f {
+    var rgb = src.rgb;
+    var a = src.a;
+    if L.fx.w > 0.5 {
+        let cbcr = vec2f(
+            dot(rgb, vec3f(-0.100644, -0.338572, 0.439216)),
+            dot(rgb, vec3f(0.439216, -0.398942, -0.040274)),
+        );
+        let base = distance(cbcr, L.key.xy) - L.key.z;
+        a *= pow(clamp(base / L.key.w, 0.0, 1.0), 1.5);
+        let keep = pow(clamp(base / L.fx.x, 0.0, 1.0), 1.5);
+        rgb = mix(vec3f(dot(rgb, vec3f(0.2126, 0.7152, 0.0722))), rgb, keep);
+    }
+    if L.fx.z > 0.0 {
+        let n = f32(textureDimensions(lut_t).x);
+        let at = rgb * ((n - 1.0) / n) + 0.5 / n;
+        rgb = mix(rgb, textureSampleLevel(lut_t, samp, at, 0.0).rgb, L.fx.z);
+    }
+    return vec4f(adjust(rgb), layer_alpha(a, muv));
 }
 
 @fragment
@@ -77,9 +125,14 @@ fn fs_rgba(v: VOut) -> @location(0) vec4f {
     let size = vec2f(textureDimensions(tex_a));
     let ox = spread(dpdx(v.uv), size);
     let oy = spread(dpdy(v.uv), size);
-    let c = 0.25 * (textureSample(tex_a, samp, v.uv - ox - oy) + textureSample(tex_a, samp, v.uv + ox - oy)
-        + textureSample(tex_a, samp, v.uv - ox + oy) + textureSample(tex_a, samp, v.uv + ox + oy));
-    return vec4f(adjust(c.rgb), layer_alpha(c.a, v.muv));
+    var c = 0.25 * (tap_rgba(v.uv - ox - oy) + tap_rgba(v.uv + ox - oy)
+        + tap_rgba(v.uv - ox + oy) + tap_rgba(v.uv + ox + oy));
+    if L.fx.y > 0.0 {
+        let t = 1.0 / size;
+        c = sharpened(c, tap_rgba(v.uv + vec2f(t.x, 0.0)) + tap_rgba(v.uv - vec2f(t.x, 0.0))
+            + tap_rgba(v.uv + vec2f(0.0, t.y)) + tap_rgba(v.uv - vec2f(0.0, t.y)));
+    }
+    return finish(c, v.muv);
 }
 
 @fragment
@@ -87,22 +140,14 @@ fn fs_nv12(v: VOut) -> @location(0) vec4f {
     let size = vec2f(textureDimensions(tex_a));
     let ox = spread(dpdx(v.uv), size);
     let oy = spread(dpdy(v.uv), size);
-    let a = v.uv - ox - oy;
-    let b = v.uv + ox - oy;
-    let e = v.uv - ox + oy;
-    let f = v.uv + ox + oy;
-    let ys = 0.25 * (textureSample(tex_a, samp, a).r + textureSample(tex_a, samp, b).r
-        + textureSample(tex_a, samp, e).r + textureSample(tex_a, samp, f).r);
-    let cs = 0.25 * (textureSample(tex_b, samp, a).rg + textureSample(tex_b, samp, b).rg
-        + textureSample(tex_b, samp, e).rg + textureSample(tex_b, samp, f).rg);
-    let y = (ys - L.yuv0.x) * L.yuv0.y;
-    let c = (cs - vec2f(128.0 / 255.0)) * L.yuv0.z;
-    let rgb = vec3f(
-        y + L.yuv1.x * c.y,
-        y - L.yuv1.y * c.x - L.yuv1.z * c.y,
-        y + L.yuv1.w * c.x,
-    );
-    return vec4f(adjust(clamp(rgb, vec3f(0.0), vec3f(1.0))), layer_alpha(1.0, v.muv));
+    var c = 0.25 * (tap_nv12(v.uv - ox - oy) + tap_nv12(v.uv + ox - oy)
+        + tap_nv12(v.uv - ox + oy) + tap_nv12(v.uv + ox + oy));
+    if L.fx.y > 0.0 {
+        let t = 1.0 / size;
+        c = sharpened(c, tap_nv12(v.uv + vec2f(t.x, 0.0)) + tap_nv12(v.uv - vec2f(t.x, 0.0))
+            + tap_nv12(v.uv + vec2f(0.0, t.y)) + tap_nv12(v.uv - vec2f(0.0, t.y)));
+    }
+    return finish(c, v.muv);
 }
 
 // Output pass: canvas → NV12 planes (BT.709, limited range), at any output size.

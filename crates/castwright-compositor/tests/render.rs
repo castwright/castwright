@@ -2,7 +2,9 @@
 //! Pixel tests for each kind of placement. They need a GPU adapter (lavapipe will do); without
 //! one they skip, unless `CW_REQUIRE_GPU` is set, as it is in CI.
 
-use castwright_compositor::{Color, Compositor, Draw, Gpu, Pixels, Rect, SourceTexture, YuvMatrix};
+use castwright_compositor::{
+    ChromaKey, Color, Compositor, Draw, Gpu, Pixels, Rect, SourceTexture, YuvMatrix,
+};
 
 /// The GPU for one test, held alone: tests take turns, because lavapipe 26.2 has crashed
 /// with several devices working at once, and the engine only ever has one.
@@ -410,4 +412,72 @@ fn an_async_readback_matches_the_blocking_one() {
     assert_eq!(got, want);
     // Collected once: a second finish has nothing to give.
     assert!(!c.finish_read(&read, &mut got).unwrap());
+}
+
+#[test]
+fn a_chroma_key_cuts_the_screen_colour_and_keeps_the_rest() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let below = solid(&c, BLUE);
+    // Left half green screen, right half red.
+    let screen = rgba(&c, 16, 8, |x, _| if x < 8 { [0, 255, 0, 255] } else { RED });
+    let mut d = Draw::new(&screen, rect(0.0, 0.0, 64.0, 32.0));
+    d.key = Some(ChromaKey {
+        color: [0.0, 1.0, 0.0],
+        similarity: 0.4,
+        smoothness: 0.08,
+        spill: 0.1,
+    });
+    c.render(&[Draw::new(&below, rect(0.0, 0.0, 64.0, 32.0)), d])
+        .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 8, 16, BLUE);
+    assert_px(&px, 56, 16, RED);
+}
+
+#[test]
+fn sharpen_steepens_an_edge_and_leaves_flat_areas_alone() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    // A step from dark to light grey drawn 1:1, so each canvas pixel is one source pixel.
+    let step = rgba(&c, W, H, |x, _| {
+        let v = if x < 32 { 64 } else { 192 };
+        [v, v, v, 255]
+    });
+    let mut d = Draw::new(&step, rect(0.0, 0.0, W as f32, H as f32));
+    d.sharpen = 0.5;
+    c.render(&[d]).unwrap();
+    let px = c.read_canvas().unwrap();
+    // Each side of the edge is pushed away from the other: 64 - 0.5 × 128 and
+    // 192 + 0.5 × 128, clamped.
+    assert_px(&px, 31, 16, BLACK);
+    assert_px(&px, 32, 16, [255, 255, 255, 255]);
+    assert_px(&px, 4, 16, [64, 64, 64, 255]);
+    assert_px(&px, 60, 16, [192, 192, 192, 255]);
+}
+
+#[test]
+fn a_lut_remaps_colours_and_its_amount_blends_it() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    // A 2³ LUT that inverts: entry (r, g, b) holds (1-r, 1-g, 1-b).
+    let mut data = Vec::new();
+    for b in 0..2u8 {
+        for g_ in 0..2u8 {
+            for r in 0..2u8 {
+                data.extend_from_slice(&[255 * (1 - r), 255 * (1 - g_), 255 * (1 - b), 255]);
+            }
+        }
+    }
+    let lut = c.lut(2, &data).unwrap();
+    assert!(c.lut(3, &data).is_err(), "a LUT's size must match its data");
+    let red = solid(&c, RED);
+    let mut full = Draw::new(&red, rect(0.0, 0.0, 32.0, 32.0));
+    full.lut = Some((&lut, 1.0));
+    let mut half = Draw::new(&red, rect(32.0, 0.0, 32.0, 32.0));
+    half.lut = Some((&lut, 0.5));
+    c.render(&[full, half]).unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_px(&px, 16, 16, [0, 255, 255, 255]);
+    assert_px(&px, 48, 16, [128, 128, 128, 255]);
 }
