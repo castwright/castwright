@@ -5,6 +5,7 @@
 //! depend on this crate; it depends on none of them.
 
 pub mod config;
+pub mod edit;
 pub mod frame_shm;
 pub mod import_obs;
 pub mod model;
