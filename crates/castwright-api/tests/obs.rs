@@ -139,7 +139,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
     };
     let api = Api::new(
         Arc::new(
-            || json!({"units": {"program": {"state": "live", "fps": 60.0}}, "stats": {"cpu_percent": 12.5}}),
+            || json!({"units": {"program": {"state": "live", "fps": 60.0}, "twitch": {"state": "live"}, "rec": {"state": "stopped"}}, "stats": {"cpu_percent": 12.5}}),
         ),
         Controls {
             program: Some(Arc::new(FakeProgram(Mutex::new("scope".into())))),
@@ -175,6 +175,16 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                         id: "youtube".into(),
                         name: "YouTube".into(),
                         role: "output",
+                    },
+                    CatalogUnit {
+                        id: "twitch".into(),
+                        name: "Twitch".into(),
+                        role: "output",
+                    },
+                    CatalogUnit {
+                        id: "rec".into(),
+                        name: "Local recording".into(),
+                        role: "recording",
                     },
                 ],
             },
@@ -721,4 +731,33 @@ async fn scene_item_requests_that_cant_be_met_say_why() {
         let r = request(&mut ws, kind, data.clone()).await;
         assert_eq!(r["requestStatus"]["code"], want, "{kind} {data} → {r}");
     }
+}
+
+#[tokio::test]
+async fn a_multistream_helper_sees_which_outputs_are_running() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let r = request(&mut ws, "GetOutputList", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    let outputs = r["responseData"]["outputs"].as_array().unwrap();
+    let seen: Vec<(&str, &str, bool)> = outputs
+        .iter()
+        .map(|o| {
+            (
+                o["outputName"].as_str().unwrap(),
+                o["outputKind"].as_str().unwrap(),
+                o["outputActive"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("YouTube", "rtmp_output", false),
+            ("Twitch", "rtmp_output", true),
+            ("Local recording", "ffmpeg_muxer", false),
+        ],
+        "sources aren't outputs; a stopped or absent unit isn't active"
+    );
 }
