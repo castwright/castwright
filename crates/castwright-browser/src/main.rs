@@ -9,9 +9,10 @@
 //! {"op":"close","id":"alerts"}
 //! ```
 //!
-//! A view that isn't on program can be marked inactive: it keeps running its scripts but
-//! repaints once a second instead of at its frame rate, so it stays current without costing a
-//! full-rate upload. Views open active.
+//! A view paints when its content changes, at most at its frame rate. A page that animates
+//! paints at that rate; a page that sits still costs nothing. A view that isn't on program can
+//! be marked inactive: it keeps running its scripts but paints at most once a second, so it
+//! stays current without costing a full-rate upload. Views open active.
 //!
 //! Each view renders off screen with a transparent background (CEF windowless rendering, CPU
 //! paint) into its shared-memory frame file ([`castwright_core::frame_shm`]). The helper beats
@@ -53,7 +54,6 @@ enum Command {
 }
 
 /// How often an inactive view repaints.
-const INACTIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---- CEF app: process-wide switches -------------------------------------------------------
 
@@ -258,31 +258,22 @@ wrap_client! {
 struct View {
     browser: Browser,
     writer: Rc<RefCell<FrameWriter>>,
-    /// The interval at the view's own frame rate.
-    base_interval: Duration,
-    frame_interval: Duration,
-    last_invalidate: Instant,
+    active: bool,
     fps: u32,
 }
 
 impl View {
-    /// Repaints at the view's own rate when active, once a second when not. Becoming active
-    /// asks for a frame straight away so the switch shows current content.
+    /// Caps paints at the view's own rate when active, once a second when not. Becoming
+    /// active asks for a frame straight away so the switch shows current content.
     fn set_active(&mut self, active: bool) {
-        let interval = if active {
-            self.base_interval
-        } else {
-            INACTIVE_INTERVAL.max(self.base_interval)
-        };
-        if interval == self.frame_interval {
+        if active == self.active {
             return;
         }
-        self.frame_interval = interval;
+        self.active = active;
         if let Some(host) = self.browser.host() {
             host.set_windowless_frame_rate(if active { self.fps as _ } else { 1 });
             if active {
                 host.invalidate(PaintElementType::default());
-                self.last_invalidate = Instant::now();
             }
         }
     }
@@ -342,15 +333,11 @@ fn open_view(
         host.was_hidden(0);
         host.was_resized();
     }
-    let fps = fps.clamp(1, 60);
-    let base_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
     Ok(View {
         browser,
         writer,
-        base_interval,
-        frame_interval: base_interval,
-        last_invalidate: Instant::now(),
-        fps,
+        active: true,
+        fps: fps.clamp(1, 60),
     })
 }
 
@@ -453,17 +440,10 @@ fn main() -> ExitCode {
                 Err(TryRecvError::Disconnected) => break 'run, // the engine is gone
             }
         }
-        // Ask every view for a frame at its rate. With software compositing on the headless
-        // platform, CEF only produces off-screen frames when asked.
+        // No forced repaints: CEF paints a view whenever its content changes, capped at the
+        // view's frame rate. Forcing a repaint at that rate re-rendered pages that hadn't
+        // changed, for about a quarter of a core across the bench's pages (R1, #114).
         let now = Instant::now();
-        for v in views.values_mut() {
-            if now.duration_since(v.last_invalidate) >= v.frame_interval {
-                if let Some(host) = v.browser.host() {
-                    host.invalidate(PaintElementType::default());
-                }
-                v.last_invalidate = now;
-            }
-        }
         if now.duration_since(last_beat) >= Duration::from_millis(500) {
             for v in views.values() {
                 v.writer.borrow().beat();
