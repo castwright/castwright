@@ -70,3 +70,117 @@ pub fn share_va_display(pipeline: &gst::Pipeline) {
         gst::BusSyncReply::Pass
     });
 }
+
+/// The VA display context every pipeline shares, if one has been made yet.
+pub fn shared_va_context() -> Option<gst::Context> {
+    shared_va().lock().unwrap().clone()
+}
+
+/// Make `ctx` the shared VA display context unless one already exists. Returns the one in
+/// effect.
+pub fn share_va_context(ctx: gst::Context) -> gst::Context {
+    shared_va().lock().unwrap().get_or_insert(ctx).clone()
+}
+
+/// The program at one size, for encoders: the compositor publishes each frame, encoders wait
+/// for the next. Frames can be DMA-BUFs (VA-allocated, encoded with no copy) or system memory.
+#[derive(Default)]
+pub struct ProgramFeed {
+    /// The last few frames, numbered: frames finished together all reach the encoders.
+    recent: Mutex<(u64, std::collections::VecDeque<gst::Sample>)>,
+    cv: std::sync::Condvar,
+}
+
+/// Frames a feed keeps for a reader that's a little behind.
+const FEED_DEPTH: usize = 2;
+
+impl ProgramFeed {
+    pub fn publish(&self, sample: gst::Sample) {
+        let mut l = self.recent.lock().unwrap();
+        l.0 += 1;
+        if l.1.len() == FEED_DEPTH {
+            l.1.pop_front();
+        }
+        l.1.push_back(sample);
+        self.cv.notify_all();
+    }
+
+    /// The oldest frame still kept after number `seen`, waiting up to `timeout` for one.
+    pub fn next_after(
+        &self,
+        seen: u64,
+        timeout: std::time::Duration,
+    ) -> Option<(u64, gst::Sample)> {
+        let l = self.recent.lock().unwrap();
+        let (l, _) = self
+            .cv
+            .wait_timeout_while(l, timeout, |l| l.0 <= seen)
+            .unwrap();
+        let (last, kept) = (l.0, l.1.len() as u64);
+        if last <= seen {
+            return None;
+        }
+        let first = last + 1 - kept;
+        let n = (seen + 1).max(first);
+        Some((n, l.1[(n - first) as usize].clone()))
+    }
+}
+
+/// One [`ProgramFeed`] per output size. One per engine.
+#[derive(Default)]
+pub struct ProgramFeeds(Mutex<BTreeMap<(u32, u32), Arc<ProgramFeed>>>);
+
+impl ProgramFeeds {
+    pub fn get(&self, width: u32, height: u32) -> Arc<ProgramFeed> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((width, height))
+            .or_default()
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn sample(n: u64) -> gst::Sample {
+        let mut buf = gst::Buffer::new();
+        buf.get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_nseconds(n));
+        gst::Sample::builder().buffer(&buf).build()
+    }
+
+    fn pts(s: &gst::Sample) -> u64 {
+        s.buffer().unwrap().pts().unwrap().nseconds()
+    }
+
+    #[test]
+    fn frames_finished_together_all_reach_a_reader() {
+        gst::init().unwrap();
+        let feed = ProgramFeed::default();
+        let wait = Duration::from_millis(10);
+        assert!(feed.next_after(0, wait).is_none());
+        feed.publish(sample(10));
+        feed.publish(sample(20));
+        let (n, s) = feed.next_after(0, wait).unwrap();
+        assert_eq!((n, pts(&s)), (1, 10));
+        let (n, s) = feed.next_after(n, wait).unwrap();
+        assert_eq!((n, pts(&s)), (2, 20));
+        assert!(feed.next_after(n, wait).is_none());
+    }
+
+    #[test]
+    fn a_reader_far_behind_skips_to_the_oldest_frame_kept() {
+        gst::init().unwrap();
+        let feed = ProgramFeed::default();
+        for i in 1..=10 {
+            feed.publish(sample(i));
+        }
+        let (n, s) = feed.next_after(0, Duration::ZERO).unwrap();
+        assert_eq!((n, pts(&s)), (9, 9));
+    }
+}

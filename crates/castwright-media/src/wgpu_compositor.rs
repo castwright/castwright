@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ use gstreamer_video as gst_video;
 use gstreamer_video::prelude::*;
 
 use crate::compositor::{Canvas, ColorAdjust, Placement, ProgramControl, SceneLayers};
-use crate::frames::{FrameRegistry, FrameSource, Mailbox};
+use crate::frames::{FrameRegistry, FrameSource, Mailbox, ProgramFeed, ProgramFeeds};
 use crate::pipeline::PipelineUnit;
 
 pub struct WgpuCompositorUnit {
@@ -42,10 +42,16 @@ pub struct WgpuCompositorUnit {
     preview: Option<PathBuf>,
     program: Mailbox,
     encode_sizes: Vec<(u32, u32)>,
+    /// Where encoders take the program from, if not the intervideo channels.
+    feeds: Option<Arc<ProgramFeeds>>,
     out: Option<PipelineUnit>,
     render: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     /// Why the render thread stopped, if it did.
     failed: Arc<Mutex<Option<String>>>,
+    /// Frames rendered, and the frame rate measured from them.
+    rendered: Arc<AtomicU64>,
+    window: Option<(Instant, u64)>,
+    measured: Option<f32>,
 }
 
 impl WgpuCompositorUnit {
@@ -76,6 +82,10 @@ impl WgpuCompositorUnit {
             out: None,
             render: None,
             failed: Arc::default(),
+            feeds: None,
+            rendered: Arc::default(),
+            window: None,
+            measured: None,
         })
     }
 
@@ -101,7 +111,15 @@ impl WgpuCompositorUnit {
         self
     }
 
-    /// The program's latest frame — what the encoders take.
+    /// Publish the program to encoders through `feeds` (one per encode size), instead of the
+    /// intervideo channels. With VA, the frames are VA-allocated and encoded where they lie.
+    pub fn to_feeds(mut self, feeds: Arc<ProgramFeeds>) -> Self {
+        self.feeds = Some(feeds);
+        self
+    }
+
+    /// The program's latest frame, for screenshots: every frame without feeds, a few a second
+    /// with them.
     pub fn program(&self) -> Mailbox {
         self.program.clone()
     }
@@ -117,18 +135,21 @@ impl WgpuCompositorUnit {
             )
         };
         let mut d = src(0, width, height);
+        d += "! identity name=cw-tap silent=true ! tee name=program \
+              program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false ";
+        if self.feeds.is_some() {
+            // Encoders read the feeds; this pipeline only keeps stills and the preview.
+            if let Some(png) = &self.preview {
+                d += &preview_branch(png);
+            }
+            return d;
+        }
         d += &format!(
-            "! identity name=cw-tap silent=true ! tee name=program \
-             program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false \
-             program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink sync=false channel={} ",
+            "program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink sync=false channel={} ",
             crate::output::PROGRAM_VIDEO_CHANNEL
         );
         if let Some(png) = &self.preview {
-            d += &format!(
-                "program. ! queue max-size-buffers=1 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=1/1 \
-                 ! videoconvert ! video/x-raw,format=RGBA ! pngenc ! multifilesink location=\"{}\" ",
-                png.display()
-            );
+            d += &preview_branch(png);
         }
         for (i, &(w, h)) in self.encode_sizes.iter().enumerate() {
             d += &src(i + 1, w, h);
@@ -139,6 +160,14 @@ impl WgpuCompositorUnit {
         }
         d
     }
+}
+
+fn preview_branch(png: &std::path::Path) -> String {
+    format!(
+        "program. ! queue max-size-buffers=1 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=1/1 \
+         ! videoconvert ! video/x-raw,format=RGBA ! pngenc ! multifilesink location=\"{}\" ",
+        png.display()
+    )
 }
 
 /// Where a layer lands for a `width`×`height` source frame, after its crop and rotation.
@@ -429,7 +458,10 @@ struct Render {
     frames: Arc<FrameRegistry>,
     canvas: Canvas,
     sizes: Vec<(u32, u32)>,
+    /// `out0` (canvas size) and, without feeds, one per encode size.
     outs: Vec<gst_app::AppSrc>,
+    feeds: Option<Arc<ProgramFeeds>>,
+    rendered: Arc<AtomicU64>,
 }
 
 fn run_render(r: Render) {
@@ -443,14 +475,215 @@ fn tracing_warn(msg: &str) {
     eprintln!("castwright-media: {msg}");
 }
 
+/// VA output frames per encode size: enough that the encoders can hold a few while the
+/// compositor renders the next.
+#[cfg(target_os = "linux")]
+const VA_RING: usize = 12;
+
+/// How often stills and the preview get a frame when the encoders read the feeds.
+const TAP_INTERVAL: Duration = Duration::from_millis(200);
+
+/// A VA-allocated output frame the compositor renders into and the encoders read in place.
+#[cfg(target_os = "linux")]
+struct VaSlot {
+    target: Nv12Target,
+    memory: gst::Memory,
+    offsets: [usize; 2],
+    strides: [i32; 2],
+    /// Rendered into, waiting for the GPU before it's published.
+    busy: bool,
+}
+
+/// How the program leaves the GPU at one size.
+enum Ring {
+    #[cfg(target_os = "linux")]
+    Va(Vec<VaSlot>),
+    /// Read back to system memory each frame.
+    Readback(Box<Nv12Target>),
+}
+
+struct Output {
+    width: u32,
+    height: u32,
+    ring: Ring,
+    /// With feeds: where this size's frames go.
+    feed: Option<Arc<ProgramFeed>>,
+    caps: gst::Caps,
+}
+
+/// A frame rendered into VA slots, published once the GPU says it's done.
+struct Pending {
+    done: Arc<AtomicBool>,
+    slots: Vec<(usize, usize)>,
+    /// When it was rendered: its timestamp, so the encoders pace it by when it was drawn
+    /// rather than when the GPU finished it.
+    pts: gst::ClockTime,
+    /// The source frames it was drawn from: kept until the GPU has read them, so their
+    /// decoders can't reuse them yet.
+    _holds: Vec<gst::Buffer>,
+}
+
+fn nv12_caps(width: u32, height: u32, fps: u32, dmabuf: bool) -> gst::Caps {
+    let mut caps = gst::Caps::builder("video/x-raw")
+        .field("format", if dmabuf { "DMA_DRM" } else { "NV12" })
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("framerate", gst::Fraction::new(fps as i32, 1))
+        .field("colorimetry", "bt709")
+        .build();
+    if dmabuf {
+        let c = caps.make_mut();
+        if let Some(s) = c.structure_mut(0) {
+            s.set("drm-format", "NV12");
+        }
+        c.set_features(0, Some(gst::CapsFeatures::new(["memory:DMABuf"])));
+    }
+    caps
+}
+
+/// The outputs: the canvas size and each encode size. With feeds and VA, VA-allocated rings;
+/// otherwise read back.
+fn outputs(comp: &Compositor, r: &Render, gpu_import: bool) -> Result<Vec<Output>, String> {
+    let fps = r.canvas.fps;
+    let sizes: Vec<(u32, u32)> = std::iter::once((r.canvas.width, r.canvas.height))
+        .chain(r.sizes.iter().copied())
+        .collect();
+    #[cfg(target_os = "linux")]
+    let display = match (&r.feeds, gpu_import) {
+        (Some(_), true) => match crate::va::shared_display() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing_warn(&format!(
+                    "no VA output frames ({e}); reading the program back instead"
+                ));
+                None
+            }
+        },
+        _ => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = gpu_import;
+    sizes
+        .into_iter()
+        .map(|(w, h)| {
+            let feed = r.feeds.as_ref().map(|f| f.get(w, h));
+            #[cfg(target_os = "linux")]
+            if let Some(d) = &display {
+                match va_ring(comp, d, w, h) {
+                    Ok(slots) => {
+                        return Ok(Output {
+                            width: w,
+                            height: h,
+                            ring: Ring::Va(slots),
+                            feed,
+                            caps: nv12_caps(w, h, fps, true),
+                        });
+                    }
+                    Err(e) => tracing_warn(&format!(
+                        "no VA output frames at {w}×{h} ({e}); reading them back instead"
+                    )),
+                }
+            }
+            Ok(Output {
+                width: w,
+                height: h,
+                ring: Ring::Readback(Box::new(comp.nv12_target(w, h).map_err(|e| e.to_string())?)),
+                feed,
+                caps: nv12_caps(w, h, fps, false),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn va_ring(
+    comp: &Compositor,
+    display: &gst::Object,
+    w: u32,
+    h: u32,
+) -> Result<Vec<VaSlot>, String> {
+    use castwright_compositor::dmabuf::Plane;
+    use gstreamer_allocators as gst_alloc;
+    crate::va::frames(display, w, h, VA_RING)?
+        .into_iter()
+        .map(|f| {
+            let fd = f
+                .memory
+                .downcast_memory_ref::<gst_alloc::DmaBufMemory>()
+                .ok_or("VA frame memory isn't a DMA-BUF")?
+                .fd();
+            // SAFETY: the memory (held in `f`) owns the fd and keeps it open.
+            #[allow(unsafe_code)]
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let plane = |i: usize| Plane {
+                offset: f.offsets[i] as u64,
+                stride: f.strides[i].max(0) as u64,
+            };
+            let target = comp
+                .import_nv12_target_dmabuf(fd, w, h, [plane(0), plane(1)])
+                .map_err(|e| e.to_string())?;
+            Ok(VaSlot {
+                target,
+                memory: f.memory,
+                offsets: f.offsets,
+                strides: f.strides,
+                busy: false,
+            })
+        })
+        .collect()
+}
+
+/// Whether anything besides the ring still holds a VA frame (an encoder, a queue).
+#[cfg(target_os = "linux")]
+fn held_elsewhere(m: &gst::Memory) -> bool {
+    // SAFETY: reading the refcount of a live mini object we hold a reference to.
+    #[allow(unsafe_code)]
+    let refs = unsafe { (*m.as_ptr()).mini_object.refcount };
+    refs > 1
+}
+
+#[cfg(target_os = "linux")]
+fn publish_va(o: &Output, slot: &VaSlot, pts: gst::ClockTime) -> Result<(), String> {
+    let Some(feed) = &o.feed else { return Ok(()) };
+    let mut buf = gst::Buffer::new();
+    {
+        let b = buf.get_mut().expect("fresh buffer");
+        b.set_pts(pts);
+        b.append_memory(slot.memory.clone());
+        gst_video::VideoMeta::add_full(
+            b,
+            gst_video::VideoFrameFlags::empty(),
+            gst_video::VideoFormat::Nv12,
+            o.width,
+            o.height,
+            &slot.offsets,
+            &slot.strides,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    feed.publish(gst::Sample::builder().buffer(&buf).caps(&o.caps).build());
+    Ok(())
+}
+
 fn render_loop(r: &Render) -> Result<(), String> {
     let gpu = Gpu::new().map_err(|e| e.to_string())?;
     let mut comp =
         Compositor::new(&gpu, r.canvas.width, r.canvas.height).map_err(|e| e.to_string())?;
-    let targets: Vec<Nv12Target> = std::iter::once((r.canvas.width, r.canvas.height))
-        .chain(r.sizes.iter().copied())
-        .map(|(w, h)| comp.nv12_target(w, h).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
+    let mut outs = outputs(&comp, r, gpu.can_import_dmabuf())?;
+    // With feeds, stills and the preview read a canvas-size frame back a few times a second.
+    let tap_target = match (&r.feeds, &outs[0].ring) {
+        (Some(_), Ring::Readback(_)) | (None, _) => None,
+        _ => Some(
+            comp.nv12_target(r.canvas.width, r.canvas.height)
+                .map_err(|e| e.to_string())?,
+        ),
+    };
+    let mut last_tap: Option<Instant> = None;
+    // The tap's readback in flight: collected when the GPU gets to it, never waited for.
+    let mut tap_read: Option<castwright_compositor::Readback> = None;
+    let mut pending: std::collections::VecDeque<Pending> = Default::default();
+    // Monotonic, so frame timestamps never step backwards.
+    let clock = gst::SystemClock::obtain();
     let pads: Vec<Placement> = r.control.plan().pads.clone();
     // Masks, decoded once at the layer's size.
     let masks: Vec<Option<SourceTexture>> = pads
@@ -492,8 +725,12 @@ fn render_loop(r: &Render) -> Result<(), String> {
     let mut nv12 = Vec::new();
     let debug = std::env::var_os("CW_DEBUG_PUSHER").is_some();
     let (mut ticks, mut worst, mut window) = (0u32, Duration::ZERO, Instant::now());
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut dropped = 0u32;
     while !r.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
+        // The tick's time, not when its render finished: frames stay on the canvas's grid.
+        let pts = clock.time();
         let state = r.control.pad_state(started);
         // Upload each visible source once, however many layers show it.
         let mut updated = std::collections::BTreeSet::new();
@@ -537,12 +774,115 @@ fn render_loop(r: &Render) -> Result<(), String> {
             })
             .collect();
         comp.render(&draws).map_err(|e| e.to_string())?;
+        let holds: Vec<gst::Buffer> = draws
+            .iter()
+            .zip(order.iter())
+            .filter_map(|(_, &i)| slots.get(&pads[i].source)?.last_buffer.clone())
+            .collect();
         drop(draws);
-        let refs: Vec<&Nv12Target> = targets.iter().collect();
-        comp.convert(&refs);
-        for (t, src) in targets.iter().zip(&r.outs) {
-            comp.read_nv12(t, &mut nv12).map_err(|e| e.to_string())?;
-            let _ = src.push_buffer(nv12_buffer(&nv12, t.width(), t.height()));
+        r.rendered.fetch_add(1, Ordering::Relaxed);
+
+        // Pick each VA output's next free frame: one the encoders have let go of.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut picked: Vec<(usize, usize)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        for (oi, o) in outs.iter_mut().enumerate() {
+            if let Ring::Va(ring) = &mut o.ring {
+                match ring
+                    .iter()
+                    .position(|s| !s.busy && !held_elsewhere(&s.memory))
+                {
+                    Some(si) => {
+                        ring[si].busy = true;
+                        picked.push((oi, si));
+                    }
+                    None => dropped += 1, // the encoders hold every frame: skip this one
+                }
+            }
+        }
+        let tap_due = tap_target.is_some()
+            && tap_read.is_none()
+            && last_tap.is_none_or(|t| t.elapsed() >= TAP_INTERVAL);
+        let mut targets: Vec<&Nv12Target> = Vec::new();
+        #[cfg(target_os = "linux")]
+        for &(oi, si) in &picked {
+            if let Ring::Va(ring) = &outs[oi].ring {
+                targets.push(&ring[si].target);
+            }
+        }
+        for o in &outs {
+            if let Ring::Readback(t) = &o.ring {
+                targets.push(t);
+            }
+        }
+        if let (true, Some(t)) = (tap_due, &tap_target) {
+            targets.push(t);
+        }
+        comp.convert(&targets);
+        drop(targets);
+        if !picked.is_empty() {
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            comp.on_done(move || flag.store(true, Ordering::Release));
+            pending.push_back(Pending {
+                done,
+                slots: picked,
+                pts,
+                _holds: holds,
+            });
+        }
+        // Frames read back: published (or pushed) now. The readback waits for the GPU.
+        for (oi, o) in outs.iter().enumerate() {
+            if let Ring::Readback(t) = &o.ring {
+                comp.read_nv12(t, &mut nv12).map_err(|e| e.to_string())?;
+                let mut buf = nv12_buffer(&nv12, t.width(), t.height());
+                buf.make_mut().set_pts(pts);
+                match &o.feed {
+                    Some(feed) => {
+                        if oi == 0 && last_tap.is_none_or(|t| t.elapsed() >= TAP_INTERVAL) {
+                            let _ = r.outs[0].push_buffer(buf.clone());
+                            last_tap = Some(Instant::now());
+                        }
+                        feed.publish(gst::Sample::builder().buffer(&buf).caps(&o.caps).build());
+                    }
+                    None => {
+                        if let Some(src) = r.outs.get(oi) {
+                            let _ = src.push_buffer(buf);
+                        }
+                    }
+                }
+            }
+        }
+        if let (true, Some(t)) = (tap_due, &tap_target) {
+            tap_read = Some(comp.start_read_nv12(t));
+            last_tap = Some(Instant::now());
+        }
+        // VA frames: published once the GPU has finished them, without waiting here.
+        comp.poll();
+        if let (Some(read), Some(t)) = (&tap_read, &tap_target)
+            && comp
+                .finish_read(read, &mut nv12)
+                .map_err(|e| e.to_string())?
+        {
+            let _ = r.outs[0].push_buffer(nv12_buffer(&nv12, t.width(), t.height()));
+            tap_read = None;
+        }
+        while pending
+            .front()
+            .is_some_and(|p| p.done.load(Ordering::Acquire))
+        {
+            let p = pending.pop_front().expect("checked");
+            #[cfg(target_os = "linux")]
+            for (oi, si) in p.slots {
+                if let Ring::Va(ring) = &mut outs[oi].ring {
+                    ring[si].busy = false;
+                }
+                if let Ring::Va(ring) = &outs[oi].ring {
+                    publish_va(&outs[oi], &ring[si], p.pts)?;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = p.slots;
         }
         if debug {
             ticks += 1;
@@ -554,11 +894,12 @@ fn render_loop(r: &Render) -> Result<(), String> {
                     .map(|(id, _)| id.as_str())
                     .collect();
                 eprintln!(
-                    "wgpu compositor: {:.1} frames/s, slowest {:?}, imported as DMA-BUFs: {imported:?}",
+                    "wgpu compositor: {:.1} frames/s, slowest {:?}, {} waiting for the GPU, {dropped} outputs skipped, imported as DMA-BUFs: {imported:?}",
                     f64::from(ticks) / window.elapsed().as_secs_f64(),
                     worst,
+                    pending.len(),
                 );
-                (ticks, worst, window) = (0, Duration::ZERO, Instant::now());
+                (ticks, worst, window, dropped) = (0, Duration::ZERO, Instant::now(), 0);
             }
         }
         next += tick;
@@ -577,7 +918,12 @@ impl Unit for WgpuCompositorUnit {
         let mut out = PipelineUnit::new(self.description(), Duration::from_secs(2))
             .with_mailbox(self.program.clone());
         out.start()?;
-        let outs = (0..=self.encode_sizes.len())
+        let n = if self.feeds.is_some() {
+            1
+        } else {
+            1 + self.encode_sizes.len()
+        };
+        let outs = (0..n)
             .map(|i| {
                 out.element(&format!("out{i}"))
                     .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
@@ -594,6 +940,8 @@ impl Unit for WgpuCompositorUnit {
             canvas: self.canvas,
             sizes: self.encode_sizes.clone(),
             outs,
+            feeds: self.feeds.clone(),
+            rendered: self.rendered.clone(),
         };
         let thread = std::thread::Builder::new()
             .name("cw-wgpu".into())
@@ -601,6 +949,8 @@ impl Unit for WgpuCompositorUnit {
             .map_err(|e| format!("render thread: {e}"))?;
         self.render = Some((stop, thread));
         self.out = Some(out);
+        self.window = None;
+        self.measured = None;
         Ok(())
     }
 
@@ -618,10 +968,24 @@ impl Unit for WgpuCompositorUnit {
         if let Some(e) = self.failed.lock().unwrap().clone() {
             return UnitHealth::Failed(e);
         }
-        match &mut self.out {
-            Some(out) => out.health(),
-            None => UnitHealth::Failed("not running".into()),
+        let Some(out) = &mut self.out else {
+            return UnitHealth::Failed("not running".into());
+        };
+        // The stills pipeline only fails or not: with feeds it runs at a few frames a second.
+        if let UnitHealth::Failed(e) = out.health() {
+            return UnitHealth::Failed(e);
         }
+        // The frame rate is the render thread's own.
+        let (now, n) = (Instant::now(), self.rendered.load(Ordering::Relaxed));
+        match self.window {
+            Some((t, m)) if now.duration_since(t) >= Duration::from_millis(500) => {
+                self.measured = Some((n - m) as f32 / now.duration_since(t).as_secs_f32());
+                self.window = Some((now, n));
+            }
+            Some(_) => {}
+            None => self.window = Some((now, n)),
+        }
+        UnitHealth::Live { fps: self.measured }
     }
 }
 

@@ -23,6 +23,8 @@ pub mod pipeline;
 pub mod screenshot;
 #[cfg(feature = "gst")]
 pub mod srt;
+#[cfg(all(feature = "gst", target_os = "linux"))]
+pub mod va;
 #[cfg(feature = "gst")]
 pub mod wgpu_compositor;
 #[cfg(feature = "gst")]
@@ -333,6 +335,8 @@ pub struct Context {
     pub browser: std::sync::Arc<browser::BrowserHost>,
     /// Where each source's latest frame lives — the compositor reads from here.
     pub frames: std::sync::Arc<frames::FrameRegistry>,
+    /// The program for encoders, per size, from the wgpu compositor.
+    pub program: std::sync::Arc<frames::ProgramFeeds>,
 }
 
 #[cfg(feature = "gst")]
@@ -346,6 +350,7 @@ impl Context {
                 browser::BrowserHost::default_program(),
             )),
             frames: Default::default(),
+            program: Default::default(),
         }
     }
 }

@@ -4,9 +4,25 @@
 
 use castwright_compositor::{Color, Compositor, Draw, Gpu, Pixels, Rect, SourceTexture, YuvMatrix};
 
-fn gpu() -> Option<Gpu> {
+/// The GPU for one test, held alone: tests take turns, because lavapipe 26.2 has crashed
+/// with several devices working at once, and the engine only ever has one.
+struct TestGpu {
+    gpu: Gpu,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for TestGpu {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        &self.gpu
+    }
+}
+
+fn gpu() -> Option<TestGpu> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     match Gpu::new() {
-        Ok(g) => Some(g),
+        Ok(gpu) => Some(TestGpu { gpu, _turn: turn }),
         Err(e) if std::env::var_os("CW_REQUIRE_GPU").is_some() => panic!("{e}"),
         Err(e) => {
             eprintln!("skipping: {e}");
@@ -364,4 +380,34 @@ fn reuploading_the_same_size_reuses_the_texture_and_bad_frames_are_refused() {
     let mut d = Draw::new(t.as_ref().unwrap(), rect(0.0, 0.0, 8.0, 8.0));
     d.rotation = 45;
     assert!(c.render(&[d]).is_err());
+}
+
+#[test]
+fn an_async_readback_matches_the_blocking_one() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let red = solid(&c, RED);
+    let blue = solid(&c, BLUE);
+    c.render(&[
+        Draw::new(&red, rect(0.0, 0.0, 32.0, 32.0)),
+        Draw::new(&blue, rect(32.0, 0.0, 32.0, 32.0)),
+    ])
+    .unwrap();
+    let t = c.nv12_target(W, H).unwrap();
+    c.convert(&[&t]);
+    let read = c.start_read_nv12(&t);
+    let mut got = Vec::new();
+    let mut tries = 0;
+    while !c.finish_read(&read, &mut got).unwrap() {
+        tries += 1;
+        assert!(tries < 2000, "the readback never finished");
+        c.poll();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut want = Vec::new();
+    c.read_nv12(&t, &mut want).unwrap();
+    assert_eq!(got.len(), (W * H * 3 / 2) as usize);
+    assert_eq!(got, want);
+    // Collected once: a second finish has nothing to give.
+    assert!(!c.finish_read(&read, &mut got).unwrap());
 }

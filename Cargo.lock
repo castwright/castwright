@@ -538,6 +538,7 @@ dependencies = [
  "gstreamer-allocators",
  "gstreamer-app",
  "gstreamer-video",
+ "libloading 0.8.9",
  "serde_json",
  "tokio",
 ]

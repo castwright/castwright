@@ -13,6 +13,7 @@
 //! GStreamer or scenes: `castwright-media` decides what to draw where.
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
@@ -247,6 +248,14 @@ impl<'a> Draw<'a> {
 const UNIFORM_SIZE: u64 = 128;
 
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// An NV12 readback in flight, from [`Compositor::start_read_nv12`].
+pub struct Readback {
+    buf: wgpu::Buffer,
+    /// Each plane's row bytes, padded row bytes and rows.
+    planes: [(u32, u32, u32); 2],
+    state: Arc<Mutex<Option<Result<(), String>>>>,
+}
 
 /// NV12 planes the canvas is converted into for one output size.
 #[derive(Debug)]
@@ -818,6 +827,17 @@ impl Compositor {
         })
     }
 
+    /// Call `done` once the GPU has finished everything submitted so far (a render and its
+    /// conversions). It runs from [`Self::poll`] (or a blocking readback) on this thread.
+    pub fn on_done(&self, done: impl FnOnce() + Send + 'static) {
+        self.queue.on_submitted_work_done(done);
+    }
+
+    /// Run the callbacks of GPU work that has finished, without waiting for any.
+    pub fn poll(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
     /// Convert the canvas into `targets`, scaling to each one's size.
     pub fn convert(&self, targets: &[&Nv12Target]) {
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -849,6 +869,80 @@ impl Compositor {
         out.clear();
         self.read_texture(&target.y, 1, out)?;
         self.read_texture(&target.uv, 2, out)
+    }
+
+    /// Start reading an NV12 target back without waiting for it: the copy is queued behind
+    /// the work already submitted, and [`Compositor::poll`] moves it along. Collect it with
+    /// [`Compositor::finish_read`].
+    pub fn start_read_nv12(&self, target: &Nv12Target) -> Readback {
+        let plane = |tex: &wgpu::Texture, bpp: u32| {
+            let row = tex.width() * bpp;
+            (
+                row,
+                row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                tex.height(),
+            )
+        };
+        let planes = [plane(&target.y, 1), plane(&target.uv, 2)];
+        let y_size = u64::from(planes[0].1) * u64::from(planes[0].2);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cw-readback-async"),
+            size: y_size + u64::from(planes[1].1) * u64::from(planes[1].2),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (tex, (_, padded, _), offset) in
+            [(&target.y, planes[0], 0), (&target.uv, planes[1], y_size)]
+        {
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: None,
+                    },
+                },
+                tex.size(),
+            );
+        }
+        self.queue.submit([enc.finish()]);
+        let state = Arc::new(Mutex::new(None));
+        let set = state.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            *set.lock().unwrap() = Some(r.map_err(|e| e.to_string()));
+        });
+        Readback { buf, planes, state }
+    }
+
+    /// The frame `read` started, packed like [`Compositor::read_nv12`]: `Ok(false)` while the
+    /// GPU hasn't got to it yet.
+    pub fn finish_read(&self, read: &Readback, out: &mut Vec<u8>) -> Result<bool, Error> {
+        match read.state.lock().unwrap().take() {
+            None => return Ok(false),
+            Some(Err(e)) => return Err(Error::Readback(e)),
+            Some(Ok(())) => {}
+        }
+        out.clear();
+        {
+            let data = read
+                .buf
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| Error::Readback(format!("{e:?}")))?;
+            let mut rest: &[u8] = &data;
+            for (row, padded, h) in read.planes {
+                let (plane, tail) = rest.split_at((padded * h) as usize);
+                for r in plane.chunks_exact(padded as usize) {
+                    out.extend_from_slice(&r[..row as usize]);
+                }
+                rest = tail;
+            }
+        }
+        read.buf.unmap();
+        Ok(true)
     }
 
     /// Read the canvas back as tightly packed RGBA.

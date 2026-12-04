@@ -59,7 +59,19 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 /// The program at the encoder's size and rate, in system memory as NV12. When the encoder's
 /// size isn't the canvas's, the compositor has already scaled it on the GPU: scaling here
 /// (`vapostproc` uploading every 1080p frame) held the bench to ~12 fps encoded under load.
-fn program_video(spec: &EncoderSpec, canvas: (u32, u32, u32), _caps: MediaCaps) -> String {
+fn program_video(
+    spec: &EncoderSpec,
+    canvas: (u32, u32, u32),
+    _caps: MediaCaps,
+    feed: bool,
+) -> String {
+    if feed {
+        // Frames from the wgpu compositor's feed at this size (see `spawn_program_feeder`):
+        // VA DMA-BUFs go into the VA encoder as they are. Caps come with the first frame.
+        return "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
+                leaky-type=downstream block=false ! queue max-size-buffers=2 leaky=downstream"
+            .to_string();
+    }
     let (cw, ch, cfps) = canvas;
     let channel = if (spec.width, spec.height) == (cw, ch) {
         PROGRAM_VIDEO_CHANNEL.to_string()
@@ -180,6 +192,91 @@ fn spawn_feeder(
 
 /// Feed a stream encoder's encoded video and audio into a recording's two `appsrc`s. Starts on
 /// a video keyframe, drops audio from before it, and shifts timestamps so the file starts at 0.
+type Feeder = (Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>);
+
+/// Push the program from `feed` into an encoder's `appsrc` as frames arrive, at most `fps` a
+/// second (an encode never runs faster than it needs: frames past that are only repeats).
+fn spawn_program_feeder(
+    feed: Arc<crate::frames::ProgramFeed>,
+    src: gst_app::AppSrc,
+    fps: u32,
+) -> Result<Feeder, String> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    // Frames are paced on the encode's grid: at most one per frame period, the one nearest
+    // its start, so jitter in when frames were drawn never costs one.
+    let period = 1e9 / f64::from(fps.max(1));
+    let thread = std::thread::Builder::new()
+        .name("cw-encode-feed".into())
+        .spawn(move || {
+            // Frames carry the time they were rendered; the encoders get them at that time,
+            // shifted once onto this pipeline's running time.
+            let (mut seen, mut caps, mut last, mut shift): (
+                u64,
+                Option<gst::Caps>,
+                Option<i64>,
+                Option<i128>,
+            ) = (0, None, None, None);
+            let mut origin: Option<gst::ClockTime> = None;
+            let debug = std::env::var_os("CW_DEBUG_PUSHER").is_some();
+            let (mut got, mut missed, mut paced, mut pushed, mut window) =
+                (0u64, 0u64, 0u64, 0u64, Instant::now());
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if debug && window.elapsed() >= Duration::from_secs(3) {
+                    eprintln!(
+                        "encode feed: {got} frames, {missed} missed, {paced} over the rate, {pushed} pushed in {:?}",
+                        window.elapsed()
+                    );
+                    (got, missed, paced, pushed, window) = (0, 0, 0, 0, Instant::now());
+                }
+                let Some((n, sample)) = feed.next_after(seen, Duration::from_millis(250)) else {
+                    continue;
+                };
+                got += 1;
+                missed += n.saturating_sub(seen + 1);
+                seen = n;
+                let (Some(mut buf), Some(c)) = (sample.buffer_owned(), sample.caps_owned()) else {
+                    continue;
+                };
+                let Some(at) = buf.pts() else { continue };
+                let origin = *origin.get_or_insert(at);
+                let slot = ((at.nseconds() as f64 - origin.nseconds() as f64) / period + 0.5)
+                    .floor() as i64;
+                if last.is_some_and(|l| slot <= l) {
+                    paced += 1;
+                    continue; // faster than the encode's rate, or out of order
+                }
+                if shift.is_none() {
+                    let Some(now) = src.current_running_time() else {
+                        continue; // not running yet
+                    };
+                    shift = Some(i128::from(now.nseconds()) - i128::from(at.nseconds()));
+                }
+                let pts = i128::from(at.nseconds()) + shift.unwrap_or(0);
+                buf.make_mut()
+                    .set_pts(gst::ClockTime::from_nseconds(pts.max(0) as u64));
+                if caps.as_ref() != Some(&c) {
+                    src.set_caps(Some(&c));
+                    caps = Some(c);
+                }
+                last = Some(slot);
+                pushed += 1;
+                if src.push_buffer(buf).is_err() {
+                    break; // the pipeline is stopping
+                }
+            }
+        })
+        .map_err(|e| format!("encoder feed thread: {e}"))?;
+    Ok((stop, thread))
+}
+
+fn stop_feeder(f: &mut Option<Feeder>) {
+    if let Some((stop, thread)) = f.take() {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = thread.join();
+    }
+}
+
 fn spawn_es_feeder(
     video: Arc<FlvHub>,
     audio: Arc<FlvHub>,
@@ -276,6 +373,9 @@ pub struct StreamEncoderUnit {
     hub: Arc<FlvHub>,
     /// The encoded video and audio before muxing, for a recording of this stream.
     es: (Arc<FlvHub>, Arc<FlvHub>),
+    /// The program from the wgpu compositor, instead of the intervideo channel.
+    feed: Option<Arc<crate::frames::ProgramFeed>>,
+    feeder: Option<Feeder>,
     inner: Option<PipelineUnit>,
 }
 
@@ -287,8 +387,16 @@ impl StreamEncoderUnit {
             caps,
             hub: Arc::default(),
             es: Default::default(),
+            feed: None,
+            feeder: None,
             inner: None,
         }
+    }
+
+    /// Take the program from the wgpu compositor's feed at the encode's size.
+    pub fn from_feeds(mut self, feeds: &crate::frames::ProgramFeeds) -> Self {
+        self.feed = Some(feeds.get(self.spec.width, self.spec.height));
+        self
     }
 
     /// The encoded video and audio before muxing, for [`RecordingUnit::from_stream`]. The same
@@ -322,7 +430,7 @@ impl StreamEncoderUnit {
              {} ! tee name=at at. ! queue ! mux.audio at. ! {es} name=es-audio \
              flvmux name=mux streamable=true latency=100000000 ! identity name=cw-tap silent=true \
              ! appsink name=flv max-buffers=64 drop=false sync=false emit-signals=false",
-            program_video(&self.spec, self.canvas, self.caps),
+            program_video(&self.spec, self.canvas, self.caps, self.feed.is_some()),
             video_encoder(&self.spec, self.caps),
             program_audio()
         )
@@ -369,11 +477,19 @@ impl Unit for StreamEncoderUnit {
                 })
                 .build(),
         );
+        if let Some(feed) = &self.feed {
+            let src = inner
+                .element("cw-video")
+                .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+                .ok_or("encoder has no program appsrc")?;
+            self.feeder = Some(spawn_program_feeder(feed.clone(), src, self.spec.fps)?);
+        }
         self.inner = Some(inner);
         Ok(())
     }
 
     fn stop(&mut self) {
+        stop_feeder(&mut self.feeder);
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
         }
@@ -560,7 +676,7 @@ pub struct RecordingUnit {
     from: RecordFrom,
     dir: PathBuf,
     inner: Option<PipelineUnit>,
-    feeder: Option<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>)>,
+    feeder: Option<Feeder>,
 }
 
 /// A stream encoder's encoded video and audio, for recordings of it. The same hubs survive
@@ -578,6 +694,8 @@ enum RecordFrom {
         spec: EncoderSpec,
         canvas: (u32, u32, u32),
         caps: MediaCaps,
+        /// The program from the wgpu compositor, instead of the intervideo channel.
+        feed: Option<Arc<crate::frames::ProgramFeed>>,
     },
     /// A stream encoder's encoded video and audio, muxed as they are: no second encode.
     Stream {
@@ -599,11 +717,21 @@ impl RecordingUnit {
                 spec: at_most_canvas(spec, canvas),
                 canvas,
                 caps,
+                feed: None,
             },
             dir: dir.into(),
             inner: None,
             feeder: None,
         }
+    }
+
+    /// Take the program from the wgpu compositor's feed at the encode's size (a recording
+    /// with its own encode only).
+    pub fn from_feeds(mut self, feeds: &crate::frames::ProgramFeeds) -> Self {
+        if let RecordFrom::Encode { spec, feed, .. } = &mut self.from {
+            *feed = Some(feeds.get(spec.width, spec.height));
+        }
+        self
     }
 
     /// Record a stream encoder's output as it is. Encoding the program twice at the same
@@ -636,9 +764,14 @@ impl RecordingUnit {
         );
         let tap = "identity name=cw-tap silent=true";
         match &self.from {
-            RecordFrom::Encode { spec, canvas, caps } => format!(
+            RecordFrom::Encode {
+                spec,
+                canvas,
+                caps,
+                feed,
+            } => format!(
                 "{} ! {} ! {tap} ! queue ! mux.video {} ! mux.audio_0 {sink}",
-                program_video(spec, *canvas, *caps),
+                program_video(spec, *canvas, *caps, feed.is_some()),
                 video_encoder(spec, *caps),
                 program_audio(),
             ),
@@ -678,15 +811,24 @@ impl Unit for RecordingUnit {
                 src("asrc")?,
             )?);
         }
+        if let RecordFrom::Encode {
+            feed: Some(feed),
+            spec,
+            ..
+        } = &self.from
+        {
+            let src = inner
+                .element("cw-video")
+                .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+                .ok_or("recording has no program appsrc")?;
+            self.feeder = Some(spawn_program_feeder(feed.clone(), src, spec.fps)?);
+        }
         self.inner = Some(inner);
         Ok(())
     }
 
     fn stop(&mut self) {
-        if let Some((stop, thread)) = self.feeder.take() {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = thread.join();
-        }
+        stop_feeder(&mut self.feeder);
         if let Some(inner) = &self.inner
             && let Some(p) = inner
                 .element("mux")
