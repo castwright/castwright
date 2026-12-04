@@ -69,6 +69,41 @@ pub trait Live: Send + Sync {
     }
 }
 
+/// Stills from sources (obs-websocket's `GetSourceScreenshot`). The engine implements this over
+/// the frames the compositor reads, so a screenshot costs the source nothing.
+pub trait Screenshots: Send + Sync {
+    /// The latest frame of `source` (a source id, or [`PROGRAM`] for the program output),
+    /// encoded as `shot` asks. Blocks while it encodes.
+    fn screenshot(&self, source: &str, shot: Shot) -> Result<Vec<u8>, ScreenshotError>;
+}
+
+/// What [`Screenshots::screenshot`] calls the program output.
+pub const PROGRAM: &str = "program";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotFormat {
+    Png,
+    Jpeg,
+}
+
+/// An image to make. A missing width or height follows the frame's aspect ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shot {
+    pub format: ShotFormat,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// 0–100, for JPEG; `None` for the default.
+    pub quality: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenshotError {
+    /// No source by that id has video.
+    NoSuchSource,
+    /// It has, but there's no frame to give (not started yet, or encoding failed).
+    Failed(String),
+}
+
 /// A scene's items and whether each is shown (obs-websocket's scene items, for Stream Deck
 /// and the like). The engine implements this over the compositor.
 pub trait SceneItems: Send + Sync {
@@ -176,6 +211,7 @@ pub(crate) struct AppState {
     program: Option<Arc<dyn Program>>,
     audio: Option<Arc<dyn Audio>>,
     live: Option<Arc<dyn Live>>,
+    screenshots: Option<Arc<dyn Screenshots>>,
     scene_items: Option<Arc<dyn SceneItems>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
@@ -210,6 +246,7 @@ pub struct Controls {
     pub program: Option<Arc<dyn Program>>,
     pub audio: Option<Arc<dyn Audio>>,
     pub live: Option<Arc<dyn Live>>,
+    pub screenshots: Option<Arc<dyn Screenshots>>,
     pub scene_items: Option<Arc<dyn SceneItems>>,
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
@@ -410,6 +447,7 @@ impl Api {
                 program: controls.program,
                 audio: controls.audio,
                 live: controls.live,
+                screenshots: controls.screenshots,
                 scene_items: controls.scene_items,
                 events: tokio::sync::broadcast::channel(64).0,
                 token: controls.token.map(Arc::from),
