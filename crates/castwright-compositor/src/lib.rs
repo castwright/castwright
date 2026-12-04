@@ -16,6 +16,9 @@ use std::fmt;
 
 use thiserror::Error;
 
+#[cfg(target_os = "linux")]
+pub mod dmabuf;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("no GPU adapter: {0}")]
@@ -33,6 +36,7 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     name: String,
+    dmabuf: bool,
 }
 
 impl Gpu {
@@ -49,8 +53,17 @@ impl Gpu {
         }))
         .map_err(|e| Error::NoAdapter(e.to_string()))?;
         let name = adapter.get_info().name;
+        // DMA-BUF import where the adapter has it (Vulkan on Linux): decoded camera frames
+        // then go in with no copy.
+        let dmabuf_feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        let dmabuf = adapter.features().contains(dmabuf_feature);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("castwright-compositor"),
+            required_features: if dmabuf {
+                dmabuf_feature
+            } else {
+                wgpu::Features::empty()
+            },
             ..Default::default()
         }))
         .map_err(|e| Error::Device(e.to_string()))?;
@@ -58,7 +71,13 @@ impl Gpu {
             device,
             queue,
             name,
+            dmabuf,
         })
+    }
+
+    /// Whether frames can be imported as DMA-BUFs ([`Compositor::import_nv12_dmabuf`]).
+    pub fn can_import_dmabuf(&self) -> bool {
+        self.dmabuf
     }
 
     /// The adapter's name, for logs.
@@ -267,6 +286,8 @@ pub struct Compositor {
     uniform_stride: u64,
     /// 1×1 opaque white: the mask of an unmasked layer, and the UV plane of an RGBA one.
     white: SourceTexture,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    can_import: bool,
 }
 
 impl fmt::Debug for Compositor {
@@ -591,6 +612,7 @@ impl Compositor {
             uniforms,
             uniform_stride,
             white,
+            can_import: gpu.dmabuf,
         })
     }
 

@@ -297,7 +297,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
         for source in &config.sources {
-            match source_unit(source) {
+            match source_unit(source, &config.canvas) {
                 Some(unit) => sup.add(source.id.as_str(), unit, now),
                 None => {
                     warn!(source = %source.id, "this build can't run that source kind yet; skipping")
@@ -449,8 +449,23 @@ async fn obs_websocket(
 #[cfg(target_os = "linux")]
 fn source_unit(
     source: &castwright_core::model::Source,
+    canvas: &castwright_core::model::Canvas,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
-    castwright_media::source_unit_in(source, media_context())
+    let ctx = media_context();
+    // The wgpu compositor imports VA-decoded frames as DMA-BUFs; the GL one takes them in
+    // system memory.
+    let wgpu = canvas.compositor == castwright_core::model::CompositorKind::Wgpu;
+    if wgpu && ctx.caps.va {
+        let ctx = castwright_media::Context {
+            caps: castwright_media::MediaCaps {
+                dmabuf: true,
+                ..ctx.caps
+            },
+            ..ctx.clone()
+        };
+        return castwright_media::source_unit_in(source, &ctx);
+    }
+    castwright_media::source_unit_in(source, ctx)
 }
 
 /// The engine's one media context: capabilities, restore tokens, browser host, frame registry.
@@ -869,6 +884,7 @@ fn program_unit(
 #[cfg(not(target_os = "linux"))]
 fn source_unit(
     _source: &castwright_core::model::Source,
+    _canvas: &castwright_core::model::Canvas,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     None
 }

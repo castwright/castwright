@@ -306,7 +306,11 @@ mod tests {
         let u = WindowCaptureUnit::new(
             "w",
             Arc::new(MemoryTokenStore::default()),
-            MediaCaps { va: true, gl: true },
+            MediaCaps {
+                va: true,
+                gl: true,
+                dmabuf: false,
+            },
         );
         let d = u.pipeline(42, 172);
         assert!(d.starts_with("pipewiresrc fd=42 path=172"), "{d}");

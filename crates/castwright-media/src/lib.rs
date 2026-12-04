@@ -36,6 +36,9 @@ pub struct MediaCaps {
     pub va: bool,
     /// OpenGL elements (`glvideomixer`, `glupload`) work here — the GPU compositor.
     pub gl: bool,
+    /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
+    /// for the wgpu compositor to import. Off for the GL compositor, which takes system memory.
+    pub dmabuf: bool,
 }
 
 impl MediaCaps {
@@ -47,6 +50,7 @@ impl MediaCaps {
         Self {
             va: has("vapostproc") && has("vajpegdec"),
             gl: has("glvideomixer") && has("glupload") && gl_context_works(),
+            dmabuf: false,
         }
     }
 }
@@ -119,6 +123,21 @@ struct Tail {
     sync: bool,
     /// The frames before the tail are VA surfaces (hardware decoders): download them.
     from_va: bool,
+}
+
+/// [`tail`], with VA frames left on the GPU as DMA-BUFs when `caps` says to.
+fn tail_for(t: Tail, caps: MediaCaps) -> String {
+    if t.from_va && !t.alpha && caps.dmabuf {
+        // Linear NV12 (a DMA_DRM format with no modifier suffix is linear), the layout the
+        // wgpu compositor imports. The appsink offers VideoMeta, without which VA won't export.
+        format!(
+            "vapostproc ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12 \
+             ! identity name=cw-tap silent=true ! appsink name=cw-out max-buffers=1 drop=true sync={}",
+            t.sync
+        )
+    } else {
+        tail(t)
+    }
 }
 
 fn tail(t: Tail) -> String {
@@ -227,7 +246,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             let decoded_on_va = matches!(format, Some(V4l2Format::Mjpeg)) && caps.va;
             Some(format!(
                 "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {}",
-                tail(if decoded_on_va { FROM_VA } else { SYSTEM })
+                tail_for(if decoded_on_va { FROM_VA } else { SYSTEM }, caps)
             ))
         }
         SourceKind::Srt {
@@ -260,7 +279,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             // mixer (castwright/castwright#40).
             Some(format!(
                 "{input} ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
-                tail(if caps.va { FROM_VA } else { SYSTEM })
+                tail_for(if caps.va { FROM_VA } else { SYSTEM }, caps)
             ))
         }
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
@@ -272,11 +291,14 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
             "uridecodebin3 uri={} ! queue ! {}",
             quoted(&file_uri(path)),
             // decodebin3 picks VA decoders when they exist; vapostproc also takes system memory.
-            tail(Tail {
-                alpha: false,
-                sync: true,
-                from_va: caps.va
-            })
+            tail_for(
+                Tail {
+                    alpha: false,
+                    sync: true,
+                    from_va: caps.va
+                },
+                caps
+            )
         )),
         SourceKind::Image { path } => Some(format!(
             "filesrc location={} ! decodebin3 ! videoconvert ! imagefreeze is-live=true ! video/x-raw,framerate=30/1 ! {}",
@@ -433,11 +455,38 @@ mod tests {
         }
     }
 
-    const VA: MediaCaps = MediaCaps { va: true, gl: true };
+    const VA: MediaCaps = MediaCaps {
+        va: true,
+        gl: true,
+        dmabuf: false,
+    };
     const SW: MediaCaps = MediaCaps {
         va: false,
         gl: false,
+        dmabuf: false,
     };
+
+    #[test]
+    fn va_sources_hand_over_linear_nv12_dmabufs_for_the_wgpu_compositor() {
+        let gpu = MediaCaps { dmabuf: true, ..VA };
+        let pixy = src(SourceKind::V4l2 {
+            device: "/dev/video0".into(),
+            format: Some(V4l2Format::Mjpeg),
+            width: Some(1280),
+            height: Some(720),
+            fps: Some(30),
+        });
+        let d = source_pipeline(&pixy, gpu).unwrap();
+        assert!(
+            d.contains("vajpegdec")
+                && d.contains("video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12"),
+            "{d}"
+        );
+        // Without VA there is nothing to hand over; with GL the frames come down as before.
+        let d = source_pipeline(&pixy, MediaCaps { dmabuf: true, ..SW }).unwrap();
+        assert!(!d.contains("DMABuf"), "{d}");
+        assert!(!source_pipeline(&pixy, VA).unwrap().contains("DMABuf"));
+    }
 
     #[test]
     fn test_pattern_pipeline_has_a_tap() {
