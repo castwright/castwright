@@ -22,6 +22,8 @@ pub mod pipeline;
 #[cfg(feature = "gst")]
 pub mod screenshot;
 #[cfg(feature = "gst")]
+pub mod srt;
+#[cfg(feature = "gst")]
 pub mod window_capture;
 
 /// What this machine's GStreamer can do, which decides how pipelines are built.
@@ -249,7 +251,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
                 )
             } else {
                 let sep = if uri.contains('?') { '&' } else { '?' };
-                format!("srtsrc uri=\"{uri}{sep}mode=caller&latency={latency_ms}\"")
+                format!("srtsrc name=cw-srt uri=\"{uri}{sep}mode=caller&latency={latency_ms}\"")
             };
             // Only the video pad of the demuxer is linked: the camera's embedded audio track
             // (`audio = "drop"`) is never parsed or decoded. Audio passthrough arrives with the
@@ -393,6 +395,17 @@ pub fn source_unit_in(
     };
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
     let unit = pipeline::PipelineUnit::new(desc, stall).looping(looping);
+    // An SRT caller says why it's offline: unreachable, not streaming, or no video.
+    if let SourceKind::Srt { uri, .. } = &source.kind
+        && let Some((host, port)) = srt::host_port(uri)
+    {
+        let unit = srt::SrtUnit::new(unit, host, port);
+        ctx.frames.insert(
+            source.id.as_str(),
+            frames::FrameSource::Mailbox(unit.mailbox()),
+        );
+        return Some(Box::new(unit));
+    }
     if source.kind.has_video() {
         ctx.frames.insert(
             source.id.as_str(),
@@ -502,7 +515,9 @@ mod tests {
         });
         let d = source_pipeline(&mevo, VA).unwrap();
         assert!(
-            d.starts_with(r#"srtsrc uri="srt://192.0.2.33:4201?mode=caller&latency=300""#),
+            d.starts_with(
+                r#"srtsrc name=cw-srt uri="srt://192.0.2.33:4201?mode=caller&latency=300""#
+            ),
             "{d}"
         );
         assert!(
