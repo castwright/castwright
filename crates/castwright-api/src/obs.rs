@@ -69,7 +69,7 @@ mod close {
 }
 
 /// Request status codes from the spec.
-mod status {
+pub(crate) mod status {
     pub const SUCCESS: u16 = 100;
     pub const UNKNOWN_REQUEST_TYPE: u16 = 204;
     pub const MISSING_REQUEST_FIELD: u16 = 300;
@@ -83,7 +83,7 @@ mod status {
 }
 
 /// Event subscription bits.
-mod intent {
+pub(crate) mod intent {
     pub const SCENES: u32 = 1 << 2;
     pub const INPUTS: u32 = 1 << 3;
     pub const OUTPUTS: u32 = 1 << 6;
@@ -115,6 +115,16 @@ const REQUESTS: &[&str] = &[
     "GetSceneItemId",
     "GetSceneItemEnabled",
     "SetSceneItemEnabled",
+    "GetSceneItemTransform",
+    "SetSceneItemTransform",
+    "GetSceneItemIndex",
+    "SetSceneItemIndex",
+    "CreateSceneItem",
+    "RemoveSceneItem",
+    "DuplicateSceneItem",
+    "CreateScene",
+    "RemoveScene",
+    "SetSceneName",
 ];
 
 #[derive(Clone)]
@@ -235,14 +245,15 @@ async fn session(mut socket: WebSocket, s: ObsState) {
                     Err(RecvError::Closed) => return,
                 };
                 let Some(mask) = subscriptions else { continue };
-                if let Some((kind, bit, data)) = s.api.obs_event(e.event, &e.data)
-                    && mask & bit != 0
-                    && socket
-                        .send(msg(op::EVENT, json!({ "eventType": kind, "eventIntent": bit, "eventData": data })))
-                        .await
-                        .is_err()
-                {
-                    return;
+                for (kind, bit, data) in s.api.obs_events(e.event, &e.data) {
+                    if mask & bit != 0
+                        && socket
+                            .send(msg(op::EVENT, json!({ "eventType": kind, "eventIntent": bit, "eventData": data })))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         }
@@ -255,7 +266,7 @@ fn subs(d: &Value) -> u32 {
         .map_or(intent::ALL, |b| b as u32)
 }
 
-type ObsReply = Result<Option<Value>, (u16, String)>;
+pub(crate) type ObsReply = Result<Option<Value>, (u16, String)>;
 
 fn field<'a>(data: &'a Value, name: &str) -> Result<&'a Value, (u16, String)> {
     match data.get(name) {
@@ -291,6 +302,11 @@ fn not_found(e: ApiError) -> (u16, String) {
 
 impl AppState {
     fn scene_name(&self, id: &str) -> String {
+        if let Some(e) = &self.editor
+            && let Some(s) = e.config().scenes.iter().find(|s| s.id.as_str() == id)
+        {
+            return s.name.clone();
+        }
         self.catalog
             .scenes
             .iter()
@@ -301,6 +317,12 @@ impl AppState {
     /// A scene by name (what OBS tools send) or by id (what `sceneUuid` carries).
     fn scene_id(&self, name: Option<&str>, uuid: Option<&str>) -> Option<String> {
         if let Some(n) = name
+            && let Some(e) = &self.editor
+            && let Some(s) = e.config().scenes.iter().find(|s| s.name == n)
+        {
+            return Some(s.id.to_string());
+        }
+        if let Some(n) = name
             && let Some(s) = self.catalog.scenes.iter().find(|s| s.name == n)
         {
             return Some(s.id.clone());
@@ -309,6 +331,11 @@ impl AppState {
     }
 
     fn input_name(&self, source: &str) -> String {
+        if let Some(e) = &self.editor
+            && let Some(s) = e.config().sources.iter().find(|s| s.id.as_str() == source)
+        {
+            return s.name.clone();
+        }
         self.catalog
             .units
             .iter()
@@ -827,10 +854,13 @@ impl AppState {
                     .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message))?;
                 Ok(None)
             }
-            _ => Err((
-                status::UNKNOWN_REQUEST_TYPE,
-                format!("Castwright doesn't support `{kind}` yet."),
-            )),
+            _ => match self.obs_edit(kind, data).await {
+                Some(reply) => reply,
+                None => Err((
+                    status::UNKNOWN_REQUEST_TYPE,
+                    format!("Castwright doesn't support `{kind}` yet."),
+                )),
+            },
         }
     }
 
@@ -868,6 +898,14 @@ impl AppState {
             }
         }
         json!({ "requestId": d["requestId"], "results": results })
+    }
+
+    /// A Castwright event as obs-websocket events: (type, intent bit, data).
+    fn obs_events(&self, event: &str, data: &Value) -> Vec<(&'static str, u32, Value)> {
+        if event == "scene.edited" {
+            return self.obs_edit_events(data);
+        }
+        self.obs_event(event, data).into_iter().collect()
     }
 
     /// A Castwright event as an obs-websocket event: (type, intent bit, data).

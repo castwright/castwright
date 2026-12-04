@@ -6,6 +6,7 @@
 
 mod auth;
 pub mod obs;
+mod obs_edit;
 pub mod ws;
 
 use std::sync::Arc;
@@ -129,6 +130,8 @@ pub struct SceneItemInfo {
 /// over its document; every change is announced as a `scene.edited` event.
 pub trait Editor: Send + Sync {
     fn state(&self) -> EditState;
+    /// The config as it stands, as written in its file.
+    fn config(&self) -> castwright_core::Config;
     fn apply(&self, op: castwright_core::edit::Op)
     -> Result<castwright_core::edit::Change, String>;
     fn undo(&self) -> Result<castwright_core::edit::Change, String>;

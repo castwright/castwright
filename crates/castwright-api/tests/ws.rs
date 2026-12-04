@@ -67,6 +67,9 @@ impl castwright_api::Editor for Editing {
             can_redo: d.can_redo(),
         }
     }
+    fn config(&self) -> castwright_core::Config {
+        self.0.lock().unwrap().config().clone()
+    }
     fn apply(
         &self,
         op: castwright_core::edit::Op,

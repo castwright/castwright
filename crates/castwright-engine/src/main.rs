@@ -933,6 +933,9 @@ impl Editor {
 
 #[cfg(target_os = "linux")]
 impl castwright_api::Editor for Editor {
+    fn config(&self) -> Config {
+        self.doc.lock().unwrap().config().clone()
+    }
     fn state(&self) -> castwright_api::EditState {
         let d = self.doc.lock().unwrap();
         castwright_api::EditState {

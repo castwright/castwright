@@ -762,3 +762,245 @@ async fn a_multistream_helper_sees_which_outputs_are_running() {
         "sources aren't outputs; a stopped or absent unit isn't active"
     );
 }
+
+/// The engine's editor without an engine: a document with nowhere to save.
+struct Editing(Mutex<castwright_core::edit::Document>);
+impl castwright_api::Editor for Editing {
+    fn state(&self) -> castwright_api::EditState {
+        let d = self.0.lock().unwrap();
+        castwright_api::EditState {
+            seq: d.seq(),
+            can_undo: d.can_undo(),
+            can_redo: d.can_redo(),
+        }
+    }
+    fn config(&self) -> castwright_core::Config {
+        self.0.lock().unwrap().config().clone()
+    }
+    fn apply(
+        &self,
+        op: castwright_core::edit::Op,
+    ) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().apply(op).map_err(|e| e.to_string())
+    }
+    fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().undo().map_err(|e| e.to_string())
+    }
+    fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().redo().map_err(|e| e.to_string())
+    }
+}
+
+/// An obs-websocket listener over an editable config: a camera in "Scope Camera".
+async fn serve_editing() -> std::net::SocketAddr {
+    let config = castwright_core::Config::from_toml(
+        r#"
+schema_version = 1
+[[source]]
+id = "cam"
+name = "Camera"
+kind = "test-pattern"
+[[scene]]
+id = "scope"
+name = "Scope Camera"
+[[scene.items]]
+source = "cam"
+"#,
+    )
+    .unwrap();
+    let api = Api::new(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            editor: Some(Arc::new(Editing(Mutex::new(
+                castwright_core::edit::Document::unsaved(config),
+            )))),
+            ..Controls::default()
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let app = api.obs_router(Some(PASSWORD.into()));
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+fn ok(r: &Value) -> &Value {
+    assert_eq!(r["requestStatus"]["result"], true, "{r}");
+    &r["responseData"]
+}
+
+fn code(r: &Value) -> u64 {
+    assert_eq!(r["requestStatus"]["result"], false, "{r}");
+    r["requestStatus"]["code"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn a_stream_deck_moves_resizes_and_builds_scenes() {
+    let addr = serve_editing().await;
+    let mut ws = identify(addr, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let scope = json!({"sceneName": "Scope Camera", "sceneItemId": 1});
+
+    let t = request(&mut ws, "GetSceneItemTransform", scope.clone()).await;
+    assert_eq!(
+        ok(&t)["sceneItemTransform"]["boundsType"],
+        "OBS_BOUNDS_NONE"
+    );
+    // It draws at its own size: a position alone has nothing to move.
+    let mut d = scope.clone();
+    d["sceneItemTransform"] = json!({"positionX": 10});
+    assert_eq!(
+        code(&request(&mut ws, "SetSceneItemTransform", d.clone()).await),
+        300
+    );
+
+    d["sceneItemTransform"] = json!({"positionX": 10, "positionY": 20, "boundsWidth": 640, "boundsHeight": 360, "cropLeft": 8});
+    ok(&request(&mut ws, "SetSceneItemTransform", d.clone()).await);
+    let ev = next_op(&mut ws, 5, |e| {
+        e["eventType"] == "SceneItemTransformChanged"
+    })
+    .await;
+    assert_eq!(ev["eventData"]["sceneName"], "Scope Camera");
+    assert_eq!(ev["eventData"]["sceneItemTransform"]["positionX"], 10.0);
+    let t = request(&mut ws, "GetSceneItemTransform", scope.clone()).await;
+    let t = &ok(&t)["sceneItemTransform"];
+    assert_eq!(
+        (&t["boundsWidth"], &t["boundsType"], &t["cropLeft"]),
+        (&json!(640.0), &json!("OBS_BOUNDS_STRETCH"), &json!(8))
+    );
+    d["sceneItemTransform"] =
+        json!({"positionX": 30, "boundsAlignment": 0, "boundsType": "OBS_BOUNDS_SCALE_INNER"});
+    ok(&request(&mut ws, "SetSceneItemTransform", d.clone()).await);
+    let t = request(&mut ws, "GetSceneItemTransform", scope.clone()).await;
+    let t = &ok(&t)["sceneItemTransform"];
+    assert_eq!(
+        (&t["positionX"], &t["positionY"], &t["boundsType"]),
+        (&json!(30.0), &json!(20.0), &json!("OBS_BOUNDS_SCALE_INNER"))
+    );
+
+    for bad in [
+        json!({"scaleX": 2}),
+        json!({"rotation": 45}),
+        json!({"alignment": 0}),
+    ] {
+        d["sceneItemTransform"] = bad;
+        assert_eq!(
+            code(&request(&mut ws, "SetSceneItemTransform", d.clone()).await),
+            400
+        );
+    }
+
+    let made = request(
+        &mut ws,
+        "CreateScene",
+        json!({"sceneName": "Be Right Back"}),
+    )
+    .await;
+    assert_eq!(ok(&made)["sceneUuid"], "be-right-back");
+    next_op(&mut ws, 5, |e| e["eventType"] == "SceneCreated").await;
+    assert_eq!(
+        code(
+            &request(
+                &mut ws,
+                "CreateScene",
+                json!({"sceneName": "Be Right Back"})
+            )
+            .await
+        ),
+        400
+    );
+    let brb = |extra: Value| {
+        let mut v = json!({"sceneName": "Be Right Back"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let item = request(
+        &mut ws,
+        "CreateSceneItem",
+        brb(json!({"sourceName": "Camera"})),
+    )
+    .await;
+    assert_eq!(ok(&item)["sceneItemId"], 1);
+    let ev = next_op(&mut ws, 5, |e| e["eventType"] == "SceneItemCreated").await;
+    assert_eq!(ev["eventData"]["sourceName"], "Camera");
+    assert_eq!(
+        code(
+            &request(
+                &mut ws,
+                "CreateSceneItem",
+                brb(json!({"sourceName": "Nope"}))
+            )
+            .await
+        ),
+        600
+    );
+
+    let mut dup = scope.clone();
+    dup["destinationSceneName"] = "Be Right Back".into();
+    let copy = request(&mut ws, "DuplicateSceneItem", dup).await;
+    assert_eq!(ok(&copy)["sceneItemId"], 2);
+    let t = request(
+        &mut ws,
+        "GetSceneItemTransform",
+        brb(json!({"sceneItemId": 2})),
+    )
+    .await;
+    assert_eq!(
+        ok(&t)["sceneItemTransform"]["positionX"],
+        30.0,
+        "the copy keeps its box"
+    );
+
+    ok(&request(
+        &mut ws,
+        "SetSceneItemIndex",
+        brb(json!({"sceneItemId": 2, "sceneItemIndex": 0})),
+    )
+    .await);
+    next_op(&mut ws, 5, |e| e["eventType"] == "SceneItemListReindexed").await;
+    let i = request(&mut ws, "GetSceneItemIndex", brb(json!({"sceneItemId": 1}))).await;
+    assert_eq!(ok(&i)["sceneItemIndex"], 0);
+    let t = request(
+        &mut ws,
+        "GetSceneItemTransform",
+        brb(json!({"sceneItemId": 1})),
+    )
+    .await;
+    assert_eq!(
+        ok(&t)["sceneItemTransform"]["positionX"],
+        30.0,
+        "the copy is at the bottom now"
+    );
+    assert_eq!(
+        code(
+            &request(
+                &mut ws,
+                "SetSceneItemIndex",
+                brb(json!({"sceneItemId": 1, "sceneItemIndex": 5}))
+            )
+            .await
+        ),
+        402
+    );
+
+    ok(&request(&mut ws, "SetSceneName", brb(json!({"newSceneName": "BRB"}))).await);
+    let ev = next_op(&mut ws, 5, |e| e["eventType"] == "SceneNameChanged").await;
+    assert_eq!(ev["eventData"]["sceneName"], "BRB");
+    ok(&request(
+        &mut ws,
+        "RemoveSceneItem",
+        json!({"sceneName": "BRB", "sceneItemId": 1}),
+    )
+    .await);
+    next_op(&mut ws, 5, |e| e["eventType"] == "SceneItemRemoved").await;
+    ok(&request(&mut ws, "RemoveScene", json!({"sceneName": "BRB"})).await);
+    next_op(&mut ws, 5, |e| e["eventType"] == "SceneRemoved").await;
+    // The camera is in "Scope Camera" and nothing refers to that scene: it can go too, but
+    // an unknown one can't.
+    assert_eq!(
+        code(&request(&mut ws, "RemoveScene", json!({"sceneName": "BRB"})).await),
+        600
+    );
+}
