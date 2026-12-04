@@ -20,6 +20,8 @@ pub mod output;
 #[cfg(feature = "gst")]
 pub mod pipeline;
 #[cfg(feature = "gst")]
+pub mod screenshot;
+#[cfg(feature = "gst")]
 pub mod srt;
 #[cfg(feature = "gst")]
 pub mod window_capture;
