@@ -431,6 +431,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
     let report = status.clone();
+    // The YouTube destination whose broadcast `/stream-info` shows: the first with
+    // `[output.youtube]`.
+    let youtube_output = config
+        .outputs
+        .iter()
+        .find_map(|o| match (&o.youtube, &o.kind) {
+            (Some(_), castwright_core::model::OutputKind::Rtmp { stream_key_ref, .. }) => {
+                Some((o.id.to_string(), stream_key_ref.clone()))
+            }
+            _ => None,
+        });
     let api = castwright_api::Api::new(
         Arc::new(move || report.lock().unwrap().clone()),
         castwright_api::Controls {
@@ -440,9 +451,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             screenshots,
             scene_items,
             editor,
-            stream_info: Some(Arc::new(
-                castwright_engine::stream_info::Platforms::default(),
-            )),
+            stream_info: Some(Arc::new(castwright_engine::stream_info::Platforms::new(
+                youtube_output,
+            ))),
             data: Some(data),
             token: Some(token),
             catalog,
