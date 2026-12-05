@@ -79,6 +79,24 @@ pub fn screenshot(src: &FrameSource, shot: Shot) -> Result<Vec<u8>, String> {
     encode(&sample, shot)
 }
 
+/// The size of `src`'s latest frame, before any crop or rotation; `None` until it has one.
+pub fn frame_size(src: &FrameSource) -> Option<(u32, u32)> {
+    match src {
+        FrameSource::Mailbox(mb) => {
+            let sample = mb.lock().unwrap().clone()?;
+            // Read the fields, not a `VideoInfo`: DMA-BUF caps (`DMA_DRM`) don't parse as one.
+            let st = sample.caps()?.structure(0)?;
+            let w = st.get::<i32>("width").ok()?;
+            let h = st.get::<i32>("height").ok()?;
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
+        }
+        FrameSource::Shm(path) => {
+            let r = FrameReader::open(path).ok()?;
+            (r.width > 0 && r.height > 0).then_some((r.width, r.height))
+        }
+    }
+}
+
 fn latest(mb: &Mailbox) -> Result<gst::Sample, String> {
     mb.lock()
         .unwrap()

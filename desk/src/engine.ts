@@ -45,7 +45,7 @@ export interface State {
 export type Phase = "connecting" | "open" | "reconnecting" | "unauthorized";
 
 /** What changed, so panels only redraw what they show. */
-export type Change = "phase" | "all" | "program" | "live" | "preflight" | "audio" | "meters" | "status" | "profile" | "layout" | "themes";
+export type Change = "phase" | "all" | "program" | "live" | "preflight" | "audio" | "meters" | "status" | "profile" | "layout" | "edited" | "themes";
 
 /** The bits of a WebSocket the client uses, so tests can hand it a fake. */
 export interface SocketLike {
@@ -268,6 +268,10 @@ export class Engine {
       case "profile.layout":
         s.layoutChanged = d.profile ?? null;
         this.emit("layout");
+        break;
+      case "scene.edited":
+        // Someone (this desk or another client) changed the config: the editor reads it again.
+        this.emit("edited");
         break;
     }
   }

@@ -92,6 +92,7 @@ impl AppState {
             "stream-info.get" => self.get_stream_info().await,
             "stream-info.set" => self.set_stream_info(params(p)?).await,
             "edit.get" => self.get_edit(),
+            "edit.config" => self.get_edit_config(),
             "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,
             "edit.undo" => self.edit(crate::Edit::Undo).await,
             "edit.redo" => self.edit(crate::Edit::Redo).await,
