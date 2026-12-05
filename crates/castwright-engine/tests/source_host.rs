@@ -205,3 +205,70 @@ fn a_host_outlives_the_thread_that_started_it() {
     let h = wait(&mut unit, 15, live);
     assert!(live(&h), "{h:?}");
 }
+
+#[test]
+fn a_hosted_audio_file_plays_into_the_mixers_channel() {
+    use gstreamer::prelude::*;
+    use gstreamer_app as gst_app;
+    gst::init().unwrap();
+    // A second of a 440 Hz tone.
+    let dir = std::env::temp_dir().join(format!("cw-host-audio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("tone.wav");
+    let make = gst::parse::launch(&format!(
+        "audiotestsrc num-buffers=50 freq=440 volume=0.5 ! audio/x-raw,rate=48000,channels=2 ! wavenc ! filesink location={}",
+        wav.display()
+    ))
+    .unwrap();
+    make.set_state(gst::State::Playing).unwrap();
+    make.bus()
+        .unwrap()
+        .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos])
+        .expect("the tone was written");
+    make.set_state(gst::State::Null).unwrap();
+
+    let mut s = source(SourceKind::Media {
+        path: wav.clone(),
+        looping: true,
+    });
+    s.id = Id::new("tone");
+    let mut unit = HostUnit::new(
+        s,
+        MediaCaps::default(),
+        engine(),
+        vec!["source-host".into()],
+    );
+    // What the mixer would read.
+    let listen = gst::parse::launch(&format!(
+        "interaudiosrc channel={} ! {} ! appsink name=out sync=false",
+        castwright_media::audio_channel("tone"),
+        castwright_media::MIX_CAPS
+    ))
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    listen.set_state(gst::State::Playing).unwrap();
+    unit.start().unwrap();
+    let out = listen
+        .by_name("out")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut loudest = 0f32;
+    while Instant::now() < end && loudest < 0.2 {
+        if let Some(sample) = out.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            for c in map.as_chunks::<4>().0 {
+                loudest = loudest.max(f32::from_le_bytes(*c).abs());
+            }
+        }
+    }
+    listen.set_state(gst::State::Null).unwrap();
+    unit.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        loudest > 0.2,
+        "the mixer's channel stayed quiet (peak {loudest})"
+    );
+}

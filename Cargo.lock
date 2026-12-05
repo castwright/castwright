@@ -519,6 +519,7 @@ dependencies = [
  "castwright-core",
  "castwright-media",
  "gstreamer",
+ "gstreamer-app",
  "gstreamer-video",
  "keyring",
  "serde",

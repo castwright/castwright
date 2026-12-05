@@ -512,15 +512,15 @@ fn source_unit(
     castwright_media::source_unit_in(source, &ctx)
 }
 
-/// Whether sources run in their own processes (`CASTWRIGHT_SOURCE_HOSTS=1`). Off by default
-/// until every kind has moved (castwright/castwright#122).
+/// Whether sources run in their own processes: yes, unless `CASTWRIGHT_SOURCE_HOSTS=0` keeps
+/// them in the engine (for comparing, or debugging a source in one process).
 #[cfg(target_os = "linux")]
 fn source_hosts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("CASTWRIGHT_SOURCE_HOSTS").is_ok_and(|v| v == "1");
-        if on {
-            info!("sources run in their own processes");
+        let on = std::env::var("CASTWRIGHT_SOURCE_HOSTS").map_or(true, |v| v != "0");
+        if !on {
+            warn!("sources run inside the engine (CASTWRIGHT_SOURCE_HOSTS=0): one crashing takes the engine down");
         }
         on
     })

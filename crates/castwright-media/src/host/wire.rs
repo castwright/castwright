@@ -5,7 +5,9 @@
 //!
 //! Host → engine: `Caps` when the frame format changes, `Frame` per DMA-BUF frame (the
 //! buffer's fd rides along the first time that buffer is sent), `Ring` once per shared-memory
-//! ring (with its memfd), `Slot` per frame copied into the ring, and `Status` twice a second.
+//! ring (with its memfd), `Slot` per frame copied into the ring, `Audio` per chunk of sound in
+//! the mixer's format, `Token` when window capture gets a new restore token, and `Status` twice
+//! a second.
 //! Engine → host: `Config` first, then `ReleaseFrame` / `ReleaseSlot` as it lets frames go.
 //! End-of-file either way means the other side has gone.
 
@@ -37,6 +39,10 @@ pub enum Kind {
     ReleaseSlot = 7,
     /// How the source is doing: `id` is the state, `seq` the fps bits, the payload the reason.
     Status = 8,
+    /// A window capture's new restore token (payload), for the engine to keep.
+    Token = 9,
+    /// Sound in the mixer's format (payload), `t_ready` when the host had it.
+    Audio = 10,
 }
 
 impl Kind {
@@ -50,6 +56,8 @@ impl Kind {
             6 => Self::ReleaseFrame,
             7 => Self::ReleaseSlot,
             8 => Self::Status,
+            9 => Self::Token,
+            10 => Self::Audio,
             _ => return None,
         })
     }

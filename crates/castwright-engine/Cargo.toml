@@ -33,3 +33,4 @@ castwright-media = { workspace = true, features = ["gst"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gstreamer.workspace = true
 gstreamer-video = "0.24"
+gstreamer-app = "0.24.5"

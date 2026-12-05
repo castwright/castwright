@@ -108,7 +108,16 @@ pub const MIX_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=480
 /// into ~20 silent gaps a second. A file has nothing pacing it but the clock, so its sink stays
 /// synced — unsynced, the bench's music decoded at ~400× real time, and the CPU it burned
 /// dragged the program down to 20 fps.
-fn audio_tail(source: &Source, live: bool) -> String {
+///
+/// In a source host the audio leaves through `cw-out`, an appsink whose samples go to the
+/// engine, which feeds them into the same channel.
+fn audio_tail(source: &Source, live: bool, hosted: bool) -> String {
+    if hosted {
+        return format!(
+            "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! appsink name=cw-out sync={}",
+            !live
+        );
+    }
     format!(
         "audioconvert ! audioresample ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync={} channel={}",
         !live,
@@ -220,6 +229,11 @@ fn raw_caps(width: Option<u32>, height: Option<u32>, fps: Option<u32>) -> String
 /// The GStreamer pipeline description for a source, if this build can run it yet.
 /// Every description ends in a tap named `cw-tap` that the unit counts frames at.
 pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
+    source_pipeline_in(source, caps, false)
+}
+
+/// [`source_pipeline`], for a source host when `hosted`.
+fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<String> {
     match &source.kind {
         SourceKind::TestPattern {
             pattern,
@@ -290,7 +304,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
             "uridecodebin3 uri={} ! {}",
             quoted(&file_uri(path)),
-            audio_tail(source, false)
+            audio_tail(source, false, hosted)
         )),
         SourceKind::Media { path, .. } => Some(format!(
             "uridecodebin3 uri={} ! queue ! {}",
@@ -316,7 +330,7 @@ pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
              stream-properties=\"props,node.dont-fallback=true,node.dont-reconnect=true\" \
              ! audio/x-raw ! {}",
             quoted(node),
-            audio_tail(source, true)
+            audio_tail(source, true, hosted)
         )),
         SourceKind::Color { color } => Some(format!(
             "videotestsrc is-live=true pattern=solid-color foreground-color={} ! video/x-raw,format=BGRA,width=64,height=64,framerate=30/1 ! {}",
@@ -390,7 +404,8 @@ pub fn source_unit_in(
                 source.id.as_str(),
                 ctx.tokens.clone(),
                 caps,
-            );
+            )
+            .on_frame(ctx.on_frame.clone());
             ctx.frames.insert(
                 source.id.as_str(),
                 frames::FrameSource::Mailbox(unit.mailbox()),
@@ -419,7 +434,7 @@ pub fn source_unit_in(
         }
         _ => {}
     }
-    let desc = source_pipeline(source, caps)?;
+    let desc = source_pipeline_in(source, caps, ctx.on_frame.is_some())?;
     let stall = match &source.kind {
         SourceKind::Srt {
             stall_timeout_s, ..
