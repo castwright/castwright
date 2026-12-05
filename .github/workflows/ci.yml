@@ -49,6 +49,33 @@ jobs:
           kill -INT "$pid"
           wait "$pid"
 
+  streamdeck:
+    name: Stream Deck plugin
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: streamdeck
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: streamdeck/package-lock.json
+      - run: npm ci
+      - run: node scripts/sync-version.mjs --check
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run validate
+      - run: npm test
+      - name: Pack the .streamDeckPlugin
+        run: npx streamdeck pack com.castwright.streamdeck.sdPlugin --force -o dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: com.castwright.streamdeck.streamDeckPlugin
+          path: streamdeck/dist/com.castwright.streamdeck.streamDeckPlugin
+          if-no-files-found: error
+
   browser-helper:
     name: browser helper (CEF)
     runs-on: ubuntu-latest

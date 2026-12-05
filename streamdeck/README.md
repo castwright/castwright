@@ -1,0 +1,53 @@
+# Castwright for Stream Deck
+
+A Stream Deck plugin that drives a Castwright engine over the LAN — go live, cut scenes, mute the mic, ride the music, throw up the BRB slate, record, and see at a glance whether anything's down. Built for an MK.2 on the desk talking to the engine on the bench machine.
+
+## Keys
+
+| Key | Press | Shows |
+|---|---|---|
+| **Go live / End** | Hold (1 s by default) to go live; hold again to end. A tap re-runs preflight. | Red with the on-air clock while live. Off air: `READY`, or the preflight problems — fatal count and the first thing that's wrong. A refused go-live shows the reason for a few seconds. |
+| **Scene** | Puts the scene on program (cut, or a fade if set). | Lit blue on program, red when that program is on air. |
+| **BRB slate** | Cuts to the slate scene (`brb`); press again to go back to the scene it replaced. | Amber while the slate is up. |
+| **Mic mute** | Toggles the strip's mute (`mic`). | Green `LIVE` or red `MUTED`. |
+| **Volume** | Steps the strip (`music`) up or down by 3 dB, or mutes it. | Level in dB and a bar. |
+| **Record** | Starts or stops recording, on air or off. | Recording clock and a red dot. |
+| **Engine status** | Steps through what's down. | `OK` (with bitrate while live), or how many units are offline or stalled and which. |
+| **Rig profile** | Nothing yet — profile switching arrives with rig profiles (castwright/castwright#166). | `PROFILE / BENCH / SOON` |
+
+Page 2 is Stream Deck's own Next/Previous Page.
+
+**Offline means offline.** The engine sends a status heartbeat every second; if the plugin hears nothing for 3.5 s it drops the connection and every key goes to `OFFLINE`. A pulled cable doesn't close a TCP socket, so waiting for one would leave a stale `LIVE` on the deck — this doesn't. It reconnects on its own and takes the engine's word on what's live when it's back.
+
+## Setup
+
+1. Install the plugin: download `com.castwright.streamdeck.streamDeckPlugin` from a `streamdeck-v*` release (or build it with `npm run pack`, into `dist/`) and double-click it. The **Castwright MK.2** profile comes with it.
+2. Select any Castwright key and fill in **Engine (all keys)**: the engine's host, port (`4466`), and API token. The token is the part after `#token=` in `castwright-engine control-url` on the engine machine.
+3. The engine has to listen on the LAN for this, not just loopback: `CASTWRIGHT_BIND=0.0.0.0:4466` (or the machine's LAN address).
+
+The host and token live in the plugin's global settings — Stream Deck keeps those in the macOS keychain. They're never in the profile or the repo. The token goes in an `Authorization` header, never a URL, and never into a log line.
+
+The default profile expects BENCH's scene ids (`starting-soon`, `overhead-camera`, `scope-camera`, …), a `brb` scene for the slate, and `mic` and `music` strips. A key whose scene or strip the engine doesn't have says `NO SCENE` or `NO STRIP`; pick another from its inspector.
+
+## Releases
+
+The plugin versions on its own. release-please treats `streamdeck/` as its own component: `feat`/`fix` commits that touch it go into a `streamdeck-vX.Y.Z` release, separate from the engine's `vX.Y.Z`. The release workflow attaches the packed `.streamDeckPlugin`, and CI packs one on every PR as an artifact.
+
+`package.json` holds the version. Stream Deck wants four parts in `manifest.json`, so `scripts/sync-version.mjs` writes `X.Y.Z.0` there (the build runs it, CI checks it, and the release workflow runs it on the release PR).
+
+## Developing
+
+```bash
+npm ci
+npm test          # unit tests, the client against a stand-in engine, and the built plugin
+npm run build     # bin/plugin.js and the profile
+npm run watch     # rebuild and restart the plugin on save (needs `npx streamdeck link com.castwright.streamdeck.sdPlugin` once)
+```
+
+- `src/engine/` — the connection and the state built from the engine's events. Losing the connection wipes the state.
+- `src/keys/` — what each key draws for a state (pure, so it's tested without Stream Deck) and the long press.
+- `src/actions/` — the Stream Deck side: one class per key.
+- `profiles/mk2.json` — the default layout; `scripts/make-profile.mjs` turns it into the `.streamDeckProfile`.
+- `scripts/fake-engine.mjs` — a stand-in engine on loopback that follows `crates/castwright-api`. Run it to try keys with no rig: `CASTWRIGHT_API_TOKEN=<throwaway> PORT=4477 node scripts/fake-engine.mjs`. `POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up}` (with the token) flips its state; `pause` is the pulled cable.
+
+`test/plugin.test.ts` runs the built bundle the way Stream Deck does, against a stand-in Stream Deck and the stand-in engine. `test/real-engine.test.ts` is read-only against a real engine and runs only when `CW_ENGINE_HOST`, `CW_ENGINE_PORT` and `CW_ENGINE_TOKEN` are set.

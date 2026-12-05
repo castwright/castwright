@@ -15,6 +15,18 @@
           "jsonpath": "$.workspace.package.version"
         }
       ],
+      "initial-version": "0.1.0",
+      "include-component-in-tag": false,
+      "exclude-paths": [
+        "streamdeck"
+      ]
+    },
+    "streamdeck": {
+      "release-type": "node",
+      "package-name": "castwright-streamdeck",
+      "component": "streamdeck",
+      "include-component-in-tag": true,
+      "changelog-path": "CHANGELOG.md",
       "initial-version": "0.1.0"
     }
   }

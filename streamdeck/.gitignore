@@ -1,0 +1,5 @@
+node_modules/
+dist/
+com.castwright.streamdeck.sdPlugin/bin/
+com.castwright.streamdeck.sdPlugin/logs/
+com.castwright.streamdeck.sdPlugin/*.streamDeckProfile
