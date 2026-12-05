@@ -287,10 +287,26 @@ export class Engine {
         this.emit("layout");
         break;
       case "scene.edited":
-        // Someone (this desk or another client) changed the config: the editor reads it again.
+        // Someone (this desk or another client) changed the config: the editor reads it again,
+        // and the scene list and names may have changed (a scene added, renamed or removed).
         this.emit("edited");
+        void this.refreshScenes();
         break;
     }
+  }
+
+  /** Reads the program's scenes and the names again, after an edit. An engine without
+   * `catalog.get` still gets its scene list refreshed. */
+  private async refreshScenes(): Promise<void> {
+    const s = this.state;
+    const [program, catalog] = await Promise.allSettled([
+      this.call<State["program"]>("program.get"),
+      this.call<State["catalog"]>("catalog.get"),
+    ]);
+    let changed = false;
+    if (program.status === "fulfilled" && program.value) { s.program = program.value; changed = true; }
+    if (catalog.status === "fulfilled" && catalog.value) { s.catalog = catalog.value; changed = true; }
+    if (changed) this.emit("program");
   }
 
   // ---- names ----
