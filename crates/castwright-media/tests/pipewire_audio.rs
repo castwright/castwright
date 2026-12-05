@@ -21,6 +21,7 @@ fn mic(node: &str) -> Source {
         kind: SourceKind::PipewireAudio { node: node.into() },
         audio: AudioPolicy::Use,
         volume: 1.0,
+        profiles: Vec::new(),
         extra: Default::default(),
     }
 }

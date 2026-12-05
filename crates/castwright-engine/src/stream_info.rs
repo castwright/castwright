@@ -20,7 +20,8 @@ pub struct Platforms {
     twitch: Mutex<Option<twitch::Api>>,
     youtube: Mutex<Option<youtube::Api>>,
     /// The `[output.youtube]` destination whose broadcast is shown: its id and key reference.
-    youtube_output: Option<(String, String)>,
+    /// Follows the rig profile ([`Self::set_youtube_output`]).
+    youtube_output: Mutex<Option<(String, String)>>,
     presets: Vec<Preset>,
     /// Where presets' `{{key}}`s come from.
     data: Option<Arc<DataStore>>,
@@ -66,9 +67,18 @@ impl Platforms {
     /// broadcast to show and change, if the config has one.
     pub fn new(youtube_output: Option<(String, String)>) -> Self {
         Self {
-            youtube_output,
+            youtube_output: Mutex::new(youtube_output),
             ..Default::default()
         }
+    }
+
+    /// Show another destination's broadcast: the new rig profile's, after a switch.
+    pub fn set_youtube_output(&self, output: Option<(String, String)>) {
+        *self.youtube_output.lock().unwrap() = output;
+    }
+
+    fn youtube_output(&self) -> Option<(String, String)> {
+        self.youtube_output.lock().unwrap().clone()
     }
 
     /// Keep YouTube changes made before there's a broadcast in `pending`, for going live.
@@ -90,7 +100,7 @@ impl Platforms {
         if crate::twitch::stored_client_id().is_some() {
             p.push("twitch");
         }
-        if self.youtube_output.is_some() {
+        if self.youtube_output().is_some() {
             p.push("youtube");
         }
         p
@@ -140,10 +150,9 @@ impl Platforms {
         f: impl Fn(&youtube::Api, Option<&str>) -> Result<T, String>,
     ) -> Result<T, String> {
         let (_, key_ref) = self
-            .youtube_output
-            .as_ref()
+            .youtube_output()
             .ok_or("no destination has [output.youtube]")?;
-        let key = crate::secrets::resolve(key_ref)?;
+        let key = crate::secrets::resolve(&key_ref)?;
         with(&self.youtube, youtube::Api::connect, |api| {
             let b = api.inspect(&key)?;
             f(api, b.as_ref().map(|b| b.id.as_str()))
@@ -180,7 +189,7 @@ impl castwright_api::StreamInfo for Platforms {
                 Err(e) => json!({ "error": e }),
             },
         );
-        if let Some((output, _)) = &self.youtube_output {
+        if let Some((output, _)) = &self.youtube_output() {
             let mut yt = match self.youtube(|api, id| match id {
                 Some(id) => api.info(id).map(|i| json!(i)),
                 None => Ok(self.pending_json()),

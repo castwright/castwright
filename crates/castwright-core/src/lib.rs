@@ -13,6 +13,7 @@ pub mod keep_layout;
 pub mod model;
 pub mod preflight;
 pub mod presets;
+pub mod profiles;
 pub mod theme;
 pub mod unit;
 

@@ -13,7 +13,7 @@ A Stream Deck plugin that drives a Castwright engine over the LAN — go live, c
 | **Volume** | Steps the strip (`music`) up or down by 3 dB, or mutes it. | Level in dB and a bar. |
 | **Record** | Starts or stops recording, on air or off. | Recording clock and a red dot. |
 | **Engine status** | Steps through what's down. | `OK` (with bitrate while live), or how many units are offline or stalled and which. |
-| **Rig profile** | Nothing yet — profile switching arrives with rig profiles (castwright/castwright#166). | `PROFILE / BENCH / SOON` |
+| **Rig profile** | Switches to its profile (an id from the config), or with none set, to the next one. Off air only. | `BENCH / ACTIVE` (green), `PROFILE / Test rig`, `… / OFF AIR / FIRST` on air |
 
 Page 2 is Stream Deck's own Next/Previous Page.
 

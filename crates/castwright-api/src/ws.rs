@@ -90,6 +90,16 @@ impl AppState {
             "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,
             "edit.undo" => self.edit(crate::Edit::Undo).await,
             "edit.redo" => self.edit(crate::Edit::Redo).await,
+            "profiles.get" => self.get_profiles(),
+            "profiles.switch" => self.switch_profile(params(p)?).await,
+            "profiles.layout.get" => {
+                let crate::LayoutParams { profile, .. } = params(p)?;
+                self.get_layout(&profile)
+            }
+            "profiles.layout.set" => {
+                let crate::LayoutParams { profile, layout } = params(p)?;
+                self.set_layout(&profile, layout)
+            }
             "data.get" => {
                 let KeysParams { keys } = params(p)?;
                 self.get_data(&keys)

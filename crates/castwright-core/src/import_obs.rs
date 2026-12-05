@@ -448,6 +448,7 @@ impl Importer<'_> {
             kind,
             audio,
             volume,
+            profiles: Vec::new(),
             extra: toml::Table::new(),
         });
     }
@@ -519,6 +520,7 @@ impl Importer<'_> {
             id,
             name,
             items,
+            profiles: Vec::new(),
             extra: toml::Table::new(),
         }
     }

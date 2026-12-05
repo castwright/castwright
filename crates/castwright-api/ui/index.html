@@ -232,6 +232,14 @@
       <div class="scenes" id="scenes"></div>
       <div class="error" id="scene-error" role="alert" hidden></div>
     </section>
+    <section id="profile-section" hidden>
+      <h2>Rig profile</h2>
+      <form class="info" id="profile-form">
+        <label>Profile <select id="profile-select"></select></label>
+        <div class="actions"><button type="submit" id="profile-switch">Switch profile</button><span class="note" id="profile-note"></span></div>
+        <div class="error" id="profile-error" role="alert" hidden></div>
+      </form>
+    </section>
     <section id="info-section" hidden>
       <h2>Stream info</h2>
       <form class="info" id="info">
@@ -369,6 +377,7 @@ loadThemes();
 const state = {
   catalog: { scenes: [], units: [] },
   program: null, live: null, audio: null, status: null, meters: {}, preflight: null,
+  profiles: null,
   pendingScene: null,
   transition: localStorage.getItem("castwright-transition") || "cut",
 };
@@ -426,7 +435,9 @@ function onMessage(m) {
       Object.assign(state, {
         catalog: m.data.catalog || state.catalog, program: m.data.program,
         live: m.data.live, audio: m.data.audio, status: m.data.status,
+        profiles: m.data.profiles || null,
       });
+      renderProfiles();
       renderAll();
       checkPreflight();
       loadInfo();
@@ -436,7 +447,14 @@ function onMessage(m) {
       state.pendingScene = null;
       renderScenes();
       break;
-    case "live": state.live = m.data; renderLive(); break;
+    case "live": state.live = m.data; renderLive(); renderProfiles(); break;
+    case "profile.switched":
+      // Scenes, sources, destinations and strips all changed: start again from a fresh hello.
+      state.profiles = m.data;
+      renderProfiles();
+      retry = 100;
+      ws.close();
+      break;
     case "preflight": state.preflight = m.data; renderPreflight(); break;
     case "stream-info": renderInfo(m.data, false); break;
     case "audio.strip": {
@@ -868,6 +886,42 @@ function renderStats() {
     g.hidden = true;
   }
 }
+
+// ---- rig profiles ------------------------------------------------------------------------
+
+function renderProfiles() {
+  const p = state.profiles;
+  $("profile-section").hidden = !p || p.profiles.length === 0;
+  if (!p) return;
+  const sel = $("profile-select");
+  const keep = sel.value;
+  sel.replaceChildren(...p.profiles.map((x) => {
+    const o = el("option", "", x.name + (x.active ? " (active)" : ""));
+    o.value = x.id;
+    return o;
+  }));
+  sel.value = p.profiles.some((x) => x.id === keep) ? keep : (p.active || "");
+  const onAir = !!state.live?.live;
+  $("profile-switch").disabled = onAir;
+  $("profile-note").textContent = onAir ? "Go off air to switch profile." : "";
+}
+
+$("profile-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const id = $("profile-select").value;
+  $("profile-error").hidden = true;
+  if (!id || id === state.profiles?.active) return;
+  $("profile-switch").disabled = true;
+  $("profile-note").textContent = "Switching…";
+  try {
+    await call("profiles.switch", { profile: id });
+  } catch (err) {
+    $("profile-error").textContent = err.message;
+    $("profile-error").hidden = false;
+    $("profile-note").textContent = "";
+    $("profile-switch").disabled = false;
+  }
+};
 
 function renderAll() {
   renderTransition(); renderLive(); renderScenes(); renderAudio(); renderHealth(); renderStats();

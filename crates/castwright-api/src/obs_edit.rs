@@ -647,6 +647,7 @@ impl AppState {
                                 id,
                                 name: name.to_string(),
                                 items: Vec::new(),
+                                profiles: Vec::new(),
                                 extra: toml::Table::new(),
                             },
                         },

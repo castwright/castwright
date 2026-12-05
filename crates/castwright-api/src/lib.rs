@@ -154,7 +154,36 @@ pub trait Editor: Send + Sync {
     -> Result<castwright_core::edit::Change, String>;
     fn undo(&self) -> Result<castwright_core::edit::Change, String>;
     fn redo(&self) -> Result<castwright_core::edit::Change, String>;
+    /// Names for what's running now, when edits and profile switches change it. `None`
+    /// keeps [`Controls::catalog`].
+    fn catalog(&self) -> Option<Catalog> {
+        None
+    }
 }
+
+/// Per-profile dock layouts: opaque JSON the desk saves and reads back.
+pub trait Layouts: Send + Sync {
+    fn get(&self, profile: &str) -> Result<Option<serde_json::Value>, String>;
+    /// `null` deletes it.
+    fn put(&self, profile: &str, layout: serde_json::Value) -> Result<(), String>;
+}
+
+/// `POST /profiles/switch` and `profiles.switch`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProfileSwitch {
+    pub profile: String,
+}
+
+/// `profiles.layout.get` and `profiles.layout.set`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct LayoutParams {
+    pub profile: String,
+    #[serde(default)]
+    pub layout: serde_json::Value,
+}
+
+/// The name layouts are kept under when the config has no profiles.
+pub const DEFAULT_PROFILE: &str = "default";
 
 /// Where the edit history stands: `seq` counts every change, undos and redos included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -260,6 +289,7 @@ pub(crate) struct AppState {
     screenshots: Option<Arc<dyn Screenshots>>,
     scene_items: Option<Arc<dyn SceneItems>>,
     editor: Option<Arc<dyn Editor>>,
+    layouts: Option<Arc<dyn Layouts>>,
     stream_info: Option<Arc<dyn StreamInfo>>,
     data: Option<Arc<DataStore>>,
     events: tokio::sync::broadcast::Sender<Event>,
@@ -317,6 +347,8 @@ pub struct Controls {
     pub screenshots: Option<Arc<dyn Screenshots>>,
     pub scene_items: Option<Arc<dyn SceneItems>>,
     pub editor: Option<Arc<dyn Editor>>,
+    /// Dock layouts per rig profile, for the desk.
+    pub layouts: Option<Arc<dyn Layouts>>,
     /// The stream's title, category and tags on the platforms.
     pub stream_info: Option<Arc<dyn StreamInfo>>,
     /// The data channel: live values from benchhud and API clients.
@@ -382,6 +414,7 @@ impl AppState {
     /// edit is a 409 with the reason.
     async fn edit(&self, what: Edit) -> Reply {
         let e = self.editor()?;
+        let before = self.get_profiles().map(|p| p["active"].clone()).ok();
         let done = tokio::task::spawn_blocking(move || {
             let change = match what {
                 Edit::Apply(op) => e.apply(*op),
@@ -394,7 +427,80 @@ impl AppState {
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.emit("scene.edited", done.clone());
+        // Any change of profile, undo and redo included, is announced as a switch.
+        if let Ok(after) = self.get_profiles()
+            && Some(&after["active"]) != before.as_ref()
+        {
+            self.emit("profile.switched", after);
+            // The new profile starts on its own scene.
+            if let Ok(p) = self.get_program() {
+                self.emit("program.scene", serde_json::json!({ "scene": p["scene"] }));
+            }
+        }
         Ok(done)
+    }
+
+    /// The rig profiles in the config and which is active.
+    fn get_profiles(&self) -> Reply {
+        let c = self.editor()?.config();
+        let active = c.active().map(|p| p.id.as_str().to_string());
+        Ok(serde_json::json!({
+            "active": active,
+            "profiles": c.profiles.iter().map(|p| serde_json::json!({
+                "id": p.id.as_str(),
+                "name": p.name,
+                "active": Some(p.id.as_str()) == active.as_deref(),
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Switch rig profile: the `switch-profile` edit. The engine refuses it on air (409).
+    async fn switch_profile(&self, req: ProfileSwitch) -> Reply {
+        let id = castwright_core::model::Id::new(req.profile);
+        let mut done = self
+            .edit(Edit::Apply(Box::new(
+                castwright_core::edit::Op::SwitchProfile { profile: Some(id) },
+            )))
+            .await?;
+        done["profiles"] = self.get_profiles()?;
+        Ok(done)
+    }
+
+    /// A profile the layout routes may name: one of the config's, or [`DEFAULT_PROFILE`] when
+    /// it has none.
+    fn layout_profile(&self, profile: &str) -> Result<Arc<dyn Layouts>, ApiError> {
+        let layouts = self
+            .layouts
+            .clone()
+            .ok_or_else(|| ApiError::not_found("this engine keeps no layouts"))?;
+        let c = self.editor()?.config();
+        let known = if c.profiles.is_empty() {
+            profile == DEFAULT_PROFILE
+        } else {
+            c.profile(&castwright_core::model::Id::new(profile))
+                .is_some()
+        };
+        if !known {
+            return Err(ApiError::not_found(format!("no profile `{profile}`")));
+        }
+        Ok(layouts)
+    }
+
+    fn get_layout(&self, profile: &str) -> Reply {
+        let layout = self
+            .layout_profile(profile)?
+            .get(profile)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(serde_json::json!({ "profile": profile, "layout": layout }))
+    }
+
+    fn set_layout(&self, profile: &str, layout: serde_json::Value) -> Reply {
+        self.layout_profile(profile)?
+            .put(profile, layout.clone())
+            .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        let data = serde_json::json!({ "profile": profile, "layout": layout });
+        self.emit("profile.layout", serde_json::json!({ "profile": profile }));
+        Ok(data)
     }
 
     fn get_live(&self) -> Reply {
@@ -547,7 +653,8 @@ impl AppState {
     fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "version": castwright_core::VERSION,
-            "catalog": &*self.catalog,
+            "catalog": self.editor.as_ref().and_then(|e| e.catalog()).unwrap_or_else(|| (*self.catalog).clone()),
+            "profiles": self.get_profiles().ok(),
             "program": self.get_program().ok(),
             "live": self.get_live().ok(),
             "audio": self.get_audio().ok(),
@@ -690,6 +797,7 @@ impl Api {
                 screenshots: controls.screenshots,
                 scene_items: controls.scene_items,
                 editor: controls.editor,
+                layouts: controls.layouts,
                 stream_info: controls.stream_info,
                 data: controls.data,
                 events,
@@ -808,6 +916,34 @@ fn native_router(state: AppState) -> Router {
                 |State(s): State<AppState>,
                  axum::extract::Path(key): axum::extract::Path<String>| async move {
                     s.get_data_key(&key).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/profiles",
+            get(|State(s): State<AppState>| async move { s.get_profiles().map(Json) }),
+        )
+        .route(
+            "/profiles/switch",
+            post(
+                |State(s): State<AppState>, Json(req): Json<ProfileSwitch>| async move {
+                    s.switch_profile(req).await.map(Json)
+                },
+            ),
+        )
+        .route(
+            "/profiles/{profile}/layout",
+            get(
+                |State(s): State<AppState>,
+                 axum::extract::Path(profile): axum::extract::Path<String>| async move {
+                    s.get_layout(&profile).map(Json)
+                },
+            )
+            .put(
+                |State(s): State<AppState>,
+                 axum::extract::Path(profile): axum::extract::Path<String>,
+                 Json(layout): Json<serde_json::Value>| async move {
+                    s.set_layout(&profile, layout).map(Json)
                 },
             ),
         )

@@ -24,6 +24,7 @@ fn source(kind: SourceKind) -> Source {
         audio: AudioPolicy::Use,
         volume: 1.0,
         fallback: None,
+        profiles: Vec::new(),
         extra: Default::default(),
     }
 }
