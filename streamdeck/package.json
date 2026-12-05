@@ -1,6 +1,6 @@
 {
   "name": "castwright-streamdeck",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Stream Deck plugin for the Castwright engine",
   "license": "AGPL-3.0-or-later",
