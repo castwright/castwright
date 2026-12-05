@@ -146,8 +146,19 @@ describe("other keys", () => {
     expect(faces.status(disconnected("offline")).lines).toEqual(["ENGINE", "OFFLINE"]);
   });
 
-  it("profile is a stub until rig profiles land", () => {
-    expect(faces.profile(online()).lines).toEqual(["PROFILE", "BENCH", "SOON"]);
+  it("profile keys light the active profile and wait for off air", () => {
+    const profiles = { active: "bench", profiles: [{ id: "bench", name: "BENCH" }, { id: "test", name: "Test rig" }] };
+    expect(faces.profile(online()).lines).toEqual(["PROFILE", "NONE"]);
+    const onAir = online({ profiles });
+    expect(faces.profile(onAir, "bench").lines).toEqual(["BENCH", "ACTIVE"]);
+    expect(faces.profile(onAir, "test").lines).toEqual(["Test rig", "OFF AIR", "FIRST"]);
+    const offAir = online({ profiles, live: { live: false, recording: false } });
+    expect(faces.profile(offAir, "test").lines).toEqual(["PROFILE", "Test rig"]);
+    expect(faces.profile(offAir).lines).toEqual(["NEXT", "Test rig"]);
+    expect(faces.profile(offAir, "dj").lines).toEqual(["PROFILE", "dj", "UNKNOWN"]);
+    const switched = reduce(offAir, { event: "profile.switched", data: { ...profiles, active: "test" } });
+    expect(faces.profile(switched, "test").lines).toEqual(["Test rig", "ACTIVE"]);
+    expect(faces.profileTarget(switched)).toBe("bench");
   });
 });
 

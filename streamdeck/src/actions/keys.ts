@@ -276,15 +276,21 @@ export class Status extends EngineAction<Empty> {
   }
 }
 
-/** Rig profile switch. A stub until rig profiles land (castwright/castwright#166). */
+type ProfileSettings = { profile?: string; label?: string };
+
+/** Rig profile switch: to the key's profile, or with none set, to the next one. The engine
+ * refuses on air, so the key does too. */
 @action({ UUID: "com.castwright.streamdeck.profile" })
-export class Profile extends EngineAction<{ profile?: string }> {
-  protected face(s: EngineState, settings: { profile?: string }): Face {
-    return faces.profile(s, settings.profile);
+export class Profile extends EngineAction<ProfileSettings> {
+  protected face(s: EngineState, settings: ProfileSettings): Face {
+    return faces.profile(s, settings.profile || undefined, settings.label);
   }
 
-  override onKeyDown(ev: KeyDownEvent<{ profile?: string }>): void {
-    streamDeck.logger.info("profile switching arrives with rig profiles (castwright/castwright#166)");
-    void ev.action.showAlert();
+  override async onKeyDown(ev: KeyDownEvent<ProfileSettings>): Promise<void> {
+    const s = this.engine.state;
+    const target = faces.profileTarget(s, ev.payload.settings.profile || undefined);
+    if (s.conn !== "online" || !target || s.live || s.recording) return void ev.action.showAlert();
+    if (target === s.profiles.active) return;
+    await this.act(ev.action.id, `switch profile to ${target}`, () => this.engine.call("profiles.switch", { profile: target }));
   }
 }

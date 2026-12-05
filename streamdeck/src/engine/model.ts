@@ -71,6 +71,13 @@ export interface EngineState {
   strips: Record<string, Strip>;
   status: Record<string, Unit>;
   preflight?: Preflight;
+  /** Rig profiles: the active one's id and every profile. Empty when the config has none. */
+  profiles: Profiles;
+}
+
+export interface Profiles {
+  active?: string;
+  list: Named[];
 }
 
 /** A state with nothing known: what every key draws while the engine isn't online. */
@@ -85,6 +92,7 @@ export function disconnected(conn: Exclude<Conn, "online">, reason?: string): En
     recording: false,
     strips: {},
     status: {},
+    profiles: { list: [] },
   };
 }
 
@@ -171,6 +179,11 @@ function named(v: unknown): Named[] {
     : [];
 }
 
+function profiles(v: unknown): Profiles {
+  const p = obj(v);
+  return { active: str(p.active), list: named(p.profiles) };
+}
+
 /** Fold one engine event into the state. Only `hello` brings a connection online. */
 export function reduce(s: EngineState, e: EngineEvent): EngineState {
   const d = obj(e.data);
@@ -195,6 +208,7 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       status: units(d.status),
       // A fresh connection hasn't seen a preflight; the go-live key asks for one.
       preflight: undefined,
+      profiles: profiles(d.profiles),
     };
   }
   // Nothing an offline engine says is trusted; events only arrive online anyway.
@@ -213,6 +227,8 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       return { ...s, preflight: preflight(e.data) };
     case "status":
       return { ...s, status: units(e.data) };
+    case "profile.switched":
+      return { ...s, profiles: profiles(e.data) };
     default:
       return s;
   }

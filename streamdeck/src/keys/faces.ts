@@ -158,8 +158,25 @@ export function status(s: EngineState, page = 0): Face {
   };
 }
 
-export function profile(s: EngineState, name?: string): Face {
-  // Rig profiles land with castwright/castwright#166; until then the key only says so.
+/** The profile a key switches to: its own setting, else the one after the active one. */
+export function profileTarget(s: EngineState, id?: string): string | undefined {
+  const list = s.profiles.list;
+  if (id) return id;
+  if (list.length < 2) return undefined;
+  const i = list.findIndex((p) => p.id === s.profiles.active);
+  return list[(i + 1) % list.length].id;
+}
+
+/** A rig profile key: lit while its profile is active; switching waits for off air. */
+export function profile(s: EngineState, id?: string, label?: string): Face {
   if (s.conn !== "online") return notOnline(s, "PROFILE");
-  return { bg: C.off, fg: C.dim, lines: ["PROFILE", clip(name || "BENCH"), "SOON"] };
+  const list = s.profiles.list;
+  if (list.length === 0) return { bg: C.off, fg: C.dim, lines: ["PROFILE", "NONE"] };
+  const target = profileTarget(s, id);
+  const p = list.find((x) => x.id === target);
+  if (!p) return { bg: C.off, fg: C.amberText, lines: ["PROFILE", clip(target ?? "?"), "UNKNOWN"], border: C.amber };
+  const name = clip(label || p.name);
+  if (id && p.id === s.profiles.active) return { bg: C.green, fg: "#fff", lines: [name, "ACTIVE"] };
+  if (s.live || s.recording) return { bg: C.off, fg: C.dim, lines: [name, "OFF AIR", "FIRST"] };
+  return { bg: C.off, fg: C.text, lines: [id ? "PROFILE" : "NEXT", name] };
 }
