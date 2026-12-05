@@ -57,6 +57,8 @@ pub struct Template {
 pub struct Api {
     agent: ureq::Agent,
     token: String,
+    /// Where the Data API answers; tests point it at a local server.
+    base: String,
 }
 
 impl Api {
@@ -65,13 +67,17 @@ impl Api {
         let creds = load()?;
         let agent = agent();
         let token = refresh(&agent, &creds)?;
-        Ok(Self { agent, token })
+        Ok(Self {
+            agent,
+            token,
+            base: API.into(),
+        })
     }
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         let mut req = self
             .agent
-            .get(&format!("{API}/{path}"))
+            .get(&format!("{}/{path}", self.base))
             .header("Authorization", &format!("Bearer {}", self.token));
         for (k, v) in query {
             req = req.query(*k, *v);
@@ -87,7 +93,7 @@ impl Api {
     ) -> Result<Value, String> {
         let mut req = self
             .agent
-            .post(&format!("{API}/{path}"))
+            .post(&format!("{}/{path}", self.base))
             .header("Authorization", &format!("Bearer {}", self.token));
         for (k, v) in query {
             req = req.query(*k, *v);
@@ -102,7 +108,7 @@ impl Api {
     fn put(&self, path: &str, query: &[(&str, &str)], body: Value) -> Result<Value, String> {
         let mut req = self
             .agent
-            .put(&format!("{API}/{path}"))
+            .put(&format!("{}/{path}", self.base))
             .header("Authorization", &format!("Bearer {}", self.token));
         for (k, v) in query {
             req = req.query(*k, *v);
@@ -137,6 +143,71 @@ impl Api {
             "no YouTube stream key matches this destination's key — was it deleted in Studio?"
                 .into()
         })
+    }
+
+    /// A broadcast's title, description, privacy and tags.
+    pub fn info(&self, id: &str) -> Result<Info, String> {
+        let b = self.get("liveBroadcasts", &[("part", "snippet,status"), ("id", id)])?;
+        let b = &b["items"][0];
+        if b.is_null() {
+            return Err(format!("broadcast {id} not found"));
+        }
+        // A broadcast is a video too, and only the video has tags.
+        let v = self.get("videos", &[("part", "snippet"), ("id", id)])?;
+        Ok(Info {
+            broadcast: id.to_string(),
+            title: b["snippet"]["title"].as_str().unwrap_or_default().into(),
+            description: b["snippet"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            privacy: b["status"]["privacyStatus"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            tags: strings(&v["items"][0]["snippet"]["tags"]),
+        })
+    }
+
+    /// Change a broadcast's title, description, privacy or tags, then read it back.
+    pub fn update_info(&self, id: &str, u: &InfoUpdate) -> Result<Info, String> {
+        u.check()?;
+        if u.title.is_some() || u.description.is_some() {
+            let b = self.get("liveBroadcasts", &[("part", "snippet"), ("id", id)])?;
+            let snippet = &b["items"][0]["snippet"];
+            if snippet.is_null() {
+                return Err(format!("broadcast {id} not found"));
+            }
+            self.put(
+                "liveBroadcasts",
+                &[("part", "snippet")],
+                json!({ "id": id, "snippet": broadcast_snippet(snippet, u) }),
+            )?;
+        }
+        if let Some(p) = &u.privacy {
+            let b = self.get("liveBroadcasts", &[("part", "status"), ("id", id)])?;
+            let mut status = b["items"][0]["status"].clone();
+            status["privacyStatus"] = json!(p);
+            self.put(
+                "liveBroadcasts",
+                &[("part", "status")],
+                json!({ "id": id, "status": writable_status(&status) }),
+            )?;
+        }
+        if let Some(tags) = &u.tags {
+            // After the title: videos.update writes the whole snippet, title included.
+            let v = self.get("videos", &[("part", "snippet"), ("id", id)])?;
+            let snippet = &v["items"][0]["snippet"];
+            if snippet.is_null() {
+                return Err(format!("video {id} not found"));
+            }
+            self.put(
+                "videos",
+                &[("part", "snippet")],
+                json!({ "id": id, "snippet": video_snippet(snippet, tags) }),
+            )?;
+        }
+        self.info(id)
     }
 
     /// The signed-in channel's title.
@@ -339,6 +410,131 @@ fn load() -> Result<Credentials, String> {
     serde_json::from_str(&raw).map_err(|_| {
         "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
     })
+}
+
+/// A broadcast's title, description, privacy and tags.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct Info {
+    pub broadcast: String,
+    pub title: String,
+    pub description: String,
+    pub privacy: String,
+    pub tags: Vec<String>,
+}
+
+/// A change to a broadcast's info. Fields left `None` stay as they are.
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InfoUpdate {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// `public`, `unlisted` or `private`.
+    pub privacy: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+impl InfoUpdate {
+    /// YouTube's rules, checked here so the answer says which field is wrong.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(t) = &self.title {
+            if t.trim().is_empty() {
+                return Err("the title can't be empty".into());
+            }
+            if t.chars().count() > 100 {
+                return Err("the title is over 100 characters".into());
+            }
+            if t.contains(['<', '>']) {
+                return Err("the title can't have < or >".into());
+            }
+        }
+        if let Some(d) = &self.description {
+            if d.len() > 5000 {
+                return Err("the description is over 5000 bytes".into());
+            }
+            if d.contains(['<', '>']) {
+                return Err("the description can't have < or >".into());
+            }
+        }
+        if let Some(p) = &self.privacy
+            && !matches!(p.as_str(), "public" | "unlisted" | "private")
+        {
+            return Err(format!("privacy `{p}` isn't public, unlisted or private"));
+        }
+        if let Some(tags) = &self.tags {
+            // YouTube counts a tag with a space as if it were quoted.
+            let total: usize = tags
+                .iter()
+                .map(|t| t.chars().count() + if t.contains(' ') { 2 } else { 0 })
+                .sum::<usize>()
+                + tags.len().saturating_sub(1);
+            if total > 500 {
+                return Err("the tags come to over 500 characters".into());
+            }
+            if tags
+                .iter()
+                .any(|t| t.trim().is_empty() || t.contains(['<', '>', ',']))
+            {
+                return Err("a tag is empty or has <, > or a comma".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A broadcast's snippet to send back with `u`'s title and description: only the fields
+/// `liveBroadcasts.update` takes, and the start time it requires.
+fn broadcast_snippet(current: &Value, u: &InfoUpdate) -> Value {
+    let mut s = json!({
+        "title": u.title.as_deref().or(current["title"].as_str()).unwrap_or_default(),
+        "description": u
+            .description
+            .as_deref()
+            .or(current["description"].as_str())
+            .unwrap_or_default(),
+        "scheduledStartTime": current["scheduledStartTime"],
+    });
+    if let Some(end) = current["scheduledEndTime"].as_str() {
+        s["scheduledEndTime"] = json!(end);
+    }
+    s
+}
+
+/// A broadcast's `status` with only the fields `liveBroadcasts.update` takes.
+fn writable_status(current: &Value) -> Value {
+    let mut s = json!({ "privacyStatus": current["privacyStatus"] });
+    if let Some(k) = current["selfDeclaredMadeForKids"].as_bool() {
+        s["selfDeclaredMadeForKids"] = json!(k);
+    }
+    s
+}
+
+/// A video's snippet to send back with `tags`: `videos.update` replaces the whole snippet and
+/// needs the title and category, so everything writable is kept as it was.
+fn video_snippet(current: &Value, tags: &[String]) -> Value {
+    let mut s = serde_json::Map::new();
+    for k in [
+        "title",
+        "description",
+        "categoryId",
+        "defaultLanguage",
+        "defaultAudioLanguage",
+    ] {
+        if !current[k].is_null() {
+            s.insert(k.into(), current[k].clone());
+        }
+    }
+    s.insert("tags".into(), json!(tags));
+    Value::Object(s)
 }
 
 /// The id of the stream whose ingestion key is `key`.
@@ -641,6 +837,77 @@ fn dec(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_changes_are_checked_against_youtubes_rules() {
+        let ok = InfoUpdate {
+            title: Some("Fixing a G11 PSU".into()),
+            privacy: Some("unlisted".into()),
+            tags: Some(vec!["board repair".into(), "electronics".into()]),
+            ..Default::default()
+        };
+        assert!(ok.check().is_ok());
+        let bad = |u: InfoUpdate| u.check().unwrap_err();
+        assert!(
+            bad(InfoUpdate {
+                title: Some("x".repeat(101)),
+                ..Default::default()
+            })
+            .contains("100")
+        );
+        assert!(
+            bad(InfoUpdate {
+                title: Some("a <b>".into()),
+                ..Default::default()
+            })
+            .contains("<")
+        );
+        assert!(
+            bad(InfoUpdate {
+                privacy: Some("friends".into()),
+                ..Default::default()
+            })
+            .contains("friends")
+        );
+        assert!(
+            bad(InfoUpdate {
+                tags: Some(vec!["x".repeat(60); 9]),
+                ..Default::default()
+            })
+            .contains("500")
+        );
+        assert!(
+            serde_json::from_value::<InfoUpdate>(json!({"titel": "x"})).is_err(),
+            "a misspelt field is refused"
+        );
+    }
+
+    #[test]
+    fn updates_send_back_only_writable_fields_and_keep_the_rest() {
+        let current = json!({"title": "Old", "description": "D", "scheduledStartTime": "2026-12-05T00:00:00Z",
+                             "channelId": "c", "thumbnails": {}, "publishedAt": "x"});
+        let u = InfoUpdate {
+            title: Some("New".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            broadcast_snippet(&current, &u),
+            json!({"title": "New", "description": "D", "scheduledStartTime": "2026-12-05T00:00:00Z"})
+        );
+        let video = json!({"title": "New", "description": "D", "categoryId": "28", "channelId": "c",
+                           "tags": ["old"], "liveBroadcastContent": "upcoming"});
+        assert_eq!(
+            video_snippet(&video, &["repair".into()]),
+            json!({"title": "New", "description": "D", "categoryId": "28", "tags": ["repair"]})
+        );
+        assert_eq!(
+            writable_status(
+                &json!({"privacyStatus": "unlisted", "lifeCycleStatus": "ready",
+                                    "selfDeclaredMadeForKids": false})
+            ),
+            json!({"privacyStatus": "unlisted", "selfDeclaredMadeForKids": false})
+        );
+    }
 
     #[test]
     fn dates_are_rfc3339_utc() {
