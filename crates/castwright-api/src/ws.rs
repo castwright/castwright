@@ -9,7 +9,9 @@
 //! ```
 //!
 //! Methods: `status.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
-//! `live.get`, `live.set` {live}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?}.
+//! `live.get`, `live.set` {live}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?},
+//! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
+//! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting), `program.scene`, `live`,
@@ -44,6 +46,12 @@ struct Call {
 }
 
 #[derive(Deserialize)]
+struct KeysParams {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct StripParams {
     source: String,
     #[serde(flatten)]
@@ -75,6 +83,11 @@ impl AppState {
             "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,
             "edit.undo" => self.edit(crate::Edit::Undo).await,
             "edit.redo" => self.edit(crate::Edit::Redo).await,
+            "data.get" => {
+                let KeysParams { keys } = params(p)?;
+                self.get_data(&keys)
+            }
+            "data.set" => self.set_data(params(p)?),
             "audio.get" => self.get_audio(),
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;
@@ -102,6 +115,16 @@ impl AppState {
     }
 }
 
+/// A `data.watch` call's id and keys, if that's what `text` is.
+fn watch_call(text: &str) -> Option<(serde_json::Value, Vec<String>)> {
+    let call: Call = serde_json::from_str(text).ok()?;
+    if call.method != "data.watch" {
+        return None;
+    }
+    let KeysParams { keys } = params(call.params).ok()?;
+    Some((call.id, keys))
+}
+
 fn error_json(id: serde_json::Value, e: ApiError) -> serde_json::Value {
     serde_json::json!({ "id": id, "error": { "code": e.code.as_u16(), "message": e.message } })
 }
@@ -112,6 +135,7 @@ fn event(name: &str, data: serde_json::Value) -> Message {
 
 async fn session(mut socket: WebSocket, s: AppState) {
     let mut events = s.events.subscribe();
+    let mut watch: Vec<String> = Vec::new();
     if socket.send(event("hello", s.snapshot())).await.is_err() {
         return;
     }
@@ -123,11 +147,29 @@ async fn session(mut socket: WebSocket, s: AppState) {
     loop {
         let out = tokio::select! {
             msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(t))) => Message::text(s.handle(&t).await.to_string()),
+                Some(Ok(Message::Text(t))) => match watch_call(&t) {
+                    // Which data keys this connection hears about is its own business.
+                    Some((id, keys)) => {
+                        let reply = s.get_data(&keys);
+                        watch = keys;
+                        Message::text(match reply {
+                            Ok(result) => serde_json::json!({ "id": id, "result": result }),
+                            Err(e) => error_json(id, e),
+                        }.to_string())
+                    }
+                    None => Message::text(s.handle(&t).await.to_string()),
+                },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => continue,
             },
             ev = events.recv() => match ev {
+                Ok(e) if e.event == "data.changed" => {
+                    let key = e.data["key"].as_str().unwrap_or_default();
+                    if !watch.iter().any(|p| castwright_core::data::matches(p, key)) {
+                        continue;
+                    }
+                    event(e.event, e.data)
+                }
                 Ok(e) => event(e.event, e.data),
                 // Too slow to keep up: start it over from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => event("hello", s.snapshot()),
