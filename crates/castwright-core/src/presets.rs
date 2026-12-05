@@ -8,15 +8,15 @@
 //! name = "Board repair"
 //! title = "Fixing a {{job.device}}: {{job.fault}}"
 //! tags = ["BoardRepair", "Soldering"]
-//! [preset.twitch]
 //! category = "Science & Technology"
 //! [preset.youtube]
 //! description = "Live from the bench."
 //! privacy = "public"
 //! ```
 //!
-//! `title` and `tags` go to every platform; a platform's own table adds its fields and can
-//! override those two. Text fields can hold `{{key}}` placeholders, filled from the data
+//! `title`, `tags` and `category` go to every platform; a platform's own table adds its fields
+//! and can override those three (Twitch's categories are its games list, YouTube's a short
+//! fixed list, and both have `Science & Technology`). Text fields can hold `{{key}}` placeholders, filled from the data
 //! channel when the preset is applied. Only keys allowed on air are filled, so a customer's
 //! name can't reach a stream title; the rest come out blank.
 
@@ -36,11 +36,13 @@ pub struct Preset {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     /// Twitch's fields (`title`, `category`, `tags`, `language`), as `POST /stream-info` takes
     /// them.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub twitch: Map<String, Value>,
-    /// YouTube's fields (`title`, `description`, `privacy`, `tags`).
+    /// YouTube's fields (`title`, `description`, `privacy`, `tags`, `category`).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub youtube: Map<String, Value>,
 }
@@ -61,7 +63,7 @@ impl Preset {
                 }
             }
         };
-        self.title.iter().for_each(|t| add(t));
+        self.title.iter().chain(&self.category).for_each(|t| add(t));
         self.tags.iter().flatten().for_each(|t| add(t));
         for v in self.twitch.values().chain(self.youtube.values()) {
             strings(v, &mut add);
@@ -86,6 +88,9 @@ impl Preset {
             }
             if let Some(t) = &self.tags {
                 fields.insert("tags".into(), t.clone().into());
+            }
+            if let Some(c) = &self.category {
+                fields.insert("category".into(), Value::String(c.clone()));
             }
             fields.extend(own.clone());
             let fields: Map<String, Value> = fields
@@ -133,8 +138,9 @@ mod tests {
             id = "repair"
             title = "Fixing a {{job.device}} {{job.customer}}"
             tags = ["BoardRepair", "{{job.brand}}"]
-            [twitch]
             category = "Science & Technology"
+            [twitch]
+            language = "en"
             [youtube]
             title = "{{job.device}} repair"
             description = "Now playing: {{nowplaying.title}}"
@@ -159,12 +165,14 @@ mod tests {
                     "title": "Fixing a MacBook",
                     "tags": ["BoardRepair"],
                     "category": "Science & Technology",
+                    "language": "en",
                 },
                 "youtube": {
                     "title": "MacBook repair",
                     "tags": ["BoardRepair"],
                     "description": "Now playing: Song",
                     "privacy": "public",
+                    "category": "Science & Technology",
                 },
             })
         );

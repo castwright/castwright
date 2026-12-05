@@ -232,6 +232,7 @@
         <label data-for="twitch">Twitch category <input id="info-category" autocomplete="off" placeholder="Science &amp; Technology"></label>
         <label>Tags <input id="info-tags" autocomplete="off" placeholder="Repair, Electronics"></label>
         <label data-for="youtube">YouTube description <textarea id="info-description"></textarea></label>
+        <label data-for="youtube">YouTube category <input id="info-yt-category" autocomplete="off" placeholder="Science &amp; Technology"></label>
         <label data-for="youtube">YouTube privacy <select id="info-privacy">
           <option value="public">Public</option><option value="unlisted">Unlisted</option><option value="private">Private</option>
         </select></label>
@@ -482,6 +483,7 @@ function renderInfo(info, first) {
     if (infoOk.youtube) {
       $("info-description").value = yt.description || "";
       $("info-privacy").value = yt.privacy || "public";
+      $("info-yt-category").value = yt.category || "";
     }
     infoEdited = false;
   }
@@ -525,7 +527,7 @@ $("preset-apply").addEventListener("click", async () => {
     $("preset-apply").disabled = false;
   }
 });
-["info-title", "info-category", "info-tags", "info-description", "info-privacy"].forEach((id) =>
+["info-title", "info-category", "info-tags", "info-description", "info-privacy", "info-yt-category"].forEach((id) =>
   $(id).addEventListener("input", () => { infoEdited = true; }));
 
 $("info").addEventListener("submit", async (e) => {
@@ -534,7 +536,11 @@ $("info").addEventListener("submit", async (e) => {
   const title = $("info-title").value.trim();
   const change = {};
   if (infoOk.twitch) change.twitch = { title, category: $("info-category").value.trim(), tags };
-  if (infoOk.youtube) change.youtube = { title, description: $("info-description").value, privacy: $("info-privacy").value, tags };
+  if (infoOk.youtube) {
+    change.youtube = { title, description: $("info-description").value, privacy: $("info-privacy").value, tags };
+    const cat = $("info-yt-category").value.trim();
+    if (cat) change.youtube.category = cat;
+  }
   $("info-error").hidden = true;
   $("info-save").disabled = true;
   $("info-note").textContent = "Saving…";
