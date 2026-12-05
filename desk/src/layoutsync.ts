@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Where the desk's layout lives. The engine keeps one per profile (`profiles.layout.get` and
 // `.set`), so any desk on that show opens the same way and switching profile brings its own
-// layout along. A copy also goes in local storage, for an engine that keeps none and for the
+// layout along. A stream type (§2.16) can name a layout of its own, kept the same way under
+// its key, which wins over the profile's while that type is active. A copy also goes in local storage, for an engine that keeps none and for the
 // moment before the engine answers.
 
 import type { SerializedDockview } from "dockview-core";
@@ -17,6 +18,8 @@ export interface Dock {
 /** The bits of the engine the sync uses. */
 export interface Remote {
   call<T>(method: string, params: Record<string, unknown>): Promise<T>;
+  /** The active stream type's layout key, which wins over the profile's. */
+  layoutKey?(): string | null;
 }
 
 const SAVE_AFTER_MS = 400;
@@ -53,9 +56,10 @@ export class LayoutSync {
     this.show(loadLayout(this.store, this.localKey(this.profile)) ?? loadLayout(this.store, this.localKey(null)));
   }
 
-  /** On connect or a profile switch: the profile's layout from the engine, else the local copy. */
+  /** On connect, a profile switch or a stream type switch: the stream type's layout if it
+   * names one, else the profile's, from the engine, else the local copy. */
   async load(profile: string | null): Promise<void> {
-    const p = profile ?? NO_PROFILE;
+    const p = this.engine.layoutKey?.() ?? profile ?? NO_PROFILE;
     const mine = ++this.loading;
     this.profile = p;
     let layout: SerializedDockview | null = null;

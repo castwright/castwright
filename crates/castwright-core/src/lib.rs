@@ -14,6 +14,7 @@ pub mod model;
 pub mod preflight;
 pub mod presets;
 pub mod profiles;
+pub mod stream_types;
 pub mod theme;
 pub mod unit;
 

@@ -121,6 +121,18 @@ describe("Engine", () => {
     expect(changes).toEqual(["phase", "all", "profile", "layout"]);
   });
 
+  it("follows the stream type's layout and reloads only when it changes", () => {
+    const { e, sockets, changes } = setup();
+    e.start();
+    sockets[0].open();
+    sockets[0].receive({ event: "hello", data: { stream_type: { active: "repair", layout: "repair" } } });
+    expect(e.layoutKey()).toBe("repair");
+    sockets[0].receive({ event: "stream-type", data: { active: "repair", layout: "repair" } });
+    sockets[0].receive({ event: "stream-type", data: { active: "chat", layout: null } });
+    expect(e.layoutKey()).toBeNull();
+    expect(changes).toEqual(["phase", "all", "profile"]);
+  });
+
   it("reconnects with backoff when the engine goes away", async () => {
     const { e, sockets } = setup(false);
     e.start();

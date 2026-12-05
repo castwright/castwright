@@ -117,3 +117,22 @@ describe("layout sync", () => {
     expect(eng.stored!.show).toEqual(DEFAULT);
   });
 });
+
+describe("stream type layouts", () => {
+  it("shows the stream type's layout over the profile's, and saves to it", async () => {
+    const dock = fakeDock();
+    const { e, stored } = fakeEngine({ show: layout("profile"), repair: layout("repair") });
+    let key: string | null = "repair";
+    const s = new LayoutSync(dock, { ...e, layoutKey: () => key }, memory(), "http://x:1");
+    await s.load("show");
+    expect(dock.current).toEqual(layout("repair"));
+    dock.current = layout("moved");
+    await s.save();
+    expect(stored!.repair).toEqual(layout("moved"));
+    expect(stored!.show).toEqual(layout("profile"));
+    // The type is cleared: back to the profile's.
+    key = null;
+    await s.load("show");
+    expect(dock.current).toEqual(layout("profile"));
+  });
+});

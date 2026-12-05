@@ -91,6 +91,8 @@ impl AppState {
             "edit.undo" => self.edit(crate::Edit::Undo).await,
             "edit.redo" => self.edit(crate::Edit::Redo).await,
             "profiles.get" => self.get_profiles(),
+            "stream-type.get" => self.get_stream_type(),
+            "stream-type.set" => self.set_stream_type(params(p)?),
             "profiles.switch" => self.switch_profile(params(p)?).await,
             "profiles.layout.get" => {
                 let crate::LayoutParams { profile, .. } = params(p)?;
