@@ -434,6 +434,15 @@ pub struct InfoUpdate {
 }
 
 impl InfoUpdate {
+    /// `self` with every field `later` gives replaced by it.
+    pub fn merge(&mut self, later: &InfoUpdate) {
+        let later = later.clone();
+        self.title = later.title.or(self.title.take());
+        self.description = later.description.or(self.description.take());
+        self.privacy = later.privacy.or(self.privacy.take());
+        self.tags = later.tags.or(self.tags.take());
+    }
+
     /// YouTube's rules, checked here so the answer says which field is wrong.
     pub fn check(&self) -> Result<(), String> {
         if let Some(t) = &self.title {

@@ -485,7 +485,8 @@ function renderInfo(info, first) {
     }
     infoEdited = false;
   }
-  $("info-note").textContent = "";
+  $("info-note").textContent = infoOk.youtube && yt.pending
+    ? "No YouTube broadcast yet: YouTube's info is kept for the one going live creates." : "";
   renderPresets(info.presets || [], to.length > 0);
 }
 
@@ -516,7 +517,7 @@ $("preset-apply").addEventListener("click", async () => {
   try {
     infoEdited = false;
     renderInfo(await call("stream-info.set", { preset: $("info-preset").value }), true);
-    $("info-note").textContent = "Applied.";
+    $("info-note").textContent = "Applied." + ($("info-note").textContent ? " " + $("info-note").textContent : "");
   } catch (err) {
     $("info-note").textContent = "";
     $("info-error").textContent = err.message;
@@ -540,7 +541,7 @@ $("info").addEventListener("submit", async (e) => {
   try {
     infoEdited = false;
     renderInfo(await call("stream-info.set", change), true);
-    $("info-note").textContent = "Saved.";
+    $("info-note").textContent = "Saved." + ($("info-note").textContent ? " " + $("info-note").textContent : "");
   } catch (err) {
     infoEdited = true;
     $("info-note").textContent = "";
