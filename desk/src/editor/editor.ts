@@ -76,7 +76,7 @@ export class SceneEditorPanel implements IContentRenderer {
   private sel: number | null = null;
   private drag: Drag | null = null;
   private nudged: { index: number; rect: Rect; timer: ReturnType<typeof setTimeout> } | null = null;
-  private fetching = false;
+  private reading: Promise<void> | null = null;
   private dirty = false;
   private visible = true;
   private scale = 1;
@@ -129,7 +129,7 @@ export class SceneEditorPanel implements IContentRenderer {
     this.ask.hidden = true;
     this.message.hidden = true;
     this.bg.alt = "";
-    this.bg.onerror = () => this.bg.removeAttribute("src");
+    this.bg.onerror = () => { this.bg.removeAttribute("src"); this.bg.hidden = true; };
     this.guideX.hidden = this.guideY.hidden = true;
     this.stage.append(this.bg, this.boxes, this.guideX, this.guideY);
     this.wrap.append(this.stage);
@@ -166,11 +166,16 @@ export class SceneEditorPanel implements IContentRenderer {
 
   // ---- talking to the engine ----
 
-  /** Reads the config again; calls that land while one is out fold into one more read. */
-  private async refresh(): Promise<void> {
-    if (this.engine.phase !== "open") return this.render();
-    if (this.fetching) { this.dirty = true; return; }
-    this.fetching = true;
+  /** Reads the config again. Calls that land while a read is out fold into one more read, and
+   * every caller waits for that newest one. */
+  private refresh(): Promise<void> {
+    if (this.engine.phase !== "open") { this.render(); return Promise.resolve(); }
+    if (this.reading) { this.dirty = true; return this.reading; }
+    this.reading = this.read().finally(() => { this.reading = null; });
+    return this.reading;
+  }
+
+  private async read(): Promise<void> {
     try {
       do {
         this.dirty = false;
@@ -181,8 +186,6 @@ export class SceneEditorPanel implements IContentRenderer {
     } catch (err) {
       const msg = (err as Error).message;
       this.show(msg.includes("no method") ? "This engine is too old for the scene editor." : `Couldn't read the scenes: ${msg}`);
-    } finally {
-      this.fetching = false;
     }
   }
 
@@ -313,6 +316,7 @@ export class SceneEditorPanel implements IContentRenderer {
     if (want === (this.bg.getAttribute("src") ?? "")) return;
     if (want) this.bg.src = want;
     else this.bg.removeAttribute("src");
+    this.bg.hidden = !want;
     this.stage.classList.toggle("live", !!want);
   }
 
@@ -488,6 +492,13 @@ export class SceneEditorPanel implements IContentRenderer {
   // ---- the transform panel ----
 
   private renderProps(): void {
+    // The panel is rebuilt after every edit: keep the field being typed or tabbed into.
+    const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(".ed-props [data-field]")?.dataset.field;
+    this.buildProps();
+    if (focused) this.props.querySelector<HTMLElement>(`[data-field="${CSS.escape(focused)}"]`)?.focus();
+  }
+
+  private buildProps(): void {
     const cfg = this.cfg!, scene = this.scene();
     const item = scene && this.sel !== null ? scene.items[this.sel] : null;
     if (!scene || !item || this.sel === null) {
@@ -818,6 +829,7 @@ function num(label: string, value: number, onChange: (v: number) => void, step =
     if (input.value.trim() !== "" && Number.isFinite(v)) onChange(v);
   };
   input.onkeydown = (e) => e.stopPropagation();
+  input.dataset.field = label;
   l.append(el("span", undefined, label), input);
   return l;
 }
@@ -832,6 +844,7 @@ function choice(label: string, values: readonly string[], value: string, onChang
   }
   select.value = value;
   select.onchange = () => onChange(select.value);
+  select.dataset.field = label;
   l.append(el("span", undefined, label), select);
   return l;
 }
