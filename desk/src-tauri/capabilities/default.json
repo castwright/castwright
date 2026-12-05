@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The desk window: core APIs and remembering where the window was.",
-  "windows": ["main"],
+  "description": "The desk page: core APIs and remembering where the window was. Only the page's own webview, not the web pages in URL docks.",
+  "webviews": ["page"],
   "permissions": ["core:default", "window-state:default"]
 }
