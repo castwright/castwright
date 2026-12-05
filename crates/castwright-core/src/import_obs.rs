@@ -533,6 +533,7 @@ impl Importer<'_> {
             right: it["crop_right"].as_u64().unwrap_or(0) as u32,
             bottom: it["crop_bottom"].as_u64().unwrap_or(0) as u32,
         };
+        let locked = it["locked"].as_bool().unwrap_or(false);
         let raw_rot = it["rot"].as_f64().unwrap_or(0.0);
         let rotation = (((raw_rot / 90.0).round() as i64).rem_euclid(4) * 90) as u16;
         if (raw_rot - (raw_rot / 90.0).round() * 90.0).abs() > 0.5 {
@@ -563,6 +564,8 @@ impl Importer<'_> {
                 visible,
                 filters: Vec::new(),
                 filters_off: Vec::new(),
+                locked,
+                name: None,
                 extra: toml::Table::new(),
             });
         }
@@ -590,6 +593,8 @@ impl Importer<'_> {
                 visible,
                 filters: Vec::new(),
                 filters_off: Vec::new(),
+                locked,
+                name: None,
                 extra: toml::Table::new(),
             });
         }
@@ -662,6 +667,8 @@ impl Importer<'_> {
             visible,
             filters,
             filters_off: Vec::new(),
+            locked,
+            name: None,
             extra: toml::Table::new(),
         })
     }

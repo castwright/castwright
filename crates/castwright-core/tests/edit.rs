@@ -56,6 +56,35 @@ fn a_patch_changes_only_its_fields_and_its_inverse_restores_them() {
 }
 
 #[test]
+fn an_item_takes_a_label_and_a_lock_and_null_clears_the_label() {
+    let mut c = bench();
+    let before = c.clone();
+    let (scene, _) = first_scene_with_items(&c);
+    let op: Op = serde_json::from_value(serde_json::json!({
+        "op": "set-item", "scene": scene.0, "index": 0, "name": "Scope (wide)", "locked": true,
+    }))
+    .unwrap();
+    let inverse = op.apply(&mut c).unwrap();
+    let item = &c.scene(&scene).unwrap().items[0];
+    assert_eq!(item.name.as_deref(), Some("Scope (wide)"));
+    assert!(item.locked);
+    // Both survive a trip through the file.
+    let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(back.scene(&scene).unwrap().items[0], *item);
+
+    let clear: Op = serde_json::from_value(serde_json::json!({
+        "op": "set-item", "scene": scene.0, "index": 0, "name": null,
+    }))
+    .unwrap();
+    let undo_clear = clear.apply(&mut c).unwrap();
+    assert_eq!(c.scene(&scene).unwrap().items[0].name, None);
+    assert!(c.scene(&scene).unwrap().items[0].locked);
+    undo_clear.apply(&mut c).unwrap();
+    inverse.apply(&mut c).unwrap();
+    assert_eq!(c, before);
+}
+
+#[test]
 fn an_op_that_breaks_the_config_is_refused_and_changes_nothing() {
     let mut c = bench();
     let before = c.clone();
@@ -231,6 +260,8 @@ fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
                     Some(transform(x))
                 }),
                 rotation: Some([0, 90, 180, 270][b % 4]),
+                name: Some(b.is_multiple_of(2).then(|| format!("label {a}"))),
+                locked: Some(a.is_multiple_of(2)),
                 ..ItemPatch::default()
             },
         },
@@ -272,6 +303,8 @@ fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
                 visible: true,
                 filters: vec![],
                 filters_off: Vec::new(),
+                locked: b.is_multiple_of(2),
+                name: b.is_multiple_of(3).then(|| format!("layer {b}")),
                 extra: toml::Table::new(),
             },
         },

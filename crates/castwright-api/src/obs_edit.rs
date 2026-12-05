@@ -447,6 +447,8 @@ impl AppState {
                 .unwrap_or(true),
             filters: Vec::new(),
             filters_off: Vec::new(),
+            locked: false,
+            name: None,
             extra: toml::Table::new(),
         })
     }
