@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.7](https://github.com/castwright/castwright/compare/v0.1.6...v0.1.7) (2026-12-05)
+
+
+### Bug Fixes
+
+* **media:** copy VA frames to system memory unless CASTWRIGHT_VA_DMABUF=1 ([098dd0b](https://github.com/castwright/castwright/commit/098dd0b99427537a6bb25f48f4d906aac42714a8))
+* **media:** copy VA frames to system memory unless CASTWRIGHT_VA_DMABUF=1 ([9321f1d](https://github.com/castwright/castwright/commit/9321f1db1ba7de16120bf35a945dc3fbe1a2f611))
+* **media:** decode MJPEG cameras in software unless CASTWRIGHT_VA_JPEG=1 ([2e09efa](https://github.com/castwright/castwright/commit/2e09efa78ac83f57713b3be9b6babe3acbfd5dce))
+* **media:** decode MJPEG cameras in software unless CASTWRIGHT_VA_JPEG=1 ([baecfed](https://github.com/castwright/castwright/commit/baecfedd58d81b1e0b38712ed071610c34dffa84))
+
 ## [0.1.6](https://github.com/castwright/castwright/compare/v0.1.5...v0.1.6) (2026-12-05)
 
 
