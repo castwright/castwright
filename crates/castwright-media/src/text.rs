@@ -60,44 +60,7 @@ impl Drawing {
     }
 }
 
-/// The keys in `template`'s `{{key}}` placeholders, in order.
-pub fn placeholders(template: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else { break };
-        keys.push(after[..end].trim().to_string());
-        rest = &after[end + 2..];
-    }
-    keys
-}
-
-/// `template` with each `{{key}}` replaced by what `value` gives for it (blank for `None`).
-pub fn fill(template: &str, value: impl Fn(&str) -> Option<serde_json::Value>) -> String {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else { break };
-        out.push_str(&rest[..start]);
-        if let Some(v) = value(after[..end].trim()) {
-            out.push_str(&show(&v));
-        }
-        rest = &after[end + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// A value as text: strings bare, nothing for null, anything else as JSON.
-fn show(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
+pub use castwright_core::data::{fill, placeholders};
 
 /// A frame of `width`×`height` straight-alpha BGRA pixels.
 #[derive(Debug, Clone, PartialEq)]

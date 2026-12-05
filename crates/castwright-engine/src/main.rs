@@ -451,9 +451,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             screenshots,
             scene_items,
             editor,
-            stream_info: Some(Arc::new(castwright_engine::stream_info::Platforms::new(
-                youtube_output,
-            ))),
+            stream_info: Some(Arc::new(
+                castwright_engine::stream_info::Platforms::new(youtube_output)
+                    .with_presets(config.presets.clone(), Some(data.clone())),
+            )),
             data: Some(data),
             token: Some(token),
             catalog,

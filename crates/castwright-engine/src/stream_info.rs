@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The stream's title, category and tags on the platforms (§2.21, castwright/castwright#88), for
 //! the API's `/stream-info`: Twitch's channel info through [`crate::twitch`], and on YouTube the
-//! broadcast the next go-live uses, through [`crate::youtube`].
+//! broadcast the next go-live uses, through [`crate::youtube`]. A `[[preset]]` from the config
+//! fills in a change, with `{{key}}`s taken from the data channel's on-air keys only.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use castwright_core::data::DataStore;
+use castwright_core::presets::Preset;
 
 use serde_json::{Value, json};
 
@@ -17,6 +21,9 @@ pub struct Platforms {
     youtube: Mutex<Option<youtube::Api>>,
     /// The `[output.youtube]` destination whose broadcast is shown: its id and key reference.
     youtube_output: Option<(String, String)>,
+    presets: Vec<Preset>,
+    /// Where presets' `{{key}}`s come from.
+    data: Option<Arc<DataStore>>,
 }
 
 /// A session the platform no longer takes: sign in again and retry once.
@@ -56,6 +63,58 @@ impl Platforms {
             youtube_output,
             ..Default::default()
         }
+    }
+
+    /// The config's presets, filled from `data`'s on-air keys when applied.
+    pub fn with_presets(mut self, presets: Vec<Preset>, data: Option<Arc<DataStore>>) -> Self {
+        self.presets = presets;
+        self.data = data;
+        self
+    }
+
+    /// The platforms a preset goes to: Twitch once signed in, YouTube with a destination.
+    fn preset_platforms(&self) -> Vec<&'static str> {
+        let mut p = Vec::new();
+        if crate::twitch::stored_client_id().is_some() {
+            p.push("twitch");
+        }
+        if self.youtube_output.is_some() {
+            p.push("youtube");
+        }
+        p
+    }
+
+    /// Preset `id`'s change, filled from the data channel's on-air keys.
+    fn preset_change(&self, id: &str, platforms: &[&str]) -> Result<Value, String> {
+        let p = self
+            .presets
+            .iter()
+            .find(|p| p.id.as_str() == id)
+            .ok_or_else(|| {
+                let ids: Vec<_> = self.presets.iter().map(|p| p.id.as_str()).collect();
+                if ids.is_empty() {
+                    format!("no preset `{id}`: the config has no [[preset]]")
+                } else {
+                    format!("no preset `{id}` (there's {})", ids.join(", "))
+                }
+            })?;
+        Ok(p.change(platforms, |k| self.data.as_ref()?.on_air(k)))
+    }
+
+    /// Each preset for the control page: id, name, and the keys it uses that won't be filled
+    /// because they aren't allowed on air.
+    fn presets_json(&self) -> Value {
+        self.presets
+            .iter()
+            .map(|p| {
+                let off_air: Vec<String> = p
+                    .keys()
+                    .into_iter()
+                    .filter(|k| !self.data.as_ref().is_some_and(|d| d.whitelist().allows(k)))
+                    .collect();
+                json!({ "id": p.id, "name": p.label(), "off_air": off_air })
+            })
+            .collect()
     }
 
     fn twitch<T>(&self, f: impl Fn(&twitch::Api) -> Result<T, String>) -> Result<T, String> {
@@ -100,13 +159,43 @@ impl castwright_api::StreamInfo for Platforms {
             yt["output"] = json!(output);
             out.insert("youtube".into(), yt);
         }
+        if !self.presets.is_empty() {
+            out.insert("presets".into(), self.presets_json());
+        }
         Value::Object(out)
     }
 
     fn set(&self, change: Value) -> Result<Value, String> {
-        let Value::Object(by_platform) = change else {
+        let Value::Object(mut by_platform) = change else {
             return Err("expected {\"twitch\": {…}, \"youtube\": {…}}".into());
         };
+        // A preset fills in what the change doesn't give.
+        if let Some(id) = by_platform.remove("preset") {
+            let id = id.as_str().ok_or("`preset` is a preset's id")?;
+            let Value::Object(from_preset) = self.preset_change(id, &self.preset_platforms())?
+            else {
+                unreachable!("a preset's change is an object")
+            };
+            for (platform, fields) in from_preset {
+                match (by_platform.get_mut(&platform), fields) {
+                    (Some(Value::Object(given)), Value::Object(fields)) => {
+                        for (k, v) in fields {
+                            given.entry(k).or_insert(v);
+                        }
+                    }
+                    (Some(_), _) => {}
+                    (None, fields) => {
+                        by_platform.insert(platform, fields);
+                    }
+                }
+            }
+            if by_platform.is_empty() {
+                return Err(format!(
+                    "preset `{id}` has nowhere to go: sign in to Twitch \
+                     (`castwright-engine twitch-login`) or add [output.youtube]"
+                ));
+            }
+        }
         // Check everything before changing anything.
         let mut tw = None;
         let mut yt = None;
@@ -180,6 +269,54 @@ mod tests {
             e.contains("CW_NO_SUCH_KEY"),
             "the key is resolved first: {e}"
         );
+    }
+
+    fn presets() -> Vec<Preset> {
+        toml::from_str::<toml::Table>(
+            r#"
+            [[preset]]
+            id = "repair"
+            name = "Board repair"
+            title = "Fixing a {{job.device}} for {{job.customer}}"
+            [preset.youtube]
+            privacy = "lunch"
+            "#,
+        )
+        .unwrap()["preset"]
+            .clone()
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn presets_fill_from_on_air_keys_only() {
+        let data = Arc::new(DataStore::default());
+        data.set("job.device", json!("MacBook"), "test").unwrap();
+        data.set("job.customer", json!("Pat"), "test").unwrap();
+        let p = Platforms::new(None).with_presets(presets(), Some(data));
+        assert_eq!(
+            p.preset_change("repair", &["twitch"]).unwrap(),
+            json!({"twitch": {"title": "Fixing a MacBook for"}})
+        );
+        assert_eq!(
+            p.presets_json(),
+            json!([{"id": "repair", "name": "Board repair", "off_air": ["job.customer"]}])
+        );
+        let e = p.preset_change("talk", &["twitch"]).unwrap_err();
+        assert!(e.contains("there's repair"), "{e}");
+    }
+
+    #[test]
+    fn a_preset_is_checked_like_any_change() {
+        let p = Platforms::new(Some(("yt".into(), "env:CW_NO_SUCH_KEY".into())))
+            .with_presets(presets(), None);
+        let e = p.set(json!({"preset": "repair"})).unwrap_err();
+        assert!(e.starts_with("youtube: ") && e.contains("lunch"), "{e}");
+        // What the change gives wins over the preset.
+        let e = p
+            .set(json!({"preset": "repair", "youtube": {"privacy": "friends"}}))
+            .unwrap_err();
+        assert!(e.contains("friends"), "{e}");
     }
 
     #[test]

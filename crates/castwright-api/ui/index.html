@@ -224,6 +224,10 @@
     <section id="info-section" hidden>
       <h2>Stream info</h2>
       <form class="info" id="info">
+        <div id="preset-row" hidden>
+          <label>Preset <select id="info-preset"></select></label>
+          <div class="actions"><button type="button" id="preset-apply">Apply preset</button><span class="note" id="preset-note"></span></div>
+        </div>
         <label>Title <input id="info-title" maxlength="140" autocomplete="off"></label>
         <label data-for="twitch">Twitch category <input id="info-category" autocomplete="off" placeholder="Science &amp; Technology"></label>
         <label>Tags <input id="info-tags" autocomplete="off" placeholder="Repair, Electronics"></label>
@@ -440,7 +444,7 @@ async function setLive(goingLive, force) {
 }
 $("anyway").addEventListener("click", () => { if (!busy) setLive(true, true); });
 
-// ---- stream info: the title, category and tags on Twitch ------------------------------------
+// ---- stream info: title, category and tags on Twitch and YouTube--------------------------------
 
 let infoEdited = false;
 async function loadInfo() {
@@ -482,7 +486,44 @@ function renderInfo(info, first) {
     infoEdited = false;
   }
   $("info-note").textContent = "";
+  renderPresets(info.presets || [], to.length > 0);
 }
+
+// The config's [[preset]]s: applying one sends its title, tags, category and description to
+// the platforms, with its {{key}}s filled from the data channel's on-air keys.
+let presets = [];
+function renderPresets(list, canApply) {
+  presets = list;
+  $("preset-row").hidden = list.length === 0;
+  const sel = $("info-preset"), was = sel.value;
+  sel.replaceChildren(...list.map((p) => new Option(p.name, p.id)));
+  if (list.some((p) => p.id === was)) sel.value = was;
+  $("preset-apply").disabled = !canApply;
+  showPresetNote();
+}
+function showPresetNote() {
+  const p = presets.find((p) => p.id === $("info-preset").value);
+  const off = p?.off_air || [];
+  $("preset-note").textContent = off.length
+    ? off.join(", ") + (off.length === 1 ? " isn't" : " aren't") + " allowed on air, so stays blank"
+    : "";
+}
+$("info-preset").addEventListener("change", showPresetNote);
+$("preset-apply").addEventListener("click", async () => {
+  $("info-error").hidden = true;
+  $("preset-apply").disabled = true;
+  $("info-note").textContent = "Applying…";
+  try {
+    infoEdited = false;
+    renderInfo(await call("stream-info.set", { preset: $("info-preset").value }), true);
+    $("info-note").textContent = "Applied.";
+  } catch (err) {
+    $("info-note").textContent = "";
+    $("info-error").textContent = err.message;
+    $("info-error").hidden = false;
+    $("preset-apply").disabled = false;
+  }
+});
 ["info-title", "info-category", "info-tags", "info-description", "info-privacy"].forEach((id) =>
   $(id).addEventListener("input", () => { infoEdited = true; }));
 

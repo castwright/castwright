@@ -79,10 +79,12 @@ pub trait Live: Send + Sync {
 /// over the platforms' own APIs, so both calls block.
 pub trait StreamInfo: Send + Sync {
     /// What each platform says now, by platform: `{"twitch": {"title": …, "category": …,
-    /// "tags": […], "language": …}}`. A platform that can't be read is `{"error": "…"}`.
+    /// "tags": […], "language": …}}`. A platform that can't be read is `{"error": "…"}`. With
+    /// presets in the config, `"presets": [{"id", "name", "off_air": [keys left blank]}]`.
     fn get(&self) -> serde_json::Value;
     /// Change what `change` names, by platform (`{"twitch": {"title": "…"}}`); fields left out
-    /// stay. Returns what the platforms say afterwards. An error says which platform and why.
+    /// stay. `"preset": "<id>"` fills in what the change leaves out from that preset. Returns
+    /// what the platforms say afterwards. An error says which platform and why.
     fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String>;
 }
 
