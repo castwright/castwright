@@ -93,11 +93,23 @@ export function itemLabel(item: SceneItem, cfg: Pick<EditConfig, "sources" | "sc
   return "(nothing)";
 }
 
-/** Source kinds without a picture: they sit in a scene for its sound only. */
-const AUDIO_ONLY = new Set(["pipewire-audio"]);
+/** Audio file extensions, as the engine's `SourceKind::has_video` has them. */
+const AUDIO_EXTENSIONS = ["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac"];
+
+/** Whether a source makes a picture. Mics (`pipewire-audio`) and audio files (`media` with an
+ * audio extension) are sound only: they sit in a scene for the mix, with no box. Mirrors the
+ * engine's `SourceKind::has_video`. */
+export function sourceHasPicture(src: Pick<Source, "kind"> & { path?: unknown }): boolean {
+  if (src.kind === "pipewire-audio") return false;
+  if (src.kind === "media" && typeof src.path === "string") {
+    const ext = src.path.split(/[\\/]/).pop()?.split(".");
+    if (ext && ext.length > 1 && AUDIO_EXTENSIONS.includes(ext.pop()!.toLowerCase())) return false;
+  }
+  return true;
+}
 
 export const hasPicture = (item: SceneItem, cfg: Pick<EditConfig, "sources">): boolean => {
   if (item.scene) return true;
   const src = cfg.sources.find((s) => s.id === item.source);
-  return !src || !AUDIO_ONLY.has(src.kind);
+  return !src || sourceHasPicture(src);
 };

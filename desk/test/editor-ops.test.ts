@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
 import type { Scene, Source } from "../src/editor/model";
-import { itemLabel } from "../src/editor/model";
+import { hasPicture, itemLabel, sourceHasPicture } from "../src/editor/model";
 import {
   addExisting, addNewSource, addScene, duplicateItem, duplicateScene, freshId, indexAfterMove, layerToIndex, newSource,
   patchItem, reorderLayers, setItem, slug, stepItem,
@@ -118,5 +118,27 @@ describe("scenes and ids", () => {
   it("labels layers by their own name, else the source's or the scene's", () => {
     const cfg = { sources, scenes: [scene(), { id: "overlay", name: "Overlay", items: [] }] };
     expect(scene().items.map((i) => itemLabel(i, cfg))).toEqual(["BenchHud", "Meter", "Overlay"]);
+  });
+});
+
+describe("sound-only items", () => {
+  it("knows mics and audio files have no picture, as the engine does", () => {
+    expect(sourceHasPicture({ kind: "pipewire-audio" })).toBe(false);
+    expect(sourceHasPicture({ kind: "media", path: "/home/x/Music/chillsong.WAV" })).toBe(false);
+    expect(sourceHasPicture({ kind: "media", path: "/srv/a.b/intro.mp4" })).toBe(true);
+    expect(sourceHasPicture({ kind: "media", path: "C:\\clips\\theme.flac" })).toBe(false);
+    expect(sourceHasPicture({ kind: "media", path: "/srv/noext" })).toBe(true);
+    expect(sourceHasPicture({ kind: "v4l2" })).toBe(true);
+    const cfg = { sources: [{ id: "mic", name: "DJI Mic", kind: "pipewire-audio" }, { id: "cam", name: "Cam", kind: "v4l2" }] };
+    expect(hasPicture({ source: "mic" }, cfg)).toBe(false);
+    expect(hasPicture({ source: "cam" }, cfg)).toBe(true);
+    expect(hasPicture({ scene: "other" }, cfg)).toBe(true);
+  });
+
+  it("adds a sound-only item without a box, and a box can be cleared", () => {
+    const op = addExisting(scene(), { source: "mic" }, null) as { op: string; item: Record<string, unknown> };
+    expect(op.item).toEqual({ source: "mic" });
+    expect(setItem("scope", 0, { transform: null })).toMatchObject({ op: "set-item", transform: null });
+    expect(patchItem({ source: "mic", transform: { x: 0, y: 0, width: 1920, height: 1080 } }, { transform: null })).toEqual({ source: "mic" });
   });
 });

@@ -12,7 +12,7 @@ import {
   cropDrag, fitToCanvas, HANDLES, isCorner, itemRect, moveRect, nudge, pictureRect, resizeRect, snapLines, snapMove,
   snapResize, sourceSize, transformFor, visibleSize, type Guides, type Handle, type Rect, type Size,
 } from "./geometry";
-import { ANCHORS, cropOf, hasPicture, isVisible, itemLabel, rotationOf, type EditConfig, type Scene, type SceneItem, type Transform } from "./model";
+import { ANCHORS, cropOf, hasPicture, isVisible, sourceHasPicture, itemLabel, rotationOf, type EditConfig, type Scene, type SceneItem, type Transform } from "./model";
 import {
   addExisting, addNewSource, addScene, duplicateItem, duplicateScene, indexAfterMove, layerToIndex, newSource, NEW_SOURCE_KINDS,
   patchItem, removeItem, reorderLayers, setItem, stepItem, type ItemPatch, type Op, type Step,
@@ -513,6 +513,17 @@ export class SceneEditorPanel implements IContentRenderer {
       return;
     }
     const i = this.sel;
+    if (!hasPicture(item, cfg)) {
+      // Sound only: nothing to place. A box left over from before (or from a TOML edit) can go.
+      const parts: HTMLElement[] = [el("p", "ed-info", `${itemLabel(item, cfg)} · sound only, no picture: it's in this scene for the mix.`)];
+      if (item.transform) {
+        const actions = el("div", "ed-actions");
+        actions.append(button("Remove box", "It draws nothing; take its position and size out of the scene", () => this.patch(i, { transform: null })));
+        parts.push(actions);
+      }
+      this.props.replaceChildren(...parts);
+      return;
+    }
     const r = itemRect(item, cfg);
     const size = sourceSize(item, cfg);
     const crop = cropOf(item);
@@ -744,7 +755,8 @@ export class SceneEditorPanel implements IContentRenderer {
       const [what, id] = existing.value.split(/:(.*)/s);
       if (!id) return;
       const item: SceneItem = what === "scene" ? { scene: id } : { source: id };
-      const t = this.placeNew(sourceSize(item, cfg));
+      // A mic or an audio file has no picture: it goes in without a box.
+      const t = hasPicture(item, cfg) ? this.placeNew(sourceSize(item, cfg)) : null;
       this.ask.hidden = true;
       void this.apply(addExisting(scene, what === "scene" ? { scene: id } : { source: id }, t), { select: scene.items.length });
     }, "primary");
@@ -786,7 +798,7 @@ export class SceneEditorPanel implements IContentRenderer {
       const src = newSource(kind.value, n, values, cfg.sources.map((s) => s.id));
       const size: Size | null = typeof src.width === "number" && typeof src.height === "number" ? [src.width, src.height] : null;
       this.ask.hidden = true;
-      void this.apply(addNewSource(scene, cfg.sources, src, this.placeNew(size)), { select: scene.items.length });
+      void this.apply(addNewSource(scene, cfg.sources, src, sourceHasPicture(src) ? this.placeNew(size) : null), { select: scene.items.length });
     }, "primary");
     const row2 = el("div", "ed-row");
     row2.append(el("span", undefined, "New"), kind, name, create);
