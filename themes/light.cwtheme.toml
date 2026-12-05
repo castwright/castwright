@@ -1,0 +1,48 @@
+# Castwright's built-in light theme: the control page's own light look.
+# Copy this file to make your own (see README.md in this folder).
+name = "Light"
+author = "Castwright"
+version = "1.0.0"
+license = "CC0-1.0"
+description = "Castwright's own light look."
+base = "light"
+
+[colors]
+bg = "#f1f1f4"
+panel = "#ffffff"
+border = "#d2d2d8"
+fg = "#1d1d1f"
+muted = "#5c5c63"
+control-bg = "#ffffff"
+control-border = "#b9b9c2"
+control-hover = "#f0f2f8"
+accent = "#2f5fcf"
+accent-soft = "#e3ebff"
+danger = "#b3261e"
+danger-soft = "#fdecea"
+warning = "#8a4b06"
+warning-soft = "#fff5e0"
+warning-border = "#b45309"
+ok = "#1b6b3a"
+ok-soft = "#e8f5ec"
+backdrop = "rgba(0, 0, 0, .45)"
+shadow = "rgba(0, 0, 0, .18)"
+track = "#e4e4e8"
+live = "#d93a3f"
+live-deep = "#a8242a"
+on-live = "#ffffff"
+meter-ok = "#2fb46c"
+meter-warn = "#f0a020"
+meter-hot = "#e5484d"
+
+[fonts]
+ui = ["Inter", "Avenir", "Helvetica", "Arial", "sans-serif"]
+mono = ["ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"]
+
+[radii]
+panel = "8px"
+control = "6px"
+
+[spacing]
+gap = ".75rem"
+pad = ".85rem"
