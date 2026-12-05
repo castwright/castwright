@@ -84,6 +84,13 @@ pub enum Op {
 /// `transform` of `null` clears it (the source draws at its own size).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ItemPatch {
+    /// The layer's label; `null` clears it (it goes by its source's name again).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<Option<String>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -110,6 +117,8 @@ pub struct ItemPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub fallback: Option<Option<Fallback>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
 }
 
 /// A key that's present, even as `null`, is `Some`.
@@ -126,6 +135,7 @@ impl ItemPatch {
             new.map(|v| std::mem::replace(field, v))
         }
         ItemPatch {
+            name: swap(self.name, &mut item.name),
             transform: swap(self.transform, &mut item.transform),
             crop: swap(self.crop, &mut item.crop),
             rotation: swap(self.rotation, &mut item.rotation),
@@ -134,6 +144,7 @@ impl ItemPatch {
             filters: swap(self.filters, &mut item.filters),
             filters_off: swap(self.filters_off, &mut item.filters_off),
             fallback: swap(self.fallback, &mut item.fallback),
+            locked: swap(self.locked, &mut item.locked),
         }
     }
 }

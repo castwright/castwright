@@ -90,7 +90,7 @@ fn collection() -> Value {
                 item("BenchHud", json!({"scale": {"x": 1.5, "y": 1.5}})),
                 item("HUD Meter", json!({"align": 6, "pos": {"x": 1920.0, "y": 0.0}})),
                 item("Alerts", json!({"crop_right": 1187, "crop_bottom": 463, "scale": {"x": 0.7, "y": 0.7}})),
-                item("Logo", json!({"visible": false, "pos": {"x": 40.0, "y": 40.0}, "scale": {"x": 0.25, "y": 0.25}}))
+                item("Logo", json!({"visible": false, "locked": true, "pos": {"x": 40.0, "y": 40.0}, "scale": {"x": 0.25, "y": 0.25}}))
              ]}},
             {"id": "scene", "name": "Terminal", "settings": {"items": [
                 item("Overhead Background", json!({})),
@@ -251,6 +251,8 @@ fn transforms_match_obs_placement() {
         "{alerts:?}"
     );
     assert!(!scope[3].visible, "hidden items stay hidden");
+    assert!(scope[3].locked, "OBS's lock carries over to the editor");
+    assert!(!scope[2].locked);
 
     let terminal = &scene("terminal").items;
     assert_eq!(terminal[0].scene, Some(Id::new("overhead-background")));

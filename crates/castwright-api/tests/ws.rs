@@ -103,6 +103,21 @@ source = "cam"
     Editing(Mutex::new(castwright_core::edit::Document::unsaved(config)))
 }
 
+/// Frames for the editor: the camera has one, at 1280×720.
+struct Sizes;
+impl castwright_api::Screenshots for Sizes {
+    fn screenshot(
+        &self,
+        _: &str,
+        _: castwright_api::Shot,
+    ) -> Result<Vec<u8>, castwright_api::ScreenshotError> {
+        Err(castwright_api::ScreenshotError::NoSuchSource)
+    }
+    fn size(&self, source: &str) -> Option<(u32, u32)> {
+        (source == "cam").then_some((1280, 720))
+    }
+}
+
 /// An engine-shaped server on a free port; returns its address.
 async fn serve(token: Option<&str>) -> std::net::SocketAddr {
     let controls = Controls {
@@ -115,7 +130,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
             offset_ms: 0,
             peak_db: Some(-18.0),
         })))),
-        screenshots: None,
+        screenshots: Some(Arc::new(Sizes)),
         scene_items: None,
         editor: Some(Arc::new(editing())),
         layouts: None,
@@ -323,6 +338,41 @@ async fn http_post(
         ),
     )
     .await
+}
+
+#[tokio::test]
+async fn the_editor_reads_scenes_sources_and_frame_sizes() {
+    let addr = serve(None).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    next(&mut ws, |v| v["event"] == "hello").await;
+    let label = json!({"op": "set-item", "scene": "scope", "index": 0,
+        "name": "Wide", "locked": true});
+    call(&mut ws, 1, "edit.apply", label).await;
+
+    let c = call(&mut ws, 2, "edit.config", json!({})).await["result"].clone();
+    assert_eq!(c["seq"], 1, "{c}");
+    assert_eq!(c["can_undo"], true);
+    assert_eq!(c["canvas"]["width"], 1920);
+    assert_eq!(c["sources"][0]["id"], "cam");
+    assert_eq!(c["sources"][0]["kind"], "test-pattern");
+    let item = &c["scenes"][0]["items"][0];
+    assert_eq!(
+        (&item["source"], &item["name"], &item["locked"]),
+        (&json!("cam"), &json!("Wide"), &json!(true))
+    );
+    assert_eq!(c["sizes"], json!({"cam": [1280, 720]}));
+    assert!(c.get("outputs").is_none());
+
+    // The same over HTTP.
+    let (code, body) = raw(
+        addr,
+        "GET /edit/config HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".into(),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"sizes\""), "{body}");
 }
 
 #[tokio::test]

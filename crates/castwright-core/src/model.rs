@@ -366,6 +366,10 @@ pub struct Scene {
 /// One layer in a scene: a source or a nested scene, placed on the canvas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneItem {
+    /// The layer's own label in the editor. Without one it goes by its source's (or nested
+    /// scene's) name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Exactly one of `source` or `scene` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Id>,
@@ -391,6 +395,9 @@ pub struct SceneItem {
     /// What to show while the item's source is offline. Wins over the source's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
+    /// Locked in the editor: it can't be moved or resized there. The program ignores it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -497,6 +504,9 @@ fn yes() -> bool {
 }
 fn is_true(v: &bool) -> bool {
     *v
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Position and size on the canvas, in canvas pixels.
