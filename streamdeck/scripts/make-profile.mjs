@@ -11,7 +11,7 @@ import { deflateRawSync } from "node:zlib";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const layout = JSON.parse(readFileSync(join(root, "profiles", "mk2.json"), "utf8"));
-const plugin = JSON.parse(readFileSync(join(root, "com.castwright.deck.sdPlugin", "manifest.json"), "utf8"));
+const plugin = JSON.parse(readFileSync(join(root, "com.castwright.streamdeck.sdPlugin", "manifest.json"), "utf8"));
 
 /** A stable UUID from a name, so rebuilding the profile doesn't churn it. */
 function uuid(name) {
@@ -125,6 +125,6 @@ function zip(entries) {
   return Buffer.concat([...locals, cd, end]);
 }
 
-const out = join(root, "com.castwright.deck.sdPlugin", `${layout.name}.streamDeckProfile`);
+const out = join(root, "com.castwright.streamdeck.sdPlugin", `${layout.name}.streamDeckProfile`);
 writeFileSync(out, zip(files));
 console.log(`wrote ${out}`);

@@ -63,10 +63,18 @@ jobs:
           cache: npm
           cache-dependency-path: streamdeck/package-lock.json
       - run: npm ci
+      - run: node scripts/sync-version.mjs --check
       - run: npm run typecheck
       - run: npm run build
-      - run: npx streamdeck validate com.castwright.deck.sdPlugin
+      - run: npm run validate
       - run: npm test
+      - name: Pack the .streamDeckPlugin
+        run: npx streamdeck pack com.castwright.streamdeck.sdPlugin --force -o dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: com.castwright.streamdeck.streamDeckPlugin
+          path: streamdeck/dist/com.castwright.streamdeck.streamDeckPlugin
+          if-no-files-found: error
 
   browser-helper:
     name: browser helper (CEF)

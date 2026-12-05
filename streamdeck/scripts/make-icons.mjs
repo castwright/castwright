@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Draws the plugin's static icons (action list, default key images) as SVG. The live key faces
 // are drawn at runtime by src/keys/face.ts; these show before the engine answers.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..", "com.castwright.deck.sdPlugin", "imgs");
+const root = join(dirname(fileURLToPath(import.meta.url)), "..", "com.castwright.streamdeck.sdPlugin", "imgs");
 
 const glyphs = {
   golive: `<circle cx="72" cy="72" r="30" fill="#d0021b"/><circle cx="72" cy="72" r="44" fill="none" stroke="#d0021b" stroke-width="8"/>`,
@@ -31,6 +31,13 @@ for (const [name, g] of Object.entries(glyphs)) {
   write(join(root, "actions", name, "icon.svg"), wrap(g, 20));
   write(join(root, "actions", name, "key.svg"), wrap(g, 72, "#1c1c1e"));
 }
-const logo = `<rect x="14" y="14" width="116" height="116" rx="26" fill="#d0021b"/><text x="72" y="96" font-family="Helvetica" font-weight="800" font-size="72" fill="#fff" text-anchor="middle">C</text>`;
-write(join(root, "plugin", "category.svg"), wrap(`<text x="72" y="104" font-family="Helvetica" font-weight="800" font-size="100" fill="#fff" text-anchor="middle">C</text>`, 28));
-write(join(root, "profile", "icon.svg"), wrap(logo, 72));
+// The category and profile icons come from the project logo (assets/logos/icon-small.svg): the
+// profile's in colour, the category's in white only, as Stream Deck's sidebar wants.
+const small = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "assets", "logos", "icon-small.svg"), "utf8");
+write(join(root, "profile", "icon.svg"), small.replace(/<!--[\s\S]*?-->\s*/, ""));
+const mono = small
+  .replace(/<!--[\s\S]*?-->\s*/, "")
+  .replace(/<rect width="16" height="16"[^>]*\/>\s*/, "")
+  .replace(/#[0-9a-f]{6}/gi, "#ffffff")
+  .replace('width="16" height="16"', 'width="28" height="28"');
+write(join(root, "plugin", "category.svg"), mono);

@@ -3,7 +3,7 @@ import commonjs from "@rollup/plugin-commonjs";
 import nodeResolve from "@rollup/plugin-node-resolve";
 import typescript from "@rollup/plugin-typescript";
 
-const sdPlugin = "com.castwright.deck.sdPlugin";
+const sdPlugin = "com.castwright.streamdeck.sdPlugin";
 
 /** @type {import("rollup").RollupOptions} */
 export default {

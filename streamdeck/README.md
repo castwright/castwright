@@ -21,7 +21,7 @@ Page 2 is Stream Deck's own Next/Previous Page.
 
 ## Setup
 
-1. Install the plugin (`npm run pack` builds `dist/com.castwright.deck.streamDeckPlugin`; double-click it). The **Castwright MK.2** profile comes with it.
+1. Install the plugin: download `com.castwright.streamdeck.streamDeckPlugin` from a `streamdeck-v*` release (or build it with `npm run pack`, into `dist/`) and double-click it. The **Castwright MK.2** profile comes with it.
 2. Select any Castwright key and fill in **Engine (all keys)**: the engine's host, port (`4466`), and API token. The token is the part after `#token=` in `castwright-engine control-url` on the engine machine.
 3. The engine has to listen on the LAN for this, not just loopback: `CASTWRIGHT_BIND=0.0.0.0:4466` (or the machine's LAN address).
 
@@ -29,13 +29,19 @@ The host and token live in the plugin's global settings — Stream Deck keeps th
 
 The default profile expects BENCH's scene ids (`starting-soon`, `overhead-camera`, `scope-camera`, …), a `brb` scene for the slate, and `mic` and `music` strips. A key whose scene or strip the engine doesn't have says `NO SCENE` or `NO STRIP`; pick another from its inspector.
 
+## Releases
+
+The plugin versions on its own. release-please treats `streamdeck/` as its own component: `feat`/`fix` commits that touch it go into a `streamdeck-vX.Y.Z` release, separate from the engine's `vX.Y.Z`. The release workflow attaches the packed `.streamDeckPlugin`, and CI packs one on every PR as an artifact.
+
+`package.json` holds the version. Stream Deck wants four parts in `manifest.json`, so `scripts/sync-version.mjs` writes `X.Y.Z.0` there (the build runs it, CI checks it, and the release workflow runs it on the release PR).
+
 ## Developing
 
 ```bash
 npm ci
 npm test          # unit tests, the client against a stand-in engine, and the built plugin
 npm run build     # bin/plugin.js and the profile
-npm run watch     # rebuild and restart the plugin on save (needs `npx streamdeck link com.castwright.deck.sdPlugin` once)
+npm run watch     # rebuild and restart the plugin on save (needs `npx streamdeck link com.castwright.streamdeck.sdPlugin` once)
 ```
 
 - `src/engine/` — the connection and the state built from the engine's events. Losing the connection wipes the state.

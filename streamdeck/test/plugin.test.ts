@@ -10,10 +10,10 @@ import { WebSocketServer, type WebSocket } from "ws";
 
 import { startFakeEngine, type FakeEngine } from "../scripts/fake-engine.mjs";
 
-const dir = join(__dirname, "..", "com.castwright.deck.sdPlugin");
+const dir = join(__dirname, "..", "com.castwright.streamdeck.sdPlugin");
 const bundle = join(dir, "bin", "plugin.js");
 const TOKEN = "plugin-test-token";
-const PLUGIN = "com.castwright.deck";
+const PLUGIN = "com.castwright.streamdeck";
 
 /** What each key last drew, as the text in its SVG. */
 const faces = new Map<string, string>();

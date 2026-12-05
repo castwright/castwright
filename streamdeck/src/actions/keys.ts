@@ -40,7 +40,7 @@ const PREFLIGHT_EVERY_MS = 20_000;
 const ERROR_SHOWN_MS = 6_000;
 
 /** Hold to go live, hold to end. Shows the clock on air and preflight problems off air. */
-@action({ UUID: "com.castwright.deck.golive" })
+@action({ UUID: "com.castwright.streamdeck.golive" })
 export class GoLive extends Ticking<GoLiveSettings> {
   private holds = new Map<string, Hold>();
   private view = new Map<string, GoLiveView>();
@@ -153,7 +153,7 @@ function switchParams(scene: string, s: SceneSettings) {
 }
 
 /** Put a scene on program; lit while it's there. */
-@action({ UUID: "com.castwright.deck.scene" })
+@action({ UUID: "com.castwright.streamdeck.scene" })
 export class Scene extends EngineAction<SceneSettings> {
   protected face(s: EngineState, settings: SceneSettings): Face {
     return faces.scene(s, settings.scene ?? "", settings.label);
@@ -167,7 +167,7 @@ export class Scene extends EngineAction<SceneSettings> {
 }
 
 /** The BRB slate: press to cut to it, press again to go back to the scene it replaced. */
-@action({ UUID: "com.castwright.deck.slate" })
+@action({ UUID: "com.castwright.streamdeck.slate" })
 export class Slate extends EngineAction<SceneSettings> {
   private back = new Map<string, string>();
 
@@ -196,7 +196,7 @@ export class Slate extends EngineAction<SceneSettings> {
 type StripSettings = { source?: string; label?: string; mode?: faces.VolumeMode; stepDb?: number };
 
 /** Mute and unmute a strip (the mic by default). */
-@action({ UUID: "com.castwright.deck.mute" })
+@action({ UUID: "com.castwright.streamdeck.mute" })
 export class Mute extends EngineAction<StripSettings> {
   protected face(s: EngineState, settings: StripSettings): Face {
     return faces.mute(s, settings.source || "mic", settings.label);
@@ -211,7 +211,7 @@ export class Mute extends EngineAction<StripSettings> {
 }
 
 /** Step a strip's volume up or down (the music by default), or mute it. */
-@action({ UUID: "com.castwright.deck.volume" })
+@action({ UUID: "com.castwright.streamdeck.volume" })
 export class Volume extends EngineAction<StripSettings> {
   protected face(s: EngineState, settings: StripSettings): Face {
     return faces.volume(s, settings.source || "music", settings.mode ?? "up", settings.label);
@@ -233,7 +233,7 @@ export class Volume extends EngineAction<StripSettings> {
 // ---------------------------------------------------------------------------------------------
 
 /** Start and stop recording, on air or off. */
-@action({ UUID: "com.castwright.deck.record" })
+@action({ UUID: "com.castwright.streamdeck.record" })
 export class Rec extends Ticking<Empty> {
   private pending = false;
 
@@ -258,7 +258,7 @@ export class Rec extends Ticking<Empty> {
 // ---------------------------------------------------------------------------------------------
 
 /** Health at a glance; press to step through what's down. */
-@action({ UUID: "com.castwright.deck.status" })
+@action({ UUID: "com.castwright.streamdeck.status" })
 export class Status extends EngineAction<Empty> {
   private page = 0;
 
@@ -277,7 +277,7 @@ export class Status extends EngineAction<Empty> {
 }
 
 /** Rig profile switch. A stub until rig profiles land (castwright/castwright#166). */
-@action({ UUID: "com.castwright.deck.profile" })
+@action({ UUID: "com.castwright.streamdeck.profile" })
 export class Profile extends EngineAction<{ profile?: string }> {
   protected face(s: EngineState, settings: { profile?: string }): Face {
     return faces.profile(s, settings.profile);
