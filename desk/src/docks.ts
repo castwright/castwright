@@ -158,7 +158,15 @@ export function keepDocks(api: DockviewApi): void {
 export function wireDocks(): void {
   if (!inTauri()) return;
   document.addEventListener("dragstart", () => { dragging = true; placeDocks(); }, true);
-  document.addEventListener("dragend", () => { dragging = false; setTimeout(() => placeDocks(), 50); }, true);
+  // A drop that moves the dragged tab takes its element out of the page, so `dragend` may never
+  // reach the document: `drop` ends it too, and so does the first move with no button held
+  // (WebKitGTK sends moves with the button down as a drag starts).
+  const dragDone = (e: Event) => {
+    if (!dragging || (e.type === "mousemove" && (e as MouseEvent).buttons !== 0)) return;
+    dragging = false;
+    setTimeout(() => placeDocks(), 50);
+  };
+  for (const t of ["dragend", "drop", "mousemove", "pointerdown"]) document.addEventListener(t, dragDone, true);
   window.addEventListener("resize", () => placeDocks());
   void listen<{ id: string; popped: boolean }>("dock-state", (e) => live.get(e.payload.id)?.setPopped(e.payload.popped));
 }
