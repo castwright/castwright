@@ -154,7 +154,16 @@ impl Api {
         }
         // A broadcast is a video too, and only the video has tags.
         let v = self.get("videos", &[("part", "snippet"), ("id", id)])?;
+        let category = match v["items"][0]["snippet"]["categoryId"].as_str() {
+            Some(c) => self
+                .categories(&[("id", c)])
+                .ok()
+                .and_then(|l| l.into_iter().next().map(|(_, name)| name))
+                .unwrap_or_else(|| c.to_string()),
+            None => String::new(),
+        };
         Ok(Info {
+            category,
             broadcast: id.to_string(),
             title: b["snippet"]["title"].as_str().unwrap_or_default().into(),
             description: b["snippet"]["description"]
@@ -194,7 +203,12 @@ impl Api {
                 json!({ "id": id, "status": writable_status(&status) }),
             )?;
         }
-        if let Some(tags) = &u.tags {
+        if u.tags.is_some() || u.category.is_some() {
+            let category = u
+                .category
+                .as_deref()
+                .map(|c| self.category_id(c))
+                .transpose()?;
             // After the title: videos.update writes the whole snippet, title included.
             let v = self.get("videos", &[("part", "snippet"), ("id", id)])?;
             let snippet = &v["items"][0]["snippet"];
@@ -204,10 +218,40 @@ impl Api {
             self.put(
                 "videos",
                 &[("part", "snippet")],
-                json!({ "id": id, "snippet": video_snippet(snippet, tags) }),
+                json!({ "id": id, "snippet": video_snippet(snippet, u.tags.as_deref(), category.as_deref()) }),
             )?;
         }
         self.info(id)
+    }
+
+    /// Video categories as (id, name), filtered by `query` (`id`, or `regionCode`).
+    fn categories(&self, query: &[(&str, &str)]) -> Result<Vec<(String, String)>, String> {
+        let mut q = vec![("part", "snippet")];
+        q.extend_from_slice(query);
+        let l = self.get("videoCategories", &q)?;
+        Ok(l["items"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| {
+                        Some((
+                            c["id"].as_str()?.to_string(),
+                            c["snippet"]["title"].as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The id of the category `name` (or `name` itself, if it's already an id).
+    fn category_id(&self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(name.to_string());
+        }
+        let all = self.categories(&[("regionCode", "US")])?;
+        pick_category(&all, name)
     }
 
     /// The signed-in channel's title.
@@ -412,7 +456,7 @@ fn load() -> Result<Credentials, String> {
     })
 }
 
-/// A broadcast's title, description, privacy and tags.
+/// A broadcast's title, description, privacy, tags and category.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct Info {
     pub broadcast: String,
@@ -420,6 +464,8 @@ pub struct Info {
     pub description: String,
     pub privacy: String,
     pub tags: Vec<String>,
+    /// The category's name, like `Science & Technology`.
+    pub category: String,
 }
 
 /// A change to a broadcast's info. Fields left `None` stay as they are.
@@ -431,6 +477,8 @@ pub struct InfoUpdate {
     /// `public`, `unlisted` or `private`.
     pub privacy: Option<String>,
     pub tags: Option<Vec<String>>,
+    /// A video category, by name (`Science & Technology`) or id (`28`).
+    pub category: Option<String>,
 }
 
 impl InfoUpdate {
@@ -441,6 +489,7 @@ impl InfoUpdate {
         self.description = later.description.or(self.description.take());
         self.privacy = later.privacy.or(self.privacy.take());
         self.tags = later.tags.or(self.tags.take());
+        self.category = later.category.or(self.category.take());
     }
 
     /// YouTube's rules, checked here so the answer says which field is wrong.
@@ -455,6 +504,9 @@ impl InfoUpdate {
             if t.contains(['<', '>']) {
                 return Err("the title can't have < or >".into());
             }
+        }
+        if self.category.as_ref().is_some_and(|c| c.trim().is_empty()) {
+            return Err("the category can't be empty".into());
         }
         if let Some(d) = &self.description {
             if d.len() > 5000 {
@@ -527,9 +579,23 @@ fn writable_status(current: &Value) -> Value {
     s
 }
 
-/// A video's snippet to send back with `tags`: `videos.update` replaces the whole snippet and
-/// needs the title and category, so everything writable is kept as it was.
-fn video_snippet(current: &Value, tags: &[String]) -> Value {
+/// The id of the category called `name` (any case) among `all`, or why there's none.
+fn pick_category(all: &[(String, String)], name: &str) -> Result<String, String> {
+    all.iter()
+        .find(|(_, n)| n.eq_ignore_ascii_case(name))
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| {
+            let names: Vec<_> = all.iter().map(|(_, n)| n.as_str()).collect();
+            format!(
+                "YouTube has no category called `{name}` (there's {})",
+                names.join(", ")
+            )
+        })
+}
+
+/// A video's snippet to send back with new `tags` and `category`: `videos.update` replaces
+/// the whole snippet and needs the title and category, so everything writable is kept as it was.
+fn video_snippet(current: &Value, tags: Option<&[String]>, category: Option<&str>) -> Value {
     let mut s = serde_json::Map::new();
     for k in [
         "title",
@@ -542,7 +608,18 @@ fn video_snippet(current: &Value, tags: &[String]) -> Value {
             s.insert(k.into(), current[k].clone());
         }
     }
-    s.insert("tags".into(), json!(tags));
+    match tags {
+        Some(t) => {
+            s.insert("tags".into(), json!(t));
+        }
+        None if !current["tags"].is_null() => {
+            s.insert("tags".into(), current["tags"].clone());
+        }
+        None => {}
+    }
+    if let Some(c) = category {
+        s.insert("categoryId".into(), json!(c));
+    }
     Value::Object(s)
 }
 
@@ -906,9 +983,20 @@ mod tests {
         let video = json!({"title": "New", "description": "D", "categoryId": "28", "channelId": "c",
                            "tags": ["old"], "liveBroadcastContent": "upcoming"});
         assert_eq!(
-            video_snippet(&video, &["repair".into()]),
+            video_snippet(&video, Some(&["repair".into()]), None),
             json!({"title": "New", "description": "D", "categoryId": "28", "tags": ["repair"]})
         );
+        assert_eq!(
+            video_snippet(&video, None, Some("27")),
+            json!({"title": "New", "description": "D", "categoryId": "27", "tags": ["old"]})
+        );
+        let all = [
+            ("27".to_string(), "Education".to_string()),
+            ("28".to_string(), "Science & Technology".to_string()),
+        ];
+        assert_eq!(pick_category(&all, "science & technology"), Ok("28".into()));
+        let e = pick_category(&all, "Repair").unwrap_err();
+        assert!(e.contains("Education, Science & Technology"), "{e}");
         assert_eq!(
             writable_status(
                 &json!({"privacyStatus": "unlisted", "lifeCycleStatus": "ready",

@@ -165,6 +165,7 @@ impl Platforms {
             "description": p.description.unwrap_or_default(),
             "privacy": p.privacy.unwrap_or_default(),
             "tags": p.tags.unwrap_or_default(),
+            "category": p.category.unwrap_or_default(),
         })
     }
 }
