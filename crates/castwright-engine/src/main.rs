@@ -274,20 +274,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let config = match std::env::var("CASTWRIGHT_CONFIG") {
+    // The config as written, for editing and saving back; the engine runs it with paths
+    // resolved.
+    let doc = match std::env::var("CASTWRIGHT_CONFIG") {
         Ok(path) => {
-            let c = Config::load(path.as_ref())?;
+            let d = castwright_core::edit::Document::open(path.as_ref())?;
+            let c = d.config();
             info!(%path, sources = c.sources.len(), scenes = c.scenes.len(), "config loaded");
-            c
+            d
         }
-        Err(_) => Config::new(),
+        Err(_) => castwright_core::edit::Document::unsaved(Config::new()),
     };
+    #[allow(unused_mut)] // only Linux settles the compositor
+    let mut config = doc.resolved();
     #[cfg(target_os = "linux")]
-    let config = {
-        let mut config = config;
-        choose_compositor(&mut config.canvas);
-        config
-    };
+    choose_compositor(&mut config.canvas);
+    #[cfg(not(target_os = "linux"))]
+    drop(doc);
+    #[cfg(target_os = "linux")]
+    let current: Current = Arc::new(std::sync::RwLock::new(Arc::new(config.clone())));
+    #[cfg(target_os = "linux")]
+    let mut program_control: Option<Arc<castwright_media::compositor::ProgramControl>> = None;
 
     let catalog = catalog(&config);
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
@@ -325,8 +332,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sup.add("program", unit, now);
                     program = Some(switch);
                     program_frames = Some(still);
-                    scene_items = Some(Arc::new(Items::new(&config, control.clone())));
-                    tokio::spawn(follow_program(config.clone(), control, mix));
+                    scene_items = Some(Arc::new(Items {
+                        current: current.clone(),
+                        control: control.clone(),
+                    }));
+                    tokio::spawn(follow_program(current.clone(), control.clone(), mix));
+                    program_control = Some(control);
                 }
                 Err(e) => warn!("no program compositor: {e}"),
             }
@@ -352,6 +363,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }));
     #[cfg(not(target_os = "linux"))]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = None;
+    #[cfg(target_os = "linux")]
+    let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
+        doc: Mutex::new(doc),
+        current,
+        control: program_control,
+        supervisor: supervisor.clone(),
+        compositor: config.canvas.compositor,
+    }));
+    #[cfg(not(target_os = "linux"))]
+    let editor: Option<Arc<dyn castwright_api::Editor>> = None;
 
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     {
@@ -391,6 +412,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             live,
             screenshots,
             scene_items,
+            editor,
             token: Some(token),
             catalog,
         },
@@ -687,7 +709,7 @@ fn scene_layers(
 /// helper (whose pages open active) catches up.
 #[cfg(target_os = "linux")]
 async fn follow_program(
-    config: Config,
+    current: Current,
     control: Arc<castwright_media::compositor::ProgramControl>,
     mix: Arc<castwright_media::mixer::MixerControl>,
 ) {
@@ -699,6 +721,7 @@ async fn follow_program(
     loop {
         interval.tick().await;
         let now = Instant::now();
+        let config = current.read().unwrap().clone();
         let showing: Vec<castwright_core::model::Id> = control
             .showing(now)
             .into_iter()
@@ -782,50 +805,49 @@ impl castwright_api::Screenshots for Stills {
     }
 }
 
-/// Scene items for the API: each scene's own items from the config, shown or hidden on the
-/// running compositor.
+/// The config the engine is running now: edits swap in a new one.
+#[cfg(target_os = "linux")]
+type Current = Arc<std::sync::RwLock<Arc<Config>>>;
+
+/// Scene items for the API: each scene's own items from the current config, shown or hidden
+/// on the running compositor.
 #[cfg(target_os = "linux")]
 struct Items {
-    /// Per scene id: each item's index in the scene, its source or nested scene id, its name,
-    /// and whether it's a scene.
-    scenes: std::collections::BTreeMap<String, Vec<(usize, String, String, bool)>>,
+    current: Current,
     control: Arc<castwright_media::compositor::ProgramControl>,
 }
 
 #[cfg(target_os = "linux")]
 impl Items {
-    fn new(config: &Config, control: Arc<castwright_media::compositor::ProgramControl>) -> Self {
+    /// A scene's items: index, source or nested scene id, name, and whether it's a scene.
+    fn of(&self, scene: &str) -> Option<Vec<(usize, String, String, bool)>> {
         use castwright_core::model::ItemTarget;
-        let scenes = config
-            .scenes
-            .iter()
-            .map(|scene| {
-                let items = scene
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| match item.target()? {
-                        ItemTarget::Source(id) => {
-                            let name = config.source(id).map_or(id.as_str(), |s| &s.name);
-                            Some((i, id.as_str().to_string(), name.to_string(), false))
-                        }
-                        ItemTarget::Scene(id) => {
-                            let name = config.scene(id).map_or(id.as_str(), |s| &s.name);
-                            Some((i, id.as_str().to_string(), name.to_string(), true))
-                        }
-                    })
-                    .collect();
-                (scene.id.as_str().to_string(), items)
-            })
-            .collect();
-        Self { scenes, control }
+        let config = self.current.read().unwrap().clone();
+        let scene = config.scenes.iter().find(|s| s.id.as_str() == scene)?;
+        Some(
+            scene
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| match item.target()? {
+                    ItemTarget::Source(id) => {
+                        let name = config.source(id).map_or(id.as_str(), |s| &s.name);
+                        Some((i, id.as_str().to_string(), name.to_string(), false))
+                    }
+                    ItemTarget::Scene(id) => {
+                        let name = config.scene(id).map_or(id.as_str(), |s| &s.name);
+                        Some((i, id.as_str().to_string(), name.to_string(), true))
+                    }
+                })
+                .collect(),
+        )
     }
 }
 
 #[cfg(target_os = "linux")]
 impl castwright_api::SceneItems for Items {
     fn items(&self, scene: &str) -> Option<Vec<castwright_api::SceneItemInfo>> {
-        let items = self.scenes.get(scene)?;
+        let items = self.of(scene)?;
         Some(
             items
                 .iter()
@@ -844,8 +866,7 @@ impl castwright_api::SceneItems for Items {
 
     fn set_enabled(&self, scene: &str, id: u32, enabled: bool) -> Result<(), String> {
         let known = self
-            .scenes
-            .get(scene)
+            .of(scene)
             .is_some_and(|items| items.iter().any(|(i, ..)| *i as u32 + 1 == id));
         if !known {
             return Err(format!("no item {id} in scene `{scene}`"));
@@ -854,6 +875,112 @@ impl castwright_api::SceneItems for Items {
             .set_item_shown(scene, id as usize - 1, enabled)?;
         info!(%scene, item = id, enabled, "scene item");
         Ok(())
+    }
+}
+
+/// Live editing: the config document, and everything running from it. Each edit is tried on
+/// the running engine before the document keeps it.
+#[cfg(target_os = "linux")]
+struct Editor {
+    doc: Mutex<castwright_core::edit::Document>,
+    current: Current,
+    control: Option<Arc<castwright_media::compositor::ProgramControl>>,
+    supervisor: Arc<Mutex<Supervisor>>,
+    /// The compositor the engine settled on at start (wgpu may have fallen back to GL).
+    compositor: castwright_core::model::CompositorKind,
+}
+
+#[cfg(target_os = "linux")]
+impl Editor {
+    /// Bring the running engine in line with `next`: the compositor's scenes first (the one
+    /// step that can refuse), then sources started, restarted or stopped.
+    fn run(&self, next: &Config) -> Result<(), String> {
+        use castwright_media::compositor::PadPlan;
+        let mut next = next.clone();
+        next.canvas.compositor = self.compositor;
+        let old = self.current.read().unwrap().clone();
+        if let Some(control) = &self.control {
+            let scenes: Vec<_> = next
+                .scenes
+                .iter()
+                .map(|s| scene_layers(&next, &s.id))
+                .collect();
+            control.replace_plan(PadPlan::new(&scenes)).map_err(|e| {
+                if self.compositor == castwright_core::model::CompositorKind::Gl {
+                    format!("{e}: the GL compositor can't take scene edits while running")
+                } else {
+                    e
+                }
+            })?;
+        }
+        let mut sup = self.supervisor.lock().unwrap();
+        let now = Instant::now();
+        for source in &next.sources {
+            let before = old.source(&source.id);
+            if before == Some(source) {
+                continue;
+            }
+            if before.is_some() {
+                sup.remove(source.id.as_str());
+            } else if source.audio == castwright_core::model::AudioPolicy::Use
+                && !source.kind.has_video()
+            {
+                warn!(source = %source.id, "a new audio source is mixed after a restart");
+            }
+            match source_unit(source, &next.canvas) {
+                Some(unit) => sup.add(source.id.as_str(), unit, now),
+                None => warn!(source = %source.id, "this build can't run that source kind yet"),
+            }
+            info!(source = %source.id, "source {}", if before.is_some() { "restarted" } else { "added" });
+        }
+        for source in &old.sources {
+            if next.source(&source.id).is_none() {
+                sup.remove(source.id.as_str());
+                info!(source = %source.id, "source removed");
+            }
+        }
+        drop(sup);
+        *self.current.write().unwrap() = Arc::new(next);
+        Ok(())
+    }
+
+    fn done(
+        &self,
+        r: Result<castwright_core::edit::Change, castwright_core::edit::EditError>,
+    ) -> Result<castwright_core::edit::Change, String> {
+        let change = r.map_err(|e| e.to_string())?;
+        info!(seq = change.seq, kind = ?change.kind, "scene edit");
+        if let Some(e) = &change.save_error {
+            warn!("the edit applies but wasn't saved: {e}");
+        }
+        Ok(change)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl castwright_api::Editor for Editor {
+    fn state(&self) -> castwright_api::EditState {
+        let d = self.doc.lock().unwrap();
+        castwright_api::EditState {
+            seq: d.seq(),
+            can_undo: d.can_undo(),
+            can_redo: d.can_redo(),
+        }
+    }
+    fn apply(
+        &self,
+        op: castwright_core::edit::Op,
+    ) -> Result<castwright_core::edit::Change, String> {
+        let r = self.doc.lock().unwrap().apply_with(op, |c| self.run(c));
+        self.done(r)
+    }
+    fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+        let r = self.doc.lock().unwrap().undo_with(|c| self.run(c));
+        self.done(r)
+    }
+    fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+        let r = self.doc.lock().unwrap().redo_with(|c| self.run(c));
+        self.done(r)
     }
 }
 

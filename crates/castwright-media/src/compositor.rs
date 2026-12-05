@@ -313,8 +313,12 @@ impl PadPlan {
 }
 
 /// Switches the program scene. Shared between the compositor and the API.
+///
+/// Lock order: `state`, then `plan`, then `hidden`.
 pub struct ProgramControl {
-    plan: PadPlan,
+    plan: std::sync::RwLock<Arc<PadPlan>>,
+    /// The compositor can take a new plan while it runs (wgpu). GL's mixer pads are fixed.
+    replannable: AtomicBool,
     state: std::sync::Mutex<SwitchState>,
     /// (scene, item) pairs hidden now.
     hidden: std::sync::Mutex<BTreeSet<(usize, usize)>>,
@@ -330,7 +334,8 @@ impl ProgramControl {
     pub fn new(plan: PadPlan, start: usize) -> Self {
         Self {
             hidden: std::sync::Mutex::new(plan.hidden.clone()),
-            plan,
+            plan: std::sync::RwLock::new(Arc::new(plan)),
+            replannable: Default::default(),
             state: std::sync::Mutex::new(SwitchState {
                 current: start,
                 fade: None,
@@ -338,16 +343,19 @@ impl ProgramControl {
         }
     }
 
+    fn scene_index(&self, scene: &str) -> Option<usize> {
+        self.plan().scene_index(scene)
+    }
+
     /// Whether item `item` of `scene` is shown. `None`: no such scene.
     pub fn item_shown(&self, scene: &str, item: usize) -> Option<bool> {
-        let s = self.plan.scene_index(scene)?;
+        let s = self.scene_index(scene)?;
         Some(!self.hidden.lock().unwrap().contains(&(s, item)))
     }
 
     /// Show or hide item `item` of `scene`; it takes effect on the next frame, as a cut.
     pub fn set_item_shown(&self, scene: &str, item: usize, shown: bool) -> Result<(), String> {
         let s = self
-            .plan
             .scene_index(scene)
             .ok_or_else(|| format!("no scene `{scene}`"))?;
         let mut hidden = self.hidden.lock().unwrap();
@@ -359,17 +367,44 @@ impl ProgramControl {
         Ok(())
     }
 
-    pub fn plan(&self) -> &PadPlan {
-        &self.plan
+    /// The plan in use now. A [`Self::replace_plan`] swaps in a new one.
+    pub fn plan(&self) -> Arc<PadPlan> {
+        self.plan.read().unwrap().clone()
+    }
+
+    /// Let [`Self::replace_plan`] work: the compositor redraws from whatever plan is current.
+    pub fn allow_replan(&self) {
+        self.replannable.store(true, Ordering::Relaxed);
+    }
+
+    /// Swap in a new plan (scenes edited while running). The scene on program stays on, by
+    /// id, and a fade in progress finishes as a cut. Items hidden at runtime go back to what
+    /// the new plan says. Refused if the scene on program isn't in it.
+    pub fn replace_plan(&self, plan: PadPlan) -> Result<(), String> {
+        if !self.replannable.load(Ordering::Relaxed) {
+            return Err("this compositor takes scene edits on restart".into());
+        }
+        let mut st = self.state.lock().unwrap();
+        let mut current = self.plan.write().unwrap();
+        let on = &current.scenes[st.current].0;
+        let index = plan
+            .scene_index(on)
+            .ok_or_else(|| format!("scene `{on}` is on program"))?;
+        *st = SwitchState {
+            current: index,
+            fade: None,
+        };
+        *self.hidden.lock().unwrap() = plan.hidden.clone();
+        *current = Arc::new(plan);
+        Ok(())
     }
 
     /// Put `scene` on program.
     pub fn switch(&self, scene: &str, transition: Transition) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
         let next = self
-            .plan
             .scene_index(scene)
             .ok_or_else(|| format!("no scene `{scene}`"))?;
-        let mut st = self.state.lock().unwrap();
         if next == st.current {
             return Ok(());
         }
@@ -383,30 +418,40 @@ impl ProgramControl {
 
     /// The scene on program.
     pub fn current(&self) -> String {
-        self.plan.scenes[self.state.lock().unwrap().current]
-            .0
-            .clone()
+        let st = self.state.lock().unwrap();
+        self.plan().scenes[st.current].0.clone()
     }
 
     /// Every scene, in config order.
     pub fn scenes(&self) -> Vec<String> {
-        self.plan.scenes.iter().map(|(id, _)| id.clone()).collect()
+        self.plan()
+            .scenes
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// The scenes being shown at `now`: the one on program and, mid-fade, the one fading out.
     pub fn showing(&self, now: Instant) -> Vec<String> {
         let st = *self.state.lock().unwrap();
-        let mut out = vec![self.plan.scenes[st.current].0.clone()];
+        let plan = self.plan();
+        let mut out = vec![plan.scenes[st.current].0.clone()];
         if let Some((from, start, dur)) = st.fade
             && now.duration_since(start) < dur
         {
-            out.push(self.plan.scenes[from].0.clone());
+            out.push(plan.scenes[from].0.clone());
         }
         out
     }
 
     /// Pad alphas and z-orders right now.
     pub fn pad_state(&self, now: Instant) -> Vec<(f64, u32)> {
+        self.frame_state(now).1
+    }
+
+    /// The plan and, for each of its pads, the alpha and z-order right now: read together,
+    /// so they always match.
+    pub fn frame_state(&self, now: Instant) -> (Arc<PadPlan>, Vec<(f64, u32)>) {
         let mut st = self.state.lock().unwrap();
         let from = st.fade.and_then(|(from, start, dur)| {
             let p = now.duration_since(start).as_secs_f64() / dur.as_secs_f64();
@@ -415,8 +460,9 @@ impl ProgramControl {
         if from.is_none() {
             st.fade = None;
         }
-        self.plan
-            .pad_state_hiding(st.current, from, &self.hidden.lock().unwrap())
+        let plan = self.plan();
+        let state = plan.pad_state_hiding(st.current, from, &self.hidden.lock().unwrap());
+        (plan, state)
     }
 }
 
@@ -1202,6 +1248,42 @@ mod tests {
         let done = ctl.pad_state(Instant::now());
         assert_eq!((done[0].0, done[2].0), (0.0, 1.0));
         assert_eq!(ctl.scenes(), ["scope", "overhead"]);
+    }
+
+    #[test]
+    fn a_new_plan_keeps_the_scene_on_program_by_id() {
+        let ctl = ProgramControl::new(PadPlan::new(&bench_scenes()), 1);
+        let mut edited = bench_scenes();
+        edited.reverse();
+        edited[0]
+            .layers
+            .push(layer("logo", 10, 10, 100, 100, 1.0, true));
+        assert!(
+            ctl.replace_plan(PadPlan::new(&edited)).is_err(),
+            "GL-style controls refuse"
+        );
+        ctl.allow_replan();
+        let before = ctl.plan();
+        ctl.replace_plan(PadPlan::new(&edited)).unwrap();
+        assert!(!Arc::ptr_eq(&before, &ctl.plan()));
+        assert_eq!(ctl.current(), "overhead");
+        assert_eq!(ctl.scenes(), ["overhead", "scope"]);
+        let (plan, state) = ctl.frame_state(Instant::now());
+        assert_eq!(state.len(), plan.pads.len());
+        let logo = plan.pads.iter().position(|p| p.source == "logo").unwrap();
+        assert_eq!(state[logo].0, 1.0, "the new layer shows at once");
+
+        ctl.set_item_shown("overhead", 0, false).unwrap();
+        ctl.replace_plan(PadPlan::new(&edited)).unwrap();
+        assert_eq!(
+            ctl.item_shown("overhead", 0),
+            Some(true),
+            "back to the plan's"
+        );
+
+        let without: Vec<_> = edited.into_iter().filter(|s| s.id != "overhead").collect();
+        assert!(ctl.replace_plan(PadPlan::new(&without)).is_err());
+        assert_eq!(ctl.current(), "overhead");
     }
 
     #[test]

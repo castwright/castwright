@@ -153,6 +153,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             })))),
             screenshots: Some(Arc::new(FakeShots)),
             scene_items: Some(Arc::new(FakeItems::new())),
+            editor: None,
             token: None,
             catalog: Catalog {
                 scenes: vec![
