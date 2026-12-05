@@ -1,7 +1,7 @@
 {
   "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
   "Name": "Castwright",
-  "Version": "0.1.0.0",
+  "Version": "0.1.1.0",
   "Author": "Castwright",
   "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording and health.",
   "URL": "https://github.com/castwright/castwright",
