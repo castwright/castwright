@@ -59,15 +59,19 @@ impl MediaCaps {
         let va = has("vapostproc") && has("vajpegdec");
         Self {
             va,
-            va_jpeg: va && va_jpeg_opted_in(std::env::var("CASTWRIGHT_VA_JPEG").ok().as_deref()),
+            va_jpeg: va && env_opt_in("CASTWRIGHT_VA_JPEG"),
             dmabuf: false,
         }
     }
 }
 
-/// Whether `CASTWRIGHT_VA_JPEG` asks for hardware MJPEG decode (`1`, `true`, `yes`, `on`).
-#[cfg(any(feature = "gst", test))]
-fn va_jpeg_opted_in(value: Option<&str>) -> bool {
+/// Whether the environment variable `name` switches an opt-in on (`1`, `true`, `yes`, `on`).
+/// Used for `CASTWRIGHT_VA_JPEG` and `CASTWRIGHT_VA_DMABUF` (castwright/castwright#186).
+pub fn env_opt_in(name: &str) -> bool {
+    opted_in(std::env::var(name).ok().as_deref())
+}
+
+fn opted_in(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
@@ -620,12 +624,12 @@ mod tests {
     }
 
     #[test]
-    fn va_jpeg_is_opt_in() {
+    fn va_switches_are_opt_in() {
         for on in ["1", "true", "YES", " on "] {
-            assert!(va_jpeg_opted_in(Some(on)), "{on}");
+            assert!(opted_in(Some(on)), "{on}");
         }
         for off in [None, Some(""), Some("0"), Some("false"), Some("no")] {
-            assert!(!va_jpeg_opted_in(off), "{off:?}");
+            assert!(!opted_in(off), "{off:?}");
         }
     }
 

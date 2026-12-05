@@ -585,6 +585,13 @@ async fn obs_websocket(
     })
 }
 
+/// Whether VA-decoded frames go to the compositor as DMA-BUFs: only with VA and
+/// `CASTWRIGHT_VA_DMABUF=1` (castwright/castwright#186).
+#[cfg(target_os = "linux")]
+fn va_dmabuf(caps: castwright_media::MediaCaps) -> bool {
+    caps.va && castwright_media::env_opt_in("CASTWRIGHT_VA_DMABUF")
+}
+
 /// The engine's data channel, for data-bound sources: set once, before any source unit.
 static DATA: std::sync::OnceLock<Arc<castwright_core::data::DataStore>> =
     std::sync::OnceLock::new();
@@ -594,10 +601,12 @@ fn source_unit(
     source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     let ctx = media_context();
-    // The compositor imports VA-decoded frames as DMA-BUFs.
+    // VA-decoded frames reach the compositor in system memory (`vapostproc` downloads them)
+    // unless CASTWRIGHT_VA_DMABUF=1: importing them as DMA-BUFs (458c3d0) is the one change
+    // in common to three VCN hangs on the G11 that needed a reboot (castwright/castwright#186).
     let ctx = castwright_media::Context {
         caps: castwright_media::MediaCaps {
-            dmabuf: ctx.caps.va,
+            dmabuf: va_dmabuf(ctx.caps),
             ..ctx.caps
         },
         data: DATA.get().cloned(),
@@ -692,7 +701,7 @@ fn media_context() -> &'static castwright_media::Context {
             .unwrap_or_else(|| "restore-tokens.toml".into());
         info!(path = %path.display(), "window-capture restore tokens");
         let ctx = castwright_media::Context::detect();
-        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, "media");
+        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), "media");
         castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
     })
 }
