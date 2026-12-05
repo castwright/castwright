@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.3](https://github.com/castwright/castwright/compare/castwright-v0.1.2...castwright-v0.1.3) (2026-12-05)
+
+
+### Features
+
+* **engine:** set the Twitch title, category and tags from the API and control page ([31cce43](https://github.com/castwright/castwright/commit/31cce43331e3d7977dddc4a7281cfb0c8a9b8d26))
+* **engine:** set the Twitch title, category and tags from the API and control page ([319ee21](https://github.com/castwright/castwright/commit/319ee2164cdf3639e33f880d9236ab3d738e82a3))
+* **engine:** set the YouTube broadcast's title, description, privacy and tags from stream info ([c979cfb](https://github.com/castwright/castwright/commit/c979cfb3500378b05d0c9f19f73b3c7cedd28c79))
+* **engine:** set the YouTube broadcast's title, description, privacy and tags from stream info ([261539a](https://github.com/castwright/castwright/commit/261539a985e8d077f2020017ee2561c07740ea73))
+
 ## [0.1.2](https://github.com/castwright/castwright/compare/castwright-v0.1.1...castwright-v0.1.2) (2026-12-05)
 
 
