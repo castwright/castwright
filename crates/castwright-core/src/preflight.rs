@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Preflight (§2.17): before going live, check what going live needs and say what's wrong in
+//! plain English. The program scene's sources are up, each stream destination can be reached
+//! and has its key, the recording has room, and the GPU has memory to spare.
+//!
+//! A **fatal** problem means going live would fail or stream nothing useful: an unreachable
+//! destination or a missing key. Going live refuses while one stands, unless forced or
+//! `[preflight] warn_only = true`. A **warning** is worth knowing first but doesn't stop the
+//! stream, like a camera that's offline.
+//!
+//! The checks are pure: the engine supplies the [`Facts`] (unit states, keys, sockets, disk,
+//! GPU), so they test without any of it.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::model::{AudioPolicy, Id, OutputKind};
+
+/// `[preflight]` in the config.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreflightConfig {
+    /// Go live despite fatal problems, only warning about them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warn_only: bool,
+}
+
+impl PreflightConfig {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Fatal,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Area {
+    Source,
+    Destination,
+    Key,
+    Disk,
+    Gpu,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Problem {
+    pub severity: Severity,
+    pub area: Area,
+    /// The source or output it's about (empty for the GPU).
+    pub subject: String,
+    /// What's wrong, in a sentence.
+    pub message: String,
+}
+
+/// A preflight's answer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Report {
+    /// Fatal problems first.
+    pub problems: Vec<Problem>,
+    /// Whether going live refuses while a fatal problem stands.
+    pub refuse: bool,
+}
+
+impl Report {
+    pub fn fatal(&self) -> impl Iterator<Item = &Problem> {
+        self.problems
+            .iter()
+            .filter(|p| p.severity == Severity::Fatal)
+    }
+
+    /// Whether going live may go ahead.
+    pub fn clear(&self) -> bool {
+        !self.refuse || self.fatal().next().is_none()
+    }
+
+    /// The fatal problems as one sentence, for a refusal.
+    pub fn refusal(&self) -> String {
+        let msgs: Vec<&str> = self.fatal().map(|p| p.message.as_str()).collect();
+        format!("Not going live: {}", msgs.join(" "))
+    }
+}
+
+/// How a source is doing, as preflight needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceState {
+    Live,
+    Starting,
+    Down(String),
+}
+
+/// What the checks need to know about the running engine and the machine.
+pub trait Facts {
+    /// A source unit's state; `None` if nothing runs it.
+    fn source(&self, id: &str) -> Option<SourceState>;
+    /// Whether a stream key reference resolves. Never returns the key.
+    fn key(&self, reference: &str) -> Result<(), String>;
+    /// Whether a TCP connection to `host:port` opens.
+    fn reach(&self, host: &str, port: u16) -> Result<(), String>;
+    /// Free bytes where `dir` is (or would be made).
+    fn free_bytes(&self, dir: &Path) -> Result<u64, String>;
+    /// GPU memory used and total, in bytes, if the GPU says.
+    fn vram(&self) -> Option<(u64, u64)>;
+}
+
+/// Hours of recording to have room for before warning.
+pub const RECORD_HOURS: u64 = 3;
+/// Below this much free space a recording is fatal: it would stop within minutes.
+pub const MIN_FREE: u64 = 1 << 30;
+/// Warn when the GPU's memory is fuller than this.
+pub const VRAM_WARN: f64 = 0.9;
+
+/// Check going live with `scene` on program.
+pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
+    let mut problems = Vec::new();
+    let mut add = |severity, area, subject: &str, message: String| {
+        problems.push(Problem {
+            severity,
+            area,
+            subject: subject.to_string(),
+            message,
+        })
+    };
+
+    // The sources the program shows, and every source the mixer hears.
+    let mut seen = BTreeSet::new();
+    let shown = config.layers(scene).into_iter().map(|l| l.source);
+    let heard = config
+        .sources
+        .iter()
+        .filter(|s| !s.kind.has_video() && s.audio == AudioPolicy::Use);
+    for src in shown.chain(heard) {
+        if !seen.insert(src.id.clone()) {
+            continue;
+        }
+        let name = &src.name;
+        match facts.source(src.id.as_str()) {
+            Some(SourceState::Live) => {}
+            Some(SourceState::Starting) => add(
+                Severity::Warning,
+                Area::Source,
+                src.id.as_str(),
+                format!("{name} is still starting."),
+            ),
+            Some(SourceState::Down(why)) => add(
+                Severity::Warning,
+                Area::Source,
+                src.id.as_str(),
+                format!("{name} is offline: {why}."),
+            ),
+            None => add(
+                Severity::Warning,
+                Area::Source,
+                src.id.as_str(),
+                format!("{name} isn't running."),
+            ),
+        }
+    }
+
+    let enabled: Vec<_> = config.outputs.iter().filter(|o| o.enabled).collect();
+    if !enabled
+        .iter()
+        .any(|o| matches!(o.kind, OutputKind::Rtmp { .. } | OutputKind::Srt { .. }))
+    {
+        add(
+            Severity::Warning,
+            Area::Destination,
+            "",
+            "No stream destination is enabled: going live only records.".into(),
+        );
+    }
+    for o in &enabled {
+        let name = &o.name;
+        match &o.kind {
+            OutputKind::Rtmp {
+                url,
+                stream_key_ref,
+            } => {
+                if let Err(e) = facts.key(stream_key_ref) {
+                    add(
+                        Severity::Fatal,
+                        Area::Key,
+                        o.id.as_str(),
+                        format!("{name} has no stream key: {e}."),
+                    );
+                }
+                match rtmp_host_port(url) {
+                    Some((host, port)) => {
+                        if let Err(e) = facts.reach(&host, port) {
+                            add(
+                                Severity::Fatal,
+                                Area::Destination,
+                                o.id.as_str(),
+                                format!("Can't reach {name} ({host}:{port}): {e}."),
+                            );
+                        }
+                    }
+                    None => add(
+                        Severity::Fatal,
+                        Area::Destination,
+                        o.id.as_str(),
+                        format!("{name}'s address isn't an rtmp:// or rtmps:// URL."),
+                    ),
+                }
+            }
+            // SRT is UDP: there's nothing to connect to before the stream starts.
+            OutputKind::Srt { .. } => {}
+            OutputKind::Recording { dir } => {
+                let kbps = config
+                    .encoders
+                    .iter()
+                    .find(|e| e.id == o.encoder)
+                    .map_or(0, |e| u64::from(e.bitrate_kbps));
+                let want = kbps * 1000 / 8 * 3600 * RECORD_HOURS;
+                match facts.free_bytes(dir) {
+                    Err(e) => add(
+                        Severity::Fatal,
+                        Area::Disk,
+                        o.id.as_str(),
+                        format!("{name} can't record to {}: {e}.", dir.display()),
+                    ),
+                    Ok(free) if free < MIN_FREE => add(
+                        Severity::Fatal,
+                        Area::Disk,
+                        o.id.as_str(),
+                        format!("{name} has only {} free at {}.", size(free), dir.display()),
+                    ),
+                    Ok(free) if free < want => add(
+                        Severity::Warning,
+                        Area::Disk,
+                        o.id.as_str(),
+                        format!(
+                            "{name} has {} free at {}: under {RECORD_HOURS} hours at {kbps} kbps.",
+                            size(free),
+                            dir.display()
+                        ),
+                    ),
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    if let Some((used, total)) = facts.vram()
+        && total > 0
+        && used as f64 / total as f64 > VRAM_WARN
+    {
+        add(
+            Severity::Warning,
+            Area::Gpu,
+            "",
+            format!(
+                "The GPU's memory is {}% full ({} of {}).",
+                used * 100 / total,
+                size(used),
+                size(total)
+            ),
+        );
+    }
+
+    problems.sort_by_key(|p| p.severity);
+    Report {
+        problems,
+        refuse: !config.preflight.warn_only,
+    }
+}
+
+/// The host and port an RTMP(S) URL connects to.
+pub fn rtmp_host_port(url: &str) -> Option<(String, u16)> {
+    let (rest, default) = if let Some(r) = url.strip_prefix("rtmps://") {
+        (r, 443)
+    } else {
+        (url.strip_prefix("rtmp://")?, 1935)
+    };
+    let authority = rest.split('/').next()?;
+    let authority = authority.rsplit('@').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None => default,
+        };
+        return Some((host.to_string(), port));
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
+        None => Some((authority.to_string(), default)),
+    }
+}
+
+fn size(bytes: u64) -> String {
+    const GB: f64 = (1u64 << 30) as f64;
+    const MB: f64 = (1u64 << 20) as f64;
+    if bytes as f64 >= GB {
+        format!("{:.1} GB", bytes as f64 / GB)
+    } else {
+        format!("{:.0} MB", bytes as f64 / MB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const CONFIG: &str = r##"
+schema_version = 1
+program_scene = "main"
+
+[[source]]
+id = "cam"
+name = "Camera"
+kind = "test-pattern"
+
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "test-pattern"
+
+[[source]]
+id = "mic"
+name = "Mic"
+kind = "pipewire-audio"
+node = "mic"
+
+[[source]]
+id = "hum"
+name = "Hum"
+kind = "pipewire-audio"
+node = "hum"
+audio = "drop"
+
+[[scene]]
+id = "main"
+name = "Main"
+
+[[scene.items]]
+source = "cam"
+
+[[scene.items]]
+source = "pixy"
+
+[[encoder]]
+id = "x"
+codec = "h264"
+width = 1920
+height = 1080
+fps = 30
+bitrate_kbps = 8000
+
+[[output]]
+id = "twitch"
+name = "Twitch"
+encoder = "x"
+kind = "rtmp"
+url = "rtmp://live.twitch.tv/app"
+stream_key_ref = "keyring:castwright/twitch"
+
+[[output]]
+id = "yt"
+name = "YouTube"
+encoder = "x"
+kind = "rtmp"
+url = "rtmps://a.rtmps.youtube.com:443/live2"
+stream_key_ref = "env:YT"
+
+[[output]]
+id = "rec"
+name = "Recording"
+encoder = "x"
+kind = "recording"
+dir = "/rec"
+"##;
+
+    #[derive(Default)]
+    struct Fake {
+        sources: BTreeMap<&'static str, SourceState>,
+        missing_keys: Vec<&'static str>,
+        down_hosts: Vec<&'static str>,
+        free: Option<u64>,
+        vram: Option<(u64, u64)>,
+    }
+
+    impl Facts for Fake {
+        fn source(&self, id: &str) -> Option<SourceState> {
+            self.sources.get(id).cloned()
+        }
+        fn key(&self, r: &str) -> Result<(), String> {
+            if self.missing_keys.contains(&r) {
+                Err("not in the keyring".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn reach(&self, host: &str, _: u16) -> Result<(), String> {
+            if self.down_hosts.contains(&host) {
+                Err("connection refused".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn free_bytes(&self, _: &Path) -> Result<u64, String> {
+            self.free.ok_or_else(|| "no such directory".into())
+        }
+        fn vram(&self) -> Option<(u64, u64)> {
+            self.vram
+        }
+    }
+
+    fn config() -> Config {
+        crate::config::Config::from_toml(CONFIG).unwrap()
+    }
+
+    fn all_well() -> Fake {
+        Fake {
+            sources: [
+                ("cam", SourceState::Live),
+                ("pixy", SourceState::Live),
+                ("mic", SourceState::Live),
+            ]
+            .into(),
+            free: Some(500 << 30),
+            vram: Some((2 << 30, 8 << 30)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn all_well_is_clear() {
+        let r = check(&config(), &Id::new("main"), &all_well());
+        assert_eq!(r.problems, vec![]);
+        assert!(r.clear());
+    }
+
+    #[test]
+    fn a_missing_key_or_unreachable_destination_is_fatal_and_named() {
+        let mut f = all_well();
+        f.missing_keys = vec!["keyring:castwright/twitch"];
+        f.down_hosts = vec!["a.rtmps.youtube.com"];
+        let r = check(&config(), &Id::new("main"), &f);
+        let msgs: Vec<_> = r.fatal().map(|p| p.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            [
+                "Twitch has no stream key: not in the keyring.",
+                "Can't reach YouTube (a.rtmps.youtube.com:443): connection refused."
+            ]
+        );
+        assert!(!r.clear());
+        assert!(
+            r.refusal()
+                .starts_with("Not going live: Twitch has no stream key")
+        );
+    }
+
+    #[test]
+    fn offline_sources_warn_but_dont_stop_going_live() {
+        let mut f = all_well();
+        f.sources
+            .insert("pixy", SourceState::Down("the device is gone".into()));
+        f.sources.remove("mic");
+        let r = check(&config(), &Id::new("main"), &f);
+        let msgs: Vec<_> = r.problems.iter().map(|p| p.message.as_str()).collect();
+        // The dropped-audio source isn't checked: nothing hears it.
+        assert_eq!(
+            msgs,
+            ["PIXY is offline: the device is gone.", "Mic isn't running."]
+        );
+        assert!(r.problems.iter().all(|p| p.severity == Severity::Warning));
+        assert!(r.clear());
+    }
+
+    #[test]
+    fn recording_room_and_gpu_memory() {
+        let mut f = all_well();
+        f.free = Some(5 << 30); // under 3 h at 8 Mbps (≈10 GB)
+        f.vram = Some((15 << 30, 16 << 30));
+        let r = check(&config(), &Id::new("main"), &f);
+        assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
+        assert!(r.problems.iter().all(|p| p.severity == Severity::Warning));
+        assert_eq!(r.problems[0].area, Area::Disk);
+        assert_eq!(r.problems[1].area, Area::Gpu);
+        f.free = Some(100 << 20);
+        let r = check(&config(), &Id::new("main"), &f);
+        assert_eq!(
+            r.fatal().next().unwrap().message,
+            "Recording has only 100 MB free at /rec."
+        );
+    }
+
+    #[test]
+    fn warn_only_goes_live_anyway() {
+        let mut c = config();
+        c.preflight.warn_only = true;
+        let mut f = all_well();
+        f.down_hosts = vec!["live.twitch.tv"];
+        let r = check(&c, &Id::new("main"), &f);
+        assert_eq!(r.fatal().count(), 1);
+        assert!(r.clear());
+    }
+
+    #[test]
+    fn rtmp_urls_give_host_and_port() {
+        assert_eq!(
+            rtmp_host_port("rtmp://live.twitch.tv/app"),
+            Some(("live.twitch.tv".into(), 1935))
+        );
+        assert_eq!(
+            rtmp_host_port("rtmps://a.rtmps.youtube.com:443/live2"),
+            Some(("a.rtmps.youtube.com".into(), 443))
+        );
+        assert_eq!(
+            rtmp_host_port("rtmps://x.example"),
+            Some(("x.example".into(), 443))
+        );
+        assert_eq!(
+            rtmp_host_port("rtmp://[::1]:1936/a"),
+            Some(("::1".into(), 1936))
+        );
+        assert_eq!(rtmp_host_port("srt://x:1"), None);
+        assert_eq!(rtmp_host_port("rtmp:///app"), None);
+    }
+}

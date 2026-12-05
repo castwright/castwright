@@ -10,6 +10,7 @@ pub mod edit;
 pub mod frame_shm;
 pub mod import_obs;
 pub mod model;
+pub mod preflight;
 pub mod unit;
 
 pub use config::{Config, ConfigError, Layer, Problem, SCHEMA_VERSION};

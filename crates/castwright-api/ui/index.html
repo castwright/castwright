@@ -154,6 +154,13 @@
   .pill.offline { border-color: transparent; background: var(--cw-danger-soft); color: var(--cw-danger); }
   .empty { color: var(--cw-muted); font-size: .95em; }
 
+  /* ---- preflight ---- */
+  .preflight { list-style: none; margin: 0; padding: 0; display: grid; gap: .3rem; font-size: .92em; }
+  .preflight li { padding: .35rem .6rem; border-radius: 6px; border-left: 3px solid; }
+  .preflight li.fatal { border-color: var(--cw-danger); background: var(--cw-danger-soft); }
+  .preflight li.warning { border-color: var(--cw-warning); background: var(--cw-warning-soft); }
+  .anyway { justify-self: start; min-height: 34px; padding: 0 .9em; border-color: var(--cw-danger); color: var(--cw-danger); font-weight: 600; }
+
   /* ---- token overlay ---- */
   .overlay { position: fixed; inset: 0; background: var(--cw-backdrop); display: grid; place-items: center; padding: 20px; z-index: 10;
     -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
@@ -186,6 +193,8 @@
     <section class="golive">
       <button class="hold" id="hold" disabled><span class="progress"></span><span id="hold-label">Go live</span><small id="hold-hint">hold</small></button>
       <div class="error" id="live-error" role="alert" hidden></div>
+      <ul class="preflight" id="preflight" aria-label="Before going live" hidden></ul>
+      <button class="anyway" id="anyway" hidden>Go live anyway</button>
       <div class="yt" id="youtube" hidden></div>
     </section>
     <section>
@@ -253,7 +262,7 @@ const el = (tag, cls, text) => {
 
 const state = {
   catalog: { scenes: [], units: [] },
-  program: null, live: null, audio: null, status: null, meters: {},
+  program: null, live: null, audio: null, status: null, meters: {}, preflight: null,
   pendingScene: null,
   transition: localStorage.getItem("castwright-transition") || "cut",
 };
@@ -313,6 +322,7 @@ function onMessage(m) {
         live: m.data.live, audio: m.data.audio, status: m.data.status,
       });
       renderAll();
+      checkPreflight();
       break;
     case "program.scene":
       if (state.program) state.program.scene = m.data.scene;
@@ -320,6 +330,7 @@ function onMessage(m) {
       renderScenes();
       break;
     case "live": state.live = m.data; renderLive(); break;
+    case "preflight": state.preflight = m.data; renderPreflight(); break;
     case "audio.strip": {
       const s = state.audio?.strips.find((x) => x.source === m.data.source);
       if (s) Object.assign(s, m.data);
@@ -376,15 +387,47 @@ function startHold(e) {
     const goingLive = !state.live?.live;
     $("hold-label").textContent = goingLive ? "Starting…" : "Ending…";
     $("live-error").hidden = true;
-    try {
-      state.live = await call("live.set", { live: goingLive });
-    } catch (err) {
-      $("live-error").textContent = (goingLive ? "Couldn't go live: " : "Couldn't end: ") + err.message;
-      $("live-error").hidden = false;
-    }
-    busy = false;
-    renderLive();
+    await setLive(goingLive, false);
   }, HOLD_MS);
+}
+
+async function setLive(goingLive, force) {
+  busy = true;
+  $("live-error").hidden = true;
+  $("anyway").hidden = true;
+  try {
+    state.live = await call("live.set", { live: goingLive, force });
+  } catch (err) {
+    // A preflight refusal: its problems are listed below, so don't repeat them here.
+    const refused = err.message.startsWith("Not going live");
+    $("live-error").textContent = refused ? "Not going live until the problems below are fixed."
+      : (goingLive ? "Couldn't go live: " : "Couldn't end: ") + err.message;
+    $("live-error").hidden = false;
+    $("anyway").hidden = !refused;
+  }
+  busy = false;
+  renderLive();
+}
+$("anyway").addEventListener("click", () => { if (!busy) setLive(true, true); });
+
+// ---- preflight: what going live needs, checked before the hold ------------------------------
+
+async function checkPreflight() {
+  if (!state.live || state.live.live || busy || !ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    state.preflight = await call("live.preflight", {});
+  } catch {
+    state.preflight = null;
+  }
+  renderPreflight();
+}
+setInterval(checkPreflight, 30000);
+
+function renderPreflight() {
+  const list = $("preflight");
+  const problems = state.live?.live ? [] : (state.preflight?.problems || []);
+  list.replaceChildren(...problems.map((p) => el("li", p.severity, p.message)));
+  list.hidden = problems.length === 0;
 }
 function cancelHold() {
   if (!holdTimer) return;
@@ -414,6 +457,8 @@ function renderLive() {
   }
   if (busy) return;
   hold.classList.toggle("on", l.live);
+  if (l.live) $("anyway").hidden = true;
+  renderPreflight();
   if (l.live) {
     const secs = Math.max(0, Math.floor(Date.now() / 1000) - (l.since_unix || 0));
     $("hold-label").textContent = "LIVE " + clock(secs);
