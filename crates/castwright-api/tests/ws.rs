@@ -118,6 +118,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         screenshots: None,
         scene_items: None,
         editor: Some(Arc::new(editing())),
+        data: Some(Arc::new(castwright_core::data::DataStore::default())),
         token: token.map(Into::into),
         catalog: castwright_api::Catalog {
             scenes: vec![castwright_api::Named {
@@ -373,4 +374,60 @@ async fn edits_apply_undo_and_reach_every_client_and_refusals_say_why() {
         (409, true),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn data_values_are_set_read_and_watched_by_pattern() {
+    let addr = serve(None).await;
+    let (mut a, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let (mut b, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    next(&mut a, |v| v["event"] == "hello").await;
+    next(&mut b, |v| v["event"] == "hello").await;
+
+    let res = http_post(
+        addr,
+        "/data",
+        json!({"key": "psu.watts", "value": "12.0 W"}),
+        None,
+    )
+    .await;
+    assert_eq!(res.0, 200);
+    let r = call(&mut a, 1, "data.watch", json!({"keys": ["psu.*"]})).await;
+    assert_eq!(r["result"]["values"]["psu.watts"]["value"], "12.0 W");
+    assert_eq!(r["result"]["values"]["psu.watts"]["on_air"], true);
+
+    // b sets a key a isn't watching, then one it is: a hears only the second.
+    let r = call(
+        &mut b,
+        2,
+        "data.set",
+        json!({"key": "job.customer", "value": "Jo"}),
+    )
+    .await;
+    assert_eq!(r["result"]["on_air"], false, "a customer never goes on air");
+    let r = call(
+        &mut b,
+        3,
+        "data.set",
+        json!({"key": "psu.watts", "value": "13.1 W"}),
+    )
+    .await;
+    assert_eq!(r["result"]["by"], "api");
+    let ev = next(&mut a, |v| v["event"] == "data.changed").await;
+    assert_eq!(ev["data"]["key"], "psu.watts");
+    assert_eq!(ev["data"]["value"], "13.1 W");
+
+    // b never asked to watch, so it hears no data.changed; its next frame is its own reply.
+    let r = call(&mut b, 4, "data.get", json!({"keys": ["job.*"]})).await;
+    assert_eq!(r["result"]["values"]["job.customer"]["value"], "Jo");
+    assert!(r["result"]["values"].get("psu.watts").is_none());
+
+    let r = call(&mut a, 5, "data.set", json!({"key": "Bad Key", "value": 1})).await;
+    assert_eq!(r["error"]["code"], 400);
+    assert_eq!(http_get(addr, "/data/psu.watts", None).await, 200);
+    assert_eq!(http_get(addr, "/data/nope", None).await, 404);
 }

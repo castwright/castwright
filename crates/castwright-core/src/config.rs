@@ -29,6 +29,9 @@ pub struct Config {
     pub encoders: Vec<Encoder>,
     #[serde(default, rename = "output", skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<Output>,
+    /// The data channel: benchhud's feeds and what may go on air.
+    #[serde(default, skip_serializing_if = "crate::data::DataConfig::is_empty")]
+    pub data: crate::data::DataConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -222,6 +225,7 @@ impl Config {
             scenes: vec![],
             encoders: vec![],
             outputs: vec![],
+            data: Default::default(),
             extra: toml::Table::new(),
         }
     }

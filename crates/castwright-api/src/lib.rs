@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use castwright_core::Health;
+use castwright_core::data::DataStore;
 use serde::Deserialize;
 
 /// Produces the current `/status` document: units, their states, stats.
@@ -242,9 +243,28 @@ pub(crate) struct AppState {
     screenshots: Option<Arc<dyn Screenshots>>,
     scene_items: Option<Arc<dyn SceneItems>>,
     editor: Option<Arc<dyn Editor>>,
+    data: Option<Arc<DataStore>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
     catalog: Arc<Catalog>,
+}
+
+/// `POST /data` and `data.set`: set one live value.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DataSet {
+    pub key: String,
+    pub value: serde_json::Value,
+}
+
+fn entry_json(e: &castwright_core::data::Entry) -> serde_json::Value {
+    serde_json::json!({ "value": e.value, "at_ms": e.at_ms, "by": e.by, "on_air": e.on_air })
+}
+
+/// A `data.changed` event's data, and `GET /data/{key}`'s reply.
+fn data_json(key: &str, e: &castwright_core::data::Entry) -> serde_json::Value {
+    let mut v = entry_json(e);
+    v["key"] = key.into();
+    v
 }
 
 /// Names and roles for the things the API reports by id, so a UI can label and group them.
@@ -278,6 +298,8 @@ pub struct Controls {
     pub screenshots: Option<Arc<dyn Screenshots>>,
     pub scene_items: Option<Arc<dyn SceneItems>>,
     pub editor: Option<Arc<dyn Editor>>,
+    /// The data channel: live values from benchhud and API clients.
+    pub data: Option<Arc<DataStore>>,
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
@@ -460,6 +482,42 @@ impl AppState {
         })
     }
 
+    fn data_store(&self) -> Result<&Arc<DataStore>, ApiError> {
+        self.data
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no data channel"))
+    }
+
+    /// Values for keys matching `keys` (every key when empty).
+    fn get_data(&self, keys: &[String]) -> Reply {
+        let d = self.data_store()?;
+        let values = if keys.is_empty() {
+            d.all()
+        } else {
+            d.matching(keys)
+        };
+        let values: serde_json::Map<String, serde_json::Value> = values
+            .iter()
+            .map(|(k, e)| (k.clone(), entry_json(e)))
+            .collect();
+        Ok(serde_json::json!({ "values": values }))
+    }
+
+    fn get_data_key(&self, key: &str) -> Reply {
+        let e = self
+            .data_store()?
+            .get(key)
+            .ok_or_else(|| ApiError::not_found(format!("no value for `{key}`")))?;
+        Ok(data_json(key, &e))
+    }
+
+    fn set_data(&self, req: DataSet) -> Reply {
+        let d = self.data_store()?;
+        d.set(&req.key, req.value, "api")
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        self.get_data_key(&req.key)
+    }
+
     /// Peaks only, for meters.
     fn meters(&self) -> Option<serde_json::Value> {
         let a = self.audio.as_ref()?;
@@ -500,6 +558,16 @@ pub struct Api {
 
 impl Api {
     pub fn new(status: StatusFn, controls: Controls) -> Self {
+        let events = tokio::sync::broadcast::channel(64).0;
+        if let Some(data) = &controls.data {
+            let tx: tokio::sync::broadcast::Sender<Event> = events.clone();
+            data.subscribe(move |key, entry| {
+                let _ = tx.send(Event {
+                    event: "data.changed",
+                    data: data_json(key, entry),
+                });
+            });
+        }
         Self {
             state: AppState {
                 status,
@@ -509,7 +577,8 @@ impl Api {
                 screenshots: controls.screenshots,
                 scene_items: controls.scene_items,
                 editor: controls.editor,
-                events: tokio::sync::broadcast::channel(64).0,
+                data: controls.data,
+                events,
                 token: controls.token.map(Arc::from),
                 catalog: Arc::new(controls.catalog),
             },
@@ -594,6 +663,23 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/edit/redo",
             post(|State(s): State<AppState>| async move { s.edit(Edit::Redo).await.map(Json) }),
+        )
+        .route(
+            "/data",
+            get(|State(s): State<AppState>| async move { s.get_data(&[]).map(Json) }).post(
+                |State(s): State<AppState>, Json(req): Json<DataSet>| async move {
+                    s.set_data(req).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/data/{key}",
+            get(
+                |State(s): State<AppState>,
+                 axum::extract::Path(key): axum::extract::Path<String>| async move {
+                    s.get_data_key(&key).map(Json)
+                },
+            ),
         )
         .route("/ws", get(ws::upgrade))
         .layer(axum::middleware::from_fn_with_state(
