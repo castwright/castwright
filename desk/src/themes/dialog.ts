@@ -22,8 +22,9 @@ export async function saveFile(name: string, text: string): Promise<string> {
 
 const say = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** The dialog's own overlay, made the first time it's opened. */
-function frame(): { overlay: HTMLElement; card: HTMLElement } {
+/** The dialog's own overlay, made the first time it's asked for. The desk watches it so URL
+ * docks (native webviews, drawn over the page) are covered while it's open. */
+export function frame(): { overlay: HTMLElement; card: HTMLElement } {
   let overlay = document.getElementById("themes");
   if (!overlay) {
     overlay = el("div", "overlay");

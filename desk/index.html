@@ -15,6 +15,7 @@
   <span class="spacer"></span>
   <button class="anyway" id="anyway" hidden>Go live anyway</button>
   <button class="hold" id="hold" disabled><span class="progress"></span><span id="hold-label">Go live</span><small id="hold-hint">hold</small></button>
+  <button id="add-dock-button" title="Add a web page (chat, alerts, benchhud controls) as a panel">Add dock…</button>
   <button id="theme" title="How the desk looks">Theme…</button>
   <button id="reset" title="Put the panels back where they started">Reset layout</button>
   <button id="settings" title="Which engine this desk controls">Engine…</button>
@@ -24,6 +25,7 @@
   <ul class="preflight" id="preflight" aria-label="Before going live" hidden></ul>
 </div>
 <div id="dock" class="dockview-theme-dark"></div>
+<div class="overlay" id="add-dock" hidden><div class="card" id="add-dock-card"></div></div>
 <div class="overlay" id="connect" hidden><div class="card" id="connect-card"></div></div>
 <script type="module" src="/src/main.ts"></script>
 </body>
