@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The desk window: core APIs and remembering where the window was.",
+  "windows": ["main"],
+  "permissions": ["core:default", "window-state:default"]
+}

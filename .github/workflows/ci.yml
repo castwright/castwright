@@ -76,6 +76,39 @@ jobs:
           path: streamdeck/dist/com.castwright.streamdeck.streamDeckPlugin
           if-no-files-found: error
 
+  desk:
+    name: desk (Tauri)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desk
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: desk/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Tauri development packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desk/src-tauri
+      - run: cargo fmt --check
+        working-directory: desk/src-tauri
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: desk/src-tauri
+
   browser-helper:
     name: browser helper (CEF)
     runs-on: ubuntu-latest

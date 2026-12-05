@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Castwright desk shell (§2.14). The page does the work over the engine's API; the shell builds
+//! the window, keeps which engine to talk to (the address in the app's config folder, the token
+//! in the OS keychain), and remembers where the window was, so a desk put on the small display
+//! opens there next time.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+const KEYRING_SERVICE: &str = "castwright-desk";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Connection {
+    pub url: String,
+    pub token: String,
+}
+
+/// What goes in the config file: everything but the token.
+#[derive(Debug, Serialize, Deserialize)]
+struct Saved {
+    url: String,
+}
+
+fn config_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("connection.json"))
+}
+
+fn token_entry(url: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn connection_load(app: AppHandle) -> Result<Option<Connection>, String> {
+    let path = config_file(&app)?;
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let saved: Saved =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let token = match token_entry(&saved.url)?.get_password() {
+        Ok(t) => t,
+        Err(keyring::Error::NoEntry) => String::new(),
+        Err(e) => {
+            return Err(format!(
+                "couldn't read the engine token from the keychain: {e}"
+            ));
+        }
+    };
+    Ok(Some(Connection {
+        url: saved.url,
+        token,
+    }))
+}
+
+#[tauri::command]
+fn connection_save(app: AppHandle, connection: Connection) -> Result<(), String> {
+    let path = config_file(&app)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let entry = token_entry(&connection.url)?;
+    if connection.token.is_empty() {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        entry
+            .set_password(&connection.token)
+            .map_err(|e| format!("couldn't save the engine token to the keychain: {e}"))?;
+    }
+    let saved = Saved {
+        url: connection.url,
+    };
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn main_window(app: &AppHandle) -> tauri::Result<()> {
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Castwright")
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(800.0, 500.0)
+        // Tauri's own file-drop handling swallows HTML5 drag-and-drop, which dockview uses to
+        // move panels with a mouse (dockview #1005).
+        .disable_drag_drop_handler()
+        .build()?;
+    Ok(())
+}
+
+/// WebKitGTK's GPU compositing costs the desk 250–345 MiB of VRAM on the G11 and buys
+/// nothing it draws (R9); without it the desk takes about 12 MiB. `CASTWRIGHT_DESK_GPU=1`
+/// turns it back on.
+#[cfg(target_os = "linux")]
+fn webkit_compositing_default() {
+    let wants_gpu = std::env::var_os("CASTWRIGHT_DESK_GPU").is_some_and(|v| v == "1");
+    if !wants_gpu && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+        // Safety: set before Tauri, GTK or any other thread starts.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+        };
+    }
+}
+
+pub fn run() {
+    #[cfg(target_os = "linux")]
+    webkit_compositing_default();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .invoke_handler(tauri::generate_handler![connection_load, connection_save])
+        .setup(|app| {
+            main_window(app.handle())?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("the desk couldn't start");
+}
