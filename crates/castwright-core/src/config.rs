@@ -133,6 +133,8 @@ pub enum Problem {
     UnknownProgramScene {
         scene: Id,
     },
+    /// `compositor = "gl"`: the GL compositor is gone.
+    RemovedCompositor,
 }
 
 impl fmt::Display for Problem {
@@ -199,6 +201,10 @@ impl fmt::Display for Problem {
             Problem::UnknownProgramScene { scene } => {
                 write!(f, "`program_scene` names unknown scene `{scene}`")
             }
+            Problem::RemovedCompositor => write!(
+                f,
+                "`compositor = \"gl\"` is no longer supported: delete the line from [canvas] and the program is drawn with wgpu"
+            ),
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -482,6 +488,9 @@ impl Config {
         );
         check_ids(&mut problems, "output", self.outputs.iter().map(|o| &o.id));
 
+        if self.canvas.compositor == crate::model::CompositorKind::Gl {
+            problems.push(Problem::RemovedCompositor);
+        }
         if self.canvas.width == 0 || self.canvas.height == 0 || self.canvas.fps == 0 {
             problems.push(Problem::ZeroSize {
                 what: "the canvas".into(),
