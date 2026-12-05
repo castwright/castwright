@@ -10,6 +10,8 @@ import { clock } from "./format";
 import { restoreLayout } from "./layout";
 import { LayoutSync } from "./layoutsync";
 import { createPanel, el } from "./panels";
+import { DeskThemes } from "./themes";
+import { openThemes } from "./themes/dialog";
 
 const HOLD_MS = 1200;
 const PREFLIGHT_EVERY_MS = 30_000;
@@ -19,6 +21,14 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 let engine: Engine | null = null;
 let dock: DockviewApi | null = null;
 let sync: LayoutSync | null = null;
+// The remembered theme goes on before anything draws.
+const themes = new DeskThemes(localStorage, (css) => {
+  let style = document.getElementById("cw-theme");
+  if (css === null) { style?.remove(); return; }
+  if (!style) { style = el("style"); style.id = "cw-theme"; }
+  style.textContent = css;
+  document.head.append(style); // last, so it wins over the built-in look
+});
 
 // ---- the connect screen ----
 
@@ -196,6 +206,7 @@ function start(c: Connection): void {
       if (e.phase === "unauthorized") showConnect("That token didn't work", e.conn);
     }
     if (change === "all") void checkPreflight();
+    if (change === "all" || change === "themes") void themes.refresh(e);
     if (change === "all" || change === "live" || change === "phase") renderLive();
     if (change === "preflight") renderPreflight();
   });
@@ -208,6 +219,7 @@ function start(c: Connection): void {
 async function boot(): Promise<void> {
   wireHold();
   $("settings").onclick = () => showConnect("Engine", engine?.conn ?? null);
+  $("theme").onclick = () => openThemes(themes, engine?.phase === "open" ? engine : null);
   $("reset").onclick = () => void sync?.reset();
   renderConn();
   renderLive();

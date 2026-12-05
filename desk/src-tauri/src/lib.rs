@@ -113,6 +113,48 @@ fn connection_save(app: AppHandle, connection: Connection) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
+/// The most an exported theme can be (`castwright_core::theme::MAX_FILE`).
+const MAX_THEME: usize = 64 * 1024;
+
+/// Where an exported theme goes in `dir`: `<id>.cwtheme.toml`, or `<id>-2.cwtheme.toml` and so
+/// on when that's taken, so an export never overwrites a file. The name must be a theme's.
+fn export_path(dir: &std::path::Path, file_name: &str) -> Result<PathBuf, String> {
+    let id = file_name
+        .strip_suffix(".cwtheme.toml")
+        .filter(|id| {
+            (1..=40).contains(&id.len())
+                && !id.starts_with('-')
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .ok_or_else(|| format!("`{file_name}` isn't a theme file name"))?;
+    (1..1000)
+        .map(|n| match n {
+            1 => dir.join(file_name),
+            n => dir.join(format!("{id}-{n}.cwtheme.toml")),
+        })
+        .find(|p| !p.exists())
+        .ok_or_else(|| "too many exports of that theme already".into())
+}
+
+/// Saves an exported theme in the Downloads folder and says where.
+#[tauri::command]
+fn theme_export(app: AppHandle, file_name: String, text: String) -> Result<String, String> {
+    if text.len() > MAX_THEME {
+        return Err("that theme is too big to export".into());
+    }
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir())
+        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = export_path(&dir, &file_name)?;
+    std::fs::write(&path, text).map_err(|e| format!("couldn't save {}: {e}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
 fn main_window(app: &AppHandle) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Castwright")
@@ -145,7 +187,11 @@ pub fn run() {
     webkit_compositing_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![connection_load, connection_save])
+        .invoke_handler(tauri::generate_handler![
+            connection_load,
+            connection_save,
+            theme_export
+        ])
         .setup(|app| {
             main_window(app.handle())?;
             Ok(())
@@ -180,6 +226,30 @@ mod tests {
             connection_from_env(Some("http://bench:4466".into()), Some(dir.join("missing")))
                 .is_err()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exports_never_overwrite_and_take_only_theme_names() {
+        let dir = std::env::temp_dir().join(format!("cw-desk-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = export_path(&dir, "midnight.cwtheme.toml").unwrap();
+        assert_eq!(first, dir.join("midnight.cwtheme.toml"));
+        std::fs::write(&first, "x").unwrap();
+        assert_eq!(
+            export_path(&dir, "midnight.cwtheme.toml").unwrap(),
+            dir.join("midnight-2.cwtheme.toml")
+        );
+        for bad in [
+            "../x.cwtheme.toml",
+            "x.toml",
+            "Mid.cwtheme.toml",
+            ".cwtheme.toml",
+            "a/b.cwtheme.toml",
+        ] {
+            assert!(export_path(&dir, bad).is_err(), "{bad}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
