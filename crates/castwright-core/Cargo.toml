@@ -16,6 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+# Saving edits into the file as it stands, comments and all.
+toml_edit = "0.25"
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"

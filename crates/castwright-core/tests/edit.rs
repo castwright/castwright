@@ -414,3 +414,94 @@ fn a_batch_applies_all_or_nothing_and_undoes_as_one() {
     assert!(matches!(undo.op, Op::Batch { ref ops } if ops.len() == 2));
     assert_eq!(doc.config(), &before);
 }
+
+/// The fixture with a comment on every source and a trailing one on the canvas width, as a
+/// hand-kept config would have.
+fn commented() -> String {
+    BENCH
+        .replacen("width = 1920\n", "width = 1920 # full HD\n", 1)
+        .replace(
+            "[[source]]\nid = ",
+            "[[source]]\n# one of the bench's inputs\nid = ",
+        )
+}
+
+/// Each `[[source]]` block of `text`, by id.
+fn source_blocks(text: &str) -> Vec<(String, String)> {
+    text.split("\n[[")
+        .filter(|b| b.starts_with("source]]"))
+        .filter_map(|b| {
+            let id = b.split("id = \"").nth(1)?.split('"').next()?.to_string();
+            let block = b.split("\n\n").next()?.to_string();
+            Some((id, block))
+        })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Saving after any edits keeps the file's comments, leaves every source the edits didn't
+    /// touch exactly as written, and reads back as the edited config.
+    #[test]
+    fn saves_keep_comments_and_untouched_text(
+        steps in prop::collection::vec((any::<u8>(), any::<usize>(), any::<usize>(), 0f32..1000.0), 1..12)
+    ) {
+        let text = commented();
+        let start = Config::from_toml(&text).unwrap();
+        let mut c = start.clone();
+        for (kind, a, b, x) in steps {
+            if c.scenes.is_empty() || c.sources.is_empty() {
+                break;
+            }
+            let op = op_for(&c, kind, a, b, x);
+            let _ = op.apply(&mut c);
+        }
+        let merged = castwright_core::keep_layout::merge(&text, &c.to_toml().unwrap(), |t| {
+            Config::from_toml(t).is_ok_and(|r| r == c)
+        });
+        prop_assert!(merged.is_some(), "the merge fell back to a plain save");
+        let merged = merged.unwrap();
+        prop_assert!(merged.starts_with("# A BENCH repair-stream config"));
+        prop_assert!(merged.contains("width = 1920 # full HD\n"));
+        prop_assert_eq!(Config::from_toml(&merged).unwrap(), c.clone());
+        for (id, block) in source_blocks(&text) {
+            let id = Id::new(id);
+            if c.source(&id).is_some() && c.source(&id) == start.source(&id) {
+                prop_assert!(merged.contains(&block), "{} changed:\n{}", id, merged);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_document_save_keeps_the_files_comments() {
+    let dir = std::env::temp_dir().join(format!("cw-edit-keep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench.toml");
+    std::fs::write(&path, commented()).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let (scene, _) = first_scene_with_items(doc.config());
+    doc.apply(Op::RenameScene {
+        id: scene.clone(),
+        name: "Renamed".into(),
+    })
+    .unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.starts_with("# A BENCH repair-stream config"),
+        "{saved}"
+    );
+    assert!(saved.contains("width = 1920 # full HD\n"));
+    assert!(saved.contains("name = \"Renamed\""));
+    // Only the renamed line differs.
+    let before = commented();
+    let changed: Vec<_> = before
+        .lines()
+        .zip(saved.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(before.lines().count(), saved.lines().count());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

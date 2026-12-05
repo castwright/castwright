@@ -9,6 +9,7 @@ pub mod data;
 pub mod edit;
 pub mod frame_shm;
 pub mod import_obs;
+pub mod keep_layout;
 pub mod model;
 pub mod unit;
 
