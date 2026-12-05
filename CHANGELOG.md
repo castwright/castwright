@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.8](https://github.com/castwright/castwright/compare/v0.1.7...v0.1.8) (2026-12-05)
+
+
+### Bug Fixes
+
+* **desk:** add sound-only items without a box and let one be removed ([6b19032](https://github.com/castwright/castwright/commit/6b19032200d05fc7de62d6710275c8616ab99249))
+* **desk:** add sound-only items without a box and let one be removed ([0400214](https://github.com/castwright/castwright/commit/04002143c27d4cd6fec1d2d7584e22ef6ad910f4))
+* **desk:** refresh the Scenes panel after a scene edit ([29a7ab3](https://github.com/castwright/castwright/commit/29a7ab38166c17bb9898e58f3f6ea5cc117ef641))
+* **desk:** refresh the Scenes panel after a scene edit ([e1ae40d](https://github.com/castwright/castwright/commit/e1ae40dabbdbe333572db8a4ec2dca7d49c678ad))
+
 ## [0.1.7](https://github.com/castwright/castwright/compare/v0.1.6...v0.1.7) (2026-12-05)
 
 
