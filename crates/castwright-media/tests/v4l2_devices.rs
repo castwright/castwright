@@ -24,6 +24,7 @@ fn device(var: &str) -> Option<String> {
 
 fn v4l2(device: String, format: Option<V4l2Format>, size: Option<(u32, u32, u32)>) -> Source {
     Source {
+        fallback: None,
         id: Id::new("cam"),
         name: "cam".into(),
         kind: SourceKind::V4l2 {

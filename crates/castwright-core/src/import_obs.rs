@@ -442,6 +442,7 @@ impl Importer<'_> {
         }
         self.source_ids.insert(name.clone(), id.clone());
         self.sources.push(Source {
+            fallback: None,
             id,
             name,
             kind,
@@ -550,6 +551,7 @@ impl Importer<'_> {
                 ));
             }
             return Some(SceneItem {
+                fallback: None,
                 source: None,
                 scene: Some(nested),
                 transform: None,
@@ -576,6 +578,7 @@ impl Importer<'_> {
         if !has_video {
             // Audio-only: kept in the scene, which decides when it's heard (as in OBS).
             return Some(SceneItem {
+                fallback: None,
                 source: Some(id),
                 scene: None,
                 transform: None,
@@ -647,6 +650,7 @@ impl Importer<'_> {
             )
         };
         Some(SceneItem {
+            fallback: None,
             source: Some(id),
             scene: None,
             transform: Some(transform),

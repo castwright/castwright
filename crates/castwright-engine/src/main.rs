@@ -394,6 +394,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }));
     #[cfg(not(target_os = "linux"))]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = None;
+    // The compositor shows fallbacks for the sources the supervisor has as offline.
+    #[cfg(target_os = "linux")]
+    let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
     #[cfg(target_os = "linux")]
     let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
         doc: Mutex::new(doc),
@@ -407,6 +410,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     {
         let (supervisor, status) = (supervisor.clone(), status.clone());
+
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
             let mut interval = tokio::time::interval(TICK);
@@ -418,6 +422,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sup.tick(now);
                     sup.snapshot(now)
                 };
+                // Sources that aren't live: the compositor shows their fallbacks.
+                #[cfg(target_os = "linux")]
+                if let Some(control) = &fallback_control {
+                    let config = fallback_config.read().unwrap().clone();
+                    control.set_offline(
+                        units
+                            .iter()
+                            .filter(|(id, u)| {
+                                !matches!(
+                                    u.state,
+                                    castwright_engine::supervisor::UnitState::Live { .. }
+                                ) && config.sources.iter().any(|s| s.id.as_str() == *id)
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect(),
+                    );
+                }
                 *status.lock().unwrap() =
                     serde_json::json!({ "units": units, "stats": sampler.sample(now) });
             }
@@ -771,6 +792,7 @@ fn scene_layers(
                 effects: effects(&l.item.filters),
                 rotation: l.item.rotation,
                 contain,
+                fallback: layer_fallback(config, &l.source.id, l.item.fallback.as_ref()),
             }
         })
         .collect();
@@ -780,6 +802,40 @@ fn scene_layers(
         items,
         hidden,
     }
+}
+
+/// What a layer shows while its source is offline: the item's fallback (or the source's), then
+/// the fallbacks of fallback sources, in turn.
+#[cfg(target_os = "linux")]
+fn layer_fallback(
+    config: &Config,
+    source: &castwright_core::model::Id,
+    item: Option<&castwright_core::model::Fallback>,
+) -> Option<castwright_media::compositor::LayerFallback> {
+    use castwright_core::model::FallbackTarget;
+    use castwright_media::compositor::{FallbackShow, LayerFallback};
+    let chain = config.fallback_chain(source, item);
+    let first = chain.first()?;
+    let secs =
+        |s: f32| Duration::from_secs_f32(s.clamp(0.0, castwright_core::config::MAX_FALLBACK_S));
+    Some(LayerFallback {
+        chain: chain
+            .iter()
+            .filter_map(|f| {
+                Some(match f.target()? {
+                    FallbackTarget::Image(p) => FallbackShow::Image(p.to_path_buf()),
+                    FallbackTarget::Color(c) => {
+                        let argb = castwright_core::model::parse_color(c)?;
+                        let [a, r, g, b] = argb.to_be_bytes();
+                        FallbackShow::Color([r, g, b, a])
+                    }
+                    FallbackTarget::Source(id) => FallbackShow::Source(id.as_str().into()),
+                })
+            })
+            .collect(),
+        grace: secs(first.grace),
+        fade: secs(first.fade),
+    })
 }
 
 /// Keeps the browser helper told which pages are on program: those repaint at their rate, the

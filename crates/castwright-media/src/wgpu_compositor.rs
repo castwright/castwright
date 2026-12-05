@@ -32,7 +32,10 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::prelude::*;
 
-use crate::compositor::{Canvas, ColorAdjust, Placement, ProgramControl, SceneLayers};
+use crate::compositor::{
+    Canvas, ColorAdjust, FallbackFade, FallbackShow, LayerFallback, Placement, ProgramControl,
+    SceneLayers,
+};
 use crate::frames::{FrameRegistry, FrameSource, Mailbox, ProgramFeed, ProgramFeeds};
 use crate::pipeline::PipelineUnit;
 
@@ -177,6 +180,107 @@ pub(crate) fn layer_rect(p: &Placement, width: u32, height: u32) -> Option<Rect>
         (w, h)
     };
     (w > 0 && h > 0).then(|| rect(p.x, p.y, w, h))
+}
+
+/// Where a layer's fallback lands. A boxed layer's box takes it (fitted to a `contain` layer
+/// keeping its aspect ratio). Without a box, it takes the place of the source's last frame,
+/// or failing that sits at its own size. A colour (`own` of `None`) has no size of its own.
+pub(crate) fn fallback_rect(
+    p: &Placement,
+    primary: Option<Rect>,
+    own: Option<(u32, u32)>,
+) -> Option<Rect> {
+    // A slate isn't the camera's picture: none of the camera's crop or rotation.
+    let plain = Placement {
+        crop: [0; 4],
+        rotation: 0,
+        ..p.clone()
+    };
+    if p.width > 0 && p.height > 0 {
+        return match own {
+            Some((w, h)) => layer_rect(&plain, w, h),
+            None => Some(Rect {
+                x: p.x as f32,
+                y: p.y as f32,
+                width: p.width as f32,
+                height: p.height as f32,
+            }),
+        };
+    }
+    primary.or_else(|| own.and_then(|(w, h)| layer_rect(&plain, w, h)))
+}
+
+/// The first thing in a fallback's chain that can be shown now: a slate that decoded, a
+/// colour, or a source that isn't offline itself.
+pub(crate) fn pick_fallback<'a>(
+    f: &'a LayerFallback,
+    offline: &std::collections::BTreeSet<String>,
+    slate_ok: impl Fn(&std::path::Path) -> bool,
+) -> Option<&'a FallbackShow> {
+    f.chain.iter().find(|s| match s {
+        FallbackShow::Image(path) => slate_ok(path),
+        FallbackShow::Color(_) => true,
+        FallbackShow::Source(id) => !offline.contains(id),
+    })
+}
+
+/// A layer's fallback picture on the GPU, and how far it has faded in.
+#[derive(Clone, Copy)]
+pub(crate) struct Shown<'a> {
+    pub texture: &'a SourceTexture,
+    pub level: f64,
+    /// A colour: it fills the layer and has no size of its own.
+    pub solid: bool,
+}
+
+/// What one layer draws: its source, then its fallback over it at the fallback's level. A
+/// fully faded-in fallback hides the source (its last frame, frozen) altogether.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layer_draws<'a>(
+    p: &Placement,
+    alpha: f32,
+    primary: Option<&'a SourceTexture>,
+    fallback: Option<Shown<'a>>,
+    mask: Option<&'a SourceTexture>,
+    lut: Option<(&'a Lut, f32)>,
+) -> Vec<Draw<'a>> {
+    let mut out = Vec::with_capacity(2);
+    let primary_rect = primary.and_then(|t| layer_rect(p, t.width(), t.height()));
+    let level = fallback.map_or(0.0, |f| f.level.clamp(0.0, 1.0));
+    if let (Some(tex), Some(rect)) = (primary, primary_rect)
+        && level < 1.0
+    {
+        out.push(Draw {
+            source: tex,
+            rect,
+            crop: p.crop,
+            rotation: p.rotation,
+            alpha,
+            color: color(p.color),
+            mask,
+            sharpen: p.effects.sharpen,
+            key: p.effects.key.map(|k| ChromaKey {
+                color: k.color,
+                similarity: k.similarity,
+                smoothness: k.smoothness,
+                spill: k.spill,
+            }),
+            lut,
+        });
+    }
+    if let Some(f) = fallback
+        && level > 0.0
+    {
+        let own = (!f.solid).then(|| (f.texture.width(), f.texture.height()));
+        if let Some(rect) = fallback_rect(p, primary_rect, own) {
+            out.push(Draw {
+                alpha: alpha * level as f32,
+                mask,
+                ..Draw::new(f.texture, rect)
+            });
+        }
+    }
+    out
 }
 
 fn color(c: Option<ColorAdjust>) -> Color {
@@ -671,8 +775,40 @@ fn load_extras(
     pads: &[Placement],
     masks: &mut BTreeMap<MaskKey, Option<SourceTexture>>,
     luts: &mut BTreeMap<PathBuf, Option<Lut>>,
+    slates: &mut BTreeMap<PathBuf, Option<SourceTexture>>,
 ) {
     for p in pads {
+        let images = p
+            .fallback
+            .iter()
+            .flat_map(|f| &f.chain)
+            .filter_map(|s| match s {
+                FallbackShow::Image(path) => Some(path),
+                _ => None,
+            });
+        for path in images {
+            if slates.contains_key(path) {
+                continue;
+            }
+            let tex = decode_image(path, None).and_then(|(w, h, data)| {
+                let mut t = None;
+                let pixels = Pixels::Rgba {
+                    data: &data,
+                    stride: w * 4,
+                };
+                comp.upload(&mut t, w, h, pixels)
+                    .map_err(|e| e.to_string())?;
+                Ok(t)
+            });
+            let tex = tex.unwrap_or_else(|e| {
+                tracing_warn(&format!(
+                    "fallback slate {}: {e}; the next fallback, if any, stands in",
+                    path.display()
+                ));
+                None
+            });
+            slates.insert(path.clone(), tex);
+        }
         if let Some(key) = mask_key(p)
             && !masks.contains_key(&key)
         {
@@ -745,8 +881,14 @@ fn render_loop(r: &Render) -> Result<(), String> {
     // Masks and LUTs, decoded once each and kept across scene edits.
     let mut masks: BTreeMap<MaskKey, Option<SourceTexture>> = BTreeMap::new();
     let mut luts: BTreeMap<PathBuf, Option<Lut>> = BTreeMap::new();
+    // Fallback slates, decoded once each, and solid colours, made as they're needed.
+    let mut slates: BTreeMap<PathBuf, Option<SourceTexture>> = BTreeMap::new();
+    let mut solids: BTreeMap<[u8; 4], SourceTexture> = BTreeMap::new();
+    // How far each layer's fallback has faded in, by source and fallback: kept across scene
+    // edits, so an edit doesn't restart a fade.
+    let mut fades: Vec<(String, LayerFallback, FallbackFade)> = Vec::new();
     let mut plan = r.control.plan();
-    load_extras(&comp, &plan.pads, &mut masks, &mut luts);
+    load_extras(&comp, &plan.pads, &mut masks, &mut luts, &mut slates);
     let mut slots: BTreeMap<String, Slot> = BTreeMap::new();
     let mut complained: std::collections::BTreeSet<String> = Default::default();
     let tick = Duration::from_secs_f64(1.0 / f64::from(r.canvas.fps.max(1)));
@@ -763,26 +905,90 @@ fn render_loop(r: &Render) -> Result<(), String> {
         let (now_plan, state) = r.control.frame_state(started);
         if !Arc::ptr_eq(&now_plan, &plan) {
             plan = now_plan;
-            load_extras(&comp, &plan.pads, &mut masks, &mut luts);
-            // Sources no layer shows any more give their frames back.
-            slots.retain(|id, _| plan.pads.iter().any(|p| &p.source == id));
+            load_extras(&comp, &plan.pads, &mut masks, &mut luts, &mut slates);
+            // Sources no layer shows any more, even as a fallback, give their frames back.
+            slots.retain(|id, _| {
+                plan.pads.iter().any(|p| {
+                    &p.source == id
+                        || p.fallback
+                            .iter()
+                            .flat_map(|f| &f.chain)
+                            .any(|s| matches!(s, FallbackShow::Source(f) if f == id))
+                })
+            });
+            fades.retain(|(src, f, _)| {
+                plan.pads
+                    .iter()
+                    .any(|p| &p.source == src && p.fallback.as_ref() == Some(f))
+            });
         }
         let pads = &plan.pads;
-        // Upload each visible source once, however many layers show it.
+        // Each layer's fallback: how far it's faded in, and what it shows.
+        let offline = r.control.offline();
+        let fallbacks: Vec<Option<(f64, &FallbackShow)>> = pads
+            .iter()
+            .map(|p| {
+                let f = p.fallback.as_ref()?;
+                let at = match fades
+                    .iter()
+                    .position(|(src, g, _)| src == &p.source && g == f)
+                {
+                    Some(at) => at,
+                    None => {
+                        fades.push((p.source.clone(), f.clone(), FallbackFade::default()));
+                        fades.len() - 1
+                    }
+                };
+                let down = offline.contains(&p.source);
+                let level = fades[at].2.step(down, started, f.grace, f.fade);
+                let show = pick_fallback(f, &offline, |path| {
+                    slates.get(path).is_some_and(Option::is_some)
+                })?;
+                (level > 0.0).then_some((level, show))
+            })
+            .collect();
+        for (_, show) in fallbacks.iter().flatten() {
+            if let FallbackShow::Color(c) = show
+                && !solids.contains_key(c)
+            {
+                let mut t = None;
+                let px: Vec<u8> = c.iter().copied().cycle().take(2 * 2 * 4).collect();
+                let pixels = Pixels::Rgba {
+                    data: &px,
+                    stride: 2 * 4,
+                };
+                comp.upload(&mut t, 2, 2, pixels)
+                    .map_err(|e| e.to_string())?;
+                if let Some(t) = t {
+                    solids.insert(*c, t);
+                }
+            }
+        }
+        // Upload each visible source once, however many layers show it, and each fallback
+        // source being shown.
         let mut updated = std::collections::BTreeSet::new();
         for (i, p) in pads.iter().enumerate() {
-            if state.get(i).is_none_or(|(a, _)| *a <= 0.0) || !updated.insert(p.source.as_str()) {
+            if state.get(i).is_none_or(|(a, _)| *a <= 0.0) {
                 continue;
             }
-            let slot = slots.entry(p.source.clone()).or_default();
-            if let Some(src) = r.frames.get(&p.source) {
-                match slot.update(&comp, src) {
-                    Ok(()) => {
-                        complained.remove(&p.source);
-                    }
-                    Err(e) => {
-                        if complained.insert(p.source.clone()) {
-                            tracing_warn(&format!("source {}: {e}", p.source));
+            let standin = match fallbacks[i] {
+                Some((_, FallbackShow::Source(id))) => Some(id.as_str()),
+                _ => None,
+            };
+            for id in std::iter::once(p.source.as_str()).chain(standin) {
+                if !updated.insert(id) {
+                    continue;
+                }
+                let slot = slots.entry(id.to_string()).or_default();
+                if let Some(src) = r.frames.get(id) {
+                    match slot.update(&comp, src) {
+                        Ok(()) => {
+                            complained.remove(id);
+                        }
+                        Err(e) => {
+                            if complained.insert(id.to_string()) {
+                                tracing_warn(&format!("source {id}: {e}"));
+                            }
                         }
                     }
                 }
@@ -794,38 +1000,46 @@ fn render_loop(r: &Render) -> Result<(), String> {
         order.sort_by_key(|&i| state[i].1);
         let draws: Vec<Draw<'_>> = order
             .iter()
-            .filter_map(|&i| {
+            .flat_map(|&i| {
                 let p = &pads[i];
-                let tex = slots.get(&p.source)?.texture()?;
-                let rect = layer_rect(p, tex.width(), tex.height())?;
-                Some(Draw {
-                    source: tex,
-                    rect,
-                    crop: p.crop,
-                    rotation: p.rotation,
-                    alpha: state[i].0 as f32,
-                    color: color(p.color),
-                    mask: mask_key(p).and_then(|k| masks.get(&k)?.as_ref()),
-                    sharpen: p.effects.sharpen,
-                    key: p.effects.key.map(|k| ChromaKey {
-                        color: k.color,
-                        similarity: k.similarity,
-                        smoothness: k.smoothness,
-                        spill: k.spill,
-                    }),
-                    lut: p
-                        .effects
+                let primary = slots.get(&p.source).and_then(Slot::texture);
+                let fallback = fallbacks[i].and_then(|(level, show)| {
+                    let (texture, solid) = match show {
+                        FallbackShow::Image(path) => (slates.get(path)?.as_ref()?, false),
+                        FallbackShow::Color(c) => (solids.get(c)?, true),
+                        FallbackShow::Source(id) => (slots.get(id)?.texture()?, false),
+                    };
+                    Some(Shown {
+                        texture,
+                        level,
+                        solid,
+                    })
+                });
+                layer_draws(
+                    p,
+                    state[i].0 as f32,
+                    primary,
+                    fallback,
+                    mask_key(p).and_then(|k| masks.get(&k)?.as_ref()),
+                    p.effects
                         .lut
                         .as_ref()
                         .and_then(|(path, a)| Some((luts.get(path)?.as_ref()?, *a))),
-                })
+                )
             })
             .collect();
         comp.render(&draws).map_err(|e| e.to_string())?;
-        let holds: Vec<gst::Buffer> = draws
+        // Every source frame drawn from, held until the GPU is done with it.
+        let holds: Vec<gst::Buffer> = order
             .iter()
-            .zip(order.iter())
-            .filter_map(|(_, &i)| slots.get(&pads[i].source)?.last_buffer.clone())
+            .flat_map(|&i| {
+                let standin = match fallbacks[i] {
+                    Some((_, FallbackShow::Source(id))) => Some(id),
+                    _ => None,
+                };
+                std::iter::once(&pads[i].source).chain(standin)
+            })
+            .filter_map(|id| slots.get(id)?.last_buffer.clone())
             .collect();
         drop(draws);
         r.rendered.fetch_add(1, Ordering::Relaxed);
@@ -1046,6 +1260,7 @@ mod tests {
             effects: Default::default(),
             rotation: 0,
             contain: None,
+            fallback: None,
         }
     }
 
@@ -1108,5 +1323,112 @@ mod tests {
             "{d}"
         );
         assert!(gst::parse::launch(&d).is_ok(), "{d}");
+    }
+
+    #[test]
+    fn a_fallback_takes_the_box_or_the_sources_place_and_ignores_its_crop() {
+        let mut p = placement();
+        p.crop = [100, 0, 0, 0];
+        p.rotation = 90;
+        let cam = layer_rect(&p, 1280, 720);
+        // No box: where the camera's last frame was; a colour likewise.
+        assert_eq!(fallback_rect(&p, cam, Some((1920, 1080))), cam);
+        assert_eq!(fallback_rect(&p, cam, None), cam);
+        // No box and no frame yet: the slate's own size, uncropped and upright.
+        let r = fallback_rect(&p, None, Some((1920, 1080))).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (10.0, 20.0, 1920.0, 1080.0));
+        assert_eq!(fallback_rect(&p, None, None), None);
+        // A box: the slate fills it, or fits in it for a `contain` layer.
+        (p.width, p.height) = (400, 400);
+        let r = fallback_rect(&p, cam, None).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (10.0, 20.0, 400.0, 400.0));
+        p.contain = Some((0.5, 0.5));
+        let r = fallback_rect(&p, cam, Some((1920, 1080))).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (10.0, 108.0, 400.0, 225.0));
+    }
+
+    #[test]
+    fn the_first_fallback_that_can_show_is_picked() {
+        let f = LayerFallback {
+            chain: vec![
+                FallbackShow::Source("cam2".into()),
+                FallbackShow::Image("/broken.png".into()),
+                FallbackShow::Color([0, 0, 0, 255]),
+            ],
+            grace: Duration::from_secs(2),
+            fade: Duration::from_millis(500),
+        };
+        let none = std::collections::BTreeSet::new();
+        let cam2_down: std::collections::BTreeSet<String> = ["cam2".to_string()].into();
+        assert_eq!(pick_fallback(&f, &none, |_| false), Some(&f.chain[0]));
+        assert_eq!(pick_fallback(&f, &cam2_down, |_| true), Some(&f.chain[1]));
+        assert_eq!(pick_fallback(&f, &cam2_down, |_| false), Some(&f.chain[2]));
+    }
+
+    /// The GPU, if there is one (lavapipe will do); CI sets `CW_REQUIRE_GPU` so it can't skip.
+    fn gpu() -> Option<Gpu> {
+        match Gpu::new() {
+            Ok(g) => Some(g),
+            Err(e) if std::env::var_os("CW_REQUIRE_GPU").is_some() => panic!("{e}"),
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn a_fading_fallback_draws_over_the_frozen_frame_and_hides_it_when_full() {
+        let Some(gpu) = gpu() else { return };
+        let (w, h) = (32u32, 16u32);
+        let mut comp = Compositor::new(&gpu, w, h).unwrap();
+        let solid = |px: [u8; 4]| {
+            let data: Vec<u8> = px.iter().copied().cycle().take(4 * 4 * 4).collect();
+            let mut t = None;
+            comp.upload(
+                &mut t,
+                4,
+                4,
+                Pixels::Rgba {
+                    data: &data,
+                    stride: 16,
+                },
+            )
+            .unwrap();
+            t.unwrap()
+        };
+        let cam = solid([200, 0, 0, 255]);
+        let slate = solid([0, 0, 200, 255]);
+        let mut p = placement();
+        (p.x, p.y, p.width, p.height) = (0, 0, 16, 16);
+        let px = |canvas: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            canvas[i..i + 4].try_into().unwrap()
+        };
+        let mut at = |level: f64| {
+            let fb = Shown {
+                texture: &slate,
+                level,
+                solid: false,
+            };
+            let draws = layer_draws(&p, 1.0, Some(&cam), Some(fb), None, None);
+            comp.render(&draws).unwrap();
+            (draws.len(), comp.read_canvas().unwrap())
+        };
+        let (n, c) = at(0.0);
+        assert_eq!(n, 1, "no fallback: the camera alone");
+        assert_eq!(px(&c, 8, 8), [200, 0, 0, 255]);
+        let (n, c) = at(0.5);
+        assert_eq!(n, 2, "half way: the slate over the camera");
+        let [r, _, b, _] = px(&c, 8, 8);
+        assert!(
+            (95..=105).contains(&r) && (95..=105).contains(&b),
+            "{r} {b}"
+        );
+        let (n, c) = at(1.0);
+        assert_eq!(n, 1, "all the way: the slate alone");
+        assert_eq!(px(&c, 8, 8), [0, 0, 200, 255]);
+        // Outside the layer stays black.
+        assert_eq!(px(&c, 24, 8), [0, 0, 0, 255]);
     }
 }

@@ -7,7 +7,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Canvas, Encoder, Id, ItemTarget, Output, Scene, Source};
+use crate::model::{
+    Canvas, Encoder, Fallback, FallbackTarget, Id, ItemTarget, Output, Scene, Source,
+};
+
+/// The longest fallback grace or fade, in seconds.
+pub const MAX_FALLBACK_S: f32 = 60.0;
 
 /// The config schema this build writes and the newest it can read.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -138,6 +143,32 @@ pub enum Problem {
     },
     /// `compositor = "gl"`: the GL compositor is gone.
     RemovedCompositor,
+    /// A fallback must name exactly one of `image`, `color` or `source`. `owner` says whose:
+    /// "source `cam`" or "scene `main` item 2".
+    FallbackTarget {
+        owner: String,
+    },
+    UnknownFallbackSource {
+        owner: String,
+        source: Id,
+    },
+    FallbackBadColor {
+        owner: String,
+        color: String,
+    },
+    /// A negative, endless or absurdly long grace or fade.
+    FallbackTiming {
+        owner: String,
+    },
+    /// Fallbacks only stand in for sources; a nested scene is never offline.
+    FallbackOnScene {
+        scene: Id,
+        index: usize,
+    },
+    /// Sources that fall back to each other in a loop, starting and ending on the same one.
+    FallbackCycle {
+        path: Vec<Id>,
+    },
 }
 
 impl fmt::Display for Problem {
@@ -208,6 +239,33 @@ impl fmt::Display for Problem {
                 f,
                 "`compositor = \"gl\"` is no longer supported: delete the line from [canvas] and the program is drawn with wgpu"
             ),
+            Problem::FallbackTarget { owner } => write!(
+                f,
+                "{owner}'s fallback must name exactly one of `image`, `color` or `source`"
+            ),
+            Problem::UnknownFallbackSource { owner, source } => {
+                write!(f, "{owner} falls back to unknown source `{source}`")
+            }
+            Problem::FallbackBadColor { owner, color } => write!(
+                f,
+                "{owner}'s fallback has colour `{color}`; use #rrggbb or #rrggbbaa"
+            ),
+            Problem::FallbackTiming { owner } => write!(
+                f,
+                "{owner}'s fallback `grace` and `fade` must be 0–{MAX_FALLBACK_S} seconds"
+            ),
+            Problem::FallbackOnScene { scene, index } => write!(
+                f,
+                "scene `{scene}` item {index} nests a scene, which is never offline; give its sources the fallback"
+            ),
+            Problem::FallbackCycle { path } => {
+                let p: Vec<_> = path.iter().map(Id::as_str).collect();
+                write!(
+                    f,
+                    "sources fall back to each other in a loop: {}",
+                    p.join(" → ")
+                )
+            }
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -292,9 +350,15 @@ impl Config {
                 SourceKind::Media { path, .. } | SourceKind::Image { path } => fix(path),
                 _ => {}
             }
+            if let Some(p) = s.fallback.as_mut().and_then(|f| f.image.as_mut()) {
+                fix(p);
+            }
         }
         for scene in &mut self.scenes {
             for item in &mut scene.items {
+                if let Some(p) = item.fallback.as_mut().and_then(|f| f.image.as_mut()) {
+                    fix(p);
+                }
                 for f in &mut item.filters {
                     if let Filter::ImageMask { path } | Filter::Lut { path, .. } = f {
                         fix(path);
@@ -577,6 +641,8 @@ impl Config {
             }
         }
 
+        self.validate_fallbacks(&source_ids, &mut problems);
+
         let encoder_ids: BTreeSet<&Id> = self.encoders.iter().map(|e| &e.id).collect();
         for o in &self.outputs {
             if !encoder_ids.contains(&o.encoder) {
@@ -587,6 +653,118 @@ impl Config {
             }
         }
         problems
+    }
+
+    /// What an item showing `source` falls back to, in order: the item's own fallback (or the
+    /// source's), then, while a fallback source is offline too, that source's own fallback,
+    /// and so on. Stops before repeating a source, so a loop can't run forever.
+    pub fn fallback_chain<'a>(
+        &'a self,
+        source: &'a Id,
+        item: Option<&'a Fallback>,
+    ) -> Vec<&'a Fallback> {
+        let mut chain = Vec::new();
+        let mut seen = vec![source];
+        let mut next = item.or_else(|| self.source(source)?.fallback.as_ref());
+        while let Some(f) = next {
+            chain.push(f);
+            next = match f.target() {
+                Some(FallbackTarget::Source(id)) if !seen.contains(&id) => {
+                    seen.push(id);
+                    self.source(id).and_then(|s| s.fallback.as_ref())
+                }
+                _ => None,
+            };
+        }
+        chain
+    }
+
+    fn validate_fallbacks(&self, source_ids: &BTreeSet<&Id>, problems: &mut Vec<Problem>) {
+        let check = |owner: String, f: &Fallback, problems: &mut Vec<Problem>| {
+            match f.target() {
+                None => problems.push(Problem::FallbackTarget {
+                    owner: owner.clone(),
+                }),
+                Some(FallbackTarget::Source(id)) if !source_ids.contains(id) => {
+                    problems.push(Problem::UnknownFallbackSource {
+                        owner: owner.clone(),
+                        source: id.clone(),
+                    })
+                }
+                Some(FallbackTarget::Color(c)) if crate::model::parse_color(c).is_none() => {
+                    problems.push(Problem::FallbackBadColor {
+                        owner: owner.clone(),
+                        color: c.to_string(),
+                    })
+                }
+                Some(_) => {}
+            }
+            let ok = |v: f32| (0.0..=MAX_FALLBACK_S).contains(&v);
+            if !ok(f.grace) || !ok(f.fade) {
+                problems.push(Problem::FallbackTiming { owner });
+            }
+        };
+        // Where each source falls back to, if it's another source.
+        let edges: BTreeMap<&Id, &Id> = self
+            .sources
+            .iter()
+            .filter_map(|s| match s.fallback.as_ref()?.target()? {
+                FallbackTarget::Source(to) => Some((&s.id, to)),
+                _ => None,
+            })
+            .collect();
+        // The loop `start → first → …` closes, if it comes back to `start`.
+        let loop_from = |start: &Id, first: &Id| -> Option<Vec<Id>> {
+            let mut path = vec![start.clone()];
+            let mut at = first;
+            loop {
+                path.push(at.clone());
+                if at == start {
+                    return Some(path);
+                }
+                if path[1..path.len() - 1].contains(at) {
+                    return None; // a loop that doesn't pass through `start`
+                }
+                at = edges.get(at)?;
+            }
+        };
+        let mut loops: Vec<Vec<Id>> = Vec::new();
+        let mut report = |path: Vec<Id>, problems: &mut Vec<Problem>| {
+            let mut key: Vec<Id> = path[1..].to_vec();
+            key.sort();
+            if !loops.contains(&key) {
+                loops.push(key);
+                problems.push(Problem::FallbackCycle { path });
+            }
+        };
+        for s in &self.sources {
+            if let Some(f) = &s.fallback {
+                check(format!("source `{}`", s.id), f, problems);
+            }
+            if let Some(to) = edges.get(&s.id)
+                && let Some(path) = loop_from(&s.id, to)
+            {
+                report(path, problems);
+            }
+        }
+        for scene in &self.scenes {
+            for (index, item) in scene.items.iter().enumerate() {
+                let Some(f) = &item.fallback else { continue };
+                check(format!("scene `{}` item {index}", scene.id), f, problems);
+                match (item.target(), f.target()) {
+                    (Some(ItemTarget::Scene(_)), _) => problems.push(Problem::FallbackOnScene {
+                        scene: scene.id.clone(),
+                        index,
+                    }),
+                    (Some(ItemTarget::Source(from)), Some(FallbackTarget::Source(to))) => {
+                        if let Some(path) = loop_from(from, to) {
+                            report(path, problems);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The first loop of nested scenes, as a path that starts and ends on the same scene.

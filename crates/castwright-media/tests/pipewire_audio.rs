@@ -15,6 +15,7 @@ use castwright_media::{MediaCaps, source_unit};
 
 fn mic(node: &str) -> Source {
     Source {
+        fallback: None,
         id: Id::new("mic"),
         name: "mic".into(),
         kind: SourceKind::PipewireAudio { node: node.into() },
