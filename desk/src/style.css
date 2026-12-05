@@ -186,3 +186,11 @@ header > button { min-height: 30px; padding: 0 .8em; font-size: .9em; }
   border: 1px solid var(--cw-control-border); background: var(--cw-control-bg); font: 13px var(--cw-font-mono); }
 .card button { min-height: 38px; padding: 0 1.1em; justify-self: start; }
 .card button.primary { border-color: var(--cw-accent); background: var(--cw-accent); color: var(--cw-panel); font-weight: 600; }
+
+/* URL docks: a bar with the address and buttons, and the slot the native webview covers. */
+.panel.urldock { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.urldock-bar { display: flex; align-items: center; gap: .4rem; padding: 3px 6px; border-bottom: 1px solid var(--cw-border); flex: none; }
+.urldock-bar button { padding: 1px .7em; font-size: .85em; }
+.urldock-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cw-muted); font: .8em var(--cw-font-mono); }
+.urldock-slot { flex: 1; min-height: 0; padding: var(--cw-pad); color: var(--cw-muted); }
+.card .buttons { display: flex; gap: .6rem; }
