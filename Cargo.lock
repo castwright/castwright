@@ -528,6 +528,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "keyring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

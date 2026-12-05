@@ -69,6 +69,10 @@ pub trait Live: Send + Sync {
     fn details(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    /// Check what going live needs (§2.17). Blocks: it opens sockets and asks the keyring.
+    fn preflight(&self) -> castwright_core::preflight::Report {
+        castwright_core::preflight::Report::default()
+    }
 }
 
 /// Stills from sources (obs-websocket's `GetSourceScreenshot`). The engine implements this over
@@ -381,13 +385,36 @@ impl AppState {
         Ok(live_json(l.as_ref()))
     }
 
-    /// Going live resolves stream keys and builds pipelines, so it blocks: run it off the
-    /// async workers, and refuse cleanly (409) when it fails.
-    async fn set_live(&self, live: bool, end_broadcast: bool) -> Reply {
+    /// Check what going live needs. Blocks, so it runs off the async workers.
+    async fn preflight(&self) -> Reply {
         let l = self
             .live
             .clone()
             .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let report = tokio::task::spawn_blocking(move || l.preflight())
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(preflight_json(&report))
+    }
+
+    /// Going live resolves stream keys and builds pipelines, so it blocks: run it off the
+    /// async workers, and refuse cleanly (409) when it fails. Unless `force`d, going live runs
+    /// preflight first and refuses while a fatal problem stands.
+    async fn set_live(&self, live: bool, end_broadcast: bool, force: bool) -> Reply {
+        let l = self
+            .live
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        if live && !force && l.live_since().is_none() {
+            let check = l.clone();
+            let report = tokio::task::spawn_blocking(move || check.preflight())
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            self.emit("preflight", preflight_json(&report));
+            if !report.clear() {
+                return Err(ApiError::new(StatusCode::CONFLICT, report.refusal()));
+            }
+        }
         let was_recording = l.recording_since().is_some();
         let done = tokio::task::spawn_blocking(move || {
             l.set_live(live, end_broadcast)
@@ -636,9 +663,15 @@ fn native_router(state: AppState) -> Router {
             "/live",
             get(|State(s): State<AppState>| async move { s.get_live().map(Json) }).post(
                 |State(s): State<AppState>, Json(req): Json<LiveRequest>| async move {
-                    s.set_live(req.live, req.end_broadcast).await.map(Json)
+                    s.set_live(req.live, req.end_broadcast, req.force)
+                        .await
+                        .map(Json)
                 },
             ),
+        )
+        .route(
+            "/live/preflight",
+            get(|State(s): State<AppState>| async move { s.preflight().await.map(Json) }),
         )
         .route(
             "/record",
@@ -711,6 +744,13 @@ async fn control_page() -> impl axum::response::IntoResponse {
     )
 }
 
+fn preflight_json(r: &castwright_core::preflight::Report) -> serde_json::Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    v["ok"] = serde_json::json!(r.problems.is_empty());
+    v["clear"] = serde_json::json!(r.clear());
+    v
+}
+
 fn live_json(l: &dyn Live) -> serde_json::Value {
     let since = l
         .live_since()
@@ -743,6 +783,9 @@ struct LiveRequest {
     /// Going off air ends platform broadcasts unless this is `false`.
     #[serde(default = "yes")]
     end_broadcast: bool,
+    /// Go live despite fatal preflight problems.
+    #[serde(default)]
+    force: bool,
 }
 
 fn yes() -> bool {
@@ -1034,6 +1077,77 @@ mod tests {
         assert!(json["since_unix"].as_u64().is_some());
         let (_, json) = call(app(), post("/live", serde_json::json!({"live": false}))).await;
         assert_eq!(json["live"], false);
+    }
+
+    /// A go-live whose preflight finds a missing key.
+    struct NoKey(FakeLive);
+    impl Live for NoKey {
+        fn live_since(&self) -> Option<std::time::SystemTime> {
+            self.0.live_since()
+        }
+        fn set_live(&self, live: bool, end: bool) -> Result<(), String> {
+            self.0.set_live(live, end)
+        }
+        fn preflight(&self) -> castwright_core::preflight::Report {
+            use castwright_core::preflight::{Area, Problem, Report, Severity};
+            Report {
+                problems: vec![
+                    Problem {
+                        severity: Severity::Fatal,
+                        area: Area::Key,
+                        subject: "twitch".into(),
+                        message: "Twitch has no stream key: not in the keyring.".into(),
+                    },
+                    Problem {
+                        severity: Severity::Warning,
+                        area: Area::Source,
+                        subject: "pixy".into(),
+                        message: "PIXY is offline: gone.".into(),
+                    },
+                ],
+                refuse: true,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn going_live_refuses_on_a_fatal_preflight_problem_unless_forced() {
+        let live = Arc::new(NoKey(FakeLive(Mutex::new(None), true)));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    live: Some(live.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (code, json) = call(
+            app(),
+            Request::get("/live/preflight").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            (json["ok"].clone(), json["clear"].clone()),
+            (false.into(), false.into())
+        );
+        assert_eq!(json["problems"][0]["severity"], "fatal");
+        assert_eq!(json["problems"][1]["area"], "source");
+        let (code, json) = call(app(), post("/live", serde_json::json!({"live": true}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(
+            json["error"],
+            "Not going live: Twitch has no stream key: not in the keyring."
+        );
+        assert!(live.live_since().is_none());
+        let (code, json) = call(
+            app(),
+            post("/live", serde_json::json!({"live": true, "force": true})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["live"], true);
     }
 
     #[tokio::test]

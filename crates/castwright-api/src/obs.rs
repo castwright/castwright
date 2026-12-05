@@ -435,7 +435,7 @@ impl AppState {
             (true, true) => Err((status::OUTPUT_RUNNING, "The stream is already live.".into())),
             (false, false) => Err((status::OUTPUT_NOT_RUNNING, "The stream isn't live.".into())),
             _ => self
-                .set_live(live, true)
+                .set_live(live, true, false)
                 .await
                 .map(|_| None)
                 .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message)),

@@ -32,6 +32,12 @@ pub struct Config {
     /// The data channel: benchhud's feeds and what may go on air.
     #[serde(default, skip_serializing_if = "crate::data::DataConfig::is_empty")]
     pub data: crate::data::DataConfig,
+    /// What going live checks first, and whether a fatal problem stops it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::preflight::PreflightConfig::is_empty"
+    )]
+    pub preflight: crate::preflight::PreflightConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -226,6 +232,7 @@ impl Config {
             encoders: vec![],
             outputs: vec![],
             data: Default::default(),
+            preflight: Default::default(),
             extra: toml::Table::new(),
         }
     }

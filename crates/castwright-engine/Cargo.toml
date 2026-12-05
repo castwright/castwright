@@ -26,6 +26,10 @@ sha2 = "0.10"
 base64 = "0.22"
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native"] }
 
+[target.'cfg(unix)'.dependencies]
+# statvfs, for the free space preflight checks.
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 castwright-media = { workspace = true, features = ["gst"] }
 

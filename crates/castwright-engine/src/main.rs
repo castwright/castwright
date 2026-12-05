@@ -366,6 +366,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(LiveControl {
             supervisor: supervisor.clone(),
             config: config.clone(),
+            current: current.clone(),
+            program: program_control.clone(),
             since: Mutex::default(),
             running: Mutex::default(),
             youtube: Arc::default(),
@@ -1228,6 +1230,10 @@ fn mixer_unit(
 struct LiveControl {
     supervisor: Arc<Mutex<Supervisor>>,
     config: Config,
+    /// The config as edited since, for which sources the program shows.
+    current: Current,
+    /// Which scene is on program, for preflight.
+    program: Option<Arc<castwright_media::compositor::ProgramControl>>,
     since: Mutex<Option<std::time::SystemTime>>,
     /// The outputs running for going live and for recording, and the encoders they share.
     running: Mutex<Running>,
@@ -1709,6 +1715,33 @@ impl castwright_api::Live for LiveControl {
             _ => {}
         }
         Ok(self.last_recording().map(|p| p.display().to_string()))
+    }
+
+    fn preflight(&self) -> castwright_core::preflight::Report {
+        let config = self.current.read().unwrap().clone();
+        let scene = match &self.program {
+            Some(p) => castwright_core::model::Id::new(p.current()),
+            None => match config.starting_scene() {
+                Some(s) => s.id.clone(),
+                None => castwright_core::model::Id::new(""),
+            },
+        };
+        let units = self.supervisor.lock().unwrap().snapshot(Instant::now());
+        // Destinations and keys come from the config going live uses; sources from the
+        // edited one.
+        let mut check = (*config).clone();
+        check.outputs = self.config.outputs.clone();
+        check.encoders = self.config.encoders.clone();
+        check.preflight = self.config.preflight.clone();
+        let report = castwright_core::preflight::check(
+            &check,
+            &scene,
+            &castwright_engine::preflight::EngineFacts { units },
+        );
+        for p in &report.problems {
+            info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
+        }
+        report
     }
 
     fn details(&self) -> serde_json::Value {
