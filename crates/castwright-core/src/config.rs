@@ -52,6 +52,10 @@ pub struct Config {
     /// Rig profiles ([`crate::profiles`]): which sources, scenes and destinations run.
     #[serde(default, rename = "profile", skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<crate::profiles::Profile>,
+    /// Kinds of show ([`crate::stream_types`]): a start scene and desk layout, picked by a
+    /// keyword in the stream title.
+    #[serde(default, rename = "stream_type", skip_serializing_if = "Vec::is_empty")]
+    pub stream_types: Vec<crate::stream_types::StreamType>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -106,6 +110,8 @@ pub enum Problem {
     EmptyId {
         kind: &'static str,
     },
+    /// Something wrong with a `[[stream_type]]`, said in full.
+    StreamType(String),
     ZeroSize {
         what: String,
     },
@@ -205,6 +211,7 @@ impl fmt::Display for Problem {
                 write!(f, "{kind} id `{id}` is used more than once")
             }
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
+            Problem::StreamType(why) => f.write_str(why),
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -343,6 +350,7 @@ impl Config {
             presets: Vec::new(),
             active_profile: None,
             profiles: Vec::new(),
+            stream_types: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -589,6 +597,16 @@ impl Config {
     pub fn validate(&self) -> Vec<Problem> {
         let mut problems = self.validate_shape();
         self.validate_profiles(&mut problems);
+        check_ids(
+            &mut problems,
+            "stream type",
+            self.stream_types.iter().map(|t| &t.id),
+        );
+        problems.extend(
+            crate::stream_types::problems(self)
+                .into_iter()
+                .map(Problem::StreamType),
+        );
         problems
     }
 

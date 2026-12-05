@@ -8,6 +8,7 @@ mod auth;
 pub mod obs;
 mod obs_edit;
 mod preview;
+mod stream_type;
 pub mod ws;
 
 use std::sync::Arc;
@@ -296,6 +297,8 @@ pub(crate) struct AppState {
     editor: Option<Arc<dyn Editor>>,
     layouts: Option<Arc<dyn Layouts>>,
     stream_info: Option<Arc<dyn StreamInfo>>,
+    /// The active `[[stream_type]]`'s id ([`stream_type`]). Starts empty.
+    stream_type: Arc<std::sync::Mutex<Option<String>>>,
     data: Option<Arc<DataStore>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
@@ -529,7 +532,7 @@ impl AppState {
     }
 
     /// A profile the layout routes may name: one of the config's, or [`DEFAULT_PROFILE`] when
-    /// it has none.
+    /// it has none, or a stream type's `layout`.
     fn layout_profile(&self, profile: &str) -> Result<Arc<dyn Layouts>, ApiError> {
         let layouts = self
             .layouts
@@ -541,7 +544,7 @@ impl AppState {
         } else {
             c.profile(&castwright_core::model::Id::new(profile))
                 .is_some()
-        };
+        } || self.is_type_layout(profile);
         if !known {
             return Err(ApiError::not_found(format!("no profile `{profile}`")));
         }
@@ -608,6 +611,11 @@ impl AppState {
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         self.emit("stream-info", after.clone());
+        // A title with a stream type's keyword picks that type (off air only).
+        let mut after = after;
+        if let Some(t) = self.follow_title(&after) {
+            after["stream_type"] = t;
+        }
         Ok(after)
     }
 
@@ -717,6 +725,7 @@ impl AppState {
             "version": castwright_core::VERSION,
             "catalog": self.editor.as_ref().and_then(|e| e.catalog()).unwrap_or_else(|| (*self.catalog).clone()),
             "profiles": self.get_profiles().ok(),
+            "stream_type": self.get_stream_type().ok(),
             "program": self.get_program().ok(),
             "live": self.get_live().ok(),
             "audio": self.get_audio().ok(),
@@ -954,6 +963,7 @@ impl Api {
                 editor: controls.editor,
                 layouts: controls.layouts,
                 stream_info: controls.stream_info,
+                stream_type: Arc::default(),
                 data: controls.data,
                 events,
                 token: controls.token.map(Arc::from),
@@ -1103,6 +1113,14 @@ fn native_router(state: AppState) -> Router {
                  axum::extract::Path(profile): axum::extract::Path<String>,
                  Json(layout): Json<serde_json::Value>| async move {
                     s.set_layout(&profile, layout).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/stream-type",
+            get(|State(s): State<AppState>| async move { s.get_stream_type().map(Json) }).post(
+                |State(s): State<AppState>, Json(req): Json<serde_json::Value>| async move {
+                    s.set_stream_type(req).map(Json)
                 },
             ),
         )

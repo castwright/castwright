@@ -39,6 +39,8 @@ export interface State {
   profile: string | null;
   /** The profile whose stored layout last changed, from a `profile.layout` event. */
   layoutChanged: string | null;
+  /** The active stream type's desk layout (§2.16): shown instead of the profile's while set. */
+  streamTypeLayout: string | null;
 }
 
 /** What the connection is doing, for the status dot and the connect screen. */
@@ -65,6 +67,7 @@ const RETRY_MAX_MS = 8000;
 export const emptyState = (): State => ({
   catalog: { scenes: [], units: [] },
   program: null, live: null, audio: null, status: null, meters: {}, preflight: null, profile: null, layoutChanged: null,
+  streamTypeLayout: null,
 });
 
 /** Turns what the user typed or pasted into a connection: a bare `host:port`, a URL, or the
@@ -90,6 +93,11 @@ export class Engine {
   private retry = RETRY_MIN_MS;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
+
+  /** The layout key the desk should show: the active stream type's, if it names one. */
+  layoutKey(): string | null {
+    return this.state.streamTypeLayout;
+  }
 
   constructor(
     readonly conn: Connection,
@@ -225,6 +233,7 @@ export class Engine {
         s.audio = d.audio ?? null;
         s.status = d.status ?? null;
         s.profile = d.profiles?.active ?? null;
+        s.streamTypeLayout = d.stream_type?.layout ?? null;
         this.emit("all");
         break;
       case "program.scene":
@@ -262,6 +271,14 @@ export class Engine {
           this.emit("program");
         }, () => {});
         break;
+      case "stream-type": {
+        // A new stream type can bring its own layout; the desk reloads it like a profile switch.
+        const layout = d.layout ?? null;
+        if (layout === s.streamTypeLayout) break;
+        s.streamTypeLayout = layout;
+        this.emit("profile");
+        break;
+      }
       case "themes.changed":
         this.emit("themes");
         break;
