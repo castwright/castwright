@@ -565,6 +565,7 @@ fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps, Option<String>), S
         source,
         MediaCaps {
             va: flag("va"),
+            va_jpeg: flag("va_jpeg"),
             dmabuf: flag("dmabuf"),
         },
         v["token"].as_str().map(String::from),
@@ -575,6 +576,7 @@ fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec
     serde_json::to_vec(&serde_json::json!({
         "source": source,
         "va": caps.va,
+        "va_jpeg": caps.va_jpeg,
         "dmabuf": caps.dmabuf,
         "token": token,
     }))

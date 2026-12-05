@@ -80,8 +80,8 @@ fn mjpeg_camera_goes_live_at_its_rate() {
     u.start().unwrap();
     let fps = live_fps(u.as_mut());
     eprintln!(
-        "MJPEG camera live at {fps:.1} fps (VA: {})",
-        MediaCaps::detect().va
+        "MJPEG camera live at {fps:.1} fps (VA JPEG: {})",
+        MediaCaps::detect().va_jpeg
     );
     assert!((20.0..=35.0).contains(&fps), "fps {fps}");
     u.stop();
