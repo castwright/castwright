@@ -7,6 +7,7 @@
 mod auth;
 pub mod obs;
 mod obs_edit;
+mod preview;
 pub mod ws;
 
 use std::sync::Arc;
@@ -824,6 +825,7 @@ fn native_router(state: AppState) -> Router {
                 },
             ),
         )
+        .route("/preview", get(preview::preview))
         .route("/ws", get(ws::upgrade))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
