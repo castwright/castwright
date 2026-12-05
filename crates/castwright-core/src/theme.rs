@@ -490,12 +490,17 @@ fn builtin(base: Base) -> Theme {
 }
 
 impl Theme {
+    /// Every `--cw-*` variable: the theme's own, and its base's for the rest.
+    pub fn all_vars(&self) -> BTreeMap<String, String> {
+        let mut vars = builtin(self.meta.base).vars;
+        vars.extend(self.vars.clone());
+        vars
+    }
+
     /// The theme as a stylesheet: every `--cw-*` variable on `:root` (tokens it leaves out
     /// come from its base), then its extra CSS.
     pub fn to_css(&self) -> String {
-        let base = builtin(self.meta.base);
-        let mut vars = base.vars;
-        vars.extend(self.vars.clone());
+        let vars = self.all_vars();
         let mut out = format!(
             "/* Castwright theme `{}` ({}) */\n:root {{\n  color-scheme: {};\n",
             self.id,
@@ -526,6 +531,8 @@ pub struct Entry {
     pub name: Option<String>,
     pub author: Option<String>,
     pub base: Option<String>,
+    /// The file as written, for export and the desk's editor. `None` when it couldn't be read.
+    pub source: Option<String>,
 }
 
 /// What `GET /themes` lists for one theme.
@@ -567,6 +574,7 @@ impl Entry {
             author: field("author"),
             base: field("base"),
             theme: parse(id, text),
+            source: Some(text.to_string()),
         }
     }
 
@@ -579,6 +587,7 @@ impl Entry {
             name: None,
             author: None,
             base: None,
+            source: None,
         }
     }
 
@@ -657,6 +666,117 @@ pub fn load(user_dir: Option<&Path>) -> Vec<Entry> {
         out.push(entry);
     }
     out
+}
+
+/// Every token, in order: its table, its key and the CSS variable it sets. For editors.
+pub fn tokens() -> Vec<(&'static str, &'static str, String)> {
+    [
+        ("colors", COLORS),
+        ("fonts", FONTS),
+        ("radii", RADII),
+        ("spacing", SPACING),
+    ]
+    .into_iter()
+    .flat_map(|(table, keys)| {
+        keys.iter().map(move |k| {
+            (
+                table,
+                *k,
+                token_var(table, k).expect("listed tokens are known"),
+            )
+        })
+    })
+    .collect()
+}
+
+/// Is `id` one of the built-in themes?
+pub fn is_builtin(id: &str) -> bool {
+    BUILTIN.iter().any(|(b, _)| *b == id)
+}
+
+/// Check a theme someone wants to add (a dropped file, a URL, the desk's editor) by the same
+/// rules [`load`] applies to the themes folder: the size cap, a free id, and [`parse`].
+pub fn check_import(id: &str, text: &str) -> Result<Theme, Vec<String>> {
+    if text.len() as u64 > MAX_FILE {
+        return Err(vec![format!(
+            "the file is bigger than {} KiB",
+            MAX_FILE / 1024
+        )]);
+    }
+    let mut problems = Vec::new();
+    if is_builtin(id) {
+        problems.push(format!(
+            "`{id}` is a built-in theme's name: pick another id"
+        ));
+    }
+    match parse(id, text) {
+        Ok(t) if problems.is_empty() => Ok(t),
+        Ok(_) => Err(problems),
+        Err(p) => {
+            problems.extend(p);
+            Err(problems)
+        }
+    }
+}
+
+/// Why [`install`] didn't.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    /// The theme fails a check; every reason, in plain words.
+    Invalid(Vec<String>),
+    /// A user theme with this id is there already, and `replace` wasn't asked for.
+    Exists(String),
+    /// The folder already holds [`MAX_USER_THEMES`].
+    Full,
+    /// Writing the file failed.
+    Io(String),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstallError::Invalid(why) => write!(f, "that theme can't be used: {}", why.join("; ")),
+            InstallError::Exists(id) => write!(f, "there's already a theme called `{id}`"),
+            InstallError::Full => write!(
+                f,
+                "the themes folder already has {MAX_USER_THEMES} themes: remove some first"
+            ),
+            InstallError::Io(e) => write!(f, "couldn't save the theme: {e}"),
+        }
+    }
+}
+
+/// Save a checked theme as `<dir>/<id>.cwtheme.toml`, written whole (a temporary file, then a
+/// rename) so the folder never holds half a theme. The text is saved exactly as given, once
+/// [`check_import`] passes it.
+pub fn install(dir: &Path, id: &str, text: &str, replace: bool) -> Result<Theme, InstallError> {
+    let theme = check_import(id, text).map_err(InstallError::Invalid)?;
+    let path = dir.join(format!("{id}{EXTENSION}"));
+    let exists = path.exists();
+    if exists && !replace {
+        return Err(InstallError::Exists(id.to_string()));
+    }
+    if !exists {
+        let count = std::fs::read_dir(dir)
+            .map(|r| {
+                r.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(EXTENSION))
+                    .count()
+            })
+            .unwrap_or(0);
+        if count >= MAX_USER_THEMES {
+            return Err(InstallError::Full);
+        }
+    }
+    let io = |e: std::io::Error| InstallError::Io(e.to_string());
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let tmp = dir.join(format!(".{id}{EXTENSION}.part"));
+    std::fs::write(&tmp, text).map_err(io)?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })?;
+    Ok(theme)
 }
 
 #[cfg(test)]
@@ -944,5 +1064,118 @@ base = "dark"
             load(Some(Path::new("/nonexistent/castwright/themes"))).len(),
             2
         );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cw-theme-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn an_import_is_checked_like_the_folder() {
+        assert!(check_import("mine", MINIMAL).is_ok());
+        let why = check_import("dark", MINIMAL).unwrap_err();
+        assert!(why[0].contains("built-in"), "{why:?}");
+        let why = check_import("Bad Id", &with("\n[colors]\nbg = \"nope\"\n")).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("file name")), "{why:?}");
+        assert!(why.iter().any(|w| w.contains("isn't a colour")), "{why:?}");
+        let big = with(&format!("# {}\n", "x".repeat(MAX_FILE as usize)));
+        assert!(check_import("big", &big).unwrap_err()[0].contains("bigger than"));
+        let remote = with_css("body { background: url(https://x.example/a.png) }");
+        assert!(check_import("remote", &remote).is_err());
+    }
+
+    fn with_css(css: &str) -> String {
+        format!("css = \"{css}\"\n{MINIMAL}")
+    }
+
+    #[test]
+    fn install_writes_the_file_whole_and_load_sees_it() {
+        let dir = temp_dir("install");
+        let t = install(&dir, "mine", MINIMAL, false).unwrap();
+        assert_eq!(t.meta.name, "Test");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mine.cwtheme.toml")).unwrap(),
+            MINIMAL
+        );
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["mine.cwtheme.toml"], "no temporary file is left");
+        let entries = load(Some(&dir));
+        assert_eq!(entries[2].id, "mine");
+        assert_eq!(entries[2].source.as_deref(), Some(MINIMAL));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_asks_before_replacing() {
+        let dir = temp_dir("replace");
+        install(&dir, "mine", MINIMAL, false).unwrap();
+        let other = MINIMAL.replace("\"Test\"", "\"Other\"");
+        assert_eq!(
+            install(&dir, "mine", &other, false).unwrap_err(),
+            InstallError::Exists("mine".into())
+        );
+        assert_eq!(
+            install(&dir, "mine", &other, true).unwrap().meta.name,
+            "Other"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_refuses_a_bad_theme_and_writes_nothing() {
+        let dir = temp_dir("refuse");
+        let err = install(
+            &dir,
+            "sneaky",
+            &with_css("a { b: url(http://x/y.png) }"),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallError::Invalid(_)));
+        assert!(
+            err.to_string()
+                .starts_with("that theme can't be used: `css`: `url(`"),
+            "{err}"
+        );
+        assert!(!dir.exists());
+        assert!(matches!(
+            install(&dir, "light", MINIMAL, true).unwrap_err(),
+            InstallError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn install_stops_at_the_folder_cap() {
+        let dir = temp_dir("full");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..MAX_USER_THEMES {
+            std::fs::write(dir.join(format!("t{i}{EXTENSION}")), "").unwrap();
+        }
+        assert_eq!(
+            install(&dir, "one-more", MINIMAL, false).unwrap_err(),
+            InstallError::Full
+        );
+        // Replacing one that's there doesn't add to the count.
+        assert!(install(&dir, "t0", MINIMAL, true).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tokens_cover_every_table_and_match_the_css() {
+        let all = tokens();
+        assert_eq!(
+            all.len(),
+            COLORS.len() + FONTS.len() + RADII.len() + SPACING.len()
+        );
+        assert!(all.contains(&("fonts", "ui", "--cw-font".to_string())));
+        let dark = builtins().remove(0);
+        for (_, _, var) in &all {
+            assert!(dark.all_vars().contains_key(var), "{var}");
+        }
     }
 }

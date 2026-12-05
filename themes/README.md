@@ -1,6 +1,6 @@
 # Themes
 
-A theme restyles Castwright's control page (and the desk, once it lands). It's one file,
+A theme restyles Castwright's control page and the desk. It's one file,
 `<id>.cwtheme.toml`: some metadata, a handful of design tokens, and optionally a little CSS.
 Themes are meant to be shared, so a theme is data, never script. The engine checks every
 theme before it'll serve one, and a theme that fails says why instead of loading.
@@ -89,7 +89,44 @@ from a stranger can't phone home, track whoever uses it, or run anything:
 The control page's content security policy blocks remote loads as well, so these checks aren't
 the only thing standing between a theme and the network.
 
+## In the desk
+
+**Theme…** in the desk's top bar lists the engine's themes. Picking one shows it straight away;
+**Use this theme** keeps it, **Cancel** puts the old one back. The choice is remembered on that
+desk, stylesheet included, so the desk opens in its theme before it's connected. **System** drops
+the theme and follows the computer's light or dark setting.
+
+- **Add a theme:** drop a `.cwtheme.toml` on the dialog, choose one, or paste its web address
+  and **Fetch**. The engine checks it by the rules above. A good one is shown at once and saved
+  to the engine's themes folder when you add it; a bad one isn't shown, and the dialog lists
+  every reason. A web address has to be `http(s)` and the site has to allow downloads from apps
+  (raw GitHub files do).
+- **Export…** saves the picked theme's file as written: to `Downloads` from the desk app (never
+  over a file that's there), or as a download in a browser.
+- **Edit a copy…** opens the token editor on every value of the picked theme: colours (with a
+  colour well for hex), fonts, corners, spacing and the extra CSS. Each change is checked by the
+  engine and previewed; a value it refuses is explained instead of shown. **Save** writes it to
+  the themes folder as a new user theme. **Edit…** does the same in place for a user theme.
+
+## Over the API
+
+All of these need the API token, like every other control route.
+
+| HTTP | WebSocket | |
+|---|---|---|
+| `GET /themes` | `themes.list` | every theme, with `problems` for the broken ones |
+| `GET /themes/<id>.css` | | a good theme as a stylesheet |
+| `GET /themes/<id>.cwtheme.toml` | | the file as written, to share |
+| | `themes.get` `{id}` | one theme in full: its file, every `--cw-*` value and the token list |
+| `POST /themes/check` | `themes.check` `{id, text}` | would it pass? `ok`, `problems`, and the `stylesheet` it makes |
+| `POST /themes/install` | `themes.install` `{id, text, replace}` | check it and save it to the themes folder |
+
+`check` answers a bad theme with `ok: false` and the reasons, not an error. `install` refuses a
+bad theme (422), an id that's taken unless `replace` is set (409), and a built-in's id. A
+successful install sends a `themes.changed` event to every client.
+
 ## Share one
 
-Send the `.cwtheme.toml` file. Whoever gets it drops it in their themes folder. A catalog
-repo people can submit to and browse from the desk comes later (castwright/castwright#167).
+Send the `.cwtheme.toml` file. Whoever gets it adds it from the desk or drops it in their themes
+folder. A catalog repo people can submit to and browse from the desk comes later
+(castwright/castwright#167).
