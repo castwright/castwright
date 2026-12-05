@@ -42,6 +42,9 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["set-stream-key", account] => return set_stream_key(account),
         ["youtube-login"] => return youtube_login(),
         ["youtube-status"] => return youtube_status(),
+        ["twitch-login"] => return twitch_login(None),
+        ["twitch-login", client_id] => return twitch_login(Some(client_id)),
+        ["twitch-status"] => return twitch_status(),
         ["control-url"] => return control_url(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         // Started by the engine itself, one per source: see castwright_media::host.
@@ -49,7 +52,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | control-url | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | twitch-login [<client-id>] | twitch-status | control-url | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -231,6 +234,34 @@ fn youtube_status() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => println!("{}: {e}", o.id),
         }
     }
+    Ok(())
+}
+
+/// `castwright-engine twitch-login [<client-id>]`: sign in to Twitch so Castwright can set the
+/// stream's title, category and tags (see [`castwright_engine::twitch`]). The client id is a
+/// "Public" app from the Twitch developer console; once signed in, it's remembered.
+fn twitch_login(client_id: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let client_id = match client_id {
+        Some(id) => id.trim().to_string(),
+        None => castwright_engine::twitch::stored_client_id().ok_or(
+            "give the Twitch app's client ID: `castwright-engine twitch-login <client-id>`",
+        )?,
+    };
+    castwright_engine::twitch::login(&client_id)?;
+    eprintln!("signed in to Twitch");
+    Ok(())
+}
+
+/// `castwright-engine twitch-status`: who Castwright is signed in to Twitch as, and the
+/// channel's title, category, tags and language now. Changes nothing.
+fn twitch_status() -> Result<(), Box<dyn std::error::Error>> {
+    let api = castwright_engine::twitch::Api::connect()?;
+    println!("signed in to Twitch as: {}", api.login_name()?);
+    let c = api.channel()?;
+    println!("title:    {}", c.title);
+    println!("category: {}", c.category);
+    println!("tags:     {}", c.tags.join(", "));
+    println!("language: {}", c.language);
     Ok(())
 }
 
@@ -432,6 +463,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             screenshots,
             scene_items,
             editor,
+            stream_info: Some(Arc::new(
+                castwright_engine::stream_info::Platforms::default(),
+            )),
             data: Some(data),
             token: Some(token),
             catalog,

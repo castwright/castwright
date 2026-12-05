@@ -161,6 +161,15 @@
   .preflight li.warning { border-color: var(--cw-warning); background: var(--cw-warning-soft); }
   .anyway { justify-self: start; min-height: 34px; padding: 0 .9em; border-color: var(--cw-danger); color: var(--cw-danger); font-weight: 600; }
 
+  /* ---- stream info ---- */
+  .info { display: grid; gap: .5rem; }
+  .info label { display: grid; gap: .2rem; font-size: .85rem; color: var(--cw-muted); }
+  .info input { min-height: 36px; padding: .3em .6em; border-radius: 6px; border: 1px solid var(--cw-control-border);
+    background: var(--cw-control-bg); color: var(--cw-fg); font: inherit; }
+  .info .actions { display: flex; align-items: center; gap: .6rem; }
+  .info .actions button { min-height: 36px; padding: 0 1em; }
+  .info .note { font-size: .85rem; color: var(--cw-muted); }
+
   /* ---- token overlay ---- */
   .overlay { position: fixed; inset: 0; background: var(--cw-backdrop); display: grid; place-items: center; padding: 20px; z-index: 10;
     -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
@@ -206,6 +215,16 @@
       </div>
       <div class="scenes" id="scenes"></div>
       <div class="error" id="scene-error" role="alert" hidden></div>
+    </section>
+    <section id="info-section" hidden>
+      <h2>Stream info</h2>
+      <form class="info" id="info">
+        <label>Title <input id="info-title" maxlength="140" autocomplete="off"></label>
+        <label>Category <input id="info-category" autocomplete="off" placeholder="Science &amp; Technology"></label>
+        <label>Tags <input id="info-tags" autocomplete="off" placeholder="Repair, Electronics"></label>
+        <div class="actions"><button type="submit" id="info-save">Save to Twitch</button><span class="note" id="info-note"></span></div>
+        <div class="error" id="info-error" role="alert" hidden></div>
+      </form>
     </section>
     <section>
       <h2>Audio</h2>
@@ -323,6 +342,7 @@ function onMessage(m) {
       });
       renderAll();
       checkPreflight();
+      loadInfo();
       break;
     case "program.scene":
       if (state.program) state.program.scene = m.data.scene;
@@ -331,6 +351,7 @@ function onMessage(m) {
       break;
     case "live": state.live = m.data; renderLive(); break;
     case "preflight": state.preflight = m.data; renderPreflight(); break;
+    case "stream-info": renderInfo(m.data, false); break;
     case "audio.strip": {
       const s = state.audio?.strips.find((x) => x.source === m.data.source);
       if (s) Object.assign(s, m.data);
@@ -409,6 +430,61 @@ async function setLive(goingLive, force) {
   renderLive();
 }
 $("anyway").addEventListener("click", () => { if (!busy) setLive(true, true); });
+
+// ---- stream info: the title, category and tags on Twitch ------------------------------------
+
+let infoEdited = false;
+async function loadInfo() {
+  try {
+    renderInfo(await call("stream-info.get", {}), true);
+  } catch {
+    $("info-section").hidden = true; // no platform sign-ins on this engine
+  }
+}
+
+// Show what Twitch says. The fields are only filled when nobody's typing in them.
+function renderInfo(info, first) {
+  const t = info?.twitch;
+  $("info-section").hidden = !t;
+  if (!t) return;
+  const err = $("info-error");
+  if (t.error) {
+    err.textContent = "Twitch: " + t.error;
+    err.hidden = false;
+    $("info-save").disabled = true;
+    return;
+  }
+  $("info-save").disabled = false;
+  if (first || !infoEdited) {
+    $("info-title").value = t.title || "";
+    $("info-category").value = t.category || "";
+    $("info-tags").value = (t.tags || []).join(", ");
+    infoEdited = false;
+  }
+  $("info-note").textContent = "";
+}
+["info-title", "info-category", "info-tags"].forEach((id) =>
+  $(id).addEventListener("input", () => { infoEdited = true; }));
+
+$("info").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const tags = $("info-tags").value.split(",").map((t) => t.trim()).filter(Boolean);
+  const twitch = { title: $("info-title").value.trim(), category: $("info-category").value.trim(), tags };
+  $("info-error").hidden = true;
+  $("info-save").disabled = true;
+  $("info-note").textContent = "Saving…";
+  try {
+    infoEdited = false;
+    renderInfo(await call("stream-info.set", { twitch }), true);
+    $("info-note").textContent = "Saved.";
+  } catch (err) {
+    infoEdited = true;
+    $("info-note").textContent = "";
+    $("info-error").textContent = err.message;
+    $("info-error").hidden = false;
+  }
+  $("info-save").disabled = false;
+});
 
 // ---- preflight: what going live needs, checked before the hold ------------------------------
 

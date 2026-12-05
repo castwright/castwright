@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Twitch stream info (castwright/castwright#88): the channel's title, category, tags and
+//! language, read and set through Helix (`GET`/`PATCH /channels`, scope
+//! `channel:manage:broadcast`).
+//!
+//! Signing in: `castwright-engine twitch-login <client-id>`, Twitch's device-code flow. The
+//! client is a "Public" application registered in the Twitch developer console, so there's no
+//! client secret to keep. Castwright prints a short code; whoever owns the channel enters it at
+//! twitch.tv/activate and approves. The client id and refresh token are kept together in the
+//! keyring as `castwright/twitch-oauth`; nothing is written to the config. A public client's
+//! refresh token works once, so each refresh stores the new one.
+//!
+//! Everything here blocks: callers run it off the async workers.
+
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+/// Set the channel's title, category, tags and language. Nothing else.
+const SCOPE: &str = "channel:manage:broadcast";
+/// Where the sign-in lives in the keyring.
+pub const KEYRING_ACCOUNT: &str = "twitch-oauth";
+
+/// Twitch's own limits, checked before asking it.
+const MAX_TITLE: usize = 140;
+const MAX_TAGS: usize = 10;
+const MAX_TAG: usize = 25;
+
+/// The sign-in kept in the keyring.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Credentials {
+    pub client_id: String,
+    pub refresh_token: String,
+}
+
+/// Where Twitch answers. Tests point these at a local server.
+#[derive(Debug, Clone)]
+pub struct Endpoints {
+    pub id: String,
+    pub helix: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            id: "https://id.twitch.tv/oauth2".into(),
+            helix: "https://api.twitch.tv/helix".into(),
+        }
+    }
+}
+
+/// What the channel says now.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct ChannelInfo {
+    pub title: String,
+    /// The category's name (`game_name`); empty when none is set.
+    pub category: String,
+    pub tags: Vec<String>,
+    /// ISO 639-1, or `other`.
+    pub language: String,
+}
+
+/// A change to the channel's info. Fields left `None` stay as they are.
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    pub title: Option<String>,
+    /// A category's name, as Twitch spells it ("Science & Technology"). Empty clears it.
+    pub category: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub language: Option<String>,
+}
+
+impl Update {
+    /// Twitch's rules, checked here so the answer says which field is wrong.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(t) = &self.title {
+            if t.trim().is_empty() {
+                return Err("the title can't be empty".into());
+            }
+            if t.chars().count() > MAX_TITLE {
+                return Err(format!("the title is over {MAX_TITLE} characters"));
+            }
+        }
+        if let Some(tags) = &self.tags {
+            if tags.len() > MAX_TAGS {
+                return Err(format!("Twitch takes at most {MAX_TAGS} tags"));
+            }
+            for t in tags {
+                if t.is_empty() || t.chars().count() > MAX_TAG {
+                    return Err(format!("tag `{t}` must be 1 to {MAX_TAG} characters"));
+                }
+                if !t.chars().all(char::is_alphanumeric) {
+                    return Err(format!(
+                        "tag `{t}` can only have letters and numbers (no spaces or symbols)"
+                    ));
+                }
+            }
+        }
+        if let Some(l) = &self.language
+            && !(l == "other" || (l.len() == 2 && l.chars().all(|c| c.is_ascii_lowercase())))
+        {
+            return Err(format!(
+                "language `{l}` isn't a two-letter code (like `en`) or `other`"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The `PATCH /channels` body for `u`, with the category already looked up.
+fn patch_body(u: &Update, game_id: Option<&str>) -> Value {
+    let mut b = serde_json::Map::new();
+    if let Some(t) = &u.title {
+        b.insert("title".into(), json!(t));
+    }
+    if let Some(id) = game_id {
+        // "" clears the category; "0" also does, but "" is what the docs say.
+        b.insert("game_id".into(), json!(id));
+    }
+    if let Some(tags) = &u.tags {
+        b.insert("tags".into(), json!(tags));
+    }
+    if let Some(l) = &u.language {
+        b.insert("broadcaster_language".into(), json!(l));
+    }
+    Value::Object(b)
+}
+
+pub struct Api {
+    agent: ureq::Agent,
+    endpoints: Endpoints,
+    client_id: String,
+    token: String,
+    broadcaster: String,
+}
+
+impl Api {
+    /// Sign in with the stored credentials, storing the refresh token Twitch hands back.
+    pub fn connect() -> Result<Self, String> {
+        let creds = load()?;
+        Self::connect_with(Endpoints::default(), creds, |c| {
+            crate::secrets::store(
+                KEYRING_ACCOUNT,
+                &serde_json::to_string(c).map_err(|e| e.to_string())?,
+            )
+        })
+    }
+
+    /// [`Self::connect`] against `endpoints`, with `keep` storing the rotated credentials.
+    pub fn connect_with(
+        endpoints: Endpoints,
+        creds: Credentials,
+        keep: impl FnOnce(&Credentials) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let agent = agent();
+        let r = agent.post(format!("{}/token", endpoints.id)).send_form([
+            ("client_id", creds.client_id.as_str()),
+            ("refresh_token", creds.refresh_token.as_str()),
+            ("grant_type", "refresh_token"),
+        ]);
+        let body = read(r, "sign-in")
+            .map_err(|e| format!("{e} — sign in again with `castwright-engine twitch-login`"))?;
+        let token = body["access_token"]
+            .as_str()
+            .ok_or("Twitch sign-in: no access token in the answer")?
+            .to_string();
+        if let Some(next) = body["refresh_token"].as_str()
+            && next != creds.refresh_token
+        {
+            keep(&Credentials {
+                client_id: creds.client_id.clone(),
+                refresh_token: next.to_string(),
+            })?;
+        }
+        let mut api = Self {
+            agent,
+            endpoints,
+            client_id: creds.client_id,
+            token,
+            broadcaster: String::new(),
+        };
+        let me = api.get("users", &[])?;
+        api.broadcaster = me["data"][0]["id"]
+            .as_str()
+            .ok_or("Twitch: the sign-in names no user")?
+            .to_string();
+        Ok(api)
+    }
+
+    /// The channel signed in as: its login name.
+    pub fn login_name(&self) -> Result<String, String> {
+        let me = self.get("users", &[("id", &self.broadcaster)])?;
+        Ok(me["data"][0]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// What the channel says now.
+    pub fn channel(&self) -> Result<ChannelInfo, String> {
+        let c = self.get("channels", &[("broadcaster_id", &self.broadcaster)])?;
+        let d = &c["data"][0];
+        Ok(ChannelInfo {
+            title: d["title"].as_str().unwrap_or_default().into(),
+            category: d["game_name"].as_str().unwrap_or_default().into(),
+            tags: d["tags"]
+                .as_array()
+                .map(|t| {
+                    t.iter()
+                        .filter_map(|t| t.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            language: d["broadcaster_language"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+        })
+    }
+
+    /// Change the channel's info, then read it back.
+    pub fn update(&self, u: &Update) -> Result<ChannelInfo, String> {
+        u.check()?;
+        let game_id = match u.category.as_deref() {
+            None => None,
+            Some("") => Some(String::new()),
+            Some(name) => Some(self.category_id(name)?),
+        };
+        let body = patch_body(u, game_id.as_deref());
+        if body.as_object().is_some_and(|b| !b.is_empty()) {
+            let r = self
+                .agent
+                .patch(format!(
+                    "{}/channels?broadcaster_id={}",
+                    self.endpoints.helix,
+                    enc(&self.broadcaster)
+                ))
+                .header("Authorization", &format!("Bearer {}", self.token))
+                .header("Client-Id", &self.client_id)
+                .send_json(&body);
+            read(r, "channel update")?;
+        }
+        self.channel()
+    }
+
+    /// The id of the category called `name`: an exact match (any case), else Twitch's search
+    /// when it finds exactly one.
+    fn category_id(&self, name: &str) -> Result<String, String> {
+        let g = self.get("games", &[("name", name)])?;
+        if let Some(id) = g["data"][0]["id"].as_str() {
+            return Ok(id.to_string());
+        }
+        let s = self.get("search/categories", &[("query", name), ("first", "10")])?;
+        let found: Vec<&Value> = s["data"]
+            .as_array()
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        if let Some(c) = found.iter().find(|c| {
+            c["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }) {
+            return Ok(c["id"].as_str().unwrap_or_default().to_string());
+        }
+        match found.as_slice() {
+            [one] => Ok(one["id"].as_str().unwrap_or_default().to_string()),
+            [] => Err(format!("Twitch has no category called `{name}`")),
+            many => Err(format!(
+                "`{name}` could be any of: {}",
+                many.iter()
+                    .filter_map(|c| c["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+        let q: Vec<String> = query
+            .iter()
+            .map(|(k, v)| format!("{k}={}", enc(v)))
+            .collect();
+        let url = if q.is_empty() {
+            format!("{}/{path}", self.endpoints.helix)
+        } else {
+            format!("{}/{path}?{}", self.endpoints.helix, q.join("&"))
+        };
+        let r = self
+            .agent
+            .get(&url)
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .call();
+        read(r, path)
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// A response body as JSON (an empty body as `null`), or Twitch's own error message.
+fn read(
+    r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    what: &str,
+) -> Result<Value, String> {
+    let mut resp = r.map_err(|e| format!("Twitch {what}: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(format!(
+            "Twitch {what}: {}",
+            api_error(&body, status.as_u16())
+        ))
+    }
+}
+
+fn api_error(body: &Value, status: u16) -> String {
+    body["message"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+fn load() -> Result<Credentials, String> {
+    let raw = crate::secrets::resolve(&format!("keyring:castwright/{KEYRING_ACCOUNT}")).map_err(
+        |_| {
+            "not signed in to Twitch — run `castwright-engine twitch-login <client-id>`".to_string()
+        },
+    )?;
+    serde_json::from_str(&raw).map_err(|_| {
+        "the stored Twitch sign-in is unreadable — run `castwright-engine twitch-login`".into()
+    })
+}
+
+/// The stored sign-in's client id, for signing in again without retyping it.
+pub fn stored_client_id() -> Option<String> {
+    load().ok().map(|c| c.client_id)
+}
+
+// ---------- sign-in ----------
+
+/// What to show whoever approves the sign-in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub verification_uri: String,
+    device_code: String,
+    interval: Duration,
+    expires: Instant,
+}
+
+/// Start a device-code sign-in for `client_id`.
+pub fn start_login(endpoints: &Endpoints, client_id: &str) -> Result<DeviceCode, String> {
+    let r = agent()
+        .post(format!("{}/device", endpoints.id))
+        .send_form([("client_id", client_id), ("scopes", SCOPE)]);
+    let b = read(r, "sign-in")?;
+    let field = |k: &str| {
+        b[k].as_str()
+            .map(String::from)
+            .ok_or_else(|| format!("Twitch sign-in: no `{k}` in the answer"))
+    };
+    Ok(DeviceCode {
+        user_code: field("user_code")?,
+        verification_uri: field("verification_uri")?,
+        device_code: field("device_code")?,
+        interval: Duration::from_secs(b["interval"].as_u64().unwrap_or(5).max(1)),
+        expires: Instant::now() + Duration::from_secs(b["expires_in"].as_u64().unwrap_or(1800)),
+    })
+}
+
+/// Wait for the code to be approved, then return the sign-in to keep.
+pub fn finish_login(
+    endpoints: &Endpoints,
+    client_id: &str,
+    code: &DeviceCode,
+) -> Result<Credentials, String> {
+    let agent = agent();
+    let mut wait = code.interval;
+    loop {
+        if Instant::now() >= code.expires {
+            return Err("the code expired before it was approved — run the sign-in again".into());
+        }
+        std::thread::sleep(wait);
+        let r = agent.post(format!("{}/token", endpoints.id)).send_form([
+            ("client_id", client_id),
+            ("scopes", SCOPE),
+            ("device_code", code.device_code.as_str()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ]);
+        match read(r, "sign-in") {
+            Ok(b) => {
+                let refresh_token = b["refresh_token"]
+                    .as_str()
+                    .ok_or("Twitch sign-in: no refresh token in the answer")?;
+                return Ok(Credentials {
+                    client_id: client_id.to_string(),
+                    refresh_token: refresh_token.to_string(),
+                });
+            }
+            Err(e) if e.contains("authorization_pending") => {}
+            Err(e) if e.contains("slow_down") => wait += Duration::from_secs(5),
+            Err(e) if e.contains("access_denied") => {
+                return Err("the sign-in was declined on Twitch".into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `castwright-engine twitch-login`: sign in once and keep the result in the keyring.
+pub fn login(client_id: &str) -> Result<(), String> {
+    let endpoints = Endpoints::default();
+    let code = start_login(&endpoints, client_id)?;
+    eprintln!(
+        "On a device signed in to the channel's Twitch account, open {} and enter {}",
+        code.verification_uri, code.user_code
+    );
+    eprintln!("Waiting for it to be approved…");
+    let creds = finish_login(&endpoints, client_id, &code)?;
+    crate::secrets::store(
+        KEYRING_ACCOUNT,
+        &serde_json::to_string(&creds).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Percent-encode a query value.
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn updates_are_checked_against_twitchs_rules() {
+        let ok = Update {
+            title: Some("Fixing a G11 PSU".into()),
+            tags: Some(vec!["Repair".into(), "Electronics".into()]),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        assert!(ok.check().is_ok());
+        let bad = |u: Update| u.check().unwrap_err();
+        assert!(
+            bad(Update {
+                title: Some(" ".into()),
+                ..Default::default()
+            })
+            .contains("empty")
+        );
+        assert!(
+            bad(Update {
+                title: Some("x".repeat(141)),
+                ..Default::default()
+            })
+            .contains("140")
+        );
+        assert!(
+            bad(Update {
+                tags: Some(vec!["Board Repair".into()]),
+                ..Default::default()
+            })
+            .contains("no spaces")
+        );
+        assert!(
+            bad(Update {
+                tags: Some((0..11).map(|i| format!("t{i}")).collect()),
+                ..Default::default()
+            })
+            .contains("at most 10")
+        );
+        assert!(
+            bad(Update {
+                language: Some("english".into()),
+                ..Default::default()
+            })
+            .contains("two-letter")
+        );
+    }
+
+    #[test]
+    fn the_patch_carries_only_what_changes() {
+        let u = Update {
+            title: Some("t".into()),
+            ..Default::default()
+        };
+        assert_eq!(patch_body(&u, None), json!({"title": "t"}));
+        let u = Update {
+            category: Some(String::new()),
+            tags: Some(vec![]),
+            language: Some("en".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            patch_body(&u, Some("")),
+            json!({"game_id": "", "tags": [], "broadcaster_language": "en"})
+        );
+        assert!(
+            serde_json::from_value::<Update>(json!({"titel": "x"})).is_err(),
+            "a misspelt field is refused, not ignored"
+        );
+    }
+
+    /// A stand-in for Twitch: answers each request by method and path, records them.
+    fn fake(answer: fn(&str, &str, &str) -> (u16, String)) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let mut c = conn.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break req.len(),
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&req[..head_end]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while req.len() < head_end + len {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&req[head_end..]).to_string();
+                let mut first = head.lines().next().unwrap_or_default().split(' ');
+                let (method, path) = (
+                    first.next().unwrap_or_default(),
+                    first.next().unwrap_or_default(),
+                );
+                log.lock().unwrap().push(format!("{method} {path} {body}"));
+                let (status, out) = answer(method, path, &body);
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    fn endpoints(base: &str) -> Endpoints {
+        Endpoints {
+            id: format!("{base}/oauth2"),
+            helix: format!("{base}/helix"),
+        }
+    }
+
+    fn twitch(method: &str, path: &str, body: &str) -> (u16, String) {
+        let ok = |v: Value| (200, v.to_string());
+        match (method, path.split('?').next().unwrap_or_default()) {
+            ("POST", "/oauth2/token") if body.contains("grant_type=refresh_token") => {
+                ok(json!({"access_token": "at", "refresh_token": "r2"}))
+            }
+            ("GET", "/helix/users") => ok(json!({"data": [{"id": "42", "login": "yolorepair"}]})),
+            ("GET", "/helix/channels") => ok(json!({"data": [{
+                "broadcaster_id": "42", "title": "Old title", "game_name": "Just Chatting",
+                "tags": ["Repair"], "broadcaster_language": "en"}]})),
+            ("GET", "/helix/games") if path.contains("name=Science%20%26%20Technology") => {
+                ok(json!({"data": [{"id": "509670", "name": "Science & Technology"}]}))
+            }
+            ("GET", "/helix/games") => ok(json!({"data": []})),
+            ("GET", "/helix/search/categories") if path.contains("query=science") => {
+                ok(json!({"data": [
+                {"id": "509670", "name": "Science & Technology"},
+                {"id": "1", "name": "Science Fiction"}]}))
+            }
+            ("GET", "/helix/search/categories") => ok(json!({"data": []})),
+            ("PATCH", "/helix/channels") => (204, String::new()),
+            _ => (404, json!({"message": "not here"}).to_string()),
+        }
+    }
+
+    fn connected(base: &str) -> (Api, Option<Credentials>) {
+        let mut kept = None;
+        let api = Api::connect_with(
+            endpoints(base),
+            Credentials {
+                client_id: "cid".into(),
+                refresh_token: "r1".into(),
+            },
+            |c| {
+                kept = Some(c.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        (api, kept)
+    }
+
+    #[test]
+    fn connecting_keeps_the_rotated_refresh_token_and_reads_the_channel() {
+        let (base, seen) = fake(twitch);
+        let (api, kept) = connected(&base);
+        assert_eq!(
+            kept.unwrap().refresh_token,
+            "r2",
+            "a public client's token works once"
+        );
+        assert_eq!(api.login_name().unwrap(), "yolorepair");
+        assert_eq!(
+            api.channel().unwrap(),
+            ChannelInfo {
+                title: "Old title".into(),
+                category: "Just Chatting".into(),
+                tags: vec!["Repair".into()],
+                language: "en".into(),
+            }
+        );
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|r| r.starts_with("GET /helix/channels?broadcaster_id=42"))
+        );
+    }
+
+    #[test]
+    fn an_update_looks_up_the_category_and_patches_only_whats_given() {
+        let (base, seen) = fake(twitch);
+        let (api, _) = connected(&base);
+        api.update(&Update {
+            title: Some("Fixing a G11 PSU".into()),
+            category: Some("Science & Technology".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let patch = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.starts_with("PATCH "))
+            .cloned()
+            .unwrap();
+        assert!(
+            patch.starts_with("PATCH /helix/channels?broadcaster_id=42 "),
+            "{patch}"
+        );
+        let body: Value = serde_json::from_str(patch.splitn(3, ' ').nth(2).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"title": "Fixing a G11 PSU", "game_id": "509670"})
+        );
+    }
+
+    #[test]
+    fn a_loose_category_name_is_found_or_explained() {
+        let (base, _) = fake(twitch);
+        let (api, _) = connected(&base);
+        let e = api.category_id("science").unwrap_err();
+        assert!(
+            e.contains("Science & Technology") && e.contains("Science Fiction"),
+            "{e}"
+        );
+        assert!(
+            api.category_id("nope")
+                .unwrap_err()
+                .contains("no category called `nope`")
+        );
+        assert_eq!(api.category_id("Science & Technology").unwrap(), "509670");
+    }
+
+    #[test]
+    fn a_refused_sign_in_says_to_sign_in_again() {
+        let (base, _) =
+            fake(|_, _, _| (400, json!({"message": "Invalid refresh token"}).to_string()));
+        let e = Api::connect_with(
+            endpoints(&base),
+            Credentials {
+                client_id: "cid".into(),
+                refresh_token: "r1".into(),
+            },
+            |_| Ok(()),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            e.contains("Invalid refresh token") && e.contains("twitch-login"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_device_flow_waits_for_approval() {
+        static POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let (base, _) = fake(|_, path, _| match path {
+            "/oauth2/device" => (
+                200,
+                json!({"device_code": "dc", "user_code": "ABCD-EFGH",
+                       "verification_uri": "https://www.twitch.tv/activate",
+                       "interval": 1, "expires_in": 60})
+                .to_string(),
+            ),
+            "/oauth2/token" if POLLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => (
+                400,
+                json!({"status": 400, "message": "authorization_pending"}).to_string(),
+            ),
+            "/oauth2/token" => (
+                200,
+                json!({"access_token": "at", "refresh_token": "rt", "scope": [SCOPE]}).to_string(),
+            ),
+            _ => (404, String::new()),
+        });
+        let ep = endpoints(&base);
+        let code = start_login(&ep, "cid").unwrap();
+        assert_eq!(code.user_code, "ABCD-EFGH");
+        let creds = finish_login(&ep, "cid", &code).unwrap();
+        assert_eq!(creds.refresh_token, "rt");
+        assert_eq!(POLLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}

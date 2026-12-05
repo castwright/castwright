@@ -118,6 +118,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         screenshots: None,
         scene_items: None,
         editor: Some(Arc::new(editing())),
+        stream_info: None,
         data: Some(Arc::new(castwright_core::data::DataStore::default())),
         token: token.map(Into::into),
         catalog: castwright_api::Catalog {
