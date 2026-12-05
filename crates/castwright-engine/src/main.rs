@@ -54,7 +54,6 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
-    headless_gl_if_no_display();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -252,26 +251,6 @@ fn rpassword_line() -> std::io::Result<String> {
     r.map(|_| line)
 }
 
-/// The engine usually runs without a display (a service, or over SSH). Point GStreamer's
-/// OpenGL at headless EGL then, so the GPU compositor still works.
-#[allow(unsafe_code)]
-fn headless_gl_if_no_display() {
-    let has_display =
-        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-    if !has_display && std::env::var_os("GST_GL_WINDOW").is_none() {
-        // SAFETY: called first thing in main, before the runtime or any other thread exists.
-        unsafe {
-            std::env::set_var("GST_GL_WINDOW", "surfaceless");
-            std::env::set_var("GST_GL_PLATFORM", "egl");
-        }
-    }
-    if std::env::var_os("GST_GL_API").is_none() {
-        // The colour shader is GLSL ES 1.00; GLES 2 runs it the same on every driver.
-        // SAFETY: as above — before any other thread exists.
-        unsafe { std::env::set_var("GST_GL_API", "gles2") };
-    }
-}
-
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -288,10 +267,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => castwright_core::edit::Document::unsaved(Config::new()),
     };
-    #[allow(unused_mut)] // only Linux settles the compositor
-    let mut config = doc.resolved();
+    let config = doc.resolved();
     #[cfg(target_os = "linux")]
-    choose_compositor(&mut config.canvas);
+    check_compositor(&config)?;
     #[cfg(not(target_os = "linux"))]
     drop(doc);
     #[cfg(target_os = "linux")]
@@ -327,7 +305,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
         for source in &config.sources {
-            match source_unit(source, &config.canvas) {
+            match source_unit(source) {
                 Some(unit) => sup.add(source.id.as_str(), unit, now),
                 None => {
                     warn!(source = %source.id, "this build can't run that source kind yet; skipping")
@@ -388,7 +366,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         current,
         control: program_control,
         supervisor: supervisor.clone(),
-        compositor: config.canvas.compositor,
     }));
     #[cfg(not(target_os = "linux"))]
     let editor: Option<Arc<dyn castwright_api::Editor>> = None;
@@ -501,15 +478,12 @@ static DATA: std::sync::OnceLock<Arc<castwright_core::data::DataStore>> =
 #[cfg(target_os = "linux")]
 fn source_unit(
     source: &castwright_core::model::Source,
-    canvas: &castwright_core::model::Canvas,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     let ctx = media_context();
-    // The wgpu compositor imports VA-decoded frames as DMA-BUFs; the GL one takes them in
-    // system memory.
-    let wgpu = canvas.compositor == castwright_core::model::CompositorKind::Wgpu;
+    // The compositor imports VA-decoded frames as DMA-BUFs.
     let ctx = castwright_media::Context {
         caps: castwright_media::MediaCaps {
-            dmabuf: wgpu && ctx.caps.va,
+            dmabuf: ctx.caps.va,
             ..ctx.caps
         },
         data: DATA.get().cloned(),
@@ -548,27 +522,28 @@ fn source_hosts() -> bool {
     })
 }
 
-/// Settle which compositor draws the program. wgpu needs an adapter; without one the engine
-/// falls back to GL rather than starting with no program.
+/// The program is drawn with wgpu, which needs a GPU adapter. With scenes to draw and no
+/// adapter, the engine refuses to start: running with no program would only fail later, on air.
 #[cfg(target_os = "linux")]
-fn choose_compositor(canvas: &mut castwright_core::model::Canvas) {
-    use castwright_core::model::CompositorKind;
-    match canvas.compositor {
-        CompositorKind::Gl => warn!(
-            "compositor = \"gl\" is deprecated and goes away in the next release; drop it to use wgpu"
-        ),
-        CompositorKind::Wgpu => match castwright_media::wgpu_compositor::probe() {
-            Ok((name, false)) => info!(adapter = %name, "program compositor: wgpu"),
-            Ok((name, true)) => warn!(
-                adapter = %name,
-                "the wgpu compositor is on a software renderer; expect a low frame rate"
-            ),
-            Err(e) => {
-                warn!("the wgpu compositor can't start ({e}); falling back to GL");
-                canvas.compositor = CompositorKind::Gl;
-            }
-        },
+fn check_compositor(config: &Config) -> Result<(), String> {
+    if config.scenes.is_empty() {
+        return Ok(());
     }
+    match castwright_media::wgpu_compositor::probe() {
+        Ok((name, false)) => info!(adapter = %name, "program compositor: wgpu"),
+        Ok((name, true)) => warn!(
+            adapter = %name,
+            "the wgpu compositor is on a software renderer; expect a low frame rate"
+        ),
+        Err(e) => {
+            return Err(format!(
+                "not starting: the program compositor needs a GPU adapter and found none ({e}). \
+                 Install the GPU's Vulkan driver (on AMD and Intel, Mesa's `mesa-vulkan-drivers`), \
+                 then start again"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The engine's one media context: capabilities, restore tokens, browser host, frame registry.
@@ -940,8 +915,6 @@ struct Editor {
     current: Current,
     control: Option<Arc<castwright_media::compositor::ProgramControl>>,
     supervisor: Arc<Mutex<Supervisor>>,
-    /// The compositor the engine settled on at start (wgpu may have fallen back to GL).
-    compositor: castwright_core::model::CompositorKind,
 }
 
 #[cfg(target_os = "linux")]
@@ -950,22 +923,14 @@ impl Editor {
     /// step that can refuse), then sources started, restarted or stopped.
     fn run(&self, next: &Config) -> Result<(), String> {
         use castwright_media::compositor::PadPlan;
-        let mut next = next.clone();
-        next.canvas.compositor = self.compositor;
         let old = self.current.read().unwrap().clone();
         if let Some(control) = &self.control {
             let scenes: Vec<_> = next
                 .scenes
                 .iter()
-                .map(|s| scene_layers(&next, &s.id))
+                .map(|s| scene_layers(next, &s.id))
                 .collect();
-            control.replace_plan(PadPlan::new(&scenes)).map_err(|e| {
-                if self.compositor == castwright_core::model::CompositorKind::Gl {
-                    format!("{e}: the GL compositor can't take scene edits while running")
-                } else {
-                    e
-                }
-            })?;
+            control.replace_plan(PadPlan::new(&scenes))?;
         }
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
@@ -981,7 +946,7 @@ impl Editor {
             {
                 warn!(source = %source.id, "a new audio source is mixed after a restart");
             }
-            match source_unit(source, &next.canvas) {
+            match source_unit(source) {
                 Some(unit) => sup.add(source.id.as_str(), unit, now),
                 None => warn!(source = %source.id, "this build can't run that source kind yet"),
             }
@@ -994,7 +959,7 @@ impl Editor {
             }
         }
         drop(sup);
-        *self.current.write().unwrap() = Arc::new(next);
+        *self.current.write().unwrap() = Arc::new(next.clone());
         Ok(())
     }
 
@@ -1047,9 +1012,8 @@ fn program_unit(
     config: &Config,
     start: &castwright_core::model::Id,
 ) -> Result<ProgramParts, String> {
-    use castwright_media::compositor::{
-        Canvas, CompositorUnit, ProgramControl, SceneLayers, Transition,
-    };
+    use castwright_media::compositor::{Canvas, ProgramControl, SceneLayers, Transition};
+    use castwright_media::wgpu_compositor::WgpuCompositorUnit;
 
     /// The API's view of the compositor's scene switch.
     struct Switch(Arc<ProgramControl>);
@@ -1098,56 +1062,19 @@ fn program_unit(
         .iter()
         .map(|e| (e.width, e.height))
         .collect();
-    let (unit, control, still): (Box<dyn castwright_core::unit::Unit>, _, _) = match c.compositor {
-        castwright_core::model::CompositorKind::Gl => {
-            use castwright_core::model::Filter;
-            let wgpu_only: std::collections::BTreeSet<&str> = config
-                .scenes
-                .iter()
-                .flat_map(|s| &s.items)
-                .flat_map(|i| &i.filters)
-                .filter_map(|f| match f {
-                    Filter::ChromaKey { .. } => Some("chroma-key"),
-                    Filter::Sharpen { .. } => Some("sharpen"),
-                    Filter::Lut { .. } => Some("lut"),
-                    _ => None,
-                })
-                .collect();
-            if !wgpu_only.is_empty() {
-                tracing::warn!(
-                    "filters {wgpu_only:?} are drawn only with compositor = \"wgpu\"; the GL compositor leaves them off"
-                );
-            }
-            let mut unit = CompositorUnit::with_scenes(
-                canvas,
-                &scenes,
-                start.as_str(),
-                ctx.frames.clone(),
-                ctx.caps,
-            )?;
-            if let Some(png) = preview {
-                unit = unit.preview_png(png);
-            }
-            let unit = unit.encode_sizes(sizes);
-            let (control, still) = (unit.control(), unit.program());
-            (Box::new(unit), control, still)
-        }
-        castwright_core::model::CompositorKind::Wgpu => {
-            use castwright_media::wgpu_compositor::WgpuCompositorUnit;
-            let mut unit = WgpuCompositorUnit::with_scenes(
-                canvas,
-                &scenes,
-                start.as_str(),
-                ctx.frames.clone(),
-            )?;
-            if let Some(png) = preview {
-                unit = unit.preview_png(png);
-            }
-            let unit = unit.encode_sizes(sizes).to_feeds(ctx.program.clone());
-            let (control, still) = (unit.control(), unit.program());
-            (Box::new(unit), control, still)
-        }
-    };
+    let mut unit = WgpuCompositorUnit::with_scenes(
+        canvas,
+        &scenes,
+        start.as_str(),
+        ctx.frames.clone(),
+        ctx.program.clone(),
+    )?;
+    if let Some(png) = preview {
+        unit = unit.preview_png(png);
+    }
+    let unit = unit.encode_sizes(sizes);
+    let (control, still) = (unit.control(), unit.program());
+    let unit: Box<dyn castwright_core::unit::Unit> = Box::new(unit);
     let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));
     Ok((unit, switch, control, still))
 }
@@ -1155,7 +1082,6 @@ fn program_unit(
 #[cfg(not(target_os = "linux"))]
 fn source_unit(
     _source: &castwright_core::model::Source,
-    _canvas: &castwright_core::model::Canvas,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     None
 }
@@ -1484,8 +1410,6 @@ impl LiveControl {
                 bitrate_kbps: e.bitrate_kbps,
             })
         };
-        // The wgpu compositor hands encoders the program through feeds (VA frames, no copy).
-        let wgpu = self.config.canvas.compositor == castwright_core::model::CompositorKind::Wgpu;
         // Encoders a stream uses. A recording naming one of them records that stream rather
         // than encoding the program a second time at the same settings.
         let streamed: std::collections::BTreeSet<_> = self
@@ -1517,10 +1441,8 @@ impl LiveControl {
             if let Some((_, e)) = new_encoders.iter().find(|(i, _)| i == id) {
                 return Ok((e.hub(), e.tap()));
             }
-            let mut enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps);
-            if wgpu {
-                enc = enc.from_feeds(&ctx.program);
-            }
+            // The compositor hands encoders the program through feeds (VA frames, no copy).
+            let enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps, &ctx.program);
             let out = (enc.hub(), enc.tap());
             new_encoders.push((id.clone(), enc));
             Ok(out)
@@ -1551,10 +1473,8 @@ impl LiveControl {
                     ));
                 }
                 (OutputKind::Recording { dir }, Use::Record) => {
-                    let mut rec = RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, dir);
-                    if wgpu {
-                        rec = rec.from_feeds(&ctx.program);
-                    }
+                    let rec =
+                        RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, &ctx.program, dir);
                     planned.push((o.id.as_str().into(), Box::new(rec)));
                 }
                 (OutputKind::Srt { .. }, Use::Live) => {

@@ -75,17 +75,22 @@ fn round_trip_is_lossless() {
 }
 
 #[test]
-fn the_compositor_is_wgpu_unless_the_config_asks_for_gl() {
+fn the_compositor_is_wgpu_and_gl_is_refused() {
+    use castwright_core::config::Problem;
     use castwright_core::model::CompositorKind;
     let c = Config::from_toml(BENCH).unwrap();
     assert_eq!(c.canvas.compositor, CompositorKind::Wgpu);
     assert!(!c.to_toml().unwrap().contains("compositor"));
+    assert!(c.validate().is_empty());
 
     let text = BENCH.replacen("[canvas]\n", "[canvas]\ncompositor = \"gl\"\n", 1);
-    let gl = Config::from_toml(&text).unwrap();
-    assert_eq!(gl.canvas.compositor, CompositorKind::Gl);
-    let again = Config::from_toml(&gl.to_toml().unwrap()).unwrap();
-    assert_eq!(again.canvas.compositor, CompositorKind::Gl);
+    match Config::from_toml(&text) {
+        Err(castwright_core::config::ConfigError::Invalid(problems)) => {
+            assert_eq!(problems, [Problem::RemovedCompositor]);
+            assert!(problems[0].to_string().contains("delete the line"));
+        }
+        other => panic!("expected the GL compositor refused, got {other:?}"),
+    }
 }
 
 #[test]

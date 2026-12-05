@@ -27,15 +27,6 @@ use gstreamer_app as gst_app;
 use crate::pipeline::PipelineUnit;
 use crate::{MediaCaps, PROGRAM_AUDIO_CHANNEL};
 
-/// The channel the compositor publishes the program on.
-pub const PROGRAM_VIDEO_CHANNEL: &str = "cw-program-video";
-
-/// The program, already scaled to `width`×`height` by the compositor for an encoder that
-/// doesn't encode at the canvas size (see `CompositorUnit::encode_sizes`).
-pub fn scaled_program_channel(width: u32, height: u32) -> String {
-    format!("{PROGRAM_VIDEO_CHANNEL}-{width}x{height}")
-}
-
 /// One encode's settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncoderSpec {
@@ -55,34 +46,12 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
     spec
 }
 
-/// The program, as the encoders read it: raw NV12 at the canvas size, scaled to the encode.
-/// The program at the encoder's size and rate, in system memory as NV12. When the encoder's
-/// size isn't the canvas's, the compositor has already scaled it on the GPU: scaling here
-/// (`vapostproc` uploading every 1080p frame) held the bench to ~12 fps encoded under load.
-fn program_video(
-    spec: &EncoderSpec,
-    canvas: (u32, u32, u32),
-    _caps: MediaCaps,
-    feed: bool,
-) -> String {
-    if feed {
-        // Frames from the wgpu compositor's feed at this size (see `spawn_program_feeder`):
-        // VA DMA-BUFs go into the VA encoder as they are. Caps come with the first frame.
-        return "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
-                leaky-type=downstream block=false ! queue max-size-buffers=2 leaky=downstream"
-            .to_string();
-    }
-    let (cw, ch, cfps) = canvas;
-    let channel = if (spec.width, spec.height) == (cw, ch) {
-        PROGRAM_VIDEO_CHANNEL.to_string()
-    } else {
-        scaled_program_channel(spec.width, spec.height)
-    };
-    format!(
-        "intervideosrc channel={channel} timeout=5000000000 ! video/x-raw,format=NV12,width={},height={},framerate={cfps}/1 \
-         ! videorate ! video/x-raw,framerate={}/1 ! queue max-size-buffers=4 leaky=downstream",
-        spec.width, spec.height, spec.fps
-    )
+/// The program at the encoder's size, from the compositor's feed (see `spawn_program_feeder`):
+/// scaled on the GPU, and with VA the DMA-BUFs go into the VA encoder as they are. Caps come
+/// with the first frame.
+fn program_video() -> &'static str {
+    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
+     leaky-type=downstream block=false ! queue max-size-buffers=2 leaky=downstream"
 }
 
 fn program_audio() -> String {
@@ -368,35 +337,34 @@ fn is_flv_keyframe(tag: &[u8]) -> bool {
 
 pub struct StreamEncoderUnit {
     spec: EncoderSpec,
-    canvas: (u32, u32, u32),
     caps: MediaCaps,
     hub: Arc<FlvHub>,
     /// The encoded video and audio before muxing, for a recording of this stream.
     es: (Arc<FlvHub>, Arc<FlvHub>),
-    /// The program from the wgpu compositor, instead of the intervideo channel.
-    feed: Option<Arc<crate::frames::ProgramFeed>>,
+    /// The program from the compositor, at the encode's size.
+    feed: Arc<crate::frames::ProgramFeed>,
     feeder: Option<Feeder>,
     inner: Option<PipelineUnit>,
 }
 
 impl StreamEncoderUnit {
-    pub fn new(spec: EncoderSpec, canvas: (u32, u32, u32), caps: MediaCaps) -> Self {
+    /// An encode of the program, taken from `feeds` at the encode's size.
+    pub fn new(
+        spec: EncoderSpec,
+        canvas: (u32, u32, u32),
+        caps: MediaCaps,
+        feeds: &crate::frames::ProgramFeeds,
+    ) -> Self {
+        let spec = at_most_canvas(spec, canvas);
         Self {
-            spec: at_most_canvas(spec, canvas),
-            canvas,
+            feed: feeds.get(spec.width, spec.height),
+            spec,
             caps,
             hub: Arc::default(),
             es: Default::default(),
-            feed: None,
             feeder: None,
             inner: None,
         }
-    }
-
-    /// Take the program from the wgpu compositor's feed at the encode's size.
-    pub fn from_feeds(mut self, feeds: &crate::frames::ProgramFeeds) -> Self {
-        self.feed = Some(feeds.get(self.spec.width, self.spec.height));
-        self
     }
 
     /// The encoded video and audio before muxing, for [`RecordingUnit::from_stream`]. The same
@@ -430,7 +398,7 @@ impl StreamEncoderUnit {
              {} ! tee name=at at. ! queue ! mux.audio at. ! {es} name=es-audio \
              flvmux name=mux streamable=true latency=100000000 ! identity name=cw-tap silent=true \
              ! appsink name=flv max-buffers=64 drop=false sync=false emit-signals=false",
-            program_video(&self.spec, self.canvas, self.caps, self.feed.is_some()),
+            program_video(),
             video_encoder(&self.spec, self.caps),
             program_audio()
         )
@@ -477,13 +445,11 @@ impl Unit for StreamEncoderUnit {
                 })
                 .build(),
         );
-        if let Some(feed) = &self.feed {
-            let src = inner
-                .element("cw-video")
-                .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
-                .ok_or("encoder has no program appsrc")?;
-            self.feeder = Some(spawn_program_feeder(feed.clone(), src, self.spec.fps)?);
-        }
+        let src = inner
+            .element("cw-video")
+            .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            .ok_or("encoder has no program appsrc")?;
+        self.feeder = Some(spawn_program_feeder(self.feed.clone(), src, self.spec.fps)?);
         self.inner = Some(inner);
         Ok(())
     }
@@ -692,10 +658,9 @@ enum RecordFrom {
     /// Its own encode of the program.
     Encode {
         spec: EncoderSpec,
-        canvas: (u32, u32, u32),
         caps: MediaCaps,
-        /// The program from the wgpu compositor, instead of the intervideo channel.
-        feed: Option<Arc<crate::frames::ProgramFeed>>,
+        /// The program from the compositor, at the encode's size.
+        feed: Arc<crate::frames::ProgramFeed>,
     },
     /// A stream encoder's encoded video and audio, muxed as they are: no second encode.
     Stream {
@@ -706,32 +671,25 @@ enum RecordFrom {
 }
 
 impl RecordingUnit {
+    /// A recording with its own encode of the program, taken from `feeds` at the encode's size.
     pub fn new(
         spec: EncoderSpec,
         canvas: (u32, u32, u32),
         caps: MediaCaps,
+        feeds: &crate::frames::ProgramFeeds,
         dir: impl Into<PathBuf>,
     ) -> Self {
+        let spec = at_most_canvas(spec, canvas);
         Self {
             from: RecordFrom::Encode {
-                spec: at_most_canvas(spec, canvas),
-                canvas,
+                feed: feeds.get(spec.width, spec.height),
+                spec,
                 caps,
-                feed: None,
             },
             dir: dir.into(),
             inner: None,
             feeder: None,
         }
-    }
-
-    /// Take the program from the wgpu compositor's feed at the encode's size (a recording
-    /// with its own encode only).
-    pub fn from_feeds(mut self, feeds: &crate::frames::ProgramFeeds) -> Self {
-        if let RecordFrom::Encode { spec, feed, .. } = &mut self.from {
-            *feed = Some(feeds.get(spec.width, spec.height));
-        }
-        self
     }
 
     /// Record a stream encoder's output as it is. Encoding the program twice at the same
@@ -764,14 +722,9 @@ impl RecordingUnit {
         );
         let tap = "identity name=cw-tap silent=true";
         match &self.from {
-            RecordFrom::Encode {
-                spec,
-                canvas,
-                caps,
-                feed,
-            } => format!(
+            RecordFrom::Encode { spec, caps, .. } => format!(
                 "{} ! {} ! {tap} ! queue ! mux.video {} ! mux.audio_0 {sink}",
-                program_video(spec, *canvas, *caps, feed.is_some()),
+                program_video(),
                 video_encoder(spec, *caps),
                 program_audio(),
             ),
@@ -811,12 +764,7 @@ impl Unit for RecordingUnit {
                 src("asrc")?,
             )?);
         }
-        if let RecordFrom::Encode {
-            feed: Some(feed),
-            spec,
-            ..
-        } = &self.from
-        {
+        if let RecordFrom::Encode { feed, spec, .. } = &self.from {
             let src = inner
                 .element("cw-video")
                 .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
@@ -904,18 +852,21 @@ mod tests {
         fps: 60,
         bitrate_kbps: 4500,
     };
+    fn feeds() -> crate::frames::ProgramFeeds {
+        crate::frames::ProgramFeeds::default()
+    }
+
     const VA: MediaCaps = MediaCaps {
         va: true,
-        gl: true,
         dmabuf: false,
     };
 
     #[test]
     fn stream_encoder_encodes_once_and_muxes_flv() {
-        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), VA).description();
+        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), VA, &feeds()).description();
         assert!(
-            d.starts_with("intervideosrc channel=cw-program-video-1280x720 timeout=5000000000 ! video/x-raw,format=NV12,width=1280,height=720"),
-            "takes the compositor's scaled program: {d}"
+            d.starts_with("appsrc name=cw-video "),
+            "takes the compositor's feed: {d}"
         );
         assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
         assert!(
@@ -957,24 +908,25 @@ mod tests {
 
     #[test]
     fn encodes_never_outrun_the_canvas() {
-        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA).description();
-        assert!(d.contains("videorate ! video/x-raw,framerate=30/1"), "{d}");
+        let enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA, &feeds());
+        assert_eq!(enc.spec.fps, 30);
+        let d = enc.description();
         assert!(
             d.contains("key-int-max=60 "),
             "2 s keyframes at 30 fps: {d}"
         );
-        let r = RecordingUnit::new(STREAM, (1920, 1080, 30), VA, "/tmp").description("t");
-        assert!(r.contains("framerate=30/1"), "{r}");
+        let r = RecordingUnit::new(STREAM, (1920, 1080, 30), VA, &feeds(), "/tmp").description("t");
+        assert!(r.contains("key-int-max=60 "), "{r}");
         // A slower encode than the canvas is fine.
         let half = EncoderSpec { fps: 30, ..STREAM };
-        let d = StreamEncoderUnit::new(half, (1920, 1080, 60), VA).description();
-        assert!(d.contains("videorate ! video/x-raw,framerate=30/1"), "{d}");
+        let enc = StreamEncoderUnit::new(half, (1920, 1080, 60), VA, &feeds());
+        assert_eq!(enc.spec.fps, 30);
     }
 
     #[test]
     fn software_fallback_uses_x264() {
-        let d =
-            StreamEncoderUnit::new(STREAM, (1920, 1080, 60), MediaCaps::default()).description();
+        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), MediaCaps::default(), &feeds())
+            .description();
         assert!(
             d.contains("x264enc bitrate=4500") && !d.contains("vah264enc"),
             "{d}"
@@ -982,33 +934,21 @@ mod tests {
     }
 
     #[test]
-    fn encoders_take_the_compositors_scaled_program() {
-        // 720p from a 1080p canvas: the compositor's GPU-scaled copy, no scaling here.
-        let d = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA).description();
+    fn encoders_take_the_compositors_feed_at_their_size() {
+        // 720p from a 1080p canvas: the compositor's GPU-scaled feed, no scaling here.
+        let f = feeds();
+        let enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA, &f);
+        assert!(Arc::ptr_eq(&enc.feed, &f.get(1280, 720)));
+        let d = enc.description();
         assert!(
-            d.starts_with("intervideosrc channel=cw-program-video-1280x720 timeout=5000000000 ! video/x-raw,format=NV12,width=1280,height=720"),
-            "{d}"
-        );
-        assert!(
-            !d.contains("vapostproc") && !d.contains("videoscale"),
-            "{d}"
-        );
-        // At the canvas size: the program itself.
-        let full = EncoderSpec {
-            width: 1920,
-            height: 1080,
-            ..STREAM
-        };
-        let d = StreamEncoderUnit::new(full, (1920, 1080, 30), VA).description();
-        assert!(
-            d.starts_with("intervideosrc channel=cw-program-video timeout=5000000000 !"),
+            !d.contains("vapostproc") && !d.contains("videoscale") && !d.contains("intervideo"),
             "{d}"
         );
     }
 
     #[test]
     fn a_recording_of_the_stream_remuxes_instead_of_encoding() {
-        let enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA);
+        let enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA, &feeds());
         let d = enc.description();
         assert!(
             d.contains("tee name=vt") && d.contains("name=es-video"),
@@ -1027,7 +967,7 @@ mod tests {
         assert!(r.contains("aacparse ! mux.audio_0"), "{r}");
         assert!(!r.contains("flvdemux"), "{r}");
         assert!(r.contains("location=\"/rec/castwright-t-%03d.mkv\""), "{r}");
-        for encode in ["intervideosrc", "vah264enc", "x264enc", "avenc_aac"] {
+        for encode in ["cw-video", "vah264enc", "x264enc", "avenc_aac"] {
             assert!(!r.contains(encode), "no second encode ({encode}): {r}");
         }
     }
@@ -1041,8 +981,8 @@ mod tests {
             fps: 30,
             bitrate_kbps: 12000,
         };
-        let d =
-            RecordingUnit::new(spec, (1920, 1080, 60), VA, "/rec").description("20261201-180000");
+        let d = RecordingUnit::new(spec, (1920, 1080, 60), VA, &feeds(), "/rec")
+            .description("20261201-180000");
         assert!(d.contains("vah265enc bitrate=12000"), "{d}");
         assert!(
             d.contains("splitmuxsink name=mux muxer=matroskamux max-size-time=3600000000000"),
@@ -1053,7 +993,7 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("framerate=30/1"),
+            d.contains("key-int-max=60 "),
             "recorded at its own rate: {d}"
         );
     }

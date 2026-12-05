@@ -6,12 +6,12 @@
 //! [`ProgramControl`], uploads the sources whose frames changed (once per source, however many
 //! layers show it), draws the layers that are visible, converts the canvas to NV12 at the
 //! canvas size and at each encoder size, and pushes those frames into a small output pipeline
-//! that feeds the same channels and mailbox the GL compositor does. Nothing about a layer is
+//! publishes those frames to the encoders through [`ProgramFeeds`]. Nothing about a layer is
 //! baked into a pipeline, so any of it can change on any frame.
 //!
-//! The NV12 frames are read back to system memory for now; zero-copy output to the VA
-//! encoders comes next (castwright/castwright#117), and so does importing VA-decoded camera
-//! frames as DMA-BUFs instead of uploading them.
+//! With VA the NV12 frames are rendered into VA-allocated memory and encoded where they lie;
+//! without it they're read back to system memory. A small output pipeline keeps stills and the
+//! preview from a canvas-size frame a few times a second.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -43,8 +43,8 @@ pub struct WgpuCompositorUnit {
     preview: Option<PathBuf>,
     program: Mailbox,
     encode_sizes: Vec<(u32, u32)>,
-    /// Where encoders take the program from, if not the intervideo channels.
-    feeds: Option<Arc<ProgramFeeds>>,
+    /// Where encoders take the program from: one feed per encode size.
+    feeds: Arc<ProgramFeeds>,
     out: Option<PipelineUnit>,
     render: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     /// Why the render thread stopped, if it did.
@@ -62,12 +62,14 @@ pub fn probe() -> Result<(String, bool), String> {
 }
 
 impl WgpuCompositorUnit {
-    /// A compositor holding every scene, with `start` on program.
+    /// A compositor holding every scene, with `start` on program, publishing the program to
+    /// encoders through `feeds`.
     pub fn with_scenes(
         canvas: Canvas,
         scenes: &[SceneLayers],
         start: &str,
         frames: Arc<FrameRegistry>,
+        feeds: Arc<ProgramFeeds>,
     ) -> Result<Self, String> {
         let plan = crate::compositor::PadPlan::new(scenes);
         let start = plan
@@ -81,11 +83,7 @@ impl WgpuCompositorUnit {
         }
         Ok(Self {
             canvas,
-            control: {
-                let c = ProgramControl::new(plan, start);
-                c.allow_replan();
-                Arc::new(c)
-            },
+            control: Arc::new(ProgramControl::new(plan, start)),
             frames,
             preview: None,
             program: Mailbox::default(),
@@ -93,7 +91,7 @@ impl WgpuCompositorUnit {
             out: None,
             render: None,
             failed: Arc::default(),
-            feeds: None,
+            feeds,
             rendered: Arc::default(),
             window: None,
             measured: None,
@@ -122,52 +120,24 @@ impl WgpuCompositorUnit {
         self
     }
 
-    /// Publish the program to encoders through `feeds` (one per encode size), instead of the
-    /// intervideo channels. With VA, the frames are VA-allocated and encoded where they lie.
-    pub fn to_feeds(mut self, feeds: Arc<ProgramFeeds>) -> Self {
-        self.feeds = Some(feeds);
-        self
-    }
-
-    /// The program's latest frame, for screenshots: every frame without feeds, a few a second
-    /// with them.
+    /// The program's latest frame, for screenshots, a few times a second.
     pub fn program(&self) -> Mailbox {
         self.program.clone()
     }
 
-    /// The output pipeline: one `appsrc` per size, into the program channels.
+    /// The stills pipeline: one canvas-size `appsrc` into the mailbox and the preview. The
+    /// encoders read the feeds, not this.
     pub fn description(&self) -> String {
         let Canvas { width, height, fps } = self.canvas;
-        let src = |i: usize, w: u32, h: u32| {
-            format!(
-                "appsrc name=out{i} is-live=true format=time do-timestamp=true max-buffers=2 \
-                 leaky-type=downstream block=false \
-                 caps=video/x-raw,format=NV12,width={w},height={h},framerate={fps}/1,colorimetry=bt709 "
-            )
-        };
-        let mut d = src(0, width, height);
-        d += "! identity name=cw-tap silent=true ! tee name=program \
-              program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false ";
-        if self.feeds.is_some() {
-            // Encoders read the feeds; this pipeline only keeps stills and the preview.
-            if let Some(png) = &self.preview {
-                d += &preview_branch(png);
-            }
-            return d;
-        }
-        d += &format!(
-            "program. ! queue max-size-buffers=2 leaky=downstream ! intervideosink sync=false channel={} ",
-            crate::output::PROGRAM_VIDEO_CHANNEL
+        let mut d = format!(
+            "appsrc name=out0 is-live=true format=time do-timestamp=true max-buffers=2 \
+             leaky-type=downstream block=false \
+             caps=video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1,colorimetry=bt709 \
+             ! identity name=cw-tap silent=true ! tee name=program \
+             program. ! queue max-size-buffers=2 leaky=downstream ! appsink name=cw-out max-buffers=1 drop=true sync=false "
         );
         if let Some(png) = &self.preview {
             d += &preview_branch(png);
-        }
-        for (i, &(w, h)) in self.encode_sizes.iter().enumerate() {
-            d += &src(i + 1, w, h);
-            d += &format!(
-                "! queue max-size-buffers=2 leaky=downstream ! intervideosink sync=false channel={} ",
-                crate::output::scaled_program_channel(w, h)
-            );
         }
         d
     }
@@ -478,9 +448,9 @@ struct Render {
     frames: Arc<FrameRegistry>,
     canvas: Canvas,
     sizes: Vec<(u32, u32)>,
-    /// `out0` (canvas size) and, without feeds, one per encode size.
-    outs: Vec<gst_app::AppSrc>,
-    feeds: Option<Arc<ProgramFeeds>>,
+    /// The stills pipeline's canvas-size `appsrc`.
+    tap: gst_app::AppSrc,
+    feeds: Arc<ProgramFeeds>,
     rendered: Arc<AtomicU64>,
 }
 
@@ -500,7 +470,7 @@ fn tracing_warn(msg: &str) {
 #[cfg(target_os = "linux")]
 const VA_RING: usize = 12;
 
-/// How often stills and the preview get a frame when the encoders read the feeds.
+/// How often stills and the preview get a frame.
 const TAP_INTERVAL: Duration = Duration::from_millis(200);
 
 /// A VA-allocated output frame the compositor renders into and the encoders read in place.
@@ -526,8 +496,8 @@ struct Output {
     width: u32,
     height: u32,
     ring: Ring,
-    /// With feeds: where this size's frames go.
-    feed: Option<Arc<ProgramFeed>>,
+    /// Where this size's frames go.
+    feed: Arc<ProgramFeed>,
     caps: gst::Caps,
 }
 
@@ -561,16 +531,16 @@ fn nv12_caps(width: u32, height: u32, fps: u32, dmabuf: bool) -> gst::Caps {
     caps
 }
 
-/// The outputs: the canvas size and each encode size. With feeds and VA, VA-allocated rings;
-/// otherwise read back.
+/// The outputs: the canvas size and each encode size. With VA, VA-allocated rings; otherwise
+/// read back.
 fn outputs(comp: &Compositor, r: &Render, gpu_import: bool) -> Result<Vec<Output>, String> {
     let fps = r.canvas.fps;
     let sizes: Vec<(u32, u32)> = std::iter::once((r.canvas.width, r.canvas.height))
         .chain(r.sizes.iter().copied())
         .collect();
     #[cfg(target_os = "linux")]
-    let display = match (&r.feeds, gpu_import) {
-        (Some(_), true) => match crate::va::shared_display() {
+    let display = if gpu_import {
+        match crate::va::shared_display() {
             Ok(d) => Some(d),
             Err(e) => {
                 tracing_warn(&format!(
@@ -578,15 +548,16 @@ fn outputs(comp: &Compositor, r: &Render, gpu_import: bool) -> Result<Vec<Output
                 ));
                 None
             }
-        },
-        _ => None,
+        }
+    } else {
+        None
     };
     #[cfg(not(target_os = "linux"))]
     let _ = gpu_import;
     sizes
         .into_iter()
         .map(|(w, h)| {
-            let feed = r.feeds.as_ref().map(|f| f.get(w, h));
+            let feed = r.feeds.get(w, h);
             #[cfg(target_os = "linux")]
             if let Some(d) = &display {
                 match va_ring(comp, d, w, h) {
@@ -664,7 +635,7 @@ fn held_elsewhere(m: &gst::Memory) -> bool {
 
 #[cfg(target_os = "linux")]
 fn publish_va(o: &Output, slot: &VaSlot, pts: gst::ClockTime) -> Result<(), String> {
-    let Some(feed) = &o.feed else { return Ok(()) };
+    let feed = &o.feed;
     let mut buf = gst::Buffer::new();
     {
         let b = buf.get_mut().expect("fresh buffer");
@@ -755,13 +726,15 @@ fn render_loop(r: &Render) -> Result<(), String> {
     let mut comp =
         Compositor::new(&gpu, r.canvas.width, r.canvas.height).map_err(|e| e.to_string())?;
     let mut outs = outputs(&comp, r, gpu.can_import_dmabuf())?;
-    // With feeds, stills and the preview read a canvas-size frame back a few times a second.
-    let tap_target = match (&r.feeds, &outs[0].ring) {
-        (Some(_), Ring::Readback(_)) | (None, _) => None,
-        _ => Some(
+    // Stills and the preview read a canvas-size frame back a few times a second (a readback
+    // ring hands them its own frame).
+    let tap_target = if matches!(outs[0].ring, Ring::Readback(_)) {
+        None
+    } else {
+        Some(
             comp.nv12_target(r.canvas.width, r.canvas.height)
                 .map_err(|e| e.to_string())?,
-        ),
+        )
     };
     let mut last_tap: Option<Instant> = None;
     // The tap's readback in flight: collected when the GPU gets to it, never waited for.
@@ -912,20 +885,12 @@ fn render_loop(r: &Render) -> Result<(), String> {
                 comp.read_nv12(t, &mut nv12).map_err(|e| e.to_string())?;
                 let mut buf = nv12_buffer(&nv12, t.width(), t.height());
                 buf.make_mut().set_pts(pts);
-                match &o.feed {
-                    Some(feed) => {
-                        if oi == 0 && last_tap.is_none_or(|t| t.elapsed() >= TAP_INTERVAL) {
-                            let _ = r.outs[0].push_buffer(buf.clone());
-                            last_tap = Some(Instant::now());
-                        }
-                        feed.publish(gst::Sample::builder().buffer(&buf).caps(&o.caps).build());
-                    }
-                    None => {
-                        if let Some(src) = r.outs.get(oi) {
-                            let _ = src.push_buffer(buf);
-                        }
-                    }
+                if oi == 0 && last_tap.is_none_or(|t| t.elapsed() >= TAP_INTERVAL) {
+                    let _ = r.tap.push_buffer(buf.clone());
+                    last_tap = Some(Instant::now());
                 }
+                o.feed
+                    .publish(gst::Sample::builder().buffer(&buf).caps(&o.caps).build());
             }
         }
         if let (true, Some(t)) = (tap_due, &tap_target) {
@@ -939,7 +904,7 @@ fn render_loop(r: &Render) -> Result<(), String> {
                 .finish_read(read, &mut nv12)
                 .map_err(|e| e.to_string())?
         {
-            let _ = r.outs[0].push_buffer(nv12_buffer(&nv12, t.width(), t.height()));
+            let _ = r.tap.push_buffer(nv12_buffer(&nv12, t.width(), t.height()));
             tap_read = None;
         }
         while pending
@@ -993,18 +958,10 @@ impl Unit for WgpuCompositorUnit {
         let mut out = PipelineUnit::new(self.description(), Duration::from_secs(2))
             .with_mailbox(self.program.clone());
         out.start()?;
-        let n = if self.feeds.is_some() {
-            1
-        } else {
-            1 + self.encode_sizes.len()
-        };
-        let outs = (0..n)
-            .map(|i| {
-                out.element(&format!("out{i}"))
-                    .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
-                    .ok_or_else(|| format!("output pipeline has no out{i}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let tap = out
+            .element("out0")
+            .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            .ok_or("the stills pipeline has no out0")?;
         let stop = Arc::new(AtomicBool::new(false));
         *self.failed.lock().unwrap() = None;
         let r = Render {
@@ -1014,7 +971,7 @@ impl Unit for WgpuCompositorUnit {
             frames: self.frames.clone(),
             canvas: self.canvas,
             sizes: self.encode_sizes.clone(),
-            outs,
+            tap,
             feeds: self.feeds.clone(),
             rendered: self.rendered.clone(),
         };
@@ -1046,7 +1003,7 @@ impl Unit for WgpuCompositorUnit {
         let Some(out) = &mut self.out else {
             return UnitHealth::Failed("not running".into());
         };
-        // The stills pipeline only fails or not: with feeds it runs at a few frames a second.
+        // The stills pipeline only fails or not: it runs at a few frames a second.
         if let UnitHealth::Failed(e) = out.health() {
             return UnitHealth::Failed(e);
         }
@@ -1126,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn the_output_pipeline_feeds_the_program_channels() {
+    fn the_stills_pipeline_takes_one_canvas_size_frame() {
         gst::init().unwrap();
         let unit = WgpuCompositorUnit::with_scenes(
             Canvas {
@@ -1137,19 +1094,19 @@ mod tests {
             &[SceneLayers::new("a", vec![placement()])],
             "a",
             Arc::default(),
+            Arc::default(),
         )
         .unwrap()
-        .encode_sizes([(1280, 720), (1920, 1080)]);
+        .encode_sizes([(1280, 720), (1920, 1080)])
+        .preview_png("/tmp/p.png");
         let d = unit.description();
+        assert!(d.contains("name=out0") && !d.contains("name=out1"), "{d}");
+        assert!(d.contains("width=1920,height=1080"), "{d}");
+        assert!(!d.contains("intervideosink"), "{d}");
         assert!(
-            d.contains("name=out0") && d.contains("name=out1") && !d.contains("name=out2"),
+            d.contains("pngenc ! multifilesink location=\"/tmp/p.png\""),
             "{d}"
         );
-        assert!(d.contains(&format!("channel={}", crate::output::PROGRAM_VIDEO_CHANNEL)));
-        assert!(d.contains(&format!(
-            "channel={}",
-            crate::output::scaled_program_channel(1280, 720)
-        )));
         assert!(gst::parse::launch(&d).is_ok(), "{d}");
     }
 }
