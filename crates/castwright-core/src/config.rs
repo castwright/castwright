@@ -38,6 +38,9 @@ pub struct Config {
         skip_serializing_if = "crate::preflight::PreflightConfig::is_empty"
     )]
     pub preflight: crate::preflight::PreflightConfig,
+    /// Saved stream info, one per show: title, tags, Twitch category, YouTube description.
+    #[serde(default, rename = "preset", skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<crate::presets::Preset>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -239,6 +242,7 @@ impl Config {
             outputs: vec![],
             data: Default::default(),
             preflight: Default::default(),
+            presets: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -487,6 +491,7 @@ impl Config {
             self.encoders.iter().map(|e| &e.id),
         );
         check_ids(&mut problems, "output", self.outputs.iter().map(|o| &o.id));
+        check_ids(&mut problems, "preset", self.presets.iter().map(|p| &p.id));
 
         if self.canvas.compositor == crate::model::CompositorKind::Gl {
             problems.push(Problem::RemovedCompositor);
