@@ -305,7 +305,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut sup = supervisor.lock().unwrap();
         let now = Instant::now();
         for source in &config.sources {
-            match source_unit(source, &config.canvas) {
+            match source_unit(source) {
                 Some(unit) => sup.add(source.id.as_str(), unit, now),
                 None => {
                     warn!(source = %source.id, "this build can't run that source kind yet; skipping")
@@ -478,7 +478,6 @@ static DATA: std::sync::OnceLock<Arc<castwright_core::data::DataStore>> =
 #[cfg(target_os = "linux")]
 fn source_unit(
     source: &castwright_core::model::Source,
-    canvas: &castwright_core::model::Canvas,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     let ctx = media_context();
     // The compositor imports VA-decoded frames as DMA-BUFs.
@@ -924,13 +923,12 @@ impl Editor {
     /// step that can refuse), then sources started, restarted or stopped.
     fn run(&self, next: &Config) -> Result<(), String> {
         use castwright_media::compositor::PadPlan;
-        let next = next.clone();
         let old = self.current.read().unwrap().clone();
         if let Some(control) = &self.control {
             let scenes: Vec<_> = next
                 .scenes
                 .iter()
-                .map(|s| scene_layers(&next, &s.id))
+                .map(|s| scene_layers(next, &s.id))
                 .collect();
             control.replace_plan(PadPlan::new(&scenes))?;
         }
@@ -948,7 +946,7 @@ impl Editor {
             {
                 warn!(source = %source.id, "a new audio source is mixed after a restart");
             }
-            match source_unit(source, &next.canvas) {
+            match source_unit(source) {
                 Some(unit) => sup.add(source.id.as_str(), unit, now),
                 None => warn!(source = %source.id, "this build can't run that source kind yet"),
             }
@@ -961,7 +959,7 @@ impl Editor {
             }
         }
         drop(sup);
-        *self.current.write().unwrap() = Arc::new(next);
+        *self.current.write().unwrap() = Arc::new(next.clone());
         Ok(())
     }
 
@@ -1084,7 +1082,6 @@ fn program_unit(
 #[cfg(not(target_os = "linux"))]
 fn source_unit(
     _source: &castwright_core::model::Source,
-    _canvas: &castwright_core::model::Canvas,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
     None
 }
