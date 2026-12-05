@@ -3,6 +3,7 @@
 // per rig profile, once profiles land (§2.20); until then they live on this machine.
 
 import type { DockviewApi, SerializedDockview } from "dockview-core";
+import { isUrlDockParams, URL_DOCK } from "./urldock";
 
 /** The built-in panels, by dockview component name. */
 export const PANELS = {
@@ -62,12 +63,21 @@ export function defaultLayout(api: DockviewApi): void {
   api.getPanel("preview")?.group.api.setSize({ height: Math.round(api.height * 0.6) });
 }
 
+/** Whether this desk can show every panel in `layout`: built-in ones, and URL docks with a web
+ * address. */
+export function fits(layout: SerializedDockview): boolean {
+  return Object.values(layout.panels).every((p) => {
+    const panel = p as { contentComponent?: string; params?: unknown };
+    const c = panel.contentComponent ?? "";
+    return c === URL_DOCK ? isUrlDockParams(panel.params) : c in PANELS;
+  });
+}
+
 /** Restores `saved`, or the default when there's none or it doesn't fit these panels (an old
  * layout naming a panel this desk doesn't have). Returns whether the saved one was used. */
 export function restoreLayout(api: DockviewApi, saved: SerializedDockview | null): boolean {
   if (saved) {
-    const known = Object.values(saved.panels).every((p) => (p as { contentComponent?: string }).contentComponent! in PANELS);
-    if (known) {
+    if (fits(saved)) {
       try {
         api.fromJSON(saved);
         return true;

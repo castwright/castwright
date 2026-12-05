@@ -6,10 +6,12 @@ import "./style.css";
 import { createDockview, type DockviewApi } from "dockview-core";
 import { loadConnection, saveConnection } from "./connection";
 import { Engine, parseConnection, type Connection, type Problem } from "./engine";
+import { coverDocks, createUrlDock, keepDocks, placeDocks, wireDocks } from "./docks";
 import { clock } from "./format";
 import { restoreLayout } from "./layout";
 import { LayoutSync } from "./layoutsync";
 import { createPanel, el } from "./panels";
+import { defaultTitle, dockUrl, newDockId, URL_DOCK } from "./urldock";
 
 const HOLD_MS = 1200;
 const PREFLIGHT_EVERY_MS = 30_000;
@@ -164,6 +166,49 @@ function wireHold(): void {
   setInterval(() => void checkPreflight(), PREFLIGHT_EVERY_MS);
 }
 
+// ---- URL docks ----
+
+function showAddDock(): void {
+  const api = dock;
+  if (!api) return;
+  const card = $("add-dock-card");
+  const title = el("input");
+  title.placeholder = "Title, like Chat (the page's host if left empty)";
+  title.autocomplete = "off";
+  const url = el("input");
+  url.placeholder = "https://… (a chat, an alerts page, the benchhud controls)";
+  url.autocomplete = "off";
+  url.inputMode = "url";
+  const problem = el("div", "error");
+  problem.hidden = true;
+  const add = el("button", "primary", "Add dock");
+  add.onclick = () => {
+    const u = dockUrl(url.value);
+    if (!u) { problem.textContent = "That isn't a web address (http or https)."; problem.hidden = false; return; }
+    $("add-dock").hidden = true;
+    api.addPanel({ id: newDockId(), component: URL_DOCK, title: title.value.trim() || defaultTitle(u), params: { url: u }, position: { direction: "right" } });
+  };
+  const cancel = el("button", undefined, "Cancel");
+  cancel.onclick = () => { $("add-dock").hidden = true; };
+  for (const i of [title, url]) i.onkeydown = (e) => { if (e.key === "Enter") add.click(); if (e.key === "Escape") cancel.click(); };
+  const help = el("p", undefined, "A web page in a panel of its own. It keeps running when you move it, pop it out or dock it back, and it's saved with this profile's layout.");
+  const buttons = el("div", "buttons");
+  buttons.append(add, cancel);
+  card.replaceChildren(el("h1", undefined, "Add a URL dock"), help, title, url, problem, buttons);
+  $("add-dock").hidden = false;
+  url.focus();
+}
+
+/** Docks are native webviews drawn over the page, so they'd sit on top of any dialog: hide them
+ * while one is open. */
+function watchDialogs(): void {
+  const dialogs = [$("connect"), $("add-dock")];
+  const check = () => coverDocks(dialogs.some((d) => !d.hidden));
+  const watcher = new MutationObserver(check);
+  for (const d of dialogs) watcher.observe(d, { attributes: true, attributeFilter: ["hidden"] });
+  check();
+}
+
 // ---- the dock ----
 
 function buildDock(e: Engine): void {
@@ -171,15 +216,20 @@ function buildDock(e: Engine): void {
   dock?.dispose();
   host.replaceChildren();
   const api = createDockview(host, {
-    createComponent: (o) => createPanel(o.name, e),
+    createComponent: (o) => (o.name === URL_DOCK ? createUrlDock() : createPanel(o.name, e)),
     className: "dockview-theme-castwright",
   });
   dock = api;
   sync?.dispose();
-  const s = new LayoutSync({ toJSON: () => api.toJSON(), show: (l) => void restoreLayout(api, l) }, e, localStorage, e.conn.url);
+  // A shown layout may have dropped docks (a profile switch, another desk's change): close them
+  // once the new panels are made, so the ones that stayed keep running.
+  let keep: ReturnType<typeof setTimeout> | null = null;
+  const keepSoon = () => { keep ??= setTimeout(() => { keep = null; if (dock === api) keepDocks(api); }, 0); };
+  const s = new LayoutSync({ toJSON: () => api.toJSON(), show: (l) => { restoreLayout(api, l); keepSoon(); } }, e, localStorage, e.conn.url);
   sync = s;
   s.showLocal();
-  api.onDidLayoutChange(() => s.changed());
+  api.onDidRemovePanel(() => keepSoon());
+  api.onDidLayoutChange(() => { s.changed(); placeDocks(); });
   e.on((c) => {
     if (c === "all" || c === "profile") void s.load(e.state.profile);
     if (c === "layout") void s.changedElsewhere(e.state.layoutChanged);
@@ -207,6 +257,9 @@ function start(c: Connection): void {
 
 async function boot(): Promise<void> {
   wireHold();
+  wireDocks();
+  watchDialogs();
+  $("add-dock-button").onclick = () => showAddDock();
   $("settings").onclick = () => showConnect("Engine", engine?.conn ?? null);
   $("reset").onclick = () => void sync?.reset();
   renderConn();
