@@ -19,10 +19,10 @@ serde_json.workspace = true
 toml.workspace = true
 sha2 = "0.10"
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 tokio-tungstenite = "0.29"
-futures-util = "0.3"
