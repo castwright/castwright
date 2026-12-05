@@ -406,6 +406,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
+    // The data channel: what benchhud's feeds and API clients set, and what may go on air.
+    let data = Arc::new(castwright_core::data::DataStore::new(
+        castwright_core::data::Whitelist::from_config(&config.data),
+    ));
+    if let Some(base) = &config.data.benchhud {
+        match castwright_engine::data_feed::spawn(base, data.clone()) {
+            Ok(()) => {
+                info!(topics = ?castwright_engine::data_feed::TOPICS, "reading benchhud's feeds")
+            }
+            Err(e) => warn!("not reading benchhud's feeds: {e}"),
+        }
+    }
+
     let report = status.clone();
     let api = castwright_api::Api::new(
         Arc::new(move || report.lock().unwrap().clone()),
@@ -416,6 +429,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             screenshots,
             scene_items,
             editor,
+            data: Some(data),
             token: Some(token),
             catalog,
         },

@@ -3,6 +3,7 @@
 //! sampler. The binary in `main.rs` wires them to the config, the media layer and the API.
 
 pub mod api_token;
+pub mod data_feed;
 pub mod obs_import;
 pub mod obs_password;
 pub mod secrets;
