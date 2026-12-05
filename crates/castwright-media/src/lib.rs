@@ -41,10 +41,8 @@ pub struct MediaCaps {
     /// VA-API elements (`vapostproc`, `vajpegdec`, `vah265dec`, …) are available. On the G11
     /// they are; on CI runners they aren't, and pipelines fall back to software.
     pub va: bool,
-    /// OpenGL elements (`glvideomixer`, `glupload`) work here — the GPU compositor.
-    pub gl: bool,
     /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
-    /// for the wgpu compositor to import. Off for the GL compositor, which takes system memory.
+    /// for the wgpu compositor to import.
     pub dmabuf: bool,
 }
 
@@ -56,38 +54,9 @@ impl MediaCaps {
         let has = |name| gstreamer::ElementFactory::find(name).is_some();
         Self {
             va: has("vapostproc") && has("vajpegdec"),
-            gl: has("glvideomixer") && has("glupload") && gl_context_works(),
             dmabuf: false,
         }
     }
-}
-
-/// Whether an OpenGL context can actually be made (headless EGL on a server, a display on a
-/// desktop). Elements can exist without a usable context.
-#[cfg(feature = "gst")]
-fn gl_context_works() -> bool {
-    use gstreamer::prelude::*;
-    let Ok(p) = gstreamer::parse::launch(
-        "videotestsrc num-buffers=1 ! glupload ! glcolorconvert ! gldownload ! fakesink",
-    ) else {
-        return false;
-    };
-    if p.set_state(gstreamer::State::Playing).is_err() {
-        let _ = p.set_state(gstreamer::State::Null);
-        return false;
-    }
-    let ok = p.bus().is_some_and(|bus| {
-        matches!(
-            bus.timed_pop_filtered(
-                gstreamer::ClockTime::from_seconds(5),
-                &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
-            )
-            .map(|m| m.type_()),
-            Some(gstreamer::MessageType::Eos)
-        )
-    });
-    let _ = p.set_state(gstreamer::State::Null);
-    ok
 }
 
 /// The inter-pipeline channel a source's audio goes out on. The mixer reads it with
@@ -128,8 +97,8 @@ fn audio_tail(source: &Source, live: bool, hosted: bool) -> String {
 }
 
 /// How a source pipeline ends: a tap the unit counts frames at, then `cw-out`, which keeps
-/// only the latest frame for the compositor. Frames leave in system memory: the compositor
-/// blends in OpenGL (`glvideomixer`), because radeonsi's VA compositing ignores per-pixel alpha
+/// only the latest frame for the compositor. Frames leave in system memory unless they're VA
+/// DMA-BUFs the wgpu compositor imports. Not VA compositing: radeonsi's ignores per-pixel alpha
 /// (Phase 1 finding, castwright/castwright#37).
 #[derive(Clone, Copy)]
 struct Tail {
@@ -539,12 +508,10 @@ mod tests {
 
     const VA: MediaCaps = MediaCaps {
         va: true,
-        gl: true,
         dmabuf: false,
     };
     const SW: MediaCaps = MediaCaps {
         va: false,
-        gl: false,
         dmabuf: false,
     };
 

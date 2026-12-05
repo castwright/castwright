@@ -858,7 +858,6 @@ mod tests {
 
     const VA: MediaCaps = MediaCaps {
         va: true,
-        gl: true,
         dmabuf: false,
     };
 

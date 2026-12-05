@@ -54,7 +54,6 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
-    headless_gl_if_no_display();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -250,26 +249,6 @@ fn rpassword_line() -> std::io::Result<String> {
     let _ = echo(true);
     eprintln!();
     r.map(|_| line)
-}
-
-/// The engine usually runs without a display (a service, or over SSH). Point GStreamer's
-/// OpenGL at headless EGL then, so the GPU compositor still works.
-#[allow(unsafe_code)]
-fn headless_gl_if_no_display() {
-    let has_display =
-        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-    if !has_display && std::env::var_os("GST_GL_WINDOW").is_none() {
-        // SAFETY: called first thing in main, before the runtime or any other thread exists.
-        unsafe {
-            std::env::set_var("GST_GL_WINDOW", "surfaceless");
-            std::env::set_var("GST_GL_PLATFORM", "egl");
-        }
-    }
-    if std::env::var_os("GST_GL_API").is_none() {
-        // The colour shader is GLSL ES 1.00; GLES 2 runs it the same on every driver.
-        // SAFETY: as above — before any other thread exists.
-        unsafe { std::env::set_var("GST_GL_API", "gles2") };
-    }
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {

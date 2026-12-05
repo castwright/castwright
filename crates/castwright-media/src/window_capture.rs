@@ -317,7 +317,6 @@ mod tests {
             Arc::new(MemoryTokenStore::default()),
             MediaCaps {
                 va: true,
-                gl: true,
                 dmabuf: false,
             },
         );
