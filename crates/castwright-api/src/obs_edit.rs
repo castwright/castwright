@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 
 use castwright_core::Config;
 use castwright_core::edit::{ItemPatch, Op};
-use castwright_core::model::{Anchor, Fit, Id, Scene, SceneItem, Transform};
+use castwright_core::import_obs::{filter_from_obs, filter_label, filter_to_obs};
+use castwright_core::model::{
+    Anchor, Filter, Fit, Id, Scene, SceneItem, Source, SourceKind, Transform,
+};
 
 use crate::obs::{ObsReply, intent, status};
 use crate::{AppState, Edit};
@@ -86,6 +89,20 @@ pub(crate) fn obs_transform(item: &SceneItem) -> Value {
 }
 
 type Bad = (u16, String);
+
+fn str_req<'a>(data: &'a Value, field: &str) -> Result<&'a str, Bad> {
+    data.get(field).and_then(Value::as_str).ok_or((
+        status::MISSING_REQUEST_FIELD,
+        format!("Your request is missing the `{field}` field."),
+    ))
+}
+
+fn no_filter(name: &str) -> Bad {
+    (
+        status::RESOURCE_NOT_FOUND,
+        format!("No filter `{name}` on that source."),
+    )
+}
 
 fn bad(field: &str, why: &str) -> Bad {
     (status::INVALID_REQUEST_FIELD, format!("`{field}`: {why}"))
@@ -259,6 +276,71 @@ fn new_scene_id(config: &Config, name: &str) -> Id {
     Id::new(id)
 }
 
+/// An item's filters as obs-websocket names them: on ones first, then off ones, each called
+/// by its kind ("Chroma Key"), with " 2", " 3"… for repeats. (name, on, filter)
+fn named_filters(item: &SceneItem) -> Vec<(String, bool, &Filter)> {
+    let mut seen: std::collections::BTreeMap<&str, u32> = Default::default();
+    item.filters
+        .iter()
+        .map(|f| (true, f))
+        .chain(item.filters_off.iter().map(|f| (false, f)))
+        .map(|(on, f)| {
+            let label = filter_label(f);
+            let n = seen.entry(label).or_insert(0);
+            *n += 1;
+            let name = if *n == 1 {
+                label.to_string()
+            } else {
+                format!("{label} {n}")
+            };
+            (name, on, f)
+        })
+        .collect()
+}
+
+fn filter_json(index: usize, name: &str, on: bool, f: &Filter) -> Value {
+    let (kind, settings) = filter_to_obs(f);
+    json!({
+        "filterEnabled": on, "filterIndex": index, "filterKind": kind,
+        "filterName": name, "filterSettings": settings,
+    })
+}
+
+/// What OBS would call an input of this kind.
+fn input_kind(k: &SourceKind) -> String {
+    match k {
+        SourceKind::Browser { .. } => "browser_source".into(),
+        SourceKind::Image { .. } => "image_source".into(),
+        SourceKind::Media { .. } => "ffmpeg_source".into(),
+        SourceKind::Color { .. } => "color_source_v3".into(),
+        SourceKind::V4l2 { .. } => "v4l2_input".into(),
+        SourceKind::PipewireAudio { .. } => "pulse_input_capture".into(),
+        SourceKind::WindowCapture { .. } => "pipewire-window-capture-source".into(),
+        other => serde_json::to_value(other)
+            .ok()
+            .and_then(|v| v["kind"].as_str().map(str::to_string))
+            .unwrap_or_default(),
+    }
+}
+
+/// A source's settings: its kind's own fields (`url`, `width`… for a browser page).
+fn input_settings(k: &SourceKind) -> Value {
+    let mut v = serde_json::to_value(k).unwrap_or_else(|_| json!({}));
+    if let Some(o) = v.as_object_mut() {
+        o.remove("kind");
+    }
+    v
+}
+
+/// Merge one JSON object into another, key by key (OBS's `overlay`).
+fn overlay(base: &mut Value, over: &Value) {
+    if let (Some(b), Some(o)) = (base.as_object_mut(), over.as_object()) {
+        for (k, v) in o {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 impl AppState {
     fn edit_config(&self) -> Result<Config, Bad> {
         self.editor.as_ref().map(|e| e.config()).ok_or((
@@ -269,7 +351,7 @@ impl AppState {
 
     /// Apply one op; a refusal comes back as OBS's "processing failed" with the reason.
     async fn obs_apply(&self, op: Op) -> Result<(), Bad> {
-        self.edit(Edit::Apply(op))
+        self.edit(Edit::Apply(Box::new(op)))
             .await
             .map(|_| ())
             .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message))
@@ -362,8 +444,68 @@ impl AppState {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
             filters: Vec::new(),
+            filters_off: Vec::new(),
             extra: toml::Table::new(),
         })
+    }
+
+    /// The input a request names (`inputName` or `inputUuid`).
+    fn named_input<'c>(config: &'c Config, data: &Value) -> Result<&'c Source, Bad> {
+        let name = data.get("inputName").and_then(Value::as_str);
+        let uuid = data.get("inputUuid").and_then(Value::as_str);
+        if name.is_none() && uuid.is_none() {
+            return Err((
+                status::MISSING_REQUEST_FIELD,
+                "Your request is missing the `inputName` field.".into(),
+            ));
+        }
+        config
+            .sources
+            .iter()
+            .find(|s| Some(s.id.as_str()) == uuid)
+            .or_else(|| {
+                config
+                    .sources
+                    .iter()
+                    .find(|s| Some(s.name.as_str()) == name)
+            })
+            .or_else(|| config.sources.iter().find(|s| Some(s.id.as_str()) == name))
+            .ok_or_else(|| {
+                (
+                    status::RESOURCE_NOT_FOUND,
+                    format!("No input `{}`.", name.or(uuid).unwrap_or_default()),
+                )
+            })
+    }
+
+    /// The source a filter request names, and the first item showing it: whose filters the
+    /// source's are, as OBS sees them.
+    fn filter_owner<'c>(
+        config: &'c Config,
+        data: &Value,
+    ) -> Result<(&'c Source, Option<&'c SceneItem>), Bad> {
+        let mut d = data.clone();
+        if let Some(o) = d.as_object_mut() {
+            if let Some(n) = o.get("sourceName").cloned() {
+                o.insert("inputName".into(), n);
+            }
+            if let Some(u) = o.get("sourceUuid").cloned() {
+                o.insert("inputUuid".into(), u);
+            }
+        }
+        let source = Self::named_input(config, &d).map_err(|(c, m)| {
+            (
+                c,
+                m.replace("inputName", "sourceName")
+                    .replace("input", "source"),
+            )
+        })?;
+        let item = config
+            .scenes
+            .iter()
+            .flat_map(|s| &s.items)
+            .find(|i| i.source.as_ref() == Some(&source.id));
+        Ok((source, item))
     }
 
     /// The editing requests. `None`: not one of them.
@@ -557,9 +699,211 @@ impl AppState {
                     Err(e) => Err(e),
                 }
             }
+            "GetSourceFilterList" => (|| {
+                let config = self.edit_config()?;
+                let (_, item) = Self::filter_owner(&config, data)?;
+                let list: Vec<Value> = item
+                    .map(|it| {
+                        named_filters(it)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (n, on, f))| filter_json(i, &n, on, f))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(Some(json!({ "filters": list })))
+            })(),
+            "GetSourceFilter" => (|| {
+                let config = self.edit_config()?;
+                let (_, item) = Self::filter_owner(&config, data)?;
+                let name = str_req(data, "filterName")?;
+                let found = item.and_then(|it| {
+                    named_filters(it)
+                        .into_iter()
+                        .enumerate()
+                        .find(|(_, (n, ..))| n == name)
+                        .map(|(i, (n, on, f))| filter_json(i, &n, on, f))
+                });
+                let mut f = found.ok_or_else(|| no_filter(name))?;
+                if let Some(o) = f.as_object_mut() {
+                    o.remove("filterName");
+                }
+                Ok(Some(f))
+            })(),
+            "SetSourceFilterSettings" | "SetSourceFilterEnabled" => {
+                let planned = (|| {
+                    let config = self.edit_config()?;
+                    let (source, _) = Self::filter_owner(&config, data)?;
+                    let name = str_req(data, "filterName")?.to_string();
+                    let enable = if kind == "SetSourceFilterEnabled" {
+                        Some(data.get("filterEnabled").and_then(Value::as_bool).ok_or((
+                            status::MISSING_REQUEST_FIELD,
+                            "Your request is missing the `filterEnabled` field.".to_string(),
+                        ))?)
+                    } else {
+                        None
+                    };
+                    let settings = if enable.is_none() {
+                        Some(
+                            data.get("filterSettings")
+                                .filter(|v| v.is_object())
+                                .ok_or((
+                                    status::MISSING_REQUEST_FIELD,
+                                    "Your request is missing the `filterSettings` field."
+                                        .to_string(),
+                                ))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let keep = data.get("overlay").and_then(Value::as_bool).unwrap_or(true);
+                    let mut ops = Vec::new();
+                    let mut result: Option<(bool, Filter)> = None;
+                    for scene in &config.scenes {
+                        for (index, it) in scene.items.iter().enumerate() {
+                            if it.source.as_ref() != Some(&source.id) {
+                                continue;
+                            }
+                            let named = named_filters(it);
+                            let Some(pos) = named.iter().position(|(n, ..)| *n == name) else {
+                                continue;
+                            };
+                            let (_, on, f) = &named[pos];
+                            let (on, f) = (*on, (*f).clone());
+                            let new = match settings {
+                                Some(st) => {
+                                    let (obs_kind, mut base) = filter_to_obs(&f);
+                                    if !keep {
+                                        base = json!({});
+                                    }
+                                    overlay(&mut base, st);
+                                    filter_from_obs(obs_kind, &base).ok_or((
+                                        status::INVALID_REQUEST_FIELD,
+                                        "Those settings don't make a filter.".to_string(),
+                                    ))?
+                                }
+                                None => f.clone(),
+                            };
+                            let now_on = enable.unwrap_or(on);
+                            let mut filters = it.filters.clone();
+                            let mut off = it.filters_off.clone();
+                            // Replace in place when it stays where it is, else move it across.
+                            if on {
+                                filters.remove(pos);
+                            } else {
+                                off.remove(pos - it.filters.len());
+                            }
+                            match (on, now_on) {
+                                (true, true) => filters.insert(pos, new.clone()),
+                                (false, false) => off.insert(pos - it.filters.len(), new.clone()),
+                                (_, true) => filters.push(new.clone()),
+                                (_, false) => off.push(new.clone()),
+                            }
+                            result.get_or_insert((now_on, new));
+                            ops.push(Op::SetItem {
+                                scene: scene.id.clone(),
+                                index,
+                                patch: ItemPatch {
+                                    filters: Some(filters),
+                                    filters_off: Some(off),
+                                    ..ItemPatch::default()
+                                },
+                            });
+                        }
+                    }
+                    let (on, filter) = result.ok_or_else(|| no_filter(&name))?;
+                    Ok((source.clone(), name, on, filter, Op::Batch { ops }))
+                })();
+                match planned {
+                    Ok((source, name, on, filter, op)) => {
+                        let r = self.obs_apply(op).await;
+                        if r.is_ok() {
+                            let event = if kind == "SetSourceFilterEnabled" {
+                                json!({ "sourceName": source.name, "filterName": name, "filterEnabled": on })
+                            } else {
+                                json!({ "sourceName": source.name, "filterName": name, "filterSettings": filter_to_obs(&filter).1 })
+                            };
+                            self.emit(
+                                if kind == "SetSourceFilterEnabled" {
+                                    "obs.filter.enabled"
+                                } else {
+                                    "obs.filter.settings"
+                                },
+                                event,
+                            );
+                        }
+                        r.map(|()| None)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "GetInputSettings" => (|| {
+                let config = self.edit_config()?;
+                let source = Self::named_input(&config, data)?;
+                Ok(Some(json!({
+                    "inputSettings": input_settings(&source.kind),
+                    "inputKind": input_kind(&source.kind),
+                })))
+            })(),
+            "SetInputSettings" => {
+                let op = (|| {
+                    let config = self.edit_config()?;
+                    let source = Self::named_input(&config, data)?;
+                    let st = data.get("inputSettings").filter(|v| v.is_object()).ok_or((
+                        status::MISSING_REQUEST_FIELD,
+                        "Your request is missing the `inputSettings` field.".to_string(),
+                    ))?;
+                    let keep = data.get("overlay").and_then(Value::as_bool).unwrap_or(true);
+                    let mut merged = if keep {
+                        input_settings(&source.kind)
+                    } else {
+                        json!({})
+                    };
+                    overlay(&mut merged, st);
+                    let kind_tag = serde_json::to_value(&source.kind)
+                        .ok()
+                        .and_then(|v| v.get("kind").cloned())
+                        .unwrap_or(Value::Null);
+                    merged["kind"] = kind_tag;
+                    let kind: SourceKind = serde_json::from_value(merged).map_err(|e| {
+                        (
+                            status::INVALID_REQUEST_FIELD,
+                            format!("Those settings don't fit this input: {e}"),
+                        )
+                    })?;
+                    Ok(Op::SetSource {
+                        source: Source {
+                            kind,
+                            ..source.clone()
+                        },
+                    })
+                })();
+                match op {
+                    Ok(op) => self.obs_apply(op).await.map(|()| None),
+                    Err(e) => Err(e),
+                }
+            }
             _ => return None,
         };
         Some(reply)
+    }
+
+    /// The filter events obs-websocket requests announce.
+    pub(crate) fn obs_filter_event(
+        event: &str,
+        data: &Value,
+    ) -> Option<(&'static str, u32, Value)> {
+        match event {
+            "obs.filter.settings" => {
+                Some(("SourceFilterSettingsChanged", intent::FILTERS, data.clone()))
+            }
+            "obs.filter.enabled" => Some((
+                "SourceFilterEnableStateChanged",
+                intent::FILTERS,
+                data.clone(),
+            )),
+            _ => None,
+        }
     }
 
     /// A `scene.edited` event as OBS events: (type, intent bit, data).
@@ -685,6 +1029,19 @@ impl AppState {
                     intent::SCENES,
                     json!({ "sceneName": id, "sceneUuid": id, "isGroup": false }),
                 ));
+            }
+            "set-source" => {
+                let id = op["source"]["id"].as_str().unwrap_or_default();
+                if let Some(src) = config
+                    .as_ref()
+                    .and_then(|c| c.sources.iter().find(|s| s.id.as_str() == id))
+                {
+                    out.push((
+                        "InputSettingsChanged",
+                        intent::INPUTS,
+                        json!({ "inputName": src.name, "inputUuid": id, "inputSettings": input_settings(&src.kind) }),
+                    ));
+                }
             }
             "rename-scene" => {
                 let id = op["id"].as_str().unwrap_or_default();

@@ -68,6 +68,10 @@ pub enum Op {
     SetSource {
         source: Source,
     },
+    /// Several ops as one change: they apply in order, all or none, and undo together.
+    Batch {
+        ops: Vec<Op>,
+    },
 }
 
 /// The item settings a [`Op::SetItem`] changes. `None` leaves a setting alone; a
@@ -90,6 +94,8 @@ pub struct ItemPatch {
     pub visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filters: Option<Vec<Filter>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters_off: Option<Vec<Filter>>,
 }
 
 /// A key that's present, even as `null`, is `Some`.
@@ -112,6 +118,7 @@ impl ItemPatch {
             alpha: swap(self.alpha, &mut item.alpha),
             visible: swap(self.visible, &mut item.visible),
             filters: swap(self.filters, &mut item.filters),
+            filters_off: swap(self.filters_off, &mut item.filters_off),
         }
     }
 }
@@ -280,6 +287,14 @@ impl Op {
                     .ok_or_else(|| EditError::NoSource(source.id.clone()))?;
                 let old = std::mem::replace(slot, source);
                 Op::SetSource { source: old }
+            }
+            Op::Batch { ops } => {
+                let mut inverses = Vec::with_capacity(ops.len());
+                for op in ops {
+                    inverses.push(op.apply_unchecked(c)?);
+                }
+                inverses.reverse();
+                Op::Batch { ops: inverses }
             }
         })
     }

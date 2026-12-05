@@ -226,7 +226,7 @@ type Reply = Result<serde_json::Value, ApiError>;
 
 /// One step of the edit history.
 pub(crate) enum Edit {
-    Apply(castwright_core::edit::Op),
+    Apply(Box<castwright_core::edit::Op>),
     Undo,
     Redo,
 }
@@ -338,7 +338,7 @@ impl AppState {
         let e = self.editor()?;
         let done = tokio::task::spawn_blocking(move || {
             let change = match what {
-                Edit::Apply(op) => e.apply(op),
+                Edit::Apply(op) => e.apply(*op),
                 Edit::Undo => e.undo(),
                 Edit::Redo => e.redo(),
             }?;
@@ -583,7 +583,7 @@ fn native_router(state: AppState) -> Router {
             "/edit",
             get(|State(s): State<AppState>| async move { s.get_edit().map(Json) }).post(
                 |State(s): State<AppState>, Json(op): Json<castwright_core::edit::Op>| async move {
-                    s.edit(Edit::Apply(op)).await.map(Json)
+                    s.edit(Edit::Apply(Box::new(op))).await.map(Json)
                 },
             ),
         )

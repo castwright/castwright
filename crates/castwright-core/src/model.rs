@@ -319,6 +319,9 @@ pub struct SceneItem {
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<Filter>,
+    /// Filters switched off: kept with their settings, not drawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters_off: Vec<Filter>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }

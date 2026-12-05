@@ -459,7 +459,8 @@ impl Importer<'_> {
             }
             let st = &f["settings"];
             let fname = f["name"].as_str().unwrap_or_default();
-            match f["id"].as_str().unwrap_or_default() {
+            let id = f["id"].as_str().unwrap_or_default();
+            match id {
                 "mask_filter" | "mask_filter_v2" => {
                     let kind = st["type"].as_str().unwrap_or("mask_color_filter.effect");
                     if !kind.starts_with("mask_alpha") {
@@ -467,51 +468,17 @@ impl Importer<'_> {
                             "`{owner}`: mask filter `{fname}` is a colour mask; imported as an alpha mask"
                         ));
                     }
-                    out.push(Filter::ImageMask {
-                        path: PathBuf::from(st["image_path"].as_str().unwrap_or_default()),
-                    });
                 }
-                id @ ("color_filter" | "color_filter_v2") => {
-                    let multiply = st["color_multiply"]
-                        .as_u64()
-                        .map(|c| c as u32)
-                        .filter(|c| c & 0x00FF_FFFF != 0x00FF_FFFF)
-                        .map(|c| abgr_hex(c, false));
-                    let f32_of = |k: &str| st[k].as_f64().unwrap_or(0.0) as f32;
-                    // v1 stores opacity as a percentage; v2 as 0–1.
-                    let opacity = match (id, st["opacity"].as_f64()) {
-                        (_, None) => 1.0,
-                        ("color_filter", Some(o)) => (o / 100.0) as f32,
-                        (_, Some(o)) => o as f32,
-                    };
+                "color_filter" | "color_filter_v2"
                     if st["color_add"]
                         .as_u64()
-                        .is_some_and(|c| c & 0x00FF_FFFF != 0)
-                    {
-                        self.note(format!(
-                            "`{owner}`: colour filter `{fname}` adds a colour; that part isn't imported"
-                        ));
-                    }
-                    out.push(Filter::Color {
-                        multiply,
-                        brightness: f32_of("brightness"),
-                        contrast: 1.0 + f32_of("contrast"),
-                        saturation: 1.0 + f32_of("saturation"),
-                        hue: f32_of("hue_shift"),
-                        opacity,
-                    });
+                        .is_some_and(|c| c & 0x00FF_FFFF != 0) =>
+                {
+                    self.note(format!(
+                        "`{owner}`: colour filter `{fname}` adds a colour; that part isn't imported"
+                    ));
                 }
                 "chroma_key_filter" | "chroma_key_filter_v2" => {
-                    // OBS stores these as 1–1000.
-                    let per_mille = |k: &str, d: f64| (st[k].as_f64().unwrap_or(d) / 1000.0) as f32;
-                    let color = match st["key_color_type"].as_str().unwrap_or("green") {
-                        "blue" => "#0000ff".to_string(),
-                        "magenta" => "#ff00ff".to_string(),
-                        "custom" => {
-                            abgr_hex(st["key_color"].as_u64().unwrap_or(0x00FF00) as u32, false)
-                        }
-                        _ => "#00ff00".to_string(),
-                    };
                     let tweaked = ["opacity", "contrast", "brightness", "gamma"]
                         .iter()
                         .any(|k| {
@@ -524,22 +491,13 @@ impl Importer<'_> {
                             "`{owner}`: chroma key `{fname}` also adjusts colour; that part isn't imported"
                         ));
                     }
-                    out.push(Filter::ChromaKey {
-                        color,
-                        similarity: per_mille("similarity", 400.0),
-                        smoothness: per_mille("smoothness", 80.0),
-                        spill: per_mille("spill", 100.0),
-                    });
                 }
-                "sharpness_filter" | "sharpness_filter_v2" => out.push(Filter::Sharpen {
-                    amount: st["sharpness"].as_f64().unwrap_or(0.08) as f32,
-                }),
-                "clut_filter" => out.push(Filter::Lut {
-                    path: PathBuf::from(st["image_path"].as_str().unwrap_or_default()),
-                    amount: st["clut_amount"].as_f64().unwrap_or(1.0) as f32,
-                }),
-                other => self.note(format!(
-                    "`{owner}`: filter `{fname}` ({other}) isn't supported; left off"
+                _ => {}
+            }
+            match filter_from_obs(id, st) {
+                Some(filter) => out.push(filter),
+                None => self.note(format!(
+                    "`{owner}`: filter `{fname}` ({id}) isn't supported; left off"
                 )),
             }
         }
@@ -600,6 +558,7 @@ impl Importer<'_> {
                 alpha: 1.0,
                 visible,
                 filters: Vec::new(),
+                filters_off: Vec::new(),
                 extra: toml::Table::new(),
             });
         }
@@ -625,6 +584,7 @@ impl Importer<'_> {
                 alpha: 1.0,
                 visible,
                 filters: Vec::new(),
+                filters_off: Vec::new(),
                 extra: toml::Table::new(),
             });
         }
@@ -695,6 +655,7 @@ impl Importer<'_> {
             alpha,
             visible,
             filters,
+            filters_off: Vec::new(),
             extra: toml::Table::new(),
         })
     }
@@ -705,6 +666,131 @@ fn fourcc(c: &[u8; 4]) -> u64 {
 }
 
 /// OBS colours are 0xAABBGGRR. `#rrggbb`, or `#rrggbbaa` with `alpha` when not opaque.
+/// An OBS filter (`id` and `settings`, as in a scene collection or obs-websocket) as a
+/// Castwright filter. `None`: a kind Castwright doesn't draw.
+pub fn filter_from_obs(id: &str, st: &Value) -> Option<Filter> {
+    Some(match id {
+        "mask_filter" | "mask_filter_v2" => Filter::ImageMask {
+            path: PathBuf::from(st["image_path"].as_str().unwrap_or_default()),
+        },
+        "color_filter" | "color_filter_v2" => {
+            let multiply = st["color_multiply"]
+                .as_u64()
+                .map(|c| c as u32)
+                .filter(|c| c & 0x00FF_FFFF != 0x00FF_FFFF)
+                .map(|c| abgr_hex(c, false));
+            let f32_of = |k: &str| st[k].as_f64().unwrap_or(0.0) as f32;
+            // v1 stores opacity as a percentage; v2 as 0–1.
+            let opacity = match (id, st["opacity"].as_f64()) {
+                (_, None) => 1.0,
+                ("color_filter", Some(o)) => (o / 100.0) as f32,
+                (_, Some(o)) => o as f32,
+            };
+            Filter::Color {
+                multiply,
+                brightness: f32_of("brightness"),
+                contrast: 1.0 + f32_of("contrast"),
+                saturation: 1.0 + f32_of("saturation"),
+                hue: f32_of("hue_shift"),
+                opacity,
+            }
+        }
+        "chroma_key_filter" | "chroma_key_filter_v2" => {
+            // OBS stores these as 1–1000.
+            let per_mille = |k: &str, d: f64| (st[k].as_f64().unwrap_or(d) / 1000.0) as f32;
+            let color = match st["key_color_type"].as_str().unwrap_or("green") {
+                "blue" => "#0000ff".to_string(),
+                "magenta" => "#ff00ff".to_string(),
+                "custom" => abgr_hex(st["key_color"].as_u64().unwrap_or(0x00FF00) as u32, false),
+                _ => "#00ff00".to_string(),
+            };
+            Filter::ChromaKey {
+                color,
+                similarity: per_mille("similarity", 400.0),
+                smoothness: per_mille("smoothness", 80.0),
+                spill: per_mille("spill", 100.0),
+            }
+        }
+        "sharpness_filter" | "sharpness_filter_v2" => Filter::Sharpen {
+            amount: st["sharpness"].as_f64().unwrap_or(0.08) as f32,
+        },
+        "clut_filter" => Filter::Lut {
+            path: PathBuf::from(st["image_path"].as_str().unwrap_or_default()),
+            amount: st["clut_amount"].as_f64().unwrap_or(1.0) as f32,
+        },
+        _ => return None,
+    })
+}
+
+/// A Castwright filter as OBS has it: the filter kind and its settings.
+pub fn filter_to_obs(f: &Filter) -> (&'static str, Value) {
+    let abgr = |hex: &str| {
+        crate::model::parse_color(hex).map(|argb| {
+            let (r, g, b) = ((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
+            0xFF00_0000u32 | (b << 16) | (g << 8) | r
+        })
+    };
+    let n = |v: f32| f64::from(v);
+    match f {
+        Filter::ImageMask { path } => (
+            "mask_filter_v2",
+            serde_json::json!({ "type": "mask_alpha_filter.effect", "image_path": path }),
+        ),
+        Filter::Color {
+            multiply,
+            brightness,
+            contrast,
+            saturation,
+            hue,
+            opacity,
+        } => (
+            "color_filter_v2",
+            serde_json::json!({
+                "color_multiply": multiply.as_deref().and_then(abgr).unwrap_or(0xFFFF_FFFF),
+                "brightness": n(*brightness),
+                "contrast": n(*contrast) - 1.0,
+                "saturation": n(*saturation) - 1.0,
+                "hue_shift": n(*hue),
+                "opacity": n(*opacity),
+            }),
+        ),
+        Filter::ChromaKey {
+            color,
+            similarity,
+            smoothness,
+            spill,
+        } => (
+            "chroma_key_filter_v2",
+            serde_json::json!({
+                "key_color_type": "custom",
+                "key_color": abgr(color).unwrap_or(0xFF00_FF00),
+                "similarity": (n(*similarity) * 1000.0).round(),
+                "smoothness": (n(*smoothness) * 1000.0).round(),
+                "spill": (n(*spill) * 1000.0).round(),
+            }),
+        ),
+        Filter::Sharpen { amount } => (
+            "sharpness_filter_v2",
+            serde_json::json!({ "sharpness": n(*amount) }),
+        ),
+        Filter::Lut { path, amount } => (
+            "clut_filter",
+            serde_json::json!({ "image_path": path, "clut_amount": n(*amount) }),
+        ),
+    }
+}
+
+/// What OBS would call a filter of this kind.
+pub fn filter_label(f: &Filter) -> &'static str {
+    match f {
+        Filter::ImageMask { .. } => "Image Mask",
+        Filter::Color { .. } => "Color Correction",
+        Filter::ChromaKey { .. } => "Chroma Key",
+        Filter::Sharpen { .. } => "Sharpen",
+        Filter::Lut { .. } => "Apply LUT",
+    }
+}
+
 fn abgr_hex(c: u32, alpha: bool) -> String {
     let (r, g, b, a) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, c >> 24);
     if alpha && a != 0xFF {

@@ -84,6 +84,7 @@ pub(crate) mod status {
 
 /// Event subscription bits.
 pub(crate) mod intent {
+    pub const FILTERS: u32 = 1 << 1;
     pub const SCENES: u32 = 1 << 2;
     pub const INPUTS: u32 = 1 << 3;
     pub const OUTPUTS: u32 = 1 << 6;
@@ -125,6 +126,12 @@ const REQUESTS: &[&str] = &[
     "CreateScene",
     "RemoveScene",
     "SetSceneName",
+    "GetSourceFilterList",
+    "GetSourceFilter",
+    "SetSourceFilterSettings",
+    "SetSourceFilterEnabled",
+    "GetInputSettings",
+    "SetInputSettings",
 ];
 
 #[derive(Clone)]
@@ -904,6 +911,9 @@ impl AppState {
     fn obs_events(&self, event: &str, data: &Value) -> Vec<(&'static str, u32, Value)> {
         if event == "scene.edited" {
             return self.obs_edit_events(data);
+        }
+        if let Some(e) = Self::obs_filter_event(event, data) {
+            return vec![e];
         }
         self.obs_event(event, data).into_iter().collect()
     }
