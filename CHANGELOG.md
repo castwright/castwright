@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.1.6](https://github.com/castwright/castwright/compare/v0.1.5...v0.1.6) (2026-12-05)
+
+
+### Features
+
+* **api:** edit.config for the scene editor, and item labels and locks ([2657f04](https://github.com/castwright/castwright/commit/2657f0472f26c2a55d63a2c7e05ac052503dbdbb))
+* **api:** layouts and start scene per stream type ([63d655a](https://github.com/castwright/castwright/commit/63d655a52ff3aa0bd0d27c6146b7bcf47d6cc4c1))
+* **api:** MJPEG preview stream of the program or a source ([f810254](https://github.com/castwright/castwright/commit/f810254dcdbbd560ffa8a09697b5ce192d2ef6f2))
+* **api:** MJPEG preview stream of the program or a source ([f39df5b](https://github.com/castwright/castwright/commit/f39df5b25c24bb03eaa2132a0dbbf7139743f80a))
+* **api:** stream types pick a start scene and desk layout from the title ([e45c731](https://github.com/castwright/castwright/commit/e45c7317db51611c7eef19f68b1757b39c3cccb0))
+* **desk:** filters panel in the scene editor ([55d7ad2](https://github.com/castwright/castwright/commit/55d7ad2e873d3b6edc0e931cfce41f0f9f1a00f9))
+* **desk:** filters panel in the scene editor ([b02f7e7](https://github.com/castwright/castwright/commit/b02f7e766ec344306285f046923fa026b32d7dec))
+* **desk:** scene editor (B.3) ([9a54aa2](https://github.com/castwright/castwright/commit/9a54aa2d4b5e4a0cbbfaf2600b34180ce7f2c477))
+* **desk:** scene editor with canvas, layers and transform panel ([e064d97](https://github.com/castwright/castwright/commit/e064d972abb5e94e040c8af8f190a4885e54bff4))
+* **desk:** Tauri desk with built-in panels and program preview ([1218f7e](https://github.com/castwright/castwright/commit/1218f7ebbc0c4343c6d696f2392df1f770a2a815))
+* **desk:** Tauri desk with built-in panels and program preview ([67fc1ea](https://github.com/castwright/castwright/commit/67fc1eabf602bfef2a2953111770e58ab6ea279a))
+* **desk:** theme picker, import, export and token editor ([615875a](https://github.com/castwright/castwright/commit/615875aacee0c619db5a2238e3fb55ba79353cba))
+* **desk:** theme picker, import, export and token editor ([5165fb0](https://github.com/castwright/castwright/commit/5165fb070939c005f5be939156b10bebd8e3d102))
+* **desk:** URL docks as native child webviews with pop-out and re-dock ([671c151](https://github.com/castwright/castwright/commit/671c1519f9d289e9fbfc0c3018bc24192aaf0dbb))
+* **desk:** URL docks as native child webviews with pop-out and re-dock ([cd012e9](https://github.com/castwright/castwright/commit/cd012e99e36127f7633896bda10fefeb59606996))
+* **engine:** rig profiles, switched live ([506930a](https://github.com/castwright/castwright/commit/506930a47d1c492f19d5a008eb8e6e00d4bb28a0))
+* **engine:** switch rig profiles live, off air only, with per-profile dock layouts ([f1c230c](https://github.com/castwright/castwright/commit/f1c230cd59accdc478d7a1c8b12fe76333f343a5))
+
+
+### Bug Fixes
+
+* **ci:** give the root release package no component so its merged release PRs get tagged ([da7c81a](https://github.com/castwright/castwright/commit/da7c81ae3ce1b306eb4d480ff22304d89dae59f9))
+* **ci:** give the root release package no component so its merged release PRs get tagged ([796229b](https://github.com/castwright/castwright/commit/796229bca983dcbbe0d2361dddef8af9a840da08))
+* **ci:** one release PR per package so each one can be tagged ([cc3edae](https://github.com/castwright/castwright/commit/cc3edaebffdeb443ed6f0a81e30f10e0ff703bbb))
+* **ci:** one release PR per package so each one can be tagged ([1178241](https://github.com/castwright/castwright/commit/1178241e152ec81872b0605e22f7697040a64702))
+* **desk:** connect without the keychain and scale the preview to its panel ([513d81f](https://github.com/castwright/castwright/commit/513d81f794dc3ad1f66cfba85330edcc3748d5c4))
+* **desk:** lay URL docks out freely on Linux with Tauri 2.13 and show them again after a drop ([858f0c2](https://github.com/castwright/castwright/commit/858f0c2b33099db8a5dd52d8806b324d0f3f7966))
+* **desk:** wait for the newest config read after an edit, and hide an empty stage picture ([274a876](https://github.com/castwright/castwright/commit/274a8768c66a7f98c3415aba36f8ac700e962c28))
+* **engine:** read every go-live destination from the running profile ([b6e85a8](https://github.com/castwright/castwright/commit/b6e85a88664226e0d39d0a127d294554e8a731d0))
+
 ## [0.1.5](https://github.com/castwright/castwright/compare/v0.1.4...v0.1.5) (2026-12-05)
 
 
