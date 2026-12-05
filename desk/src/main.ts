@@ -38,9 +38,13 @@ function showConnect(message: string, current: Connection | null): void {
   go.onclick = async () => {
     const c = parseConnection(url.value, token.value || (url.value.trim() === current?.url ? current.token : ""));
     if (!c) { problem.textContent = "That isn't an engine address."; problem.hidden = false; return; }
-    await saveConnection(c);
     $("connect").hidden = true;
     start(c);
+    // Connect even if it can't be kept (a locked keychain, say): it's only asked again next time.
+    saveConnection(c).catch((err) => {
+      $("live-error").textContent = `Connected, but couldn't save the engine for next time: ${(err as Error).message ?? err}`;
+      $("live-error").hidden = false;
+    });
   };
   for (const i of [url, token]) i.onkeydown = (e) => { if (e.key === "Enter") go.click(); };
   const help = el("p");

@@ -3,6 +3,10 @@
 //! the window, keeps which engine to talk to (the address in the app's config folder, the token
 //! in the OS keychain), and remembers where the window was, so a desk put on the small display
 //! opens there next time.
+//!
+//! A desk started by a script (the bench's, say) can skip the keychain: `CASTWRIGHT_DESK_URL`
+//! and `CASTWRIGHT_DESK_TOKEN_FILE` name the engine and a file holding its token, the way the
+//! engine itself reads `CASTWRIGHT_API_TOKEN_FILE`.
 
 use std::path::PathBuf;
 
@@ -32,8 +36,35 @@ fn token_entry(url: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYRING_SERVICE, url).map_err(|e| e.to_string())
 }
 
+/// The connection the environment names, if it names one.
+fn connection_from_env(
+    url: Option<String>,
+    token_file: Option<PathBuf>,
+) -> Result<Option<Connection>, String> {
+    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let token = match token_file {
+        Some(path) => std::fs::read_to_string(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .trim()
+            .to_string(),
+        None => String::new(),
+    };
+    Ok(Some(Connection {
+        url: url.trim().trim_end_matches('/').to_string(),
+        token,
+    }))
+}
+
 #[tauri::command]
 fn connection_load(app: AppHandle) -> Result<Option<Connection>, String> {
+    if let Some(c) = connection_from_env(
+        std::env::var("CASTWRIGHT_DESK_URL").ok(),
+        std::env::var_os("CASTWRIGHT_DESK_TOKEN_FILE").map(PathBuf::from),
+    )? {
+        return Ok(Some(c));
+    }
     let path = config_file(&app)?;
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(None);
@@ -121,4 +152,34 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("the desk couldn't start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_names_an_engine_and_a_token_file() {
+        let dir = std::env::temp_dir().join(format!("cw-desk-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, "s3cret\n").unwrap();
+        let c = connection_from_env(Some("http://bench:4466/".into()), Some(file.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c,
+            Connection {
+                url: "http://bench:4466".into(),
+                token: "s3cret".into()
+            }
+        );
+        assert_eq!(connection_from_env(None, Some(file)).unwrap(), None);
+        assert_eq!(connection_from_env(Some(" ".into()), None).unwrap(), None);
+        assert!(
+            connection_from_env(Some("http://bench:4466".into()), Some(dir.join("missing")))
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

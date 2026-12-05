@@ -25,6 +25,8 @@ The address goes in the desk's config folder. The token goes in the OS keychain 
 
 ## On the G11
 
+A desk started by a script can skip the keychain. Set `CASTWRIGHT_DESK_URL` to the engine's address and `CASTWRIGHT_DESK_TOKEN_FILE` to a file holding its token, the same way the engine reads `CASTWRIGHT_API_TOKEN_FILE`.
+
 WebKitGTK's GPU compositing costs about 300 MiB of VRAM on the G11's Vega 8 and buys nothing the desk draws, so the desk turns it off on Linux (about 12 MiB instead). `CASTWRIGHT_DESK_GPU=1` turns it back on.
 
 The window remembers where it was. Put it on the small display once and it opens there.
