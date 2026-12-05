@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.4](https://github.com/castwright/castwright/compare/castwright-v0.1.3...castwright-v0.1.4) (2026-12-05)
+
+
+### Features
+
+* **engine:** fallback slates for offline sources ([9ec87db](https://github.com/castwright/castwright/commit/9ec87db2d1a109ca4675ca704bb579a685871ebc))
+* **engine:** fallback slates for offline sources ([165974b](https://github.com/castwright/castwright/commit/165974bd0b2092094edfb2122b5a6362efaa1fc4))
+* **engine:** keep YouTube stream info set before there's a broadcast for the one going live creates ([8cbc783](https://github.com/castwright/castwright/commit/8cbc783f39dccddc9657783066387bfd58f7e575))
+* **engine:** keep YouTube stream info set before there's a broadcast for the one going live creates ([8e28cd2](https://github.com/castwright/castwright/commit/8e28cd2ff464c8769d113c2402a1cf1cf530e754))
+* **engine:** per-show stream info presets, applied from the API and control page ([7213abb](https://github.com/castwright/castwright/commit/7213abbbdbdc77d04a1ca5c88a7303fea18374a7))
+* **engine:** YouTube category in stream info and a shared category in presets ([ddeac63](https://github.com/castwright/castwright/commit/ddeac63fe70ad0a88d61d82489e99666dcb0a096))
+* **engine:** YouTube category in stream info and a shared category in presets ([68466fb](https://github.com/castwright/castwright/commit/68466fbf29cb9b152c851423eacc0605e6b02ae6))
+
 ## [0.1.3](https://github.com/castwright/castwright/compare/castwright-v0.1.2...castwright-v0.1.3) (2026-12-05)
 
 
