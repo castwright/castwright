@@ -27,6 +27,10 @@ gstreamer-video = { version = "0.24", features = ["v1_24"], optional = true }
 gstreamer-allocators = { version = "0.24", optional = true }
 libloading = { version = "0.8", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Sockets, fd passing and shared memory between the engine and its source hosts.
+libc = "0.2"
+
 # Only the GStreamer-backed tests use it, and those only build with the `gst` feature (Linux).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gstreamer.workspace = true

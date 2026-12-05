@@ -28,3 +28,8 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 
 [target.'cfg(target_os = "linux")'.dependencies]
 castwright-media = { workspace = true, features = ["gst"] }
+
+# The source-host tests read the frames a host sends back.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gstreamer.workspace = true
+gstreamer-video = "0.24"

@@ -44,6 +44,9 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["youtube-status"] => return youtube_status(),
         ["control-url"] => return control_url(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
+        // Started by the engine itself, one per source: see castwright_media::host.
+        #[cfg(target_os = "linux")]
+        ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
                 "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | control-url | import-obs <collection.json> …]"
@@ -483,17 +486,44 @@ fn source_unit(
     // The wgpu compositor imports VA-decoded frames as DMA-BUFs; the GL one takes them in
     // system memory.
     let wgpu = canvas.compositor == castwright_core::model::CompositorKind::Wgpu;
-    if wgpu && ctx.caps.va {
-        let ctx = castwright_media::Context {
-            caps: castwright_media::MediaCaps {
-                dmabuf: true,
-                ..ctx.caps
-            },
-            ..ctx.clone()
-        };
-        return castwright_media::source_unit_in(source, &ctx);
+    let ctx = castwright_media::Context {
+        caps: castwright_media::MediaCaps {
+            dmabuf: wgpu && ctx.caps.va,
+            ..ctx.caps
+        },
+        ..ctx.clone()
+    };
+    if source_hosts() && castwright_media::host::hostable(source) {
+        match std::env::current_exe() {
+            Ok(exe) => {
+                return Some(castwright_media::host::HostUnit::for_source(
+                    source,
+                    &ctx,
+                    exe,
+                    vec!["source-host".into()],
+                ));
+            }
+            Err(e) => warn!(
+                source = source.id.as_str(),
+                "can't find the engine binary to start a source host ({e}); running it in the engine"
+            ),
+        }
     }
-    castwright_media::source_unit_in(source, ctx)
+    castwright_media::source_unit_in(source, &ctx)
+}
+
+/// Whether sources run in their own processes (`CASTWRIGHT_SOURCE_HOSTS=1`). Off by default
+/// until every kind has moved (castwright/castwright#122).
+#[cfg(target_os = "linux")]
+fn source_hosts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("CASTWRIGHT_SOURCE_HOSTS").is_ok_and(|v| v == "1");
+        if on {
+            info!("sources run in their own processes");
+        }
+        on
+    })
 }
 
 /// Settle which compositor draws the program. wgpu needs an adapter; without one the engine

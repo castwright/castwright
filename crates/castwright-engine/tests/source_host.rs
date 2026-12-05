@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Sources in their own processes: the engine binary started as a source host, frames back
+//! through the socket, and what happens when the host dies.
+#![cfg(target_os = "linux")]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use castwright_core::model::{AudioPolicy, Id, Source, SourceKind};
+use castwright_core::unit::{Unit, UnitHealth};
+use castwright_media::MediaCaps;
+use castwright_media::host::HostUnit;
+use gstreamer as gst;
+
+fn engine() -> PathBuf {
+    env!("CARGO_BIN_EXE_castwright-engine").into()
+}
+
+fn source(kind: SourceKind) -> Source {
+    Source {
+        id: Id::new("bars"),
+        name: "Bars".into(),
+        kind,
+        audio: AudioPolicy::Use,
+        volume: 1.0,
+        extra: Default::default(),
+    }
+}
+
+fn bars() -> HostUnit {
+    let s = source(SourceKind::TestPattern {
+        pattern: "smpte".into(),
+        width: 320,
+        height: 240,
+        fps: 30,
+    });
+    HostUnit::new(
+        s,
+        MediaCaps::default(),
+        engine(),
+        vec!["source-host".into()],
+    )
+}
+
+/// Poll until `done` says yes or `secs` pass; the last health seen.
+fn wait(unit: &mut HostUnit, secs: u64, done: impl Fn(&UnitHealth) -> bool) -> UnitHealth {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let h = unit.health();
+        if done(&h) || Instant::now() > end {
+            return h;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn live(h: &UnitHealth) -> bool {
+    matches!(h, UnitHealth::Live { fps: Some(f) } if *f > 20.0)
+}
+
+fn frame_ptr(unit: &HostUnit) -> Option<usize> {
+    let mb = unit.mailbox();
+    let s = mb.lock().unwrap();
+    s.as_ref()
+        .and_then(|s| s.buffer().map(|b| b.as_ptr() as usize))
+}
+
+#[test]
+fn frames_from_a_source_host_reach_the_mailbox_as_they_were() {
+    gst::init().unwrap();
+    let mut unit = bars();
+    unit.start().unwrap();
+    let h = wait(&mut unit, 15, live);
+    assert!(live(&h), "the host never went live: {h:?}");
+    let sample = unit.mailbox().lock().unwrap().clone().expect("a frame");
+    let caps = sample.caps().unwrap();
+    let info = gstreamer_video::VideoInfo::from_caps(caps).unwrap();
+    assert_eq!(
+        (info.format(), info.width(), info.height()),
+        (gstreamer_video::VideoFormat::Nv12, 320, 240)
+    );
+    let buf = sample.buffer_owned().unwrap();
+    let frame = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buf.as_ref(), &info)
+        .expect("the frame maps with its own layout");
+    // SMPTE bars: the top row runs from white-ish through to blue, so its luma varies.
+    let y = frame.plane_data(0).unwrap();
+    let row = &y[..320];
+    assert!(row.iter().max().unwrap() - row.iter().min().unwrap() > 100);
+    drop(frame);
+    drop(sample);
+    unit.stop();
+    assert!(unit.mailbox().lock().unwrap().is_none());
+}
+
+#[test]
+fn a_source_host_drops_frames_while_the_engine_holds_its_ring_and_resumes_when_let_go() {
+    gst::init().unwrap();
+    let mut unit = bars();
+    unit.start().unwrap();
+    assert!(live(&wait(&mut unit, 15, live)));
+    // Hold three frames; with the mailbox's, that's every ring slot.
+    let mut held = Vec::new();
+    while held.len() < 3 {
+        if let Some(s) = unit.mailbox().lock().unwrap().clone()
+            && !held
+                .iter()
+                .any(|h: &gst::Sample| h.buffer().unwrap().as_ptr() == s.buffer().unwrap().as_ptr())
+        {
+            held.push(s);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let stuck = frame_ptr(&unit);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        frame_ptr(&unit),
+        stuck,
+        "frames kept coming with every slot held"
+    );
+    drop(held);
+    // The mailbox's own frame is still held; releasing ours frees three slots.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_ne!(frame_ptr(&unit), stuck, "frames didn't resume once let go");
+    assert!(live(&unit.health()));
+}
+
+#[test]
+fn a_killed_source_host_fails_fast_keeps_its_last_frame_and_restarts() {
+    gst::init().unwrap();
+    let mut unit = bars();
+    unit.start().unwrap();
+    assert!(live(&wait(&mut unit, 15, live)));
+    let pid = unit.pid().unwrap() as i32;
+    let before = frame_ptr(&unit);
+    assert!(before.is_some());
+    let killed = Instant::now();
+    std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    let h = wait(&mut unit, 3, |h| matches!(h, UnitHealth::Failed(_)));
+    assert!(
+        matches!(&h, UnitHealth::Failed(why) if why.contains("killed")),
+        "{h:?}"
+    );
+    assert!(killed.elapsed() < Duration::from_secs(3));
+    // The last frame stays, still readable, until the unit is restarted.
+    let last = unit
+        .mailbox()
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the last frame");
+    assert!(last.buffer().unwrap().map_readable().is_ok());
+    drop(last);
+    unit.start().unwrap();
+    assert!(
+        live(&wait(&mut unit, 15, live)),
+        "no frames after a restart"
+    );
+    assert_ne!(unit.pid(), Some(pid as u32));
+}
+
+#[test]
+fn a_source_that_fails_in_its_host_says_why() {
+    gst::init().unwrap();
+    let s = source(SourceKind::V4l2 {
+        device: "/dev/castwright-no-such-camera".into(),
+        format: None,
+        width: Some(640),
+        height: Some(480),
+        fps: Some(30),
+    });
+    let mut unit = HostUnit::new(
+        s,
+        MediaCaps::default(),
+        engine(),
+        vec!["source-host".into()],
+    );
+    // A pipeline that won't play fails at start inside the host.
+    let _ = unit.start();
+    let h = wait(&mut unit, 10, |h| matches!(h, UnitHealth::Failed(_)));
+    let UnitHealth::Failed(why) = h else {
+        panic!("still {h:?}")
+    };
+    assert!(
+        !why.contains("process"),
+        "the host's own reason, not how it ended: {why}"
+    );
+}

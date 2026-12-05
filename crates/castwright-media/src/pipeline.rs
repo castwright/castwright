@@ -13,7 +13,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
-use crate::frames::{Mailbox, share_va_display};
+use crate::frames::{FrameHook, Mailbox, share_va_display};
 
 pub struct PipelineUnit {
     desc: String,
@@ -27,6 +27,7 @@ pub struct PipelineUnit {
     looping: bool,
     mailbox: Mailbox,
     setup: Option<Setup>,
+    on_frame: Option<FrameHook>,
 }
 
 /// Configures a freshly parsed pipeline before it plays (properties gst-launch syntax can't
@@ -47,6 +48,7 @@ impl PipelineUnit {
             looping: false,
             mailbox: Mailbox::default(),
             setup: None,
+            on_frame: None,
         }
     }
 
@@ -66,6 +68,13 @@ impl PipelineUnit {
     /// The same mailbox survives restarts.
     pub fn mailbox(&self) -> Mailbox {
         self.mailbox.clone()
+    }
+
+    /// Hand each frame to `hook` instead of keeping it in the mailbox (a source host, which
+    /// sends frames on and must not hold an extra decoder buffer).
+    pub fn on_frame(mut self, hook: Option<FrameHook>) -> Self {
+        self.on_frame = hook;
+        self
     }
 
     /// Seek back to the start at end-of-stream instead of failing (looping media files).
@@ -118,12 +127,15 @@ impl Unit for PipelineUnit {
                     gst::PadProbeReturn::Ok
                 });
             }
-            let mailbox = self.mailbox.clone();
+            let (mailbox, hook) = (self.mailbox.clone(), self.on_frame.clone());
             out.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         if let Ok(sample) = sink.pull_sample() {
-                            *mailbox.lock().unwrap() = Some(sample);
+                            match &hook {
+                                Some(hook) => hook(sample),
+                                None => *mailbox.lock().unwrap() = Some(sample),
+                            }
                         }
                         Ok(gst::FlowSuccess::Ok)
                     })
