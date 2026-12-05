@@ -41,6 +41,10 @@ pub struct MediaCaps {
     /// VA-API elements (`vapostproc`, `vajpegdec`, `vah265dec`, …) are available. On the G11
     /// they are; on CI runners they aren't, and pipelines fall back to software.
     pub va: bool,
+    /// MJPEG cameras decode on VA (`vajpegdec`) too. Off unless `CASTWRIGHT_VA_JPEG=1`: on the
+    /// G11 (Raven) the PIXY's MJPEG through `vajpegdec` hung the VCN twice, needing a power-off
+    /// (castwright/castwright#186), so MJPEG decodes with libjpeg by default.
+    pub va_jpeg: bool,
     /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
     /// for the wgpu compositor to import.
     pub dmabuf: bool,
@@ -52,11 +56,22 @@ impl MediaCaps {
     pub fn detect() -> Self {
         let _ = gstreamer::init();
         let has = |name| gstreamer::ElementFactory::find(name).is_some();
+        let va = has("vapostproc") && has("vajpegdec");
         Self {
-            va: has("vapostproc") && has("vajpegdec"),
+            va,
+            va_jpeg: va && va_jpeg_opted_in(std::env::var("CASTWRIGHT_VA_JPEG").ok().as_deref()),
             dmabuf: false,
         }
     }
+}
+
+/// Whether `CASTWRIGHT_VA_JPEG` asks for hardware MJPEG decode (`1`, `true`, `yes`, `on`).
+#[cfg(any(feature = "gst", test))]
+fn va_jpeg_opted_in(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 /// The inter-pipeline channel a source's audio goes out on. The mixer reads it with
@@ -224,8 +239,9 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
         } => {
             let dims = raw_caps(*width, *height, *fps);
             let decode = match format {
-                // MJPEG webcams (PIXY): hardware JPEG decode on the G11, libjpeg elsewhere.
-                Some(V4l2Format::Mjpeg) if caps.va => {
+                // MJPEG webcams (PIXY): libjpeg, unless hardware JPEG decode is opted into
+                // (`MediaCaps::va_jpeg`; it hung the G11's VCN, castwright/castwright#186).
+                Some(V4l2Format::Mjpeg) if caps.va_jpeg => {
                     format!("image/jpeg{dims} ! jpegparse ! vajpegdec")
                 }
                 Some(V4l2Format::Mjpeg) => format!("image/jpeg{dims} ! jpegparse ! jpegdec"),
@@ -233,7 +249,7 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
                 // the tail (radeonsi's VA conversion from BGRx tints the picture green).
                 _ => format!("video/x-raw{dims}"),
             };
-            let decoded_on_va = matches!(format, Some(V4l2Format::Mjpeg)) && caps.va;
+            let decoded_on_va = matches!(format, Some(V4l2Format::Mjpeg)) && caps.va_jpeg;
             Some(format!(
                 "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {}",
                 tail_for(if decoded_on_va { FROM_VA } else { SYSTEM }, caps)
@@ -510,16 +526,25 @@ mod tests {
 
     const VA: MediaCaps = MediaCaps {
         va: true,
+        va_jpeg: false,
         dmabuf: false,
+    };
+    const VA_JPEG: MediaCaps = MediaCaps {
+        va_jpeg: true,
+        ..VA
     };
     const SW: MediaCaps = MediaCaps {
         va: false,
+        va_jpeg: false,
         dmabuf: false,
     };
 
     #[test]
     fn va_sources_hand_over_linear_nv12_dmabufs_for_the_wgpu_compositor() {
-        let gpu = MediaCaps { dmabuf: true, ..VA };
+        let gpu = MediaCaps {
+            dmabuf: true,
+            ..VA_JPEG
+        };
         let pixy = src(SourceKind::V4l2 {
             device: "/dev/video0".into(),
             format: Some(V4l2Format::Mjpeg),
@@ -536,7 +561,10 @@ mod tests {
         // Without VA there is nothing to hand over; with GL the frames come down as before.
         let d = source_pipeline(&pixy, MediaCaps { dmabuf: true, ..SW }).unwrap();
         assert!(!d.contains("DMABuf"), "{d}");
-        assert!(!source_pipeline(&pixy, VA).unwrap().contains("DMABuf"));
+        assert!(!source_pipeline(&pixy, VA_JPEG).unwrap().contains("DMABuf"));
+        // VA without the JPEG opt-in: libjpeg, frames in system memory.
+        let d = source_pipeline(&pixy, MediaCaps { dmabuf: true, ..VA }).unwrap();
+        assert!(!d.contains("vajpegdec") && !d.contains("DMABuf"), "{d}");
     }
 
     #[test]
@@ -560,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn mjpeg_camera_uses_hardware_jpeg_decode_when_available() {
+    fn mjpeg_camera_decodes_in_software_unless_va_jpeg_is_opted_into() {
         let pixy = src(SourceKind::V4l2 {
             device: "/dev/video0".into(),
             format: Some(V4l2Format::Mjpeg),
@@ -568,7 +596,7 @@ mod tests {
             height: Some(720),
             fps: Some(30),
         });
-        let va = source_pipeline(&pixy, VA).unwrap();
+        let va = source_pipeline(&pixy, VA_JPEG).unwrap();
         assert!(va.starts_with("v4l2src device=/dev/video0"), "{va}");
         assert!(
             va.contains("image/jpeg,width=1280,height=720,framerate=30/1 ! jpegparse ! vajpegdec"),
@@ -578,11 +606,27 @@ mod tests {
             va.contains("vapostproc ! video/x-raw,format=NV12") && va.contains("cw-tap"),
             "{va}"
         );
-        let sw = source_pipeline(&pixy, SW).unwrap();
-        assert!(
-            sw.contains("jpegdec") && !sw.contains("vajpegdec") && !sw.contains("vapostproc"),
-            "{sw}"
-        );
+        // VA present but not opted into, as on the G11 by default (castwright/castwright#186),
+        // and no VA at all: both libjpeg.
+        for caps in [VA, SW] {
+            let sw = source_pipeline(&pixy, caps).unwrap();
+            assert!(
+                sw.contains("jpegparse ! jpegdec")
+                    && !sw.contains("vajpegdec")
+                    && !sw.contains("vapostproc"),
+                "{sw}"
+            );
+        }
+    }
+
+    #[test]
+    fn va_jpeg_is_opt_in() {
+        for on in ["1", "true", "YES", " on "] {
+            assert!(va_jpeg_opted_in(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(!va_jpeg_opted_in(off), "{off:?}");
+        }
     }
 
     #[test]

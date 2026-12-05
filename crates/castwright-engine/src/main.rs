@@ -692,7 +692,7 @@ fn media_context() -> &'static castwright_media::Context {
             .unwrap_or_else(|| "restore-tokens.toml".into());
         info!(path = %path.display(), "window-capture restore tokens");
         let ctx = castwright_media::Context::detect();
-        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, "media");
+        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, "media");
         castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
     })
 }
