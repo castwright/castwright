@@ -110,6 +110,31 @@ fn catalog(config: &Config) -> castwright_api::Catalog {
     }
 }
 
+/// The YouTube destination whose broadcast `/stream-info` shows: the first with
+/// `[output.youtube]`.
+fn youtube_output(config: &Config) -> Option<(String, String)> {
+    config
+        .outputs
+        .iter()
+        .find_map(|o| match (&o.youtube, &o.kind) {
+            (Some(_), castwright_core::model::OutputKind::Rtmp { stream_key_ref, .. }) => {
+                Some((o.id.to_string(), stream_key_ref.clone()))
+            }
+            _ => None,
+        })
+}
+
+/// The desk's per-profile dock layouts, for the API.
+struct Layouts(castwright_engine::profiles::LayoutStore);
+impl castwright_api::Layouts for Layouts {
+    fn get(&self, profile: &str) -> Result<Option<serde_json::Value>, String> {
+        self.0.get(profile)
+    }
+    fn put(&self, profile: &str, layout: serde_json::Value) -> Result<(), String> {
+        self.0.put(profile, layout)
+    }
+}
+
 fn api_token_path() -> std::path::PathBuf {
     std::env::var_os("CASTWRIGHT_API_TOKEN_FILE")
         .map(std::path::PathBuf::from)
@@ -298,7 +323,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => castwright_core::edit::Document::unsaved(Config::new()),
     };
-    let config = doc.resolved();
+    // The engine runs the active rig profile's view of the config; the others' sources,
+    // scenes and destinations stay out of it until a switch.
+    let config = doc.resolved().running();
+    if let Some(p) = config.active() {
+        info!(profile = %p.id, name = %p.name, "rig profile");
+    }
+    // Going live is offered when any profile has destinations, so a switch can bring them.
+    #[cfg(target_os = "linux")]
+    let any_outputs = !doc.config().outputs.is_empty();
     #[cfg(target_os = "linux")]
     check_compositor(&config)?;
     #[cfg(not(target_os = "linux"))]
@@ -330,6 +363,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio: Option<Arc<dyn castwright_api::Audio>> = None;
     #[cfg(target_os = "linux")]
     let mut program_frames: Option<castwright_media::frames::Mailbox> = None;
+    #[cfg(target_os = "linux")]
+    let mix_control: Arc<castwright_media::mixer::MixerControl>;
     #[allow(unused_mut)] // only the Linux build has a compositor to show and hide items in
     let mut scene_items: Option<Arc<dyn castwright_api::SceneItems>> = None;
     {
@@ -348,6 +383,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (unit, api, mix) = mixer_unit(&config);
             sup.add("mixer", unit, now);
             audio = Some(api);
+            mix_control = mix.clone();
             mix
         };
         #[cfg(target_os = "linux")]
@@ -372,11 +408,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // A YouTube title change made before there's a broadcast, for going live to apply.
     let youtube_pending = castwright_engine::stream_info::PendingYouTube::default();
+    // The stream info platforms; the YouTube destination they show follows the profile.
+    let platforms = Arc::new(
+        castwright_engine::stream_info::Platforms::new(youtube_output(&config))
+            .with_presets(config.presets.clone(), Some(data.clone()))
+            .with_youtube_pending(youtube_pending.clone()),
+    );
     #[cfg(target_os = "linux")]
-    let live: Option<Arc<dyn castwright_api::Live>> = (!config.outputs.is_empty()).then(|| {
+    let live_control: Option<Arc<LiveControl>> = any_outputs.then(|| {
         Arc::new(LiveControl {
             supervisor: supervisor.clone(),
-            config: config.clone(),
             current: current.clone(),
             program: program_control.clone(),
             since: Mutex::default(),
@@ -384,8 +425,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             youtube: Arc::default(),
             youtube_pending: youtube_pending.clone(),
             generation: Arc::default(),
-        }) as Arc<dyn castwright_api::Live>
+        })
     });
+    #[cfg(target_os = "linux")]
+    let live: Option<Arc<dyn castwright_api::Live>> = live_control
+        .clone()
+        .map(|l| l as Arc<dyn castwright_api::Live>);
     #[cfg(not(target_os = "linux"))]
     let live: Option<Arc<dyn castwright_api::Live>> = None;
     #[cfg(target_os = "linux")]
@@ -403,6 +448,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         current,
         control: program_control,
         supervisor: supervisor.clone(),
+        live: live_control,
+        mix: mix_control,
+        platforms: platforms.clone(),
     }));
     #[cfg(not(target_os = "linux"))]
     let editor: Option<Arc<dyn castwright_api::Editor>> = None;
@@ -455,17 +503,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
     let report = status.clone();
-    // The YouTube destination whose broadcast `/stream-info` shows: the first with
-    // `[output.youtube]`.
-    let youtube_output = config
-        .outputs
-        .iter()
-        .find_map(|o| match (&o.youtube, &o.kind) {
-            (Some(_), castwright_core::model::OutputKind::Rtmp { stream_key_ref, .. }) => {
-                Some((o.id.to_string(), stream_key_ref.clone()))
-            }
-            _ => None,
-        });
     let api = castwright_api::Api::new(
         Arc::new(move || report.lock().unwrap().clone()),
         castwright_api::Controls {
@@ -475,11 +512,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             screenshots,
             scene_items,
             editor,
-            stream_info: Some(Arc::new(
-                castwright_engine::stream_info::Platforms::new(youtube_output)
-                    .with_presets(config.presets.clone(), Some(data.clone()))
-                    .with_youtube_pending(youtube_pending),
-            )),
+            layouts: Some(Arc::new(Layouts(
+                castwright_engine::profiles::LayoutStore::new(
+                    castwright_engine::profiles::LayoutStore::default_dir(),
+                ),
+            ))),
+            stream_info: Some(platforms),
             data: Some(data),
             token: Some(token),
             catalog,
@@ -1021,6 +1059,12 @@ struct Editor {
     current: Current,
     control: Option<Arc<castwright_media::compositor::ProgramControl>>,
     supervisor: Arc<Mutex<Supervisor>>,
+    /// Whether we're on air or recording: a profile switch waits for neither.
+    live: Option<Arc<LiveControl>>,
+    /// The mixer's strips follow the profile's audio sources.
+    mix: Arc<castwright_media::mixer::MixerControl>,
+    /// Which YouTube destination stream info shows follows the profile too.
+    platforms: Arc<castwright_engine::stream_info::Platforms>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1028,41 +1072,80 @@ impl Editor {
     /// Bring the running engine in line with `next`: the compositor's scenes first (the one
     /// step that can refuse), then sources started, restarted or stopped.
     fn run(&self, next: &Config) -> Result<(), String> {
+        use castwright_engine::profiles::{OnAir, check_switch, source_plan};
         use castwright_media::compositor::PadPlan;
+        // What runs is the active profile's view of the document.
+        let next = &next.running();
         let old = self.current.read().unwrap().clone();
+        let on_air = self
+            .live
+            .as_ref()
+            .map(|l| OnAir {
+                live: l.since.lock().unwrap().is_some(),
+                recording: l.running.lock().unwrap().record.is_some(),
+            })
+            .unwrap_or_default();
+        check_switch(&old, next, on_air)?;
+        let switching = old.active_profile != next.active_profile;
         if let Some(control) = &self.control {
             let scenes: Vec<_> = next
                 .scenes
                 .iter()
                 .map(|s| scene_layers(next, &s.id))
                 .collect();
-            control.replace_plan(PadPlan::new(&scenes))?;
+            let plan = PadPlan::new(&scenes);
+            if switching {
+                // The scene on program may be the old profile's: start on the new one's.
+                let start = next
+                    .starting_scene()
+                    .ok_or("that profile has no scenes to put on program")?;
+                control.replace_plan_at(plan, start.id.as_str())?;
+            } else {
+                control.replace_plan(plan)?;
+            }
         }
+        let plan = source_plan(&old, next);
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
-        for source in &next.sources {
-            let before = old.source(&source.id);
-            if before == Some(source) {
+        for id in plan.restart.iter().chain(&plan.start) {
+            let Some(source) = next.source(id) else {
                 continue;
-            }
-            if before.is_some() {
-                sup.remove(source.id.as_str());
-            } else if source.audio == castwright_core::model::AudioPolicy::Use
+            };
+            let restart = plan.restart.contains(id);
+            if restart {
+                sup.remove(id.as_str());
+            } else if !switching
+                && source.audio == castwright_core::model::AudioPolicy::Use
                 && !source.kind.has_video()
             {
                 warn!(source = %source.id, "a new audio source is mixed after a restart");
             }
             match source_unit(source) {
-                Some(unit) => sup.add(source.id.as_str(), unit, now),
+                Some(unit) => sup.add(id.as_str(), unit, now),
                 None => warn!(source = %source.id, "this build can't run that source kind yet"),
             }
-            info!(source = %source.id, "source {}", if before.is_some() { "restarted" } else { "added" });
+            info!(source = %source.id, "source {}", if restart { "restarted" } else { "added" });
         }
-        for source in &old.sources {
-            if next.source(&source.id).is_none() {
-                sup.remove(source.id.as_str());
-                info!(source = %source.id, "source removed");
-            }
+        for id in &plan.stop {
+            sup.remove(id.as_str());
+            info!(source = %id, "source removed");
+        }
+        if switching {
+            // Off air, so a mixer restart costs nothing: its strips become the profile's.
+            self.mix.replace_strips(mixer_strips(next));
+            sup.remove("mixer");
+            sup.add(
+                "mixer",
+                Box::new(castwright_media::mixer::MixerUnit::new(self.mix.clone())),
+                now,
+            );
+            self.platforms.set_youtube_output(youtube_output(next));
+            info!(
+                profile = ?next.active_profile,
+                started = plan.start.len(),
+                stopped = plan.stop.len(),
+                "rig profile switched"
+            );
         }
         drop(sup);
         *self.current.write().unwrap() = Arc::new(next.clone());
@@ -1109,6 +1192,9 @@ impl castwright_api::Editor for Editor {
     fn redo(&self) -> Result<castwright_core::edit::Change, String> {
         let r = self.doc.lock().unwrap().redo_with(|c| self.run(c));
         self.done(r)
+    }
+    fn catalog(&self) -> Option<castwright_api::Catalog> {
+        Some(catalog(&self.current.read().unwrap()))
     }
 }
 
@@ -1202,8 +1288,7 @@ fn mixer_unit(
     Arc<dyn castwright_api::Audio>,
     Arc<castwright_media::mixer::MixerControl>,
 ) {
-    use castwright_core::model::{AudioPolicy, SourceKind};
-    use castwright_media::mixer::{MixerControl, MixerUnit, Strip};
+    use castwright_media::mixer::{MixerControl, MixerUnit};
 
     /// The API's view of the mixer.
     struct Mixer(Arc<MixerControl>);
@@ -1236,17 +1321,7 @@ fn mixer_unit(
         }
     }
 
-    let strips = config
-        .sources
-        .iter()
-        .filter(|s| s.audio == AudioPolicy::Use)
-        .filter(|s| match &s.kind {
-            SourceKind::PipewireAudio { .. } => true,
-            SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
-            _ => false,
-        })
-        .map(|s| Strip::new(s.id.as_str()).with_volume(s.volume))
-        .collect::<Vec<_>>();
+    let strips = mixer_strips(config);
     info!(strips = strips.len(), "audio mixer");
     let control = Arc::new(MixerControl::new(strips));
     (
@@ -1256,13 +1331,29 @@ fn mixer_unit(
     )
 }
 
+/// A strip for every source whose audio is used: mics, music, audio-only files.
+#[cfg(target_os = "linux")]
+fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
+    use castwright_core::model::{AudioPolicy, SourceKind};
+    config
+        .sources
+        .iter()
+        .filter(|s| s.audio == AudioPolicy::Use)
+        .filter(|s| match &s.kind {
+            SourceKind::PipewireAudio { .. } => true,
+            SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
+            _ => false,
+        })
+        .map(|s| castwright_media::mixer::Strip::new(s.id.as_str()).with_volume(s.volume))
+        .collect()
+}
+
 /// Going live and back: starts the encoders, destinations and recordings, and removes them
 /// again. Nothing streams just because the engine started.
 #[cfg(target_os = "linux")]
 struct LiveControl {
     supervisor: Arc<Mutex<Supervisor>>,
-    config: Config,
-    /// The config as edited since, for which sources the program shows.
+    /// The running config, as edited and switched since: sources, destinations and keys.
     current: Current,
     /// Which scene is on program, for preflight.
     program: Option<Arc<castwright_media::compositor::ProgramControl>>,
@@ -1532,14 +1623,11 @@ impl LiveControl {
         };
 
         let ctx = media_context();
-        let canvas = (
-            self.config.canvas.width,
-            self.config.canvas.height,
-            self.config.canvas.fps,
-        );
+        // The active profile's destinations and keys, never another's.
+        let config = self.current.read().unwrap().clone();
+        let canvas = (config.canvas.width, config.canvas.height, config.canvas.fps);
         let spec = |id: &castwright_core::model::Id| -> Result<EncoderSpec, String> {
-            let e = self
-                .config
+            let e = config
                 .encoders
                 .iter()
                 .find(|e| &e.id == id)
@@ -1589,7 +1677,7 @@ impl LiveControl {
             new_encoders.push((id.clone(), enc));
             Ok(out)
         };
-        for o in self.config.outputs.iter().filter(|o| o.enabled) {
+        for o in config.outputs.iter().filter(|o| o.enabled) {
             match (&o.kind, what) {
                 (
                     OutputKind::Rtmp {
@@ -1697,7 +1785,9 @@ impl LiveControl {
     /// The newest file in the recording directories: what OBS calls the output path.
     fn last_recording(&self) -> Option<std::path::PathBuf> {
         use castwright_core::model::OutputKind;
-        self.config
+        self.current
+            .read()
+            .unwrap()
             .outputs
             .iter()
             .filter(|o| o.enabled)
@@ -1789,12 +1879,8 @@ impl castwright_api::Live for LiveControl {
             },
         };
         let units = self.supervisor.lock().unwrap().snapshot(Instant::now());
-        // Destinations and keys come from the config going live uses; sources from the
-        // edited one.
-        let mut check = (*config).clone();
-        check.outputs = self.config.outputs.clone();
-        check.encoders = self.config.encoders.clone();
-        check.preflight = self.config.preflight.clone();
+        // Sources, destinations and keys all come from the running profile.
+        let check = (*config).clone();
         let report = castwright_core::preflight::check(
             &check,
             &scene,

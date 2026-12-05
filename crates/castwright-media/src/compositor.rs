@@ -415,6 +415,23 @@ impl ProgramControl {
         Ok(())
     }
 
+    /// Replace the plan and cut to `scene` in it: a profile switch, where the scene on program
+    /// may not exist in the new plan.
+    pub fn replace_plan_at(&self, plan: PadPlan, scene: &str) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        let mut current = self.plan.write().unwrap();
+        let index = plan
+            .scene_index(scene)
+            .ok_or_else(|| format!("no scene `{scene}` to start on"))?;
+        *st = SwitchState {
+            current: index,
+            fade: None,
+        };
+        *self.hidden.lock().unwrap() = plan.hidden.clone();
+        *current = Arc::new(plan);
+        Ok(())
+    }
+
     /// Put `scene` on program.
     pub fn switch(&self, scene: &str, transition: Transition) -> Result<(), String> {
         let mut st = self.state.lock().unwrap();

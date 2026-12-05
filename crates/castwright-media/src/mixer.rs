@@ -61,7 +61,7 @@ const PEAK_WINDOW: Duration = Duration::from_millis(300);
 /// Shared between the mixer and the API. Settings survive mixer restarts.
 pub struct MixerControl {
     strips: Mutex<Vec<Strip>>,
-    peaks: Vec<Mutex<(f32, Instant)>>,
+    peaks: Mutex<Vec<(f32, Instant)>>,
     /// Per strip: whether its source is on program. A strip off program is silent whatever
     /// its own mute says; the API's `mute` stays the operator's.
     on_air: Mutex<Vec<bool>>,
@@ -71,16 +71,30 @@ pub struct MixerControl {
 
 impl MixerControl {
     pub fn new(strips: Vec<Strip>) -> Self {
-        let peaks = strips
-            .iter()
-            .map(|_| Mutex::new((0.0, Instant::now())))
-            .collect();
         Self {
             on_air: Mutex::new(vec![true; strips.len()]),
+            peaks: Mutex::new(vec![(0.0, Instant::now()); strips.len()]),
             strips: Mutex::new(strips),
-            peaks,
             live: Mutex::default(),
         }
+    }
+
+    /// A new set of strips, for a mixer about to restart (a rig profile switch). A strip for a
+    /// source that already had one keeps the operator's volume, mute and offset.
+    pub fn replace_strips(&self, strips: Vec<Strip>) {
+        let mut old = self.strips.lock().unwrap();
+        let strips: Vec<Strip> = strips
+            .into_iter()
+            .map(|s| {
+                old.iter()
+                    .find(|o| o.source == s.source)
+                    .cloned()
+                    .unwrap_or(s)
+            })
+            .collect();
+        *self.on_air.lock().unwrap() = vec![true; strips.len()];
+        *self.peaks.lock().unwrap() = vec![(0.0, Instant::now()); strips.len()];
+        *old = strips;
     }
 
     fn index(&self, source: &str) -> Option<usize> {
@@ -152,11 +166,11 @@ impl MixerControl {
     /// Every strip with its current peak.
     pub fn status(&self) -> Vec<StripStatus> {
         let strips = self.strips.lock().unwrap().clone();
+        let peaks = self.peaks.lock().unwrap().clone();
         strips
             .into_iter()
-            .zip(&self.peaks)
-            .map(|(strip, peak)| {
-                let (p, at) = *peak.lock().unwrap();
+            .zip(peaks)
+            .map(|(strip, (p, at))| {
                 let p = if at.elapsed() > PEAK_WINDOW { 0.0 } else { p };
                 StripStatus {
                     strip,
@@ -171,11 +185,10 @@ impl MixerControl {
     }
 
     fn record_peak(&self, i: usize, value: f32) {
-        if let Some(slot) = self.peaks.get(i) {
-            let mut p = slot.lock().unwrap();
-            if p.1.elapsed() > PEAK_WINDOW || value > p.0 {
-                *p = (value, Instant::now());
-            }
+        if let Some(p) = self.peaks.lock().unwrap().get_mut(i)
+            && (p.1.elapsed() > PEAK_WINDOW || value > p.0)
+        {
+            *p = (value, Instant::now());
         }
     }
 }
@@ -282,6 +295,21 @@ impl Drop for MixerUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_strips_keeps_the_settings_of_strips_that_stay() {
+        let ctl = MixerControl::new(vec![Strip::new("mic"), Strip::new("music")]);
+        ctl.set("mic", Some(0.5), Some(true), Some(80)).unwrap();
+        ctl.replace_strips(vec![Strip::new("bars-tone"), Strip::new("mic")]);
+        let s: Vec<_> = ctl.status().into_iter().map(|s| s.strip).collect();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].source, "bars-tone");
+        assert_eq!((s[1].volume, s[1].mute, s[1].offset_ms), (0.5, true, 80));
+        assert!(
+            ctl.set("music", Some(1.0), None, None).is_err(),
+            "music is gone"
+        );
+    }
 
     #[test]
     fn description_has_a_strip_per_source_and_a_silent_clock() {
