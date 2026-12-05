@@ -26,6 +26,8 @@ pub mod pipeline;
 pub mod screenshot;
 #[cfg(feature = "gst")]
 pub mod srt;
+#[cfg(feature = "gst")]
+pub mod text;
 #[cfg(all(feature = "gst", target_os = "linux"))]
 pub mod va;
 #[cfg(feature = "gst")]
@@ -356,6 +358,8 @@ pub struct Context {
     pub program: std::sync::Arc<frames::ProgramFeeds>,
     /// Hand each source frame to this instead of the mailbox (a source host).
     pub on_frame: Option<frames::FrameHook>,
+    /// The data channel, for data-bound text and images.
+    pub data: Option<std::sync::Arc<castwright_core::data::DataStore>>,
 }
 
 #[cfg(feature = "gst")]
@@ -371,6 +375,7 @@ impl Context {
             frames: Default::default(),
             program: Default::default(),
             on_frame: None,
+            data: None,
         }
     }
 }
@@ -389,6 +394,22 @@ pub fn source_unit(
             ..Context::detect()
         },
     )
+}
+
+#[cfg(feature = "gst")]
+fn data_unit(
+    source: &Source,
+    ctx: &Context,
+    drawing: text::Drawing,
+    width: u32,
+    height: u32,
+) -> Box<dyn castwright_core::unit::Unit> {
+    let unit = text::DataUnit::new(source.id.as_str(), drawing, width, height, ctx.data.clone());
+    ctx.frames.insert(
+        source.id.as_str(),
+        frames::FrameSource::Mailbox(unit.mailbox()),
+    );
+    Box::new(unit)
 }
 
 /// A supervised unit for a source, built with the engine's shared [`Context`].
@@ -411,6 +432,39 @@ pub fn source_unit_in(
                 frames::FrameSource::Mailbox(unit.mailbox()),
             );
             return Some(Box::new(unit));
+        }
+        SourceKind::Text {
+            text,
+            width,
+            height,
+            size,
+            color,
+            font,
+            background,
+            align,
+        } => {
+            let style = text::TextStyle {
+                template: text.clone(),
+                size: *size,
+                color: castwright_core::model::parse_color(color)?,
+                font: font.clone(),
+                background: match background {
+                    Some(b) => Some(castwright_core::model::parse_color(b)?),
+                    None => None,
+                },
+                align: *align,
+            };
+            return Some(data_unit(
+                source,
+                ctx,
+                text::Drawing::Text(style),
+                *width,
+                *height,
+            ));
+        }
+        SourceKind::DataImage { key, width, height } => {
+            let drawing = text::Drawing::Image { key: key.clone() };
+            return Some(data_unit(source, ctx, drawing, *width, *height));
         }
         SourceKind::Browser {
             url,

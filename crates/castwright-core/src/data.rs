@@ -128,7 +128,8 @@ type Listener = Arc<dyn Fn(&str, &Entry) + Send + Sync>;
 pub struct DataStore {
     values: Mutex<BTreeMap<String, Entry>>,
     whitelist: Whitelist,
-    listeners: Mutex<Vec<Listener>>,
+    listeners: Mutex<Vec<(u64, Listener)>>,
+    next_listener: std::sync::atomic::AtomicU64,
 }
 
 impl Default for DataStore {
@@ -143,12 +144,22 @@ impl DataStore {
             values: Default::default(),
             whitelist,
             listeners: Default::default(),
+            next_listener: Default::default(),
         }
     }
 
-    /// Call `f` with each change (after it's stored), from whichever thread made it.
-    pub fn subscribe(&self, f: impl Fn(&str, &Entry) + Send + Sync + 'static) {
-        self.listeners.lock().unwrap().push(Arc::new(f));
+    /// Call `f` with each change (after it's stored), from whichever thread made it, until
+    /// [`unsubscribe`](Self::unsubscribe) is called with the id returned.
+    pub fn subscribe(&self, f: impl Fn(&str, &Entry) + Send + Sync + 'static) -> u64 {
+        let id = self
+            .next_listener
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listeners.lock().unwrap().push((id, Arc::new(f)));
+        id
+    }
+
+    pub fn unsubscribe(&self, id: u64) {
+        self.listeners.lock().unwrap().retain(|(i, _)| *i != id);
     }
 
     /// Set `key` to `value`. Setting a key to the value it already has changes nothing and
@@ -175,7 +186,13 @@ impl DataStore {
             }
             values.insert(key.into(), entry.clone());
         }
-        let listeners = self.listeners.lock().unwrap().clone();
+        let listeners: Vec<Listener> = self
+            .listeners
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect();
         for f in listeners {
             f(key, &entry);
         }

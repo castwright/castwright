@@ -504,6 +504,7 @@ pub fn serve() -> i32 {
         frames: Default::default(),
         program: Default::default(),
         on_frame: Some(hook),
+        data: None,
     };
     if !super::hostable(&source) {
         return fail("this kind of source can't run in a source host".into());

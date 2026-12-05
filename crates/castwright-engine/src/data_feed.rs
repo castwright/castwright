@@ -147,15 +147,15 @@ fn read_feed(
     sock.set_read_timeout(Some(READ_TIMEOUT))
         .map_err(|e| e.to_string())?;
     // benchhud checks Host against its own address (it refuses DNS-rebinding names).
-    write!(
-        sock,
+    // One write: `write!` straight to a socket sends each piece of the format as its own segment.
+    let req = format!(
         "GET /events/{topic} HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    sock.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut r = BufReader::new(sock);
     let mut line = String::new();
     r.read_line(&mut line).map_err(|e| e.to_string())?;
-    if !line.split_whitespace().nth(1).is_some_and(|c| c == "200") {
+    if line.split_whitespace().nth(1).is_none_or(|c| c != "200") {
         return Err(format!("answered {}", line.trim()));
     }
     loop {
@@ -325,9 +325,16 @@ mod tests {
         std::thread::spawn(move || {
             for conn in l.incoming() {
                 let mut c = conn.unwrap();
-                let mut req = [0u8; 1024];
-                let n = c.read(&mut req).unwrap();
-                let req = String::from_utf8_lossy(&req[..n]).to_string();
+                // Read the whole request head: it may arrive in more than one piece.
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).to_string();
                 let body = if req.starts_with("GET /events/meter ") {
                     "event: build\ndata: x\n\ndata: {\"readout\": {\"power\": \"9.99 W\"}}\n\n"
                 } else {

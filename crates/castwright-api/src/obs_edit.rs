@@ -316,6 +316,7 @@ fn input_kind(k: &SourceKind) -> String {
         SourceKind::V4l2 { .. } => "v4l2_input".into(),
         SourceKind::PipewireAudio { .. } => "pulse_input_capture".into(),
         SourceKind::WindowCapture { .. } => "pipewire-window-capture-source".into(),
+        SourceKind::Text { .. } => "text_ft2_source_v2".into(),
         other => serde_json::to_value(other)
             .ok()
             .and_then(|v| v["kind"].as_str().map(str::to_string))
