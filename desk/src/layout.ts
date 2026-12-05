@@ -12,6 +12,7 @@ export const PANELS = {
   sources: "Sources",
   destinations: "Destinations",
   stats: "Stats",
+  editor: "Scene editor",
 } as const;
 export type PanelId = keyof typeof PANELS;
 
@@ -52,12 +53,14 @@ export function defaultLayout(api: DockviewApi): void {
   const add = (id: PanelId, position?: Parameters<DockviewApi["addPanel"]>[0]["position"]) =>
     api.addPanel({ id, component: id, title: PANELS[id], position });
   add("preview");
+  add("editor", { referencePanel: "preview", direction: "within" });
   add("scenes", { referencePanel: "preview", direction: "right" });
   add("mixer", { referencePanel: "preview", direction: "below" });
   add("destinations", { referencePanel: "scenes", direction: "below" });
   add("sources", { referencePanel: "destinations", direction: "within" });
   add("stats", { referencePanel: "destinations", direction: "within" });
   api.getPanel("destinations")?.api.setActive();
+  api.getPanel("preview")?.api.setActive();
   api.getPanel("preview")?.group.api.setSize({ width: Math.round(api.width * 0.62) });
   api.getPanel("preview")?.group.api.setSize({ height: Math.round(api.height * 0.6) });
 }

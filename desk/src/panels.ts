@@ -7,6 +7,7 @@ import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview-co
 import type { Change, Engine, Unit } from "./engine";
 import { clock, dbToPct, previewWidth, unitMeta, volDb, type Role } from "./format";
 import type { PanelId } from "./layout";
+import { SceneEditorPanel } from "./editor/editor";
 
 export const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
@@ -309,6 +310,7 @@ export function createPanel(name: string, engine: Engine): IContentRenderer {
     case "sources": return new HealthPanel(engine, "sources");
     case "destinations": return new HealthPanel(engine, "destinations");
     case "stats": return new StatsPanel(engine);
+    case "editor": return new SceneEditorPanel(engine);
   }
   const unknown = el("div", "panel empty", `Unknown panel “${name}”.`);
   return { element: unknown, init() {} };
