@@ -1441,8 +1441,9 @@ impl LiveControl {
     /// failures show on `/live` and in the log.
     fn start_youtube(&self) {
         use castwright_core::model::OutputKind;
-        let wanted: Vec<_> = self
-            .config
+        // The running profile's destinations only.
+        let config = self.current.read().unwrap().clone();
+        let wanted: Vec<_> = config
             .outputs
             .iter()
             .filter(|o| o.enabled)
@@ -1467,8 +1468,7 @@ impl LiveControl {
             })
             .collect();
         // Stream info shows and changes the first `[output.youtube]` destination's broadcast.
-        let first = self
-            .config
+        let first = config
             .outputs
             .iter()
             .find(|o| o.youtube.is_some())
@@ -1647,8 +1647,7 @@ impl LiveControl {
         };
         // Encoders a stream uses. A recording naming one of them records that stream rather
         // than encoding the program a second time at the same settings.
-        let streamed: std::collections::BTreeSet<_> = self
-            .config
+        let streamed: std::collections::BTreeSet<_> = config
             .outputs
             .iter()
             .filter(|o| o.enabled && matches!(o.kind, OutputKind::Rtmp { .. }))
