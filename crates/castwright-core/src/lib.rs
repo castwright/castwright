@@ -14,6 +14,7 @@ pub mod model;
 pub mod preflight;
 pub mod presets;
 pub mod profiles;
+pub mod theme;
 pub mod unit;
 
 pub use config::{Config, ConfigError, Layer, Problem, SCHEMA_VERSION};

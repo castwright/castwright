@@ -295,6 +295,7 @@ pub(crate) struct AppState {
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
     catalog: Arc<Catalog>,
+    themes_dir: Option<Arc<std::path::Path>>,
 }
 
 /// `POST /data` and `data.set`: set one live value.
@@ -356,6 +357,9 @@ pub struct Controls {
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
     pub catalog: Catalog,
+    /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
+    /// in shows up without a restart. The built-ins are always there.
+    pub themes_dir: Option<std::path::PathBuf>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -694,6 +698,46 @@ impl AppState {
         self.get_data_key(&req.key)
     }
 
+    fn theme_entries(&self) -> Vec<castwright_core::theme::Entry> {
+        castwright_core::theme::load(self.themes_dir.as_deref())
+    }
+
+    /// `GET /themes`: every theme, with why it isn't usable when it isn't.
+    fn themes(&self) -> serde_json::Value {
+        let themes: Vec<_> = self.theme_entries().iter().map(|e| e.listing()).collect();
+        serde_json::json!({ "themes": themes })
+    }
+
+    /// `GET /themes/<id>.css`: a valid theme as a stylesheet of `--cw-*` variables.
+    fn theme_css(&self, file: &str) -> Result<axum::response::Response, ApiError> {
+        use axum::response::IntoResponse;
+        let id = file
+            .strip_suffix(".css")
+            .ok_or_else(|| ApiError::not_found("themes are served as `/themes/<id>.css`"))?;
+        let entries = self.theme_entries();
+        // The first with this id: built-ins come first, so a user file that takes a
+        // built-in's name (listed as invalid) never replaces it.
+        let entry = entries
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| ApiError::not_found(format!("no theme `{id}`")))?;
+        let theme = entry.theme.as_ref().map_err(|why| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("theme `{id}` isn't valid: {}", why.join("; ")),
+            )
+        })?;
+        Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            theme.to_css(),
+        )
+            .into_response())
+    }
+
     /// Peaks only, for meters.
     fn meters(&self) -> Option<serde_json::Value> {
         let a = self.audio.as_ref()?;
@@ -759,6 +803,7 @@ impl Api {
                 events,
                 token: controls.token.map(Arc::from),
                 catalog: Arc::new(controls.catalog),
+                themes_dir: controls.themes_dir.map(Arc::from),
             },
         }
     }
@@ -899,6 +944,19 @@ fn native_router(state: AppState) -> Router {
                  axum::extract::Path(profile): axum::extract::Path<String>,
                  Json(layout): Json<serde_json::Value>| async move {
                     s.set_layout(&profile, layout).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/themes",
+            get(|State(s): State<AppState>| async move { Json(s.themes()) }),
+        )
+        .route(
+            "/themes/{file}",
+            get(
+                |State(s): State<AppState>,
+                 axum::extract::Path(file): axum::extract::Path<String>| async move {
+                    s.theme_css(&file)
                 },
             ),
         )
@@ -1501,6 +1559,152 @@ mod tests {
         let (code, json) = call(app, post("/live", serde_json::json!({"live": true}))).await;
         assert_eq!(code, StatusCode::CONFLICT);
         assert!(json["error"].as_str().unwrap().contains("TWITCH_KEY"));
+    }
+
+    async fn text(app: Router, path: &str) -> (StatusCode, String, String) {
+        let res = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let ctype = res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, ctype, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn themes_router(dir: &std::path::Path, token: Option<&str>) -> Router {
+        router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                themes_dir: Some(dir.to_path_buf()),
+                token: token.map(Into::into),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn theme_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cw-api-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("midnight.cwtheme.toml"),
+            "name = \"Midnight\"\nauthor = \"Someone\"\nversion = \"1\"\nlicense = \"MIT\"\nbase = \"dark\"\n[colors]\nbg = \"#000000\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sneaky.cwtheme.toml"),
+            "name = \"Sneaky\"\nauthor = \"x\"\nversion = \"1\"\nlicense = \"MIT\"\nbase = \"dark\"\ncss = \"body { background: url(https://tracker.example/p.png) }\"\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn themes_lists_builtins_and_user_themes_with_why_not() {
+        let dir = theme_dir("list");
+        let (code, json) = call(
+            themes_router(&dir, None),
+            Request::get("/themes").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let themes = json["themes"].as_array().unwrap();
+        let ids: Vec<&str> = themes.iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["dark", "light", "midnight", "sneaky"]);
+        assert_eq!(themes[0]["builtin"], true);
+        assert_eq!(themes[2]["name"], "Midnight");
+        assert_eq!(themes[2]["author"], "Someone");
+        assert_eq!(themes[2]["base"], "dark");
+        assert_eq!(themes[2]["valid"], true);
+        assert_eq!(themes[3]["name"], "Sneaky");
+        assert_eq!(themes[3]["valid"], false);
+        assert!(themes[3]["problems"][0].as_str().unwrap().contains("url("));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_theme_is_served_as_css_variables() {
+        let dir = theme_dir("css");
+        let (code, ctype, css) = text(themes_router(&dir, None), "/themes/midnight.css").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(ctype.starts_with("text/css"));
+        assert!(css.contains("--cw-bg: #000000;"));
+        assert!(
+            css.contains("--cw-accent: #8fb0ff;"),
+            "the rest from dark: {css}"
+        );
+
+        let (code, _, body) = text(themes_router(&dir, None), "/themes/sneaky.css").await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("url("));
+        let (code, _, _) = text(themes_router(&dir, None), "/themes/nope.css").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let (code, _, _) = text(themes_router(&dir, None), "/themes/dark").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn themes_need_the_token() {
+        let dir = theme_dir("auth");
+        let (code, _, _) = text(themes_router(&dir, Some("t0k")), "/themes").await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let (code, _, _) = text(
+            themes_router(&dir, Some("t0k")),
+            "/themes/dark.css?token=t0k",
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The built-in themes are the control page's own looks: `light` its `:root`, `dark` that
+    /// with its dark-mode block on top. Change one, change the other.
+    #[test]
+    fn builtin_themes_match_the_control_page() {
+        let page = include_str!("../ui/index.html");
+        let vars = |block: &str| -> std::collections::BTreeMap<String, String> {
+            block[block.find('{').unwrap() + 1..]
+                .split(';')
+                .filter_map(|d| {
+                    let (k, v) = d.trim().split_once(':')?;
+                    let k = k.trim();
+                    k.starts_with("--cw-")
+                        .then(|| (k.to_string(), v.trim().to_string()))
+                })
+                .collect()
+        };
+        let root_at = page.find(":root {").unwrap();
+        let root = &page[root_at..root_at + page[root_at..].find('}').unwrap()];
+        let dark_at = page.find("@media (prefers-color-scheme: dark)").unwrap();
+        let dark_root = &page[dark_at..];
+        let dark_root_at = dark_root.find(":root {").unwrap();
+        let dark_block =
+            &dark_root[dark_root_at..dark_root_at + dark_root[dark_root_at..].find('}').unwrap()];
+
+        let light = vars(root);
+        let mut dark = light.clone();
+        dark.extend(vars(dark_block));
+        for t in castwright_core::theme::builtins() {
+            let want = if t.id == "dark" { &dark } else { &light };
+            for (k, v) in &t.vars {
+                // Fonts are written quoted in the theme's output; compare without quotes.
+                let page_v = want
+                    .get(k)
+                    .unwrap_or_else(|| panic!("the page sets no {k}"));
+                assert_eq!(
+                    page_v.replace('"', ""),
+                    v.replace('"', ""),
+                    "{} theme's {k}",
+                    t.id
+                );
+            }
+        }
     }
 
     #[tokio::test]
