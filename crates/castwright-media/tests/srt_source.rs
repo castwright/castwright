@@ -42,6 +42,7 @@ fn sender(port: u16) -> Option<gst::Pipeline> {
 
 fn srt_source(port: u16) -> Source {
     Source {
+        fallback: None,
         id: Id::new("mevo"),
         name: "Mevo stand-in".into(),
         kind: SourceKind::Srt {

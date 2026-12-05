@@ -14,6 +14,7 @@ use gstreamer::prelude::*;
 
 fn source(kind: SourceKind) -> Source {
     Source {
+        fallback: None,
         id: Id::new("f"),
         name: "f".into(),
         kind,

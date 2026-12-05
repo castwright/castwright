@@ -37,6 +37,76 @@ pub struct Placement {
     /// Fit the source inside the box, keeping its aspect ratio, pinned at these fractions of
     /// the spare room (0.5, 0.5 = centred). `None` stretches it to the box.
     pub contain: Option<(f32, f32)>,
+    /// What the layer shows while its source is offline.
+    pub fallback: Option<LayerFallback>,
+}
+
+/// What a layer shows while its source is offline (§2.19), and when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerFallback {
+    /// Tried in order: a source that's offline too is passed over for the next.
+    pub chain: Vec<FallbackShow>,
+    /// How long the source is offline before the fallback starts to fade in.
+    pub grace: Duration,
+    /// How long the fade in (and back out) takes.
+    pub fade: Duration,
+}
+
+/// One thing a fallback can show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FallbackShow {
+    /// A slate image, stretched (or fitted, for a `contain` layer) to the layer.
+    Image(PathBuf),
+    /// A solid colour filling the layer: straight RGBA.
+    Color([u8; 4]),
+    /// Another source's picture, in the layer's place.
+    Source(String),
+}
+
+/// How far a layer's fallback has faded in, 0 (not shown) to 1 (fully shown). Pure timing:
+/// fed whether the source is offline and the time, frame by frame.
+///
+/// The fallback waits out the grace period, then fades in; it fades back out as soon as the
+/// source returns, from wherever it had got to. A source that's back before the grace period
+/// is over never shows it.
+#[derive(Debug, Clone, Default)]
+pub struct FallbackFade {
+    /// When the source went offline, while it is.
+    offline_since: Option<Instant>,
+    level: f64,
+    last: Option<Instant>,
+}
+
+impl FallbackFade {
+    /// The fallback's level at `now`, with the source `offline` or not.
+    pub fn step(&mut self, offline: bool, now: Instant, grace: Duration, fade: Duration) -> f64 {
+        let dt = self
+            .last
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        self.last = Some(now);
+        let (target, dt) = if offline {
+            let since = *self.offline_since.get_or_insert(now);
+            match now.saturating_duration_since(since).checked_sub(grace) {
+                // Fading in only since the grace period ran out, not since the last frame.
+                Some(past) => (1.0, dt.min(past)),
+                None => (0.0, dt),
+            }
+        } else {
+            self.offline_since = None;
+            (0.0, dt)
+        };
+        if fade.is_zero() {
+            self.level = target;
+        } else {
+            let step = dt.as_secs_f64() / fade.as_secs_f64();
+            self.level = if target > self.level {
+                (self.level + step).min(target)
+            } else {
+                (self.level - step).max(target)
+            };
+        }
+        self.level
+    }
 }
 
 impl Placement {
@@ -261,6 +331,8 @@ pub struct ProgramControl {
     state: std::sync::Mutex<SwitchState>,
     /// (scene, item) pairs hidden now.
     hidden: std::sync::Mutex<BTreeSet<(usize, usize)>>,
+    /// Sources that are offline now, from the supervisor: their layers' fallbacks show.
+    offline: std::sync::RwLock<Arc<BTreeSet<String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -278,7 +350,21 @@ impl ProgramControl {
                 current: start,
                 fade: None,
             }),
+            offline: Default::default(),
         }
+    }
+
+    /// Say which sources are offline now. The supervisor's view, sent every tick.
+    pub fn set_offline(&self, sources: BTreeSet<String>) {
+        let mut o = self.offline.write().unwrap();
+        if **o != sources {
+            *o = Arc::new(sources);
+        }
+    }
+
+    /// The sources offline now.
+    pub fn offline(&self) -> Arc<BTreeSet<String>> {
+        self.offline.read().unwrap().clone()
     }
 
     fn scene_index(&self, scene: &str) -> Option<usize> {
@@ -423,6 +509,7 @@ mod tests {
             effects: Effects::default(),
             rotation: 0,
             contain: None,
+            fallback: None,
         }
     }
 
@@ -605,5 +692,80 @@ mod tests {
         assert_eq!(ctl.showing(later), ["overhead"]);
         ctl.switch("scope", Transition::Cut).unwrap();
         assert_eq!(ctl.showing(Instant::now()), ["scope"]);
+    }
+
+    /// Steps a fade every 100 ms through `offline` (one flag per step), returning the levels.
+    fn levels(offline: &[bool], grace_ms: u64, fade_ms: u64) -> Vec<f64> {
+        let t0 = Instant::now();
+        let mut f = FallbackFade::default();
+        offline
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| {
+                let now = t0 + Duration::from_millis(100 * i as u64);
+                let l = f.step(
+                    o,
+                    now,
+                    Duration::from_millis(grace_ms),
+                    Duration::from_millis(fade_ms),
+                );
+                (l * 100.0).round() / 100.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_blip_shorter_than_the_grace_period_never_shows_the_fallback() {
+        let mut steps = vec![false; 2];
+        steps.extend([true; 10]); // offline for 1 s
+        steps.extend([false; 10]);
+        assert!(levels(&steps, 2000, 500).iter().all(|&l| l == 0.0));
+    }
+
+    #[test]
+    fn the_fallback_fades_in_after_the_grace_period_and_out_when_the_source_returns() {
+        // Offline at step 0; grace 1 s (step 10), fade 0.5 s (in by step 15).
+        let mut steps = vec![true; 20];
+        steps.extend([false; 8]);
+        let l = levels(&steps, 1000, 500);
+        assert_eq!(&l[..11], &[0.0; 11]);
+        assert_eq!(&l[11..16], &[0.2, 0.4, 0.6, 0.8, 1.0]);
+        assert_eq!(&l[16..20], &[1.0; 4]);
+        assert_eq!(&l[20..26], &[0.8, 0.6, 0.4, 0.2, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_source_back_mid_fade_fades_out_from_where_it_got_to() {
+        let mut steps = vec![true; 13]; // fades in to 0.4 by step 12
+        steps.extend([false; 4]);
+        let l = levels(&steps, 1000, 500);
+        assert_eq!(&l[12..], &[0.4, 0.2, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn going_offline_again_starts_the_grace_period_over() {
+        let mut steps = vec![true; 8];
+        steps.push(false);
+        steps.extend([true; 8]); // 0.8 s + 0.8 s offline, never 1 s in a row
+        assert!(levels(&steps, 1000, 500).iter().all(|&l| l == 0.0));
+    }
+
+    #[test]
+    fn no_fade_is_a_cut_and_no_grace_shows_it_at_once() {
+        assert_eq!(levels(&[true, true, false], 0, 0), [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn the_offline_set_is_shared_with_the_compositor() {
+        let c = ProgramControl::new(PadPlan::new(&[SceneLayers::new("a", vec![])]), 0);
+        assert!(c.offline().is_empty());
+        let before = c.offline();
+        c.set_offline(["cam".to_string()].into());
+        assert!(c.offline().contains("cam"));
+        assert!(!Arc::ptr_eq(&before, &c.offline()));
+        // The same set again keeps the same Arc: nothing changed.
+        let same = c.offline();
+        c.set_offline(["cam".to_string()].into());
+        assert!(Arc::ptr_eq(&same, &c.offline()));
     }
 }

@@ -23,6 +23,7 @@ fn source(kind: SourceKind) -> Source {
         kind,
         audio: AudioPolicy::Use,
         volume: 1.0,
+        fallback: None,
         extra: Default::default(),
     }
 }

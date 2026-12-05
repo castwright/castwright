@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::{Config, ConfigError, Problem};
-use crate::model::{Crop, Filter, Id, Scene, SceneItem, Source, Transform};
+use crate::model::{Crop, Fallback, Filter, Id, Scene, SceneItem, Source, Transform};
 
 /// One edit. Item and scene positions are bottom-to-top indices, as in the config.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +96,14 @@ pub struct ItemPatch {
     pub filters: Option<Vec<Filter>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filters_off: Option<Vec<Filter>>,
+    /// What the item shows while its source is offline; `null` clears it (the source's own
+    /// fallback, if any, applies again).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fallback: Option<Option<Fallback>>,
 }
 
 /// A key that's present, even as `null`, is `Some`.
@@ -119,6 +127,7 @@ impl ItemPatch {
             visible: swap(self.visible, &mut item.visible),
             filters: swap(self.filters, &mut item.filters),
             filters_off: swap(self.filters_off, &mut item.filters_off),
+            fallback: swap(self.fallback, &mut item.fallback),
         }
     }
 }

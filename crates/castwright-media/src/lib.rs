@@ -497,6 +497,7 @@ mod tests {
 
     fn src(kind: SourceKind) -> Source {
         Source {
+            fallback: None,
             id: Id::new("s"),
             name: "S".into(),
             kind,

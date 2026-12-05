@@ -434,6 +434,7 @@ impl AppState {
             ));
         };
         Ok(SceneItem {
+            fallback: None,
             source,
             scene,
             transform: None,

@@ -262,6 +262,7 @@ fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
             scene: sid,
             index: b % (scene.items.len() + 1),
             item: SceneItem {
+                fallback: None,
                 source: Some(c.sources[b % c.sources.len()].id.clone()),
                 scene: None,
                 transform: Some(transform(x)),

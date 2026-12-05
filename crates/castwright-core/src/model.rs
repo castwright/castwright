@@ -85,6 +85,10 @@ pub struct Source {
     /// it while running.
     #[serde(default = "unit_volume", skip_serializing_if = "is_unit_volume")]
     pub volume: f64,
+    /// What every item showing this source shows while it's offline, unless the item has its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -108,6 +112,8 @@ struct RawSource {
     audio: AudioPolicy,
     #[serde(default = "unit_volume")]
     volume: f64,
+    #[serde(default)]
+    fallback: Option<Fallback>,
     #[serde(flatten)]
     extra: toml::Table,
 }
@@ -115,13 +121,18 @@ struct RawSource {
 impl From<RawSource> for Source {
     fn from(r: RawSource) -> Self {
         let mut extra = r.extra;
-        strip_keys_of(&mut extra, &r.kind, &["id", "name", "audio", "volume"]);
+        strip_keys_of(
+            &mut extra,
+            &r.kind,
+            &["id", "name", "audio", "volume", "fallback"],
+        );
         Self {
             id: r.id,
             name: r.name,
             kind: r.kind,
             audio: r.audio,
             volume: r.volume,
+            fallback: r.fallback,
             extra,
         }
     }
@@ -368,8 +379,81 @@ pub struct SceneItem {
     /// Filters switched off: kept with their settings, not drawn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters_off: Vec<Filter>,
+    /// What to show while the item's source is offline. Wins over the source's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// What a scene item shows while its source is offline (§2.19): a slate image, a solid colour
+/// or another source. It fades in once the source has been offline for `grace` seconds, so a
+/// short blip doesn't flash it, and fades out when the source comes back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fallback {
+    /// Exactly one of `image`, `color` or `source` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<PathBuf>,
+    /// `#rrggbb` or `#rrggbbaa`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Id>,
+    /// Seconds offline before it starts to fade in.
+    #[serde(default = "default_grace", skip_serializing_if = "is_default_grace")]
+    pub grace: f32,
+    /// Seconds the fade in (and back out) takes.
+    #[serde(default = "default_fade", skip_serializing_if = "is_default_fade")]
+    pub fade: f32,
+}
+
+/// Default [`Fallback::grace`]: longer than a USB camera's usual hiccup.
+pub const DEFAULT_FALLBACK_GRACE_S: f32 = 2.0;
+/// Default [`Fallback::fade`].
+pub const DEFAULT_FALLBACK_FADE_S: f32 = 0.5;
+
+fn default_grace() -> f32 {
+    DEFAULT_FALLBACK_GRACE_S
+}
+fn is_default_grace(v: &f32) -> bool {
+    *v == DEFAULT_FALLBACK_GRACE_S
+}
+fn default_fade() -> f32 {
+    DEFAULT_FALLBACK_FADE_S
+}
+fn is_default_fade(v: &f32) -> bool {
+    *v == DEFAULT_FALLBACK_FADE_S
+}
+
+/// What a [`Fallback`] shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FallbackTarget<'a> {
+    Image(&'a std::path::Path),
+    Color(&'a str),
+    Source(&'a Id),
+}
+
+impl Fallback {
+    /// A slate image, shown after the default grace period.
+    pub fn image(path: impl Into<PathBuf>) -> Self {
+        Self {
+            image: Some(path.into()),
+            color: None,
+            source: None,
+            grace: DEFAULT_FALLBACK_GRACE_S,
+            fade: DEFAULT_FALLBACK_FADE_S,
+        }
+    }
+
+    /// What it shows, or `None` if it names none or several (a validation error).
+    pub fn target(&self) -> Option<FallbackTarget<'_>> {
+        match (&self.image, &self.color, &self.source) {
+            (Some(p), None, None) => Some(FallbackTarget::Image(p)),
+            (None, Some(c), None) => Some(FallbackTarget::Color(c)),
+            (None, None, Some(s)) => Some(FallbackTarget::Source(s)),
+            _ => None,
+        }
+    }
 }
 
 /// What a scene item points at.
