@@ -794,18 +794,32 @@ impl castwright_api::Editor for Editing {
 /// An obs-websocket listener over an editable config: a camera in "Scope Camera".
 async fn serve_editing() -> std::net::SocketAddr {
     let config = castwright_core::Config::from_toml(
-        r#"
+        r##"
 schema_version = 1
 [[source]]
 id = "cam"
 name = "Camera"
 kind = "test-pattern"
+[[source]]
+id = "page"
+name = "Chat"
+kind = "browser"
+url = "https://example.invalid/chat"
+width = 400
+height = 600
 [[scene]]
 id = "scope"
 name = "Scope Camera"
 [[scene.items]]
 source = "cam"
-"#,
+filters = [{ type = "chroma-key", color = "#00ff00" }, { type = "sharpen", amount = 0.2 }]
+[[scene]]
+id = "overhead"
+name = "Overhead"
+[[scene.items]]
+source = "cam"
+filters = [{ type = "chroma-key", color = "#00ff00" }, { type = "sharpen", amount = 0.2 }]
+"##,
     )
     .unwrap();
     let api = Api::new(
@@ -1003,4 +1017,120 @@ async fn a_stream_deck_moves_resizes_and_builds_scenes() {
         code(&request(&mut ws, "RemoveScene", json!({"sceneName": "BRB"})).await),
         600
     );
+}
+
+#[tokio::test]
+async fn a_stream_deck_tunes_and_toggles_filters_and_edits_an_input() {
+    let addr = serve_editing().await;
+    let mut ws = identify(addr, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+
+    let list = request(
+        &mut ws,
+        "GetSourceFilterList",
+        json!({"sourceName": "Camera"}),
+    )
+    .await;
+    let filters = ok(&list)["filters"].as_array().unwrap().clone();
+    let names: Vec<_> = filters
+        .iter()
+        .map(|f| f["filterName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Chroma Key", "Sharpen"]);
+    assert_eq!(filters[0]["filterKind"], "chroma_key_filter_v2");
+    assert_eq!(filters[0]["filterSettings"]["similarity"], 400.0);
+
+    let set = json!({"sourceName": "Camera", "filterName": "Chroma Key",
+        "filterSettings": {"similarity": 120}});
+    ok(&request(&mut ws, "SetSourceFilterSettings", set).await);
+    let ev = next_op(&mut ws, 5, |e| {
+        e["eventType"] == "SourceFilterSettingsChanged"
+    })
+    .await;
+    assert_eq!(ev["eventData"]["filterSettings"]["similarity"], 120.0);
+    let f = request(
+        &mut ws,
+        "GetSourceFilter",
+        json!({"sourceName": "Camera", "filterName": "Chroma Key"}),
+    )
+    .await;
+    let f = ok(&f);
+    assert_eq!(
+        (
+            &f["filterSettings"]["similarity"],
+            &f["filterSettings"]["key_color"]
+        ),
+        (&json!(120.0), &json!(0xFF00_FF00u32)),
+        "overlay keeps the colour: {f}"
+    );
+
+    let off = json!({"sourceName": "Camera", "filterName": "Chroma Key", "filterEnabled": false});
+    ok(&request(&mut ws, "SetSourceFilterEnabled", off).await);
+    let ev = next_op(&mut ws, 5, |e| {
+        e["eventType"] == "SourceFilterEnableStateChanged"
+    })
+    .await;
+    assert_eq!(ev["eventData"]["filterEnabled"], false);
+    let list = request(
+        &mut ws,
+        "GetSourceFilterList",
+        json!({"sourceName": "Camera"}),
+    )
+    .await;
+    let filters = ok(&list)["filters"].as_array().unwrap().clone();
+    assert_eq!(
+        filters
+            .iter()
+            .map(|f| (f["filterName"].clone(), f["filterEnabled"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!("Sharpen"), json!(true)),
+            (json!("Chroma Key"), json!(false))
+        ]
+    );
+    assert_eq!(
+        filters[1]["filterSettings"]["similarity"], 120.0,
+        "kept while off"
+    );
+    let on = json!({"sourceName": "Camera", "filterName": "Chroma Key", "filterEnabled": true});
+    ok(&request(&mut ws, "SetSourceFilterEnabled", on).await);
+
+    for (kind, d, want) in [
+        (
+            "GetSourceFilter",
+            json!({"sourceName": "Camera", "filterName": "Nope"}),
+            600,
+        ),
+        ("GetSourceFilterList", json!({"sourceName": "Nope"}), 600),
+        (
+            "SetSourceFilterEnabled",
+            json!({"sourceName": "Camera", "filterName": "Sharpen"}),
+            300,
+        ),
+    ] {
+        assert_eq!(code(&request(&mut ws, kind, d).await), want, "{kind}");
+    }
+
+    let s = request(&mut ws, "GetInputSettings", json!({"inputName": "Chat"})).await;
+    let s = ok(&s);
+    assert_eq!(
+        (&s["inputKind"], &s["inputSettings"]["width"]),
+        (&json!("browser_source"), &json!(400))
+    );
+    ok(&request(
+        &mut ws,
+        "SetInputSettings",
+        json!({"inputName": "Chat", "inputSettings": {"width": 500}}),
+    )
+    .await);
+    let ev = next_op(&mut ws, 5, |e| e["eventType"] == "InputSettingsChanged").await;
+    assert_eq!(
+        (
+            &ev["eventData"]["inputSettings"]["width"],
+            &ev["eventData"]["inputSettings"]["height"]
+        ),
+        (&json!(500), &json!(600))
+    );
+    let bad = json!({"inputName": "Chat", "inputSettings": {"width": "wide"}});
+    assert_eq!(code(&request(&mut ws, "SetInputSettings", bad).await), 400);
 }

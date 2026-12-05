@@ -72,7 +72,7 @@ impl AppState {
                 self.set_live(r.live, r.end_broadcast).await
             }
             "edit.get" => self.get_edit(),
-            "edit.apply" => self.edit(crate::Edit::Apply(params(p)?)).await,
+            "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,
             "edit.undo" => self.edit(crate::Edit::Undo).await,
             "edit.redo" => self.edit(crate::Edit::Redo).await,
             "audio.get" => self.get_audio(),

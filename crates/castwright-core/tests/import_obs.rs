@@ -368,3 +368,55 @@ fn every_filter_kind_lists_its_settings() {
         assert_eq!(back["type"].as_str(), Some(k.kind));
     }
 }
+
+#[test]
+fn every_filter_kind_round_trips_through_obs_settings() {
+    use castwright_core::import_obs::{filter_from_obs, filter_label, filter_to_obs};
+    use castwright_core::model::Filter;
+    use std::path::PathBuf;
+    let filters = [
+        Filter::ImageMask {
+            path: PathBuf::from("/m/round.png"),
+        },
+        Filter::Color {
+            multiply: Some("#999999".into()),
+            brightness: 0.25,
+            contrast: 1.5,
+            saturation: 0.5,
+            hue: 30.0,
+            opacity: 0.75,
+        },
+        Filter::Color {
+            multiply: None,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            hue: 0.0,
+            opacity: 1.0,
+        },
+        Filter::ChromaKey {
+            color: "#2a8fd0".into(),
+            similarity: 0.125,
+            smoothness: 0.05,
+            spill: 0.1,
+        },
+        Filter::Sharpen { amount: 0.25 },
+        Filter::Lut {
+            path: PathBuf::from("/l/warm.cube"),
+            amount: 0.5,
+        },
+    ];
+    for f in filters {
+        let (kind, settings) = filter_to_obs(&f);
+        assert_eq!(
+            filter_from_obs(kind, &settings),
+            Some(f.clone()),
+            "{kind} {settings}"
+        );
+        assert!(!filter_label(&f).is_empty());
+    }
+    assert_eq!(
+        filter_from_obs("scroll_filter", &serde_json::json!({})),
+        None
+    );
+}

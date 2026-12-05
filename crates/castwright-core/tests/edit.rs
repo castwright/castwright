@@ -214,7 +214,13 @@ fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
     let n = scene.items.len().max(1);
     let item = |i: usize| i % n;
     let sid = scene.id.clone();
-    match kind % 10 {
+    match kind % 11 {
+        10 => Op::Batch {
+            ops: vec![
+                op_for(c, (a % 10) as u8, b, a, x),
+                op_for(c, (b % 10) as u8, a, b, x / 2.0),
+            ],
+        },
         0 => Op::SetItem {
             scene: sid,
             index: item(b),
@@ -239,6 +245,11 @@ fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
                 } else {
                     vec![Filter::Sharpen { amount: 0.2 }]
                 }),
+                filters_off: Some(if b.is_multiple_of(3) {
+                    vec![Filter::Sharpen { amount: 0.5 }]
+                } else {
+                    vec![]
+                }),
                 ..ItemPatch::default()
             },
         },
@@ -259,6 +270,7 @@ fn op_for(c: &Config, kind: u8, a: usize, b: usize, x: f32) -> Op {
                 alpha: 1.0,
                 visible: true,
                 filters: vec![],
+                filters_off: Vec::new(),
                 extra: toml::Table::new(),
             },
         },
@@ -375,5 +387,30 @@ fn a_change_the_engine_refuses_is_neither_kept_nor_saved() {
     doc.undo().unwrap();
     assert!(doc.redo_with(|_| Err("no".into())).is_err());
     assert!(doc.can_redo() && !doc.can_undo());
+    assert_eq!(doc.config(), &before);
+}
+
+#[test]
+fn a_batch_applies_all_or_nothing_and_undoes_as_one() {
+    let mut doc = Document::unsaved(bench());
+    let before = doc.config().clone();
+    let scene = before.scenes[0].id.clone();
+    let rename = |n: &str| Op::RenameScene {
+        id: scene.clone(),
+        name: n.into(),
+    };
+    let bad = Op::Batch {
+        ops: vec![rename("a"), Op::RemoveScene { id: id("nope") }],
+    };
+    assert!(doc.apply(bad).is_err());
+    assert_eq!(doc.config(), &before);
+
+    doc.apply(Op::Batch {
+        ops: vec![rename("a"), rename("b")],
+    })
+    .unwrap();
+    assert_eq!(doc.config().scene(&scene).unwrap().name, "b");
+    let undo = doc.undo().unwrap();
+    assert!(matches!(undo.op, Op::Batch { ref ops } if ops.len() == 2));
     assert_eq!(doc.config(), &before);
 }
