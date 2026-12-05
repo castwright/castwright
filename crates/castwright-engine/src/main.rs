@@ -370,6 +370,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // A YouTube title change made before there's a broadcast, for going live to apply.
+    let youtube_pending = castwright_engine::stream_info::PendingYouTube::default();
     #[cfg(target_os = "linux")]
     let live: Option<Arc<dyn castwright_api::Live>> = (!config.outputs.is_empty()).then(|| {
         Arc::new(LiveControl {
@@ -380,6 +382,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             since: Mutex::default(),
             running: Mutex::default(),
             youtube: Arc::default(),
+            youtube_pending: youtube_pending.clone(),
             generation: Arc::default(),
         }) as Arc<dyn castwright_api::Live>
     });
@@ -453,7 +456,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             editor,
             stream_info: Some(Arc::new(
                 castwright_engine::stream_info::Platforms::new(youtube_output)
-                    .with_presets(config.presets.clone(), Some(data.clone())),
+                    .with_presets(config.presets.clone(), Some(data.clone()))
+                    .with_youtube_pending(youtube_pending),
             )),
             data: Some(data),
             token: Some(token),
@@ -1211,6 +1215,9 @@ struct LiveControl {
     running: Mutex<Running>,
     /// The YouTube broadcasts this go-live uses, one per destination with `[output.youtube]`.
     youtube: Arc<Mutex<Vec<YouTubeLive>>>,
+    /// A stream info change made before the broadcast existed: applied to the first
+    /// `[output.youtube]` destination's broadcast when going live.
+    youtube_pending: castwright_engine::stream_info::PendingYouTube,
     /// Bumped on every off-air, so YouTube work for an earlier go-live stops touching state.
     generation: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -1307,7 +1314,15 @@ impl LiveControl {
                 error: None,
             })
             .collect();
+        // Stream info shows and changes the first `[output.youtube]` destination's broadcast.
+        let first = self
+            .config
+            .outputs
+            .iter()
+            .find(|o| o.youtube.is_some())
+            .map(|o| o.id.to_string());
         let shared = self.youtube.clone();
+        let pending = self.youtube_pending.clone();
         let generation = self.generation.clone();
         let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
@@ -1322,10 +1337,24 @@ impl LiveControl {
             };
             let api = Api::connect();
             for (i, (id, key_ref, yt)) in wanted.iter().enumerate() {
+                let kept = if Some(id) == first.as_ref() {
+                    pending.lock().unwrap().clone()
+                } else {
+                    None
+                };
                 let template = Template {
-                    title: yt.title.clone(),
-                    description: yt.description.clone(),
-                    privacy: yt.privacy.clone(),
+                    title: kept
+                        .as_ref()
+                        .and_then(|k| k.title.clone())
+                        .or(yt.title.clone()),
+                    description: kept
+                        .as_ref()
+                        .and_then(|k| k.description.clone())
+                        .or(yt.description.clone()),
+                    privacy: kept
+                        .as_ref()
+                        .and_then(|k| k.privacy.clone())
+                        .or(yt.privacy.clone()),
                 };
                 let r = LiveControl::stream_key(key_ref).and_then(|key| match &api {
                     Ok(api) => api.prepare(&key, &template),
@@ -1334,6 +1363,17 @@ impl LiveControl {
                 let b = match r {
                     Ok(b) => {
                         info!(output = %id, broadcast = %b.id, source = b.source, "youtube broadcast");
+                        if let (Some(k), Ok(api)) = (&kept, &api) {
+                            match api.update_info(&b.id, k) {
+                                Ok(_) => {
+                                    info!(broadcast = %b.id, "youtube: stream info set before going live applied");
+                                    *pending.lock().unwrap() = None;
+                                }
+                                Err(e) => {
+                                    warn!(broadcast = %b.id, "youtube: stream info set before going live not applied: {e}")
+                                }
+                            }
+                        }
                         update(i, &|e| {
                             e.broadcast = Some(b.clone());
                             e.state = "waiting";

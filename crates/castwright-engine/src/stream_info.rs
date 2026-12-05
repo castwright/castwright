@@ -24,7 +24,13 @@ pub struct Platforms {
     presets: Vec<Preset>,
     /// Where presets' `{{key}}`s come from.
     data: Option<Arc<DataStore>>,
+    /// A YouTube change made while no broadcast was waiting: going live applies it to the
+    /// broadcast it finds or creates.
+    youtube_pending: PendingYouTube,
 }
+
+/// A YouTube change kept for the next go-live's broadcast, shared with whatever goes live.
+pub type PendingYouTube = Arc<Mutex<Option<youtube::InfoUpdate>>>;
 
 /// A session the platform no longer takes: sign in again and retry once.
 fn expired(e: &str) -> bool {
@@ -63,6 +69,12 @@ impl Platforms {
             youtube_output,
             ..Default::default()
         }
+    }
+
+    /// Keep YouTube changes made before there's a broadcast in `pending`, for going live.
+    pub fn with_youtube_pending(mut self, pending: PendingYouTube) -> Self {
+        self.youtube_pending = pending;
+        self
     }
 
     /// The config's presets, filled from `data`'s on-air keys when applied.
@@ -121,10 +133,11 @@ impl Platforms {
         with(&self.twitch, twitch::Api::connect, f)
     }
 
-    /// The broadcast the next go-live uses on the YouTube destination, and `f` run on it.
+    /// The broadcast the next go-live uses on the YouTube destination (`None` if there isn't
+    /// one yet), and `f` run on it.
     fn youtube<T>(
         &self,
-        f: impl Fn(&youtube::Api, &str) -> Result<T, String>,
+        f: impl Fn(&youtube::Api, Option<&str>) -> Result<T, String>,
     ) -> Result<T, String> {
         let (_, key_ref) = self
             .youtube_output
@@ -132,11 +145,26 @@ impl Platforms {
             .ok_or("no destination has [output.youtube]")?;
         let key = crate::secrets::resolve(key_ref)?;
         with(&self.youtube, youtube::Api::connect, |api| {
-            let b = api.inspect(&key)?.ok_or(
-                "no broadcast is waiting on this key yet: going live creates one, titled from \
-                 [output.youtube] (or the last broadcast)",
-            )?;
-            f(api, &b.id)
+            let b = api.inspect(&key)?;
+            f(api, b.as_ref().map(|b| b.id.as_str()))
+        })
+    }
+
+    /// What's kept for the next go-live's broadcast, shown like a broadcast's info.
+    fn pending_json(&self) -> Value {
+        let p = self
+            .youtube_pending
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        json!({
+            "broadcast": null,
+            "pending": true,
+            "title": p.title.unwrap_or_default(),
+            "description": p.description.unwrap_or_default(),
+            "privacy": p.privacy.unwrap_or_default(),
+            "tags": p.tags.unwrap_or_default(),
         })
     }
 }
@@ -152,8 +180,11 @@ impl castwright_api::StreamInfo for Platforms {
             },
         );
         if let Some((output, _)) = &self.youtube_output {
-            let mut yt = match self.youtube(|api, id| api.info(id)) {
-                Ok(i) => json!(i),
+            let mut yt = match self.youtube(|api, id| match id {
+                Some(id) => api.info(id).map(|i| json!(i)),
+                None => Ok(self.pending_json()),
+            }) {
+                Ok(i) => i,
                 Err(e) => json!({ "error": e }),
             };
             yt["output"] = json!(output);
@@ -225,8 +256,16 @@ impl castwright_api::StreamInfo for Platforms {
                 .map_err(|e| format!("twitch: {e}"))?;
         }
         if let Some(u) = &yt {
-            self.youtube(|api, id| api.update_info(id, u))
-                .map_err(|e| format!("youtube: {e}"))?;
+            self.youtube(|api, id| match id {
+                Some(id) => api.update_info(id, u).map(drop),
+                None => {
+                    // Nothing to rename yet: keep it for the broadcast going live makes.
+                    let mut pending = self.youtube_pending.lock().unwrap();
+                    pending.get_or_insert_with(Default::default).merge(u);
+                    Ok(())
+                }
+            })
+            .map_err(|e| format!("youtube: {e}"))?;
         }
         Ok(castwright_api::StreamInfo::get(self))
     }
@@ -317,6 +356,30 @@ mod tests {
             .set(json!({"preset": "repair", "youtube": {"privacy": "friends"}}))
             .unwrap_err();
         assert!(e.contains("friends"), "{e}");
+    }
+
+    #[test]
+    fn pending_youtube_changes_show_as_the_next_broadcast() {
+        let pending = PendingYouTube::default();
+        let p = Platforms::new(None).with_youtube_pending(pending.clone());
+        assert_eq!(p.pending_json()["title"], "");
+        let mut u = youtube::InfoUpdate {
+            title: Some("Fixing a MacBook".into()),
+            privacy: Some("unlisted".into()),
+            ..Default::default()
+        };
+        pending
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .merge(&u);
+        u.title = None;
+        u.privacy = Some("public".into());
+        pending.lock().unwrap().as_mut().unwrap().merge(&u);
+        let shown = p.pending_json();
+        assert_eq!(shown["pending"], true);
+        assert_eq!(shown["title"], "Fixing a MacBook");
+        assert_eq!(shown["privacy"], "public");
     }
 
     #[test]
