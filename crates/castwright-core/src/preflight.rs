@@ -3,10 +3,11 @@
 //! plain English. The program scene's sources are up, each stream destination can be reached
 //! and has its key, the recording has room, and the GPU has memory to spare.
 //!
-//! A **fatal** problem means going live would fail or stream nothing useful: an unreachable
-//! destination or a missing key. Going live refuses while one stands, unless forced or
-//! `[preflight] warn_only = true`. A **warning** is worth knowing first but doesn't stop the
-//! stream, like a camera that's offline.
+//! A **fatal** problem means going live would fail or go out broken: an unreachable
+//! destination, a missing key, or a picture on program that's offline. Going live refuses
+//! while one stands, unless forced or `[preflight] warn_only = true`. A **warning** is worth
+//! knowing first but doesn't stop the stream, like a source still starting or a mic that's
+//! offline.
 //!
 //! The checks are pure: the engine supplies the [`Facts`] (unit states, keys, sockets, disk,
 //! GPU), so they test without any of it.
@@ -129,14 +130,19 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
         })
     };
 
-    // The sources the program shows, and every source the mixer hears.
+    // The sources the program shows (a dead one is fatal: the stream would go out with a
+    // hole in it), and every source only the mixer hears (a warning).
     let mut seen = BTreeSet::new();
-    let shown = config.layers(scene).into_iter().map(|l| l.source);
+    let shown = config
+        .layers(scene)
+        .into_iter()
+        .map(|l| (l.source, Severity::Fatal));
     let heard = config
         .sources
         .iter()
-        .filter(|s| !s.kind.has_video() && s.audio == AudioPolicy::Use);
-    for src in shown.chain(heard) {
+        .filter(|s| !s.kind.has_video() && s.audio == AudioPolicy::Use)
+        .map(|s| (s, Severity::Warning));
+    for (src, down) in shown.chain(heard) {
         if !seen.insert(src.id.clone()) {
             continue;
         }
@@ -150,13 +156,13 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                 format!("{name} is still starting."),
             ),
             Some(SourceState::Down(why)) => add(
-                Severity::Warning,
+                down,
                 Area::Source,
                 src.id.as_str(),
-                format!("{name} is offline: {why}."),
+                sentence(format!("{name} is offline: {why}")),
             ),
             None => add(
-                Severity::Warning,
+                down,
                 Area::Source,
                 src.id.as_str(),
                 format!("{name} isn't running."),
@@ -188,7 +194,7 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                         Severity::Fatal,
                         Area::Key,
                         o.id.as_str(),
-                        format!("{name} has no stream key: {e}."),
+                        sentence(format!("{name} has no stream key: {e}")),
                     );
                 }
                 match rtmp_host_port(url) {
@@ -198,7 +204,7 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                                 Severity::Fatal,
                                 Area::Destination,
                                 o.id.as_str(),
-                                format!("Can't reach {name} ({host}:{port}): {e}."),
+                                sentence(format!("Can't reach {name} ({host}:{port}): {e}")),
                             );
                         }
                     }
@@ -224,7 +230,7 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                         Severity::Fatal,
                         Area::Disk,
                         o.id.as_str(),
-                        format!("{name} can't record to {}: {e}.", dir.display()),
+                        sentence(format!("{name} can't record to {}: {e}", dir.display())),
                     ),
                     Ok(free) if free < MIN_FREE => add(
                         Severity::Fatal,
@@ -269,6 +275,15 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
     Report {
         problems,
         refuse: !config.preflight.warn_only,
+    }
+}
+
+/// `s` ending in a full stop, unless it already ends a sentence (a reason may end in `?`).
+fn sentence(s: String) -> String {
+    if s.ends_with(['.', '?', '!']) {
+        s
+    } else {
+        s + "."
     }
 }
 
@@ -464,19 +479,36 @@ dir = "/rec"
     }
 
     #[test]
-    fn offline_sources_warn_but_dont_stop_going_live() {
+    fn an_offline_picture_on_program_is_fatal_and_an_offline_mic_warns() {
         let mut f = all_well();
         f.sources
             .insert("pixy", SourceState::Down("the device is gone".into()));
         f.sources.remove("mic");
         let r = check(&config(), &Id::new("main"), &f);
-        let msgs: Vec<_> = r.problems.iter().map(|p| p.message.as_str()).collect();
+        let got: Vec<_> = r
+            .problems
+            .iter()
+            .map(|p| (p.severity, p.message.as_str()))
+            .collect();
         // The dropped-audio source isn't checked: nothing hears it.
         assert_eq!(
-            msgs,
-            ["PIXY is offline: the device is gone.", "Mic isn't running."]
+            got,
+            [
+                (Severity::Fatal, "PIXY is offline: the device is gone."),
+                (Severity::Warning, "Mic isn't running.")
+            ]
         );
-        assert!(r.problems.iter().all(|p| p.severity == Severity::Warning));
+        assert!(!r.clear());
+    }
+
+    #[test]
+    fn a_source_still_starting_only_warns() {
+        let mut f = all_well();
+        f.sources.insert("cam", SourceState::Starting);
+        let r = check(&config(), &Id::new("main"), &f);
+        assert_eq!(r.problems.len(), 1);
+        assert_eq!(r.problems[0].severity, Severity::Warning);
+        assert_eq!(r.problems[0].message, "Camera is still starting.");
         assert!(r.clear());
     }
 
@@ -507,6 +539,18 @@ dir = "/rec"
         let r = check(&c, &Id::new("main"), &f);
         assert_eq!(r.fatal().count(), 1);
         assert!(r.clear());
+    }
+
+    #[test]
+    fn a_reason_that_ends_a_sentence_gets_no_extra_stop() {
+        let mut f = all_well();
+        f.sources
+            .insert("cam", SourceState::Down("is the stream started?".into()));
+        let r = check(&config(), &Id::new("main"), &f);
+        assert_eq!(
+            r.problems[0].message,
+            "Camera is offline: is the stream started?"
+        );
     }
 
     #[test]
