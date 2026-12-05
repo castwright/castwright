@@ -19,7 +19,7 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use castwright_core::unit::{Unit, UnitHealth};
 
 use crate::MediaCaps;
-use crate::frames::Mailbox;
+use crate::frames::{FrameHook, Mailbox};
 use crate::pipeline::PipelineUnit;
 
 /// Where restore tokens live between runs, keyed by source id.
@@ -77,6 +77,7 @@ pub struct WindowCaptureUnit {
     fd: Option<OwnedFd>,
     inner: Option<PipelineUnit>,
     mailbox: Mailbox,
+    on_frame: Option<FrameHook>,
 }
 
 impl WindowCaptureUnit {
@@ -92,12 +93,19 @@ impl WindowCaptureUnit {
             fd: None,
             inner: None,
             mailbox: Mailbox::default(),
+            on_frame: None,
         }
     }
 
     /// Where this capture's latest frame lands, across restarts.
     pub fn mailbox(&self) -> Mailbox {
         self.mailbox.clone()
+    }
+
+    /// Hand frames to `hook` instead of the mailbox (in a source host).
+    pub fn on_frame(mut self, hook: Option<FrameHook>) -> Self {
+        self.on_frame = hook;
+        self
     }
 
     pub fn pick_timeout(mut self, d: Duration) -> Self {
@@ -255,8 +263,9 @@ impl Unit for WindowCaptureUnit {
                 }
                 let desc = self.pipeline(shared.fd.as_raw_fd(), shared.node);
                 self.fd = Some(shared.fd);
-                let mut inner =
-                    PipelineUnit::new(desc, self.stall_after).with_mailbox(self.mailbox.clone());
+                let mut inner = PipelineUnit::new(desc, self.stall_after)
+                    .with_mailbox(self.mailbox.clone())
+                    .on_frame(self.on_frame.clone());
                 if let Err(e) = inner.start() {
                     return UnitHealth::Failed(e);
                 }

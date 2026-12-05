@@ -17,17 +17,8 @@ pub use process::{HostUnit, serve};
 
 use castwright_core::model::{Source, SourceKind};
 
-/// Whether a source runs in a source host. Window capture (its portal session), PipeWire
-/// audio and audio files (the mixer's channels) and browser sources (already in their own
-/// helper) stay where they are for now.
+/// Whether a source runs in a source host: every kind but browser sources, which already run
+/// in their own helper process.
 pub fn hostable(source: &Source) -> bool {
-    match &source.kind {
-        SourceKind::TestPattern { .. }
-        | SourceKind::V4l2 { .. }
-        | SourceKind::Srt { .. }
-        | SourceKind::Image { .. }
-        | SourceKind::Color { .. } => true,
-        SourceKind::Media { path, .. } => !crate::is_audio_file(path),
-        _ => false,
-    }
+    !matches!(source.kind, SourceKind::Browser { .. })
 }

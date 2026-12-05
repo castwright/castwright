@@ -18,10 +18,12 @@ use gstreamer as gst;
 use gstreamer::glib::translate::{FromGlib, IntoGlib};
 use gstreamer_allocators as gst_alloc;
 use gstreamer_allocators::prelude::*;
+use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
 use super::wire::{self, Header, Kind, MAX_MESSAGE, Message};
 use crate::frames::{FrameHook, FrameSource, Mailbox};
+use crate::window_capture::TokenStore;
 use crate::{Context, MediaCaps};
 
 /// The socket's fd number in the host.
@@ -250,6 +252,12 @@ impl Sender {
         let (Some(buf), Some(caps)) = (sample.buffer(), sample.caps()) else {
             return Ok(());
         };
+        if caps
+            .structure(0)
+            .is_some_and(|s| s.name().starts_with("audio/"))
+        {
+            return self.send_audio(sock, buf);
+        }
         let mut st = self.st.lock().unwrap();
         if st.caps.as_ref().is_none_or(|c| c.as_ref() != caps) {
             send(
@@ -282,6 +290,22 @@ impl Sender {
         } else {
             self.send_slot(sock, &mut st, buf, caps, h)
         }
+    }
+
+    /// Sound in the mixer's format, cut to fit a message.
+    fn send_audio(&self, sock: BorrowedFd, buf: &gst::BufferRef) -> io::Result<()> {
+        let map = buf
+            .map_readable()
+            .map_err(|_| io::Error::other("couldn't map a sound buffer"))?;
+        let t_ready = now_ns();
+        // Whole stereo float frames per message.
+        let most = (MAX_MESSAGE - wire::HEADER) / 8 * 8;
+        for chunk in map.chunks(most) {
+            let mut m = Message::with_payload(Kind::Audio, chunk);
+            m.header.t_ready = t_ready;
+            send(sock, &m, None)?;
+        }
+        Ok(())
     }
 
     fn send_dmabuf(
@@ -453,7 +477,7 @@ pub fn serve() -> i32 {
         Ok(None) => return 0,
         Err(e) => return fail(format!("couldn't read the source: {e}")),
     };
-    let (source, caps) = match parse_config(&cfg.payload) {
+    let (source, caps, token) = match parse_config(&cfg.payload) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
@@ -470,7 +494,10 @@ pub fn serve() -> i32 {
     };
     let ctx = Context {
         caps,
-        tokens: Arc::new(crate::window_capture::MemoryTokenStore::default()),
+        tokens: Arc::new(HostTokens {
+            sock: sock.clone(),
+            token: Mutex::new(token),
+        }),
         browser: Arc::new(crate::browser::BrowserHost::new(
             crate::browser::BrowserHost::default_program(),
         )),
@@ -527,7 +554,7 @@ pub fn serve() -> i32 {
     }
 }
 
-fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps), String> {
+fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps, Option<String>), String> {
     let v: serde_json::Value =
         serde_json::from_slice(payload).map_err(|e| format!("the source settings: {e}"))?;
     let source = serde_json::from_value(v["source"].clone())
@@ -540,17 +567,40 @@ fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps), String> {
             gl: flag("gl"),
             dmabuf: flag("dmabuf"),
         },
+        v["token"].as_str().map(String::from),
     ))
 }
 
-fn config(source: &Source, caps: MediaCaps) -> Result<Vec<u8>, String> {
+fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&serde_json::json!({
         "source": source,
         "va": caps.va,
         "gl": caps.gl,
         "dmabuf": caps.dmabuf,
+        "token": token,
     }))
     .map_err(|e| e.to_string())
+}
+
+/// A window capture's restore token in a host: the engine's saved one to start with, and any
+/// new one sent back for the engine to keep.
+struct HostTokens {
+    sock: Arc<OwnedFd>,
+    token: Mutex<Option<String>>,
+}
+
+impl crate::window_capture::TokenStore for HostTokens {
+    fn load(&self, _key: &str) -> Option<String> {
+        self.token.lock().unwrap().clone()
+    }
+    fn save(&self, _key: &str, token: &str) {
+        *self.token.lock().unwrap() = Some(token.into());
+        let _ = send(
+            self.sock.as_fd(),
+            &Message::with_payload(Kind::Token, token),
+            None,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -618,9 +668,12 @@ pub struct HostUnit {
     program: PathBuf,
     args: Vec<String>,
     mailbox: Mailbox,
+    tokens: Arc<dyn TokenStore>,
     child: Option<Child>,
     sock: Option<Arc<OwnedFd>>,
     reader: Option<JoinHandle<()>>,
+    /// Feeds the source's sound into the mixer's channel for it.
+    audio: Option<gst::Pipeline>,
     heard: Arc<Mutex<Heard>>,
 }
 
@@ -633,9 +686,11 @@ impl HostUnit {
             program,
             args,
             mailbox: Mailbox::default(),
+            tokens: Arc::new(crate::window_capture::MemoryTokenStore::default()),
             child: None,
             sock: None,
             reader: None,
+            audio: None,
             heard: Arc::new(Mutex::new(Heard {
                 health: UnitHealth::Starting,
                 at: Instant::now(),
@@ -654,6 +709,12 @@ impl HostUnit {
         self.child.as_ref().map(Child::id)
     }
 
+    /// Keep window-capture restore tokens here (the engine's store).
+    pub fn with_tokens(mut self, tokens: Arc<dyn TokenStore>) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
     /// Run `source` in a host and register its mailbox with the compositor's frames.
     pub fn for_source(
         source: &Source,
@@ -661,9 +722,12 @@ impl HostUnit {
         program: PathBuf,
         args: Vec<String>,
     ) -> Box<dyn Unit> {
-        let unit = Self::new(source.clone(), ctx.caps, program, args);
-        ctx.frames
-            .insert(source.id.as_str(), FrameSource::Mailbox(unit.mailbox()));
+        let unit =
+            Self::new(source.clone(), ctx.caps, program, args).with_tokens(ctx.tokens.clone());
+        if source.kind.has_video() {
+            ctx.frames
+                .insert(source.id.as_str(), FrameSource::Mailbox(unit.mailbox()));
+        }
         Box::new(unit)
     }
 
@@ -693,7 +757,11 @@ impl HostUnit {
             .map_err(|e| format!("couldn't start the source host: {e}"))?;
         drop(theirs);
         let sock = Arc::new(ours);
-        let payload = config(&self.source, self.caps)?;
+        let payload = config(
+            &self.source,
+            self.caps,
+            self.tokens.load(self.source.id.as_str()),
+        )?;
         if let Err(e) = send(
             sock.as_fd(),
             &Message::with_payload(Kind::Config, payload),
@@ -709,12 +777,31 @@ impl HostUnit {
             at: Instant::now(),
             gone: false,
         };
+        let audio = if self.source.kind.has_video() {
+            None
+        } else {
+            match audio_feed(&self.source) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            }
+        };
         let reader = Reader {
             sock: sock.clone(),
             mailbox: self.mailbox.clone(),
             heard: self.heard.clone(),
             id: self.source.id.as_str().to_string(),
+            tokens: self.tokens.clone(),
+            audio: audio.as_ref().and_then(|p| {
+                p.by_name("cw-in")
+                    .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            }),
         };
+        self.audio = audio;
         self.reader = Some(
             std::thread::Builder::new()
                 .name(format!("cw-host-{}", self.source.id.as_str()))
@@ -725,6 +812,28 @@ impl HostUnit {
         self.sock = Some(sock);
         Ok(())
     }
+}
+
+/// The engine-side end of a hosted audio source: what the host sends, into the channel the
+/// mixer reads. Paced by the host (a live device, or a file played in real time), so unsynced.
+fn audio_feed(source: &Source) -> Result<gst::Pipeline, String> {
+    gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
+    let desc = format!(
+        "appsrc name=cw-in is-live=true do-timestamp=true format=time caps={} \
+         ! queue max-size-time=200000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream \
+         ! interaudiosink sync=false channel={}",
+        crate::MIX_CAPS.replace(' ', ""),
+        crate::audio_channel(source.id.as_str())
+    );
+    let p = gst::parse::launch(&desc)
+        .map_err(|e| format!("the audio feed: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "the audio feed isn't a pipeline".to_string())?;
+    if let Err(e) = p.set_state(gst::State::Playing) {
+        let _ = p.set_state(gst::State::Null);
+        return Err(format!("the audio feed won't play: {e}"));
+    }
+    Ok(p)
 }
 
 /// Why a host's process ended, in words.
@@ -761,6 +870,9 @@ impl Unit for HostUnit {
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+        }
+        if let Some(p) = self.audio.take() {
+            let _ = p.set_state(gst::State::Null);
         }
         // A stopped source shows nothing rather than its last frame forever.
         *self.mailbox.lock().unwrap() = None;
@@ -800,6 +912,8 @@ struct Reader {
     mailbox: Mailbox,
     heard: Arc<Mutex<Heard>>,
     id: String,
+    tokens: Arc<dyn TokenStore>,
+    audio: Option<gst_app::AppSrc>,
 }
 
 impl Reader {
@@ -826,6 +940,18 @@ impl Reader {
                     heard.at = Instant::now();
                     if let Ok(health) = wire::health(&m) {
                         heard.health = health;
+                    }
+                    continue;
+                }
+                Kind::Token => {
+                    if let Ok(t) = std::str::from_utf8(&m.payload) {
+                        self.tokens.save(&self.id, t);
+                    }
+                    continue;
+                }
+                Kind::Audio => {
+                    if let Some(src) = &self.audio {
+                        let _ = src.push_buffer(gst::Buffer::from_slice(m.payload));
                     }
                     continue;
                 }
