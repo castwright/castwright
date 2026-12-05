@@ -189,3 +189,19 @@ fn a_source_that_fails_in_its_host_says_why() {
         "the host's own reason, not how it ended: {why}"
     );
 }
+
+#[test]
+fn a_host_outlives_the_thread_that_started_it() {
+    gst::init().unwrap();
+    // The supervisor starts units from threads that end; the host must keep running.
+    let mut unit = std::thread::spawn(|| {
+        let mut unit = bars();
+        unit.start().unwrap();
+        unit
+    })
+    .join()
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let h = wait(&mut unit, 15, live);
+    assert!(live(&h), "{h:?}");
+}

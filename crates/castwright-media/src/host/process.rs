@@ -307,8 +307,15 @@ impl Sender {
         if st.ids.len() >= MAX_IDS && !st.ids.contains_key(&ino) {
             st.ids.clear();
         }
-        let (id, new) = match st.ids.get(&ino) {
-            Some(&id) => (id, false),
+        let known = st.ids.get(&ino).copied();
+        // Drop the frame (before numbering a new buffer, whose fd would otherwise never be
+        // sent) if the engine already holds all it may, or this very buffer.
+        if st.held.len() >= MAX_HELD || known.is_some_and(|id| st.held.contains_key(&id)) {
+            st.dropped += 1;
+            return Ok(());
+        }
+        let (id, new) = match known {
+            Some(id) => (id, false),
             None => {
                 let id = st.next_id;
                 st.next_id = st.next_id.wrapping_add(1);
@@ -316,10 +323,6 @@ impl Sender {
                 (id, true)
             }
         };
-        if st.held.len() >= MAX_HELD || st.held.contains_key(&id) {
-            st.dropped += 1;
-            return Ok(());
-        }
         h.id = id;
         h.size = mem.size() as u64;
         send(sock, &Message::new(h), new.then_some(fd))?;
@@ -430,6 +433,10 @@ impl Sender {
 pub fn serve() -> i32 {
     // SAFETY: the engine starts hosts with the socket on fd 3, and nothing else here owns it.
     let sock = Arc::new(unsafe { OwnedFd::from_raw_fd(HOST_FD) });
+    // Not PR_SET_PDEATHSIG: that fires when the engine *thread* that started us ends, and the
+    // supervisor starts units from threads that come and go.
+    // SAFETY: getppid can't fail.
+    let engine = unsafe { libc::getppid() };
     let fail = |why: String| {
         let _ = send(
             sock.as_fd(),
@@ -505,6 +512,12 @@ pub fn serve() -> i32 {
     }
     loop {
         std::thread::sleep(STATUS_EVERY);
+        // A host never outlives the engine, even if end-of-file never reached it.
+        // SAFETY: getppid can't fail.
+        if unsafe { libc::getppid() } != engine {
+            unit.stop();
+            return 0;
+        }
         let h = unit.health();
         report(&h);
         if matches!(h, UnitHealth::Failed(_)) {
@@ -672,8 +685,6 @@ impl HostUnit {
                 } else if libc::dup2(theirs_raw, HOST_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // A host never outlives the engine, even one stuck where it can't read EOF.
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             });
         }
