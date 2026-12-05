@@ -108,7 +108,7 @@ describe("Engine", () => {
     expect(changes).toEqual(["phase", "all", "program", "audio", "meters"]);
   });
 
-  it("tracks the active profile and layout changes", () => {
+  it("tracks the active profile, layout changes and scene edits", () => {
     const { e, sockets, changes } = setup();
     e.start();
     sockets[0].open();
@@ -116,9 +116,10 @@ describe("Engine", () => {
     expect(e.state.profile).toBe("repair");
     sockets[0].receive({ event: "profile.switched", data: { active: "talk", profiles: [] } });
     sockets[0].receive({ event: "profile.layout", data: { profile: "talk" } });
+    sockets[0].receive({ event: "scene.edited", data: { change: { seq: 3 }, state: { seq: 3 } } });
     expect(e.state.profile).toBe("talk");
     expect(e.state.layoutChanged).toBe("talk");
-    expect(changes).toEqual(["phase", "all", "profile", "layout"]);
+    expect(changes).toEqual(["phase", "all", "profile", "layout", "edited"]);
   });
 
   it("follows the stream type's layout and reloads only when it changes", () => {

@@ -96,6 +96,10 @@ pub trait Screenshots: Send + Sync {
     /// The latest frame of `source` (a source id, or [`PROGRAM`] for the program output),
     /// encoded as `shot` asks. Blocks while it encodes.
     fn screenshot(&self, source: &str, shot: Shot) -> Result<Vec<u8>, ScreenshotError>;
+    /// The size of `source`'s latest frame (before crop and rotation), if it has one yet.
+    fn size(&self, _source: &str) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// What [`Screenshots::screenshot`] calls the program output.
@@ -412,6 +416,38 @@ impl AppState {
 
     fn get_edit(&self) -> Reply {
         Ok(serde_json::json!(self.editor()?.state()))
+    }
+
+    /// What the scene editor draws: the canvas, every scene and source as written in the
+    /// config (all profiles, since edits address the file), and each running source's frame
+    /// size. Outputs and encoders are left out.
+    fn get_edit_config(&self) -> Reply {
+        let e = self.editor()?;
+        let c = e.config();
+        let state = e.state();
+        let sizes: serde_json::Map<String, serde_json::Value> = match &self.screenshots {
+            Some(shots) => c
+                .sources
+                .iter()
+                .filter_map(|s| {
+                    let (w, h) = shots.size(s.id.as_str())?;
+                    Some((s.id.to_string(), serde_json::json!([w, h])))
+                })
+                .collect(),
+            None => Default::default(),
+        };
+        Ok(serde_json::json!({
+            "seq": state.seq,
+            "can_undo": state.can_undo,
+            "can_redo": state.can_redo,
+            "canvas": c.canvas,
+            "program_scene": c.program_scene,
+            "active_profile": c.active_profile,
+            "profiles": c.profiles,
+            "sources": c.sources,
+            "scenes": c.scenes,
+            "sizes": sizes,
+        }))
     }
 
     /// Edits start and stop sources, which blocks: run them off the async workers. A refused
@@ -904,6 +940,10 @@ fn native_router(state: AppState) -> Router {
                     s.edit(Edit::Apply(Box::new(op))).await.map(Json)
                 },
             ),
+        )
+        .route(
+            "/edit/config",
+            get(|State(s): State<AppState>| async move { s.get_edit_config().map(Json) }),
         )
         .route(
             "/edit/undo",

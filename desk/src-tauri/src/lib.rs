@@ -7,11 +7,17 @@
 //! A desk started by a script (the bench's, say) can skip the keychain: `CASTWRIGHT_DESK_URL`
 //! and `CASTWRIGHT_DESK_TOKEN_FILE` name the engine and a file holding its token, the way the
 //! engine itself reads `CASTWRIGHT_API_TOKEN_FILE`.
+//!
+//! URL docks live in [`docks`].
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, LogicalPosition, Manager, WebviewBuilder, WebviewUrl, window::WindowBuilder,
+};
+
+mod docks;
 
 const KEYRING_SERVICE: &str = "castwright-desk";
 
@@ -113,17 +119,27 @@ fn connection_save(app: AppHandle, connection: Connection) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
+/// The desk window is a bare window holding the page as one child webview, so URL docks can be
+/// more child webviews laid over it (B.2).
 fn main_window(app: &AppHandle) -> tauri::Result<()> {
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let win = WindowBuilder::new(app, docks::MAIN)
         .title("Castwright")
         .inner_size(1280.0, 800.0)
         .min_inner_size(800.0, 500.0)
+        .build()?;
+    let size = win.inner_size()?.to_logical::<f64>(win.scale_factor()?);
+    let page = WebviewBuilder::new(PAGE, WebviewUrl::App("index.html".into()))
         // Tauri's own file-drop handling swallows HTML5 drag-and-drop, which dockview uses to
         // move panels with a mouse (dockview #1005).
         .disable_drag_drop_handler()
-        .build()?;
+        .auto_resize();
+    win.add_child(page, LogicalPosition::new(0.0, 0.0), size)?;
     Ok(())
 }
+
+/// The desk page's webview; the capability file grants the shell's commands to it alone, not
+/// to the web pages in URL docks.
+const PAGE: &str = "page";
 
 /// WebKitGTK's GPU compositing costs the desk 250–345 MiB of VRAM on the G11 and buys
 /// nothing it draws (R9); without it the desk takes about 12 MiB. `CASTWRIGHT_DESK_GPU=1`
@@ -145,7 +161,17 @@ pub fn run() {
     webkit_compositing_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![connection_load, connection_save])
+        .manage(docks::Docks::default())
+        .invoke_handler(tauri::generate_handler![
+            connection_load,
+            connection_save,
+            docks::dock_open,
+            docks::dock_place,
+            docks::dock_popout,
+            docks::dock_redock,
+            docks::dock_popped,
+            docks::dock_keep,
+        ])
         .setup(|app| {
             main_window(app.handle())?;
             Ok(())

@@ -981,6 +981,11 @@ impl castwright_api::Screenshots for Stills {
         };
         screenshot(&src, shot).map_err(ScreenshotError::Failed)
     }
+
+    fn size(&self, source: &str) -> Option<(u32, u32)> {
+        let src = media_context().frames.get(source)?;
+        castwright_media::screenshot::frame_size(&src)
+    }
 }
 
 /// The config the engine is running now: edits swap in a new one.
