@@ -1,0 +1,176 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "Name": "Castwright",
+  "Version": "0.1.0.0",
+  "Author": "Castwright",
+  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording and health.",
+  "URL": "https://github.com/castwright/castwright",
+  "UUID": "com.castwright.deck",
+  "Icon": "imgs/plugin/marketplace",
+  "Category": "Castwright",
+  "CategoryIcon": "imgs/plugin/category",
+  "CodePath": "bin/plugin.js",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.9"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "12"
+    },
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Nodejs": {
+    "Version": "20"
+  },
+  "Profiles": [
+    {
+      "Name": "Castwright MK.2",
+      "DeviceType": 0,
+      "Readonly": false,
+      "DontAutoSwitchWhenInstalled": true
+    }
+  ],
+  "Actions": [
+    {
+      "Name": "Go live / End",
+      "UUID": "com.castwright.deck.golive",
+      "Icon": "imgs/actions/golive/icon",
+      "Tooltip": "Hold to go live; hold again to end. Shows the on-air clock and preflight problems.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/golive/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Scene",
+      "UUID": "com.castwright.deck.scene",
+      "Icon": "imgs/actions/scene/icon",
+      "Tooltip": "Put a scene on program. Lit while it's there.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/scene/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "BRB slate",
+      "UUID": "com.castwright.deck.slate",
+      "Icon": "imgs/actions/slate/icon",
+      "Tooltip": "Cut to the BRB slate; press again to go back.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/slate/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Mic mute",
+      "UUID": "com.castwright.deck.mute",
+      "Icon": "imgs/actions/mute/icon",
+      "Tooltip": "Mute or unmute an audio strip.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/mute/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Volume",
+      "UUID": "com.castwright.deck.volume",
+      "Icon": "imgs/actions/volume/icon",
+      "Tooltip": "Step an audio strip up or down, or mute it.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/volume/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Record",
+      "UUID": "com.castwright.deck.record",
+      "Icon": "imgs/actions/record/icon",
+      "Tooltip": "Start or stop recording.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/record/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Engine status",
+      "UUID": "com.castwright.deck.status",
+      "Icon": "imgs/actions/status/icon",
+      "Tooltip": "Engine health at a glance. Press to step through what's down.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/status/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Rig profile",
+      "UUID": "com.castwright.deck.profile",
+      "Icon": "imgs/actions/profile/icon",
+      "Tooltip": "Switch rig profile (arrives with rig profiles).",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/profile/key",
+          "ShowTitle": false
+        }
+      ]
+    }
+  ]
+}

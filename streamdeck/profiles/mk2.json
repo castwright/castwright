@@ -1,0 +1,35 @@
+{
+  "name": "Castwright MK.2",
+  "model": "20GBA9901",
+  "note": "BENCH scene ids from the imported OBS collection. Keys are \"column,row\" on the 5×3 MK.2. Change a key's scene or strip from its property inspector.",
+  "pages": [
+    {
+      "0,0": { "action": "golive", "name": "Go live / End", "settings": { "holdMs": 1000, "endBroadcast": true } },
+      "1,0": { "action": "scene", "name": "Starting Soon", "settings": { "scene": "starting-soon", "label": "Starting" } },
+      "2,0": { "action": "scene", "name": "Overhead", "settings": { "scene": "overhead-camera", "label": "Overhead" } },
+      "3,0": { "action": "scene", "name": "Scope", "settings": { "scene": "scope-camera", "label": "Scope" } },
+      "4,0": { "action": "status", "name": "Engine status" },
+      "0,1": { "action": "mute", "name": "Mic mute", "settings": { "source": "mic", "label": "Mic" } },
+      "1,1": { "action": "scene", "name": "Logic Analyzer", "settings": { "scene": "logic-analyzer", "label": "Logic" } },
+      "2,1": { "action": "scene", "name": "Board View", "settings": { "scene": "board-view", "label": "Board" } },
+      "3,1": { "action": "scene", "name": "Chip Programmer", "settings": { "scene": "chip-programmer", "label": "Programmer" } },
+      "4,1": { "action": "record", "name": "Record" },
+      "0,2": { "action": "volume", "name": "Music down", "settings": { "source": "music", "mode": "down", "stepDb": 3, "label": "Music" } },
+      "1,2": { "action": "volume", "name": "Music up", "settings": { "source": "music", "mode": "up", "stepDb": 3, "label": "Music" } },
+      "2,2": { "action": "slate", "name": "BRB", "settings": { "scene": "brb", "label": "BRB" } },
+      "3,2": { "action": "profile", "name": "Rig profile", "settings": { "profile": "BENCH" } },
+      "4,2": { "builtin": "com.elgato.streamdeck.page.next", "name": "Next Page" }
+    },
+    {
+      "0,0": { "builtin": "com.elgato.streamdeck.page.previous", "name": "Previous Page" },
+      "1,0": { "action": "scene", "name": "Browser", "settings": { "scene": "browser", "label": "Browser" } },
+      "2,0": { "action": "scene", "name": "Terminal", "settings": { "scene": "terminal", "label": "Terminal" } },
+      "3,0": { "action": "scene", "name": "Overhead Background", "settings": { "scene": "overhead-background", "label": "Overhead BG" } },
+      "4,0": { "action": "status", "name": "Engine status" },
+      "0,1": { "action": "volume", "name": "Music mute", "settings": { "source": "music", "mode": "mute", "label": "Music" } },
+      "1,1": { "action": "scene", "name": "Ending", "settings": { "scene": "ending", "label": "Ending" } },
+      "4,1": { "action": "record", "name": "Record" },
+      "0,2": { "action": "golive", "name": "Go live / End", "settings": { "holdMs": 1000, "endBroadcast": true } }
+    }
+  ]
+}

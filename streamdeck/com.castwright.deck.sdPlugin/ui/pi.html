@@ -1,0 +1,165 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- One property inspector for every Castwright key: the engine connection (shared by all keys,
+     kept in the plugin's global settings) and the fields the selected key uses. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Castwright</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 8px 10px; font: 12px -apple-system, "Segoe UI", sans-serif; color: #d8d8d8; background: #2d2d2d; }
+  fieldset { border: 0; padding: 0; margin: 0 0 12px; }
+  legend { font-weight: 600; color: #fff; margin-bottom: 6px; padding: 0; }
+  label { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; margin: 4px 0; }
+  input, select { font: inherit; color: #eee; background: #3d3d3d; border: 1px solid #555; border-radius: 3px; padding: 3px 5px; min-width: 0; }
+  input[type=checkbox] { justify-self: start; }
+  .status { margin: 6px 0 0 100px; color: #aaa; }
+  .status.online { color: #6fd08c; } .status.bad { color: #ffb454; }
+  [hidden] { display: none !important; }
+  .hint { margin: 2px 0 0 100px; color: #888; font-size: 11px; }
+</style>
+</head>
+<body>
+<fieldset>
+  <legend>Engine (all keys)</legend>
+  <label>Host <input id="host" placeholder="g11.local" autocomplete="off" spellcheck="false"></label>
+  <label>Port <input id="port" type="number" min="1" max="65535" placeholder="4466"></label>
+  <label>API token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+  <div class="hint">From <code>castwright-engine control-url</code>, after <code>#token=</code>.</div>
+  <div id="conn" class="status">…</div>
+</fieldset>
+
+<fieldset id="key">
+  <legend>This key</legend>
+  <div data-for="golive">
+    <label>Hold for <select data-setting="holdMs" data-number>
+      <option value="500">0.5 s</option><option value="1000" selected>1 s</option>
+      <option value="1500">1.5 s</option><option value="2000">2 s</option></select></label>
+    <label>End broadcast <input type="checkbox" data-setting="endBroadcast" data-default="true"></label>
+    <div class="hint">Off: ending stops the stream but keeps YouTube's broadcast open.</div>
+  </div>
+  <div data-for="scene slate">
+    <label>Scene <select data-setting="scene" data-list="scenes"></select></label>
+    <label>Transition <select data-setting="transition"><option value="cut">Cut</option><option value="fade">Fade</option></select></label>
+    <label>Fade (ms) <input type="number" min="0" max="10000" step="50" data-setting="durationMs" data-number placeholder="300"></label>
+  </div>
+  <div data-for="mute volume">
+    <label>Strip <select data-setting="source" data-list="strips"></select></label>
+  </div>
+  <div data-for="volume">
+    <label>Does <select data-setting="mode"><option value="up">Volume up</option><option value="down">Volume down</option><option value="mute">Mute</option></select></label>
+    <label>Step (dB) <input type="number" min="0.5" max="12" step="0.5" data-setting="stepDb" data-number placeholder="3"></label>
+  </div>
+  <div data-for="scene slate mute volume">
+    <label>Label <input data-setting="label" placeholder="(name from the engine)"></label>
+  </div>
+  <div data-for="profile">
+    <label>Profile <input data-setting="profile" placeholder="BENCH"></label>
+    <div class="hint">Switching arrives with rig profiles (castwright/castwright#166).</div>
+  </div>
+</fieldset>
+
+<script>
+"use strict";
+let ws, uuid, action, settings = {}, global = {}, lists = { scenes: [], strips: [] };
+const $ = (id) => document.getElementById(id);
+const defaults = { "scene": "", "slate": "brb", "mute": "mic", "volume": "music" };
+
+function send(event, extra) { ws && ws.readyState === 1 && ws.send(JSON.stringify({ event, context: uuid, ...extra })); }
+function kind() { return (action || "").split(".").pop(); }
+
+// Stream Deck calls this to hand the inspector its socket.
+window.connectElgatoStreamDeckSocket = (port, inUuid, registerEvent, _info, actionInfo) => {
+  uuid = inUuid;
+  const a = JSON.parse(actionInfo);
+  action = a.action;
+  settings = a.payload.settings || {};
+  ws = new WebSocket(`ws://127.0.0.1:${port}`);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ event: registerEvent, uuid }));
+    send("getGlobalSettings");
+    ask();
+  };
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.event === "didReceiveGlobalSettings") { global = msg.payload.settings || {}; showGlobal(); setTimeout(ask, 800); }
+    if (msg.event === "didReceiveSettings") { settings = msg.payload.settings || {}; showKey(); }
+    if (msg.event === "sendToPropertyInspector" && msg.payload && msg.payload.event === "engine") engine(msg.payload);
+  };
+  setInterval(ask, 3000);
+  showKey();
+};
+
+function ask() { send("sendToPlugin", { action, payload: { event: "engine" } }); }
+
+function showGlobal() {
+  $("host").value = global.host || "";
+  $("port").value = global.port || "";
+  // The token stays out of the field: a placeholder says one is saved.
+  $("token").value = "";
+  $("token").placeholder = global.token ? "saved — type to replace" : "paste the API token";
+}
+
+function saveGlobal() {
+  const next = { ...global, host: $("host").value.trim(), port: Number($("port").value) || 4466 };
+  const t = $("token").value.trim();
+  if (t) next.token = t;
+  global = next;
+  send("setGlobalSettings", { payload: global });
+  $("token").value = "";
+  $("token").placeholder = global.token ? "saved — type to replace" : "paste the API token";
+  setTimeout(ask, 800);
+}
+for (const id of ["host", "port", "token"]) $(id).addEventListener("change", saveGlobal);
+
+function engine(p) {
+  const el = $("conn");
+  const text = {
+    online: `Connected${p.version ? ` — engine v${p.version}` : ""}`,
+    connecting: "Connecting…",
+    unconfigured: "Set the host and API token.",
+    unauthorized: "The engine refused the API token.",
+    offline: `Offline${p.reason ? ` — ${p.reason}` : ""}`,
+  }[p.conn] || p.conn;
+  el.textContent = text;
+  el.className = "status " + (p.conn === "online" ? "online" : p.conn === "connecting" ? "" : "bad");
+  lists.scenes = (p.scenes || []).map((s) => [s.id, s.name]);
+  lists.strips = (p.strips || []).map((s) => [s, s]);
+  showKey();
+}
+
+function showKey() {
+  const k = kind();
+  for (const box of document.querySelectorAll("[data-for]")) box.hidden = !box.dataset.for.split(" ").includes(k);
+  $("key").hidden = ![...document.querySelectorAll("[data-for]")].some((b) => !b.hidden);
+  for (const el of document.querySelectorAll("[data-setting]")) {
+    const name = el.dataset.setting;
+    let v = settings[name];
+    if (v === undefined && (name === "scene" || name === "source")) v = defaults[k];
+    if (el.dataset.list) {
+      const want = v || "";
+      const opts = lists[el.dataset.list].slice();
+      if (want && !opts.some(([id]) => id === want)) opts.unshift([want, `${want} (not on the engine)`]);
+      if (!want) opts.unshift(["", "— pick —"]);
+      el.replaceChildren(...opts.map(([id, name]) => new Option(name, id, false, id === want)));
+      continue;
+    }
+    if (el.type === "checkbox") el.checked = v === undefined ? el.dataset.default === "true" : !!v;
+    else if (v !== undefined && document.activeElement !== el) el.value = v;
+  }
+}
+
+for (const el of document.querySelectorAll("[data-setting]")) {
+  el.addEventListener("change", () => {
+    const name = el.dataset.setting;
+    let v = el.type === "checkbox" ? el.checked : el.value;
+    if (el.dataset.number) v = v === "" ? undefined : Number(v);
+    settings = { ...settings, [name]: v };
+    if (v === undefined || v === "") delete settings[name];
+    send("setSettings", { payload: settings });
+  });
+}
+</script>
+</body>
+</html>

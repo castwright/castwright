@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Draws the plugin's static icons (action list, default key images) as SVG. The live key faces
+// are drawn at runtime by src/keys/face.ts; these show before the engine answers.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..", "com.castwright.deck.sdPlugin", "imgs");
+
+const glyphs = {
+  golive: `<circle cx="72" cy="72" r="30" fill="#d0021b"/><circle cx="72" cy="72" r="44" fill="none" stroke="#d0021b" stroke-width="8"/>`,
+  scene: `<rect x="26" y="40" width="92" height="64" rx="8" fill="none" stroke="#f2f2f7" stroke-width="8"/><rect x="40" y="54" width="64" height="36" fill="#0a5bd6"/>`,
+  slate: `<rect x="26" y="40" width="92" height="64" rx="8" fill="#7a4f00"/><text x="72" y="84" font-family="Helvetica" font-weight="700" font-size="28" fill="#fff" text-anchor="middle">BRB</text>`,
+  mute: `<rect x="58" y="26" width="28" height="56" rx="14" fill="#f2f2f7"/><path d="M42 70a30 30 0 0 0 60 0" fill="none" stroke="#f2f2f7" stroke-width="8"/><line x1="72" y1="100" x2="72" y2="118" stroke="#f2f2f7" stroke-width="8"/><line x1="30" y1="30" x2="114" y2="114" stroke="#d0021b" stroke-width="10"/>`,
+  volume: `<path d="M30 58h20l26-22v72L50 86H30z" fill="#f2f2f7"/><path d="M90 52a28 28 0 0 1 0 40M102 40a44 44 0 0 1 0 64" fill="none" stroke="#f2f2f7" stroke-width="8"/>`,
+  record: `<circle cx="72" cy="72" r="34" fill="#d0021b"/>`,
+  status: `<path d="M20 76h26l12-30 18 56 14-40 8 14h26" fill="none" stroke="#1e7a3a" stroke-width="10" stroke-linejoin="round"/>`,
+  profile: `<rect x="30" y="36" width="84" height="18" rx="4" fill="#f2f2f7"/><rect x="30" y="64" width="84" height="18" rx="4" fill="#8e8e93"/><rect x="30" y="92" width="84" height="18" rx="4" fill="#8e8e93"/>`,
+};
+
+const wrap = (inner, size, bg) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 144 144">${bg ? `<rect width="144" height="144" fill="${bg}"/>` : ""}${inner}</svg>\n`;
+
+function write(path, text) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+}
+
+for (const [name, g] of Object.entries(glyphs)) {
+  // Action list icon (monochrome-friendly, no background) and the default key image.
+  write(join(root, "actions", name, "icon.svg"), wrap(g, 20));
+  write(join(root, "actions", name, "key.svg"), wrap(g, 72, "#1c1c1e"));
+}
+const logo = `<rect x="14" y="14" width="116" height="116" rx="26" fill="#d0021b"/><text x="72" y="96" font-family="Helvetica" font-weight="800" font-size="72" fill="#fff" text-anchor="middle">C</text>`;
+write(join(root, "plugin", "category.svg"), wrap(`<text x="72" y="104" font-family="Helvetica" font-weight="800" font-size="100" fill="#fff" text-anchor="middle">C</text>`, 28));
+write(join(root, "profile", "icon.svg"), wrap(logo, 72));

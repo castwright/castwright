@@ -1,0 +1,11 @@
+export interface FakeEngine {
+  port: number;
+  state: { problems: unknown[]; refuse: boolean; liveSince: number | null; program: string; [k: string]: unknown };
+  dispatch(method: string, params?: unknown): unknown;
+  emit(event: string, data: unknown): void;
+  pause(): void;
+  resume(): void;
+  kick(): void;
+  close(): Promise<void>;
+}
+export function startFakeEngine(opts?: { port?: number; token?: string; statusEveryMs?: number; scenes?: { id: string; name: string }[] }): Promise<FakeEngine>;

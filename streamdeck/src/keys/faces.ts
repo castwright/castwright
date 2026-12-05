@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// What each key shows for an engine state. Every face handles "not online" first, so no key can
+// show a live, lit or recording state while the engine isn't vouching for it.
+
+import { type EngineState, sceneName, troubled } from "../engine/model.js";
+import { C, type Face, clip, db, elapsed } from "./face.js";
+
+/** The face for any key while the engine isn't online. */
+export function notOnline(s: EngineState, label?: string): Face {
+  const top = label ? clip(label) : "ENGINE";
+  switch (s.conn) {
+    case "unconfigured":
+      return { bg: C.off, fg: C.dim, lines: [top, "SET UP"], border: C.grey };
+    case "unauthorized":
+      return { bg: C.off, fg: C.amberText, lines: [top, "BAD TOKEN"], border: C.amber };
+    case "connecting":
+      return { bg: C.off, fg: C.dim, lines: [top, "CONNECTING"] };
+    default:
+      return { bg: C.off, fg: C.dim, lines: [top, "OFFLINE"], border: C.grey };
+  }
+}
+
+export interface GoLiveView {
+  /** Unix seconds, local clock. */
+  now: number;
+  /** 0–1 while the key is held. */
+  hold?: number;
+  /** A request is in flight. */
+  pending?: "start" | "end";
+  /** A refusal or failure to show for a few seconds. */
+  error?: string;
+}
+
+export function goLive(s: EngineState, v: GoLiveView): Face {
+  if (s.conn !== "online") return notOnline(s, "GO LIVE");
+  if (!s.canGoLive) return { bg: C.off, fg: C.dim, lines: ["GO LIVE", "NO OUTPUTS"] };
+  if (v.pending === "start") return { bg: C.redDark, fg: C.text, lines: ["GOING", "LIVE…"] };
+  if (v.pending === "end") return { bg: C.redDark, fg: C.text, lines: ["ENDING…"] };
+  if (s.live) {
+    const since = s.liveSince ?? v.now;
+    return {
+      bg: C.red,
+      fg: "#fff",
+      lines: ["LIVE", elapsed(v.now - since), v.hold !== undefined ? "HOLD → END" : ""].filter(Boolean),
+      bar: v.hold,
+      barColor: "#fff",
+    };
+  }
+  const fatal = s.preflight?.problems.filter((p) => p.severity === "fatal") ?? [];
+  const warnings = s.preflight?.problems.filter((p) => p.severity === "warning") ?? [];
+  if (v.error) {
+    return { bg: C.redDark, fg: C.amberText, lines: ["REFUSED", clip(v.error)], border: C.red };
+  }
+  const blocked = s.preflight !== undefined && !s.preflight.clear;
+  if (blocked || fatal.length > 0) {
+    return {
+      bg: blocked ? C.redDark : C.off,
+      fg: C.amberText,
+      lines: ["GO LIVE", `⚠ ${fatal.length} FATAL`, clip(fatal[0]?.subject || fatal[0]?.area || "")].filter(Boolean),
+      border: blocked ? C.red : C.amber,
+      bar: v.hold,
+    };
+  }
+  if (warnings.length > 0) {
+    return {
+      bg: C.off,
+      fg: C.text,
+      lines: ["GO LIVE", `${warnings.length} WARNING${warnings.length > 1 ? "S" : ""}`, clip(warnings[0].subject || warnings[0].area)],
+      border: C.amber,
+      bar: v.hold,
+      barColor: C.red,
+    };
+  }
+  return {
+    bg: C.off,
+    fg: C.text,
+    lines: ["GO LIVE", s.preflight ? "READY" : "HOLD"],
+    border: s.preflight ? C.green : undefined,
+    bar: v.hold,
+    barColor: C.red,
+  };
+}
+
+export function scene(s: EngineState, id: string, label?: string): Face {
+  const name = clip(label || (s.conn === "online" ? sceneName(s, id) : id) || "SCENE");
+  if (s.conn !== "online") return notOnline(s, name);
+  if (!id) return { bg: C.off, fg: C.dim, lines: ["SCENE", "PICK ONE"] };
+  if (!s.scenes.some((x) => x.id === id)) return { bg: C.off, fg: C.amberText, lines: [name, "NO SCENE"], border: C.amber };
+  if (s.program === id) {
+    return { bg: s.live ? C.red : C.blue, fg: "#fff", lines: [name, s.live ? "ON AIR" : "PROGRAM"] };
+  }
+  return { bg: C.off, fg: C.dim, lines: [name] };
+}
+
+/** The BRB slate: a scene key that lights amber, and remembers where to go back to. */
+export function slate(s: EngineState, id: string, label?: string): Face {
+  const name = clip(label || "BRB");
+  if (s.conn !== "online") return notOnline(s, name);
+  if (!s.scenes.some((x) => x.id === id)) return { bg: C.off, fg: C.amberText, lines: [name, "NO SCENE"], border: C.amber };
+  if (s.program === id) return { bg: C.slate, fg: "#fff", lines: [name, "ON — PRESS", "TO RETURN"], border: s.live ? C.red : undefined };
+  return { bg: C.off, fg: C.text, lines: [name, "SLATE"] };
+}
+
+export function mute(s: EngineState, source: string, label?: string): Face {
+  const name = clip(label || source.toUpperCase());
+  if (s.conn !== "online") return notOnline(s, name);
+  const st = s.strips[source];
+  if (!st) return { bg: C.off, fg: C.amberText, lines: [name, "NO STRIP"], border: C.amber };
+  return st.mute
+    ? { bg: C.red, fg: "#fff", lines: [name, "MUTED"] }
+    : { bg: C.green, fg: "#fff", lines: [name, "LIVE"] };
+}
+
+export type VolumeMode = "up" | "down" | "mute";
+
+export function volume(s: EngineState, source: string, mode: VolumeMode, label?: string): Face {
+  const name = clip(label || source.toUpperCase());
+  if (s.conn !== "online") return notOnline(s, name);
+  const st = s.strips[source];
+  if (!st) return { bg: C.off, fg: C.amberText, lines: [name, "NO STRIP"], border: C.amber };
+  const arrow = mode === "up" ? "▲ " : mode === "down" ? "▼ " : "";
+  return {
+    bg: st.mute ? C.redDark : C.off,
+    fg: C.text,
+    lines: [`${arrow}${name}`, st.mute ? "MUTED" : db(st.volume)],
+    bar: st.volume / 2,
+    barColor: st.mute ? C.dim : C.green,
+  };
+}
+
+export function record(s: EngineState, now: number, pending = false): Face {
+  if (s.conn !== "online") return notOnline(s, "REC");
+  if (!s.canGoLive) return { bg: C.off, fg: C.dim, lines: ["REC", "NO OUTPUTS"] };
+  if (pending) return { bg: C.redDark, fg: C.text, lines: ["REC", "…"] };
+  if (s.recording) {
+    return { bg: C.redDark, fg: "#fff", lines: ["REC", elapsed(now - (s.recordingSince ?? now))], dot: true, border: C.red };
+  }
+  return { bg: C.off, fg: C.dim, lines: ["REC", "OFF"] };
+}
+
+/** Health at a glance. `page` picks which troubled unit to name when there are several. */
+export function status(s: EngineState, page = 0): Face {
+  if (s.conn !== "online") return notOnline(s);
+  const bad = troubled(s);
+  if (bad.length === 0) {
+    const kbps = Object.values(s.status).reduce((a, u) => a + (u.kbps ?? 0), 0);
+    return {
+      bg: C.green,
+      fg: "#fff",
+      lines: ["OK", s.live && kbps > 0 ? `${Math.round(kbps)} kbps` : s.version ? `v${s.version}` : "ONLINE"],
+    };
+  }
+  const u = bad[page % bad.length];
+  return {
+    bg: C.amber,
+    fg: "#fff",
+    lines: [`${bad.length} DOWN`, clip(u.name), u.state.toUpperCase()],
+  };
+}
+
+export function profile(s: EngineState, name?: string): Face {
+  // Rig profiles land with castwright/castwright#166; until then the key only says so.
+  if (s.conn !== "online") return notOnline(s, "PROFILE");
+  return { bg: C.off, fg: C.dim, lines: ["PROFILE", clip(name || "BENCH"), "SOON"] };
+}
