@@ -79,8 +79,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.release_pr.outputs.branch }}
         run: |
-          pr=$(gh pr view "$BRANCH" -R "$GITHUB_REPOSITORY" --json number,title,headRefOid)
-          head=$(jq -r .headRefOid <<<"$pr")
+          pr=$(gh pr view "$BRANCH" -R "$GITHUB_REPOSITORY" --json number,title)
+          # The branch's tip, from the ref itself: the PR's headRefOid lags behind the
+          # update-branch merge and the Cargo.lock push above, and the dispatched runs check
+          # out whatever the ref points at. Wait until it holds still for a few seconds.
+          tip() { gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha; }
+          head=$(tip)
+          for _ in $(seq 1 12); do
+            sleep 5
+            now=$(tip)
+            [[ "$now" == "$head" ]] && break
+            head=$now
+          done
+          echo "Release PR head: $head"
           gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH"
           gh workflow run commit-checks.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH" -f title="$(jq -r .title <<<"$pr")"
           echo "number=$(jq -r .number <<<"$pr")" >> "$GITHUB_OUTPUT"
@@ -93,7 +104,7 @@ jobs:
               [[ -n "$id" ]] && break
               sleep 5
             done
-            [[ -n "$id" ]] || { echo "$wf never started on $head"; exit 1; }
+            [[ -n "$id" ]] || { echo "$wf never started on $head (the branch is now at $(tip))"; exit 1; }
             gh run watch "$id" -R "$GITHUB_REPOSITORY" --exit-status
             [[ "$wf" == ci.yml ]] && run_ci=$id || run_commits=$id
           done
