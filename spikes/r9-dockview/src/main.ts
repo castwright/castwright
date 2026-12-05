@@ -8,7 +8,10 @@ const loads = () => +(localStorage.getItem("probeLoads") || 0);
 function component(name: string): IContentRenderer {
   const element = document.createElement("div");
   element.style.cssText = "height:100%;color:#ddd;padding:8px;box-sizing:border-box";
-  if (name === "url") {
+  if (name === "url" && new URLSearchParams(location.search).has("child")) {
+    element.id = "chat-slot";
+    element.textContent = "(chat child webview goes here)";
+  } else if (name === "url") {
     const f = document.createElement("iframe");
     f.src = "/probe.html";
     f.style.cssText = "border:0;width:100%;height:100%";
@@ -72,3 +75,32 @@ async function selftest() {
   await invoke("finish");
 }
 if (new URLSearchParams(location.search).has("selftest")) selftest();
+
+// R9-EVT: log input and drag events, to see whether HTML5 drag starts on WebKitGTK.
+for (const t of ["pointerdown", "pointerup", "mousedown", "dragstart", "dragenter", "drop", "dragend"]) {
+  document.addEventListener(t, (e: any) => status(`evt ${t} ${e.target?.className ?? ""} ${e.clientX},${e.clientY}`), true);
+}
+
+// R9-CHILD: with ?child=1 the chat panel is an empty slot and the Rust side lays a native child
+// webview over it. Pop-out reparents that webview into its own window; closing it re-docks.
+if (new URLSearchParams(location.search).has("child")) {
+  let last = "", dragging = false;
+  const place = (force = false) => {
+    const slot = document.getElementById("chat-slot");
+    const r = slot?.getBoundingClientRect();
+    const show = !!slot && !dragging && r!.width > 0 && r!.height > 0 && (slot.checkVisibility?.() ?? true);
+    const key = show ? `${r!.left},${r!.top},${r!.width},${r!.height}` : "hidden";
+    if (key === last && !force) return;
+    last = key;
+    invoke("chat_place", { x: r?.left ?? 0, y: r?.top ?? 0, w: r?.width ?? 0, h: r?.height ?? 0, show })
+      .then((s) => status(`chat ${s} ${key}`)).catch((e) => status(`chat_place: ${e}`));
+  };
+  api.onDidLayoutChange(() => place());
+  api.onDidActivePanelChange(() => place());
+  window.addEventListener("resize", () => place());
+  setInterval(() => place(true), 1000);
+  document.addEventListener("dragstart", () => { dragging = true; place(); }, true);
+  document.addEventListener("dragend", () => { dragging = false; setTimeout(() => place(), 50); }, true);
+  document.getElementById("pop")!.onclick = () => invoke("chat_popout").then(() => { last = ""; status("chat popped out"); }).catch((e) => status(`popout: ${e}`));
+  place();
+}
