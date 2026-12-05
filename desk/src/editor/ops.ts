@@ -4,6 +4,7 @@
 // indices, fresh ids, and copies of items and scenes. Every op goes to `edit.apply`; the engine
 // keeps the undo history, so undo and redo are `edit.undo` and `edit.redo`.
 
+import type { Filter } from "./filters";
 import type { Crop, Scene, SceneItem, Source, Transform } from "./model";
 
 export type ItemPatch = {
@@ -14,6 +15,8 @@ export type ItemPatch = {
   alpha?: number;
   visible?: boolean;
   locked?: boolean;
+  filters?: Filter[];
+  filters_off?: Filter[];
 };
 
 export type Op =
