@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/castwright/castwright/compare/v0.1.4...v0.1.5) (2026-12-05)
+
+
+### Features
+
+* **core:** theme files people can share, checked as data, with a picker on the control page ([3141704](https://github.com/castwright/castwright/commit/3141704b79abcbf61b22e5cd534cfa5ce2d21a49))
+
 ## [0.1.4](https://github.com/castwright/castwright/compare/v0.1.3...v0.1.4) (2026-12-05)
 
 
