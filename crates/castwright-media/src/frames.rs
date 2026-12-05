@@ -14,6 +14,10 @@ use gstreamer::prelude::*;
 /// A source pipeline's latest frame. Holds one sample; the source overwrites it.
 pub type Mailbox = Arc<Mutex<Option<gst::Sample>>>;
 
+/// Called with each new frame instead of putting it in the mailbox: a source host sends its
+/// frames to the engine this way.
+pub type FrameHook = Arc<dyn Fn(gst::Sample) + Send + Sync>;
+
 /// Where to read one source's frames.
 #[derive(Clone)]
 pub enum FrameSource {

@@ -13,6 +13,7 @@ pub mod browser;
 pub mod compositor;
 #[cfg(feature = "gst")]
 pub mod frames;
+pub mod host;
 #[cfg(feature = "gst")]
 pub mod lut;
 #[cfg(feature = "gst")]
@@ -339,6 +340,8 @@ pub struct Context {
     pub frames: std::sync::Arc<frames::FrameRegistry>,
     /// The program for encoders, per size, from the wgpu compositor.
     pub program: std::sync::Arc<frames::ProgramFeeds>,
+    /// Hand each source frame to this instead of the mailbox (a source host).
+    pub on_frame: Option<frames::FrameHook>,
 }
 
 #[cfg(feature = "gst")]
@@ -353,6 +356,7 @@ impl Context {
             )),
             frames: Default::default(),
             program: Default::default(),
+            on_frame: None,
         }
     }
 }
@@ -425,7 +429,9 @@ pub fn source_unit_in(
         )),
     };
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
-    let unit = pipeline::PipelineUnit::new(desc, stall).looping(looping);
+    let unit = pipeline::PipelineUnit::new(desc, stall)
+        .looping(looping)
+        .on_frame(ctx.on_frame.clone());
     // An SRT caller says why it's offline: unreachable, not streaming, or no video.
     if let SourceKind::Srt { uri, .. } = &source.kind
         && let Some((host, port)) = srt::host_port(uri)
