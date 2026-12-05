@@ -474,14 +474,25 @@ impl Document {
     }
 }
 
-/// Write `config` to `path` atomically, keeping the file it replaces as `<path>.bak`.
+/// Write `config` to `path` atomically, keeping the file it replaces as `<path>.bak`. The
+/// file's comments and layout survive wherever the config didn't change ([`crate::keep_layout`]).
 pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
     use std::io::Write;
     let io = |p: &Path| {
         let path = p.display().to_string();
         move |source| ConfigError::Io { path, source }
     };
-    let text = config.to_toml()?;
+    let fresh = config.to_toml()?;
+    // Merge into the file as it stands, keeping its comments and layout, as long as the
+    // result reads back as exactly this config.
+    let text = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|old| {
+            crate::keep_layout::merge(&old, &fresh, |text| {
+                Config::from_toml(text).is_ok_and(|c| c == *config)
+            })
+        })
+        .unwrap_or(fresh);
     let tmp = sibling(path, "tmp");
     let mut f = std::fs::File::create(&tmp).map_err(io(&tmp))?;
     f.write_all(text.as_bytes()).map_err(io(&tmp))?;
