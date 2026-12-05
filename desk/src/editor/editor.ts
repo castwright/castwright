@@ -17,6 +17,10 @@ import {
   addExisting, addNewSource, addScene, duplicateItem, duplicateScene, indexAfterMove, layerToIndex, newSource, NEW_SOURCE_KINDS,
   patchItem, removeItem, reorderLayers, setItem, stepItem, type ItemPatch, type Op, type Step,
 } from "./ops";
+import {
+  addFilter, filterEntries, kindLabel, moveFilter, newFilter, paramValue, removeFilter, setFilterParam, toggleFilter,
+  type FilterEntry, type FilterKind, type FilterParam,
+} from "./filters";
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
@@ -74,6 +78,9 @@ export class SceneEditorPanel implements IContentRenderer {
   private cfg: EditConfig | null = null;
   private sceneId: string | null = null;
   private sel: number | null = null;
+  /** The filter kinds the engine offers, read once (`filters.list`). */
+  private filterKinds: FilterKind[] | null = null;
+  private filterKindsAsked = false;
   private drag: Drag | null = null;
   private nudged: { index: number; rect: Rect; timer: ReturnType<typeof setTimeout> } | null = null;
   private reading: Promise<void> | null = null;
@@ -559,7 +566,122 @@ export class SceneEditorPanel implements IContentRenderer {
     );
     const info = el("p", "ed-info",
       `${itemLabel(item, cfg)}${item.scene ? " (nested scene)" : ""} · ${size ? `picture ${size[0]}×${size[1]}` : "picture size not known yet"}${item.locked ? " · locked on the canvas" : ""}`);
-    this.props.replaceChildren(info, grid, rotation, fit, anchor, opacity, el("h4", undefined, "Crop"), cropGrid, actions);
+    this.props.replaceChildren(info, grid, rotation, fit, anchor, opacity, el("h4", undefined, "Crop"), cropGrid, actions,
+      el("h4", undefined, "Filters"), this.buildFilters(i, item));
+  }
+
+  // ---- the item's filters ----
+
+  private loadFilterKinds(): void {
+    if (this.filterKindsAsked) return;
+    this.filterKindsAsked = true;
+    this.engine.call<{ filters: FilterKind[] }>("filters.list").then((r) => {
+      this.filterKinds = r.filters ?? [];
+      if (this.sel !== null) this.renderProps();
+    }, (err) => {
+      this.filterKindsAsked = false;
+      this.show(`Couldn't read the filter kinds: ${(err as Error).message}`);
+    });
+  }
+
+  private buildFilters(i: number, item: SceneItem): HTMLElement {
+    this.loadFilterKinds();
+    const box = el("div", "ed-filters");
+    if (item.scene) {
+      box.append(el("p", "ed-info", "A nested scene has no filters of its own; put them on its items."));
+      return box;
+    }
+    const kinds = this.filterKinds ?? [];
+    const kindOf = (type: string) => kinds.find((k) => k.type === type);
+    const entries = filterEntries(item);
+    if (!entries.length) box.append(el("p", "ed-info", "No filters."));
+    const ons = entries.filter((e) => e.on).length;
+    for (const e of entries) {
+      const key = `filter-${e.on ? "on" : "off"}-${e.index}`;
+      const row = el("div", "ed-filter" + (e.on ? "" : " off"));
+      const head = el("div", "ed-filter-head");
+      const on = el("input");
+      on.type = "checkbox";
+      on.checked = e.on;
+      on.title = e.on ? "Switch this filter off (kept, not drawn)" : "Switch this filter on";
+      on.setAttribute("aria-label", `${kindLabel(e.filter.type)} on`);
+      on.dataset.field = `${key}-on`;
+      on.onchange = () => this.patch(i, toggleFilter(item, e));
+      const up = button("↑", "Earlier: drawn before the filters below it", () => {
+        const p = moveFilter(item, e, -1);
+        if (p) this.patch(i, p);
+      }, "ed-icon");
+      up.disabled = !e.on || e.index === 0;
+      const down = button("↓", "Later: drawn after the filters above it", () => {
+        const p = moveFilter(item, e, 1);
+        if (p) this.patch(i, p);
+      }, "ed-icon");
+      down.disabled = !e.on || e.index === ons - 1;
+      const remove = button("✕", "Remove this filter", () => this.patch(i, removeFilter(item, e)), "ed-icon");
+      head.append(on, el("span", "ed-name", kindLabel(e.filter.type)), up, down, remove);
+      row.append(head);
+      const kind = kindOf(e.filter.type);
+      if (kind?.about) row.title = kind.about;
+      const fields = el("div", "ed-grid");
+      for (const p of kind?.params ?? []) fields.append(this.filterField(i, item, e, p, key));
+      if (fields.childElementCount) row.append(fields);
+      box.append(row);
+    }
+    // Adding one.
+    const add = el("div", "ed-row");
+    const pick = el("select");
+    pick.setAttribute("aria-label", "Kind of filter");
+    for (const k of kinds) {
+      const o = el("option", undefined, kindLabel(k.type));
+      o.value = k.type;
+      o.title = k.about;
+      pick.append(o);
+    }
+    pick.dataset.field = "filter-add-kind";
+    pick.disabled = !kinds.length;
+    const addBtn = button("Add filter", "Add it after the item's other filters", () => {
+      const kind = kindOf(pick.value);
+      if (!kind) return;
+      // A mask or LUT needs its file before the engine will take it.
+      const need = kind.params.find((p) => p.kind === "path" && (p.default === undefined || p.default === null || p.default === ""));
+      if (need) {
+        this.askFor(`${kindLabel(kind.type)}: ${need.name} on the engine's machine`, "", (v) => {
+          this.patch(i, addFilter(item, newFilter(kind, { [need.name]: v })));
+        });
+        return;
+      }
+      this.patch(i, addFilter(item, newFilter(kind)));
+    });
+    addBtn.disabled = !kinds.length;
+    add.append(pick, addBtn);
+    box.append(add);
+    return box;
+  }
+
+  private filterField(i: number, item: SceneItem, e: FilterEntry, p: FilterParam, key: string): HTMLLabelElement {
+    const l = el("label", "ed-field" + (p.kind === "path" ? " wide" : ""));
+    const input = el("input");
+    const range = p.kind === "number" && p.min !== undefined && p.max !== undefined ? ` (${p.min} to ${p.max})` : "";
+    if (p.kind === "number") {
+      input.type = "number";
+      input.step = "any";
+      if (p.min !== undefined) input.min = String(p.min);
+      if (p.max !== undefined) input.max = String(p.max);
+    } else {
+      input.type = "text";
+      if (p.kind === "color") input.placeholder = "#rrggbb";
+    }
+    input.value = paramValue(e.filter, p);
+    input.title = `${p.name}${range}${p.default !== undefined ? `, default ${String(p.default)}` : ""}`;
+    input.onchange = () => {
+      const patch = setFilterParam(item, e, p, input.value);
+      if (patch) this.patch(i, patch);
+      else { this.show(`${p.name} wants a number${range}.`); this.renderProps(); }
+    };
+    input.onkeydown = (ev) => ev.stopPropagation();
+    input.dataset.field = `${key}-${p.name}`;
+    l.append(el("span", undefined, p.name), input);
+    return l;
   }
 
   // ---- adding things ----
