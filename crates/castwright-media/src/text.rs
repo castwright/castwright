@@ -578,8 +578,9 @@ mod tests {
             Some(store.clone()),
         );
         unit.start().unwrap();
+        // The first draw loads the system's fonts, which takes a while on a cold machine.
         let frame = |unit: &DataUnit| {
-            for _ in 0..100 {
+            for _ in 0..750 {
                 if let Some(s) = unit.mailbox().lock().unwrap().clone() {
                     return s.buffer_owned().unwrap();
                 }

@@ -892,6 +892,14 @@ impl Unit for HostUnit {
             return UnitHealth::Failed(ended(status));
         }
         if heard.gone {
+            // A killed process's socket closes a moment before the process can be reaped:
+            // give it that moment, so the reason says how it ended.
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(10));
+                if let Ok(Some(status)) = child.try_wait() {
+                    return UnitHealth::Failed(ended(status));
+                }
+            }
             return UnitHealth::Failed("the source's process closed its connection".into());
         }
         if heard.at.elapsed() >= SILENT_AFTER {
