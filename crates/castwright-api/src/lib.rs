@@ -75,6 +75,17 @@ pub trait Live: Send + Sync {
     }
 }
 
+/// The stream's title, category and tags on each platform (§2.21). The engine implements it
+/// over the platforms' own APIs, so both calls block.
+pub trait StreamInfo: Send + Sync {
+    /// What each platform says now, by platform: `{"twitch": {"title": …, "category": …,
+    /// "tags": […], "language": …}}`. A platform that can't be read is `{"error": "…"}`.
+    fn get(&self) -> serde_json::Value;
+    /// Change what `change` names, by platform (`{"twitch": {"title": "…"}}`); fields left out
+    /// stay. Returns what the platforms say afterwards. An error says which platform and why.
+    fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String>;
+}
+
 /// Stills from sources (obs-websocket's `GetSourceScreenshot`). The engine implements this over
 /// the frames the compositor reads, so a screenshot costs the source nothing.
 pub trait Screenshots: Send + Sync {
@@ -247,6 +258,7 @@ pub(crate) struct AppState {
     screenshots: Option<Arc<dyn Screenshots>>,
     scene_items: Option<Arc<dyn SceneItems>>,
     editor: Option<Arc<dyn Editor>>,
+    stream_info: Option<Arc<dyn StreamInfo>>,
     data: Option<Arc<DataStore>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
@@ -302,6 +314,8 @@ pub struct Controls {
     pub screenshots: Option<Arc<dyn Screenshots>>,
     pub scene_items: Option<Arc<dyn SceneItems>>,
     pub editor: Option<Arc<dyn Editor>>,
+    /// The stream's title, category and tags on the platforms.
+    pub stream_info: Option<Arc<dyn StreamInfo>>,
     /// The data channel: live values from benchhud and API clients.
     pub data: Option<Arc<DataStore>>,
     /// When set, every control route and the WebSocket need this token
@@ -395,6 +409,32 @@ impl AppState {
             .await
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(preflight_json(&report))
+    }
+
+    /// What the platforms say the stream is called. Asks them, so it blocks.
+    async fn get_stream_info(&self) -> Reply {
+        let i = self
+            .stream_info
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no platform sign-ins"))?;
+        tokio::task::spawn_blocking(move || i.get())
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    }
+
+    /// Change the stream's title, category or tags; a refusal (a bad tag, an unknown category,
+    /// a platform saying no) is a 400 with the reason. Announced as `stream-info`.
+    async fn set_stream_info(&self, change: serde_json::Value) -> Reply {
+        let i = self
+            .stream_info
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no platform sign-ins"))?;
+        let after = tokio::task::spawn_blocking(move || i.set(change))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        self.emit("stream-info", after.clone());
+        Ok(after)
     }
 
     /// Going live resolves stream keys and builds pipelines, so it blocks: run it off the
@@ -604,6 +644,7 @@ impl Api {
                 screenshots: controls.screenshots,
                 scene_items: controls.scene_items,
                 editor: controls.editor,
+                stream_info: controls.stream_info,
                 data: controls.data,
                 events,
                 token: controls.token.map(Arc::from),
@@ -672,6 +713,15 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/live/preflight",
             get(|State(s): State<AppState>| async move { s.preflight().await.map(Json) }),
+        )
+        .route(
+            "/stream-info",
+            get(|State(s): State<AppState>| async move { s.get_stream_info().await.map(Json) })
+                .post(
+                    |State(s): State<AppState>, Json(change): Json<serde_json::Value>| async move {
+                        s.set_stream_info(change).await.map(Json)
+                    },
+                ),
         )
         .route(
             "/record",
@@ -1108,6 +1158,68 @@ mod tests {
                 refuse: true,
             }
         }
+    }
+
+    struct FakeInfo(Mutex<serde_json::Value>);
+    impl StreamInfo for FakeInfo {
+        fn get(&self) -> serde_json::Value {
+            self.0.lock().unwrap().clone()
+        }
+        fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String> {
+            let title = change["twitch"]["title"]
+                .as_str()
+                .ok_or("twitch: the title can't be empty")?;
+            self.0.lock().unwrap()["twitch"]["title"] = title.into();
+            Ok(self.get())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_info_reads_and_changes_the_title() {
+        let info = Arc::new(FakeInfo(Mutex::new(
+            serde_json::json!({"twitch": {"title": "old", "category": "Science & Technology"}}),
+        )));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    stream_info: Some(info.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (code, json) = call(
+            app(),
+            Request::get("/stream-info").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["twitch"]["title"], "old");
+        let (code, json) = call(
+            app(),
+            post(
+                "/stream-info",
+                serde_json::json!({"twitch": {"title": "new"}}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["twitch"]["title"], "new");
+        assert_eq!(json["twitch"]["category"], "Science & Technology");
+        let (code, json) = call(
+            app(),
+            post("/stream-info", serde_json::json!({"twitch": {}})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(json["error"].as_str().unwrap().contains("title"), "{json}");
+        // Without sign-ins there's nothing to ask.
+        let (code, _) = call(
+            router(),
+            Request::get("/stream-info").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

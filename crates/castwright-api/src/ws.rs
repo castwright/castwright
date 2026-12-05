@@ -10,13 +10,14 @@
 //!
 //! Methods: `status.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
-//! problem, unless `force`), `live.preflight`, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?},
+//! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
+//! {twitch: {title?, category?, tags?, language?}}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?},
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting), `program.scene`, `live`,
-//! `preflight` (each go-live's checks),
+//! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
 //! `audio.strip` (whoever made the change, HTTP or WebSocket), `status` every second
 //! (units, destination health, stats), and `audio.meters` ten times a second ({source: peak dBFS}).
 
@@ -82,6 +83,8 @@ impl AppState {
                 self.set_live(r.live, r.end_broadcast, r.force).await
             }
             "live.preflight" => self.preflight().await,
+            "stream-info.get" => self.get_stream_info().await,
+            "stream-info.set" => self.set_stream_info(params(p)?).await,
             "edit.get" => self.get_edit(),
             "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,
             "edit.undo" => self.edit(crate::Edit::Undo).await,
