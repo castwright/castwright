@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The theme dialog and editor. Like the rest of the desk, only --cw-* colours. */
+.card.themes-card { max-width: 720px; max-height: calc(100vh - 40px); overflow: auto; }
+.themes-card h2 { font-size: .95rem; font-weight: 600; margin: 0; }
+.theme-list { display: grid; gap: .35rem; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.card .theme-item { justify-self: stretch; min-height: 54px; padding: .45rem .7rem; text-align: left;
+  display: flex; flex-direction: column; justify-content: center; gap: .1rem; border-radius: var(--cw-radius); }
+.theme-item[aria-checked="true"] { border-color: var(--cw-accent); background: var(--cw-accent-soft); box-shadow: inset 3px 0 0 var(--cw-accent); }
+.theme-name { font-weight: 600; }
+.theme-meta, .theme-hint { color: var(--cw-muted); font-size: .82em; font-weight: 400; }
+.theme-hint { margin: 0; }
+.theme-why { color: var(--cw-danger); font-size: .8em; font-weight: 400; }
+.theme-item:disabled { opacity: .75; }
+.theme-tools, .theme-foot, .theme-url { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.theme-url input { flex: 1; min-width: 12rem; }
+.theme-status { min-height: 1.2em; color: var(--cw-ok); font-size: .9em; }
+.theme-status.bad { color: var(--cw-danger); }
+.theme-add { display: grid; gap: .5rem; padding-top: .6rem; border-top: 1px solid var(--cw-border); }
+.theme-drop { padding: .8rem; border: 2px dashed var(--cw-control-border); border-radius: var(--cw-radius);
+  color: var(--cw-muted); display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.theme-drop.over { border-color: var(--cw-accent); background: var(--cw-accent-soft); }
+.card .theme-drop button { min-height: 30px; }
+.theme-result { display: grid; gap: .4rem; }
+.theme-ok { color: var(--cw-ok); }
+.theme-problems { margin: 0; padding-left: 1.2rem; color: var(--cw-danger); font-size: .9em; }
+.theme-problems-box { display: grid; gap: .4rem; }
+.theme-editor { display: grid; gap: .8rem; }
+.theme-tokens { display: grid; gap: .4rem; }
+.theme-tokens summary { cursor: pointer; font-weight: 600; }
+.theme-grid { display: grid; gap: .4rem .8rem; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.theme-field { display: grid; gap: .15rem; font-size: .85em; color: var(--cw-muted); }
+.theme-value { display: flex; gap: .3rem; align-items: center; }
+.card .theme-field input, .card .theme-field select, .themes-card textarea { min-height: 32px; width: 100%; padding: .3em .5em;
+  border-radius: var(--cw-radius-control); border: 1px solid var(--cw-control-border); background: var(--cw-control-bg);
+  color: var(--cw-fg); font: 12.5px var(--cw-font-mono); }
+.card .theme-value input[type="color"] { flex: none; width: 34px; padding: 2px; cursor: pointer; }
+.themes-card textarea { resize: vertical; }

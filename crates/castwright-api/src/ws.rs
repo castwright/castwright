@@ -62,6 +62,11 @@ struct StripParams {
     change: StripChange,
 }
 
+#[derive(Deserialize)]
+struct IdParams {
+    id: String,
+}
+
 fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
     let p = if p.is_null() {
         serde_json::json!({})
@@ -111,6 +116,13 @@ impl AppState {
                 let StripParams { source, change } = params(p)?;
                 self.set_strip(&source, change)
             }
+            "themes.list" => Ok(self.themes()),
+            "themes.get" => {
+                let IdParams { id } = params(p)?;
+                self.theme_get(&id)
+            }
+            "themes.check" => self.theme_check(&params(p)?),
+            "themes.install" => self.theme_install(&params(p)?),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }

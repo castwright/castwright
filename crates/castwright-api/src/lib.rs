@@ -303,6 +303,31 @@ pub(crate) struct AppState {
     themes_dir: Option<Arc<std::path::Path>>,
 }
 
+/// A theme to check or install: the id it would be saved under and the file's text.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ThemeText {
+    pub id: String,
+    pub text: String,
+    /// Install over a user theme with the same id.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// `themes.get`'s `tokens`: each token's table, key and CSS variable, in order.
+fn theme_tokens_json() -> serde_json::Value {
+    castwright_core::theme::tokens()
+        .into_iter()
+        .map(|(table, key, var)| serde_json::json!({ "table": table, "key": key, "var": var }))
+        .collect()
+}
+
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 /// `POST /data` and `data.set`: set one live value.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct DataSet {
@@ -745,12 +770,105 @@ impl AppState {
         serde_json::json!({ "themes": themes })
     }
 
-    /// `GET /themes/<id>.css`: a valid theme as a stylesheet of `--cw-*` variables.
-    fn theme_css(&self, file: &str) -> Result<axum::response::Response, ApiError> {
+    /// A theme by id: the first with it, so a user file that takes a built-in's name (listed
+    /// as invalid) never replaces the built-in.
+    fn theme_entry(&self, id: &str) -> Result<castwright_core::theme::Entry, ApiError> {
+        self.theme_entries()
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| ApiError::not_found(format!("no theme `{id}`")))
+    }
+
+    /// `themes.get`: one theme in full, for the desk's picker and editor: its listing, the
+    /// file as written, every `--cw-*` value (its base's for those it leaves out) and its CSS.
+    fn theme_get(&self, id: &str) -> Reply {
+        let entry = self.theme_entry(id)?;
+        let mut v = serde_json::to_value(entry.listing()).unwrap_or_default();
+        v["source"] = entry.source.clone().into();
+        v["tokens"] = theme_tokens_json();
+        if let Ok(t) = &entry.theme {
+            v["vars"] = serde_json::to_value(t.all_vars()).unwrap_or_default();
+            v["own"] = serde_json::to_value(&t.vars).unwrap_or_default();
+            v["css"] = t.css.clone().into();
+            v["stylesheet"] = t.to_css().into();
+        }
+        Ok(v)
+    }
+
+    /// `POST /themes/check` and `themes.check`: would this theme be accepted? A refusal isn't
+    /// an error here: the answer says why, in plain words, and a good theme comes back as the
+    /// stylesheet it makes, so the desk can preview it before it's saved.
+    fn theme_check(&self, req: &ThemeText) -> Reply {
+        Ok(
+            match castwright_core::theme::check_import(&req.id, &req.text) {
+                Ok(t) => serde_json::json!({
+                    "ok": true,
+                    "problems": [],
+                    "name": t.meta.name,
+                    "exists": self.theme_entries().iter().any(|e| e.id == req.id),
+                    "stylesheet": t.to_css(),
+                }),
+                Err(problems) => serde_json::json!({ "ok": false, "problems": problems }),
+            },
+        )
+    }
+
+    /// `POST /themes/install` and `themes.install`: check a theme and save it as a user theme.
+    fn theme_install(&self, req: &ThemeText) -> Reply {
+        use castwright_core::theme::{InstallError, install};
+        let dir = self
+            .themes_dir
+            .as_deref()
+            .ok_or_else(|| ApiError::not_found("this engine has no user themes folder"))?;
+        let t = install(dir, &req.id, &req.text, req.replace).map_err(|e| {
+            let code = match e {
+                InstallError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                InstallError::Exists(_) | InstallError::Full => StatusCode::CONFLICT,
+                InstallError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            ApiError::new(code, upper_first(&e.to_string()))
+        })?;
+        self.emit("themes.changed", serde_json::json!({ "id": t.id }));
+        self.theme_get(&t.id)
+    }
+
+    /// `GET /themes/<id>.css`: a valid theme as a stylesheet of `--cw-*` variables, or
+    /// `GET /themes/<id>.cwtheme.toml`: the file as written, to share.
+    fn theme_file(&self, file: &str) -> Result<axum::response::Response, ApiError> {
         use axum::response::IntoResponse;
-        let id = file
-            .strip_suffix(".css")
-            .ok_or_else(|| ApiError::not_found("themes are served as `/themes/<id>.css`"))?;
+        if let Some(id) = file.strip_suffix(castwright_core::theme::EXTENSION) {
+            let entry = self.theme_entry(id)?;
+            let text = entry
+                .source
+                .ok_or_else(|| ApiError::not_found(format!("theme `{id}` can't be read")))?;
+            return Ok((
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; charset=utf-8".to_string(),
+                    ),
+                    (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!(
+                            "attachment; filename=\"{id}{}\"",
+                            castwright_core::theme::EXTENSION
+                        ),
+                    ),
+                ],
+                text,
+            )
+                .into_response());
+        }
+        let id = file.strip_suffix(".css").ok_or_else(|| {
+            ApiError::not_found(
+                "themes are served as `/themes/<id>.css` or `/themes/<id>.cwtheme.toml`",
+            )
+        })?;
         let entries = self.theme_entries();
         // The first with this id: built-ins come first, so a user file that takes a
         // built-in's name (listed as invalid) never replaces it.
@@ -993,11 +1111,27 @@ fn native_router(state: AppState) -> Router {
             get(|State(s): State<AppState>| async move { Json(s.themes()) }),
         )
         .route(
+            "/themes/check",
+            post(
+                |State(s): State<AppState>, Json(req): Json<ThemeText>| async move {
+                    s.theme_check(&req).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/themes/install",
+            post(
+                |State(s): State<AppState>, Json(req): Json<ThemeText>| async move {
+                    s.theme_install(&req).map(Json)
+                },
+            ),
+        )
+        .route(
             "/themes/{file}",
             get(
                 |State(s): State<AppState>,
                  axum::extract::Path(file): axum::extract::Path<String>| async move {
-                    s.theme_css(&file)
+                    s.theme_file(&file)
                 },
             ),
         )
