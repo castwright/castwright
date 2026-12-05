@@ -13,7 +13,7 @@ workspace = true
 [features]
 # GStreamer-backed units. Off by default so the workspace builds on machines without GStreamer;
 # the engine turns it on for Linux.
-gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-allocators", "dep:castwright-compositor", "dep:libloading", "dep:ashpd", "dep:tokio"]
+gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-allocators", "dep:castwright-compositor", "dep:libloading", "dep:ashpd", "dep:tokio", "dep:cosmic-text", "dep:image"]
 
 [dependencies]
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast"], optional = true }
@@ -26,6 +26,9 @@ gstreamer-app = { version = "0.24.5", optional = true }
 gstreamer-video = { version = "0.24", features = ["v1_24"], optional = true }
 gstreamer-allocators = { version = "0.24", optional = true }
 libloading = { version = "0.8", optional = true }
+# Data-bound text and images (§2.13).
+cosmic-text = { version = "0.19", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Sockets, fd passing and shared memory between the engine and its source hosts.

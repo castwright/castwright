@@ -202,6 +202,51 @@ pub enum SourceKind {
         #[serde(default = "default_pattern_fps")]
         fps: u32,
     },
+    /// Text with live values from the data channel: `{{psu.power}} W`. Only keys the on-air
+    /// whitelist allows are filled in; any other shows blank. Drawn again whenever a value it
+    /// shows changes.
+    Text {
+        text: String,
+        width: u32,
+        height: u32,
+        /// Font size in pixels.
+        #[serde(default = "default_text_size")]
+        size: f32,
+        /// `#rrggbb` or `#rrggbbaa`.
+        #[serde(default = "default_text_color")]
+        color: String,
+        /// A font family installed on this machine; the system's sans-serif otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<String>,
+        /// Fills the box behind the text; transparent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<String>,
+        #[serde(default)]
+        align: TextAlign,
+    },
+    /// A picture whose address is a data-channel value, like now playing's artwork. Fitted
+    /// into the box; blank while the value is empty or the key isn't allowed on air.
+    DataImage {
+        key: String,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+fn default_text_size() -> f32 {
+    48.0
+}
+fn default_text_color() -> String {
+    "#ffffff".into()
 }
 
 fn default_pattern() -> String {
@@ -720,7 +765,34 @@ pub enum OutputKind {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_color;
+    use super::*;
+
+    #[test]
+    fn text_and_data_image_sources_read_with_defaults() {
+        let s: Source = serde_json::from_value(serde_json::json!({
+            "id": "watts", "name": "Watts", "kind": "text", "text": "{{psu.watts}} W", "width": 400, "height": 80,
+        }))
+        .unwrap();
+        assert_eq!(
+            s.kind,
+            SourceKind::Text {
+                text: "{{psu.watts}} W".into(),
+                width: 400,
+                height: 80,
+                size: 48.0,
+                color: "#ffffff".into(),
+                font: None,
+                background: None,
+                align: TextAlign::Left,
+            }
+        );
+        assert!(s.kind.has_video());
+        let art: Source = serde_json::from_value(serde_json::json!({
+            "id": "art", "name": "Art", "kind": "data-image", "key": "nowplaying.art", "width": 300, "height": 300,
+        }))
+        .unwrap();
+        assert!(matches!(art.kind, SourceKind::DataImage { .. }));
+    }
 
     #[test]
     fn colours_parse_to_gstreamer_argb() {

@@ -539,13 +539,20 @@ impl Config {
         }
 
         for src in &self.sources {
-            if let crate::model::SourceKind::Color { color } = &src.kind
-                && crate::model::parse_color(color).is_none()
-            {
-                problems.push(Problem::BadColor {
-                    source: src.id.clone(),
-                    color: color.clone(),
-                });
+            let colors: Vec<&String> = match &src.kind {
+                crate::model::SourceKind::Color { color } => vec![color],
+                crate::model::SourceKind::Text {
+                    color, background, ..
+                } => std::iter::once(color).chain(background).collect(),
+                _ => vec![],
+            };
+            for color in colors {
+                if crate::model::parse_color(color).is_none() {
+                    problems.push(Problem::BadColor {
+                        source: src.id.clone(),
+                        color: color.clone(),
+                    });
+                }
             }
         }
 
