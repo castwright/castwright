@@ -719,11 +719,19 @@ impl AppState {
         Ok(data)
     }
 
+    /// Names for what's running now: the editor's, when edits can change them.
+    pub(crate) fn get_catalog(&self) -> Catalog {
+        self.editor
+            .as_ref()
+            .and_then(|e| e.catalog())
+            .unwrap_or_else(|| (*self.catalog).clone())
+    }
+
     /// Everything a client needs to draw itself, sent when it connects.
     fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "version": castwright_core::VERSION,
-            "catalog": self.editor.as_ref().and_then(|e| e.catalog()).unwrap_or_else(|| (*self.catalog).clone()),
+            "catalog": self.get_catalog(),
             "profiles": self.get_profiles().ok(),
             "stream_type": self.get_stream_type().ok(),
             "program": self.get_program().ok(),

@@ -122,6 +122,42 @@ describe("Engine", () => {
     expect(changes).toEqual(["phase", "all", "profile", "layout", "edited"]);
   });
 
+  it("reads the scene list and names again after an edit, so a new scene shows up", async () => {
+    const { e, sockets, changes } = setup();
+    e.start();
+    sockets[0].open();
+    sockets[0].receive({ event: "hello", data: {
+      program: { scene: "scope", scenes: ["scope"] },
+      catalog: { scenes: [{ id: "scope", name: "Scope Camera" }], units: [] },
+    } });
+    sockets[0].receive({ event: "scene.edited", data: { change: { seq: 4 }, state: { seq: 4 } } });
+    const calls = sockets[0].sent.filter((m) => m.method === "program.get" || m.method === "catalog.get");
+    expect(calls.map((m) => m.method).sort()).toEqual(["catalog.get", "program.get"]);
+    for (const m of calls) {
+      sockets[0].receive(m.method === "program.get"
+        ? { id: m.id, result: { scene: "scope", scenes: ["scope", "by-hand"] } }
+        : { id: m.id, result: { scenes: [{ id: "scope", name: "Scope Camera" }, { id: "by-hand", name: "By hand" }], units: [] } });
+    }
+    await vi.waitFor(() => expect(changes.at(-1)).toBe("program"));
+    expect(e.state.program?.scenes).toEqual(["scope", "by-hand"]);
+    expect(e.sceneName("by-hand")).toBe("By hand");
+  });
+
+  it("still refreshes the scene list from an engine without catalog.get", async () => {
+    const { e, sockets } = setup();
+    e.start();
+    sockets[0].open();
+    sockets[0].receive({ event: "hello", data: { program: { scene: "a", scenes: ["a"] } } });
+    sockets[0].receive({ event: "scene.edited", data: {} });
+    for (const m of sockets[0].sent.filter((m) => m.method === "program.get" || m.method === "catalog.get")) {
+      sockets[0].receive(m.method === "program.get"
+        ? { id: m.id, result: { scene: "a", scenes: ["a", "b"] } }
+        : { id: m.id, error: { message: "unknown method" } });
+    }
+    await vi.waitFor(() => expect(e.state.program?.scenes).toEqual(["a", "b"]));
+    expect(e.sceneName("b")).toBe("b");
+  });
+
   it("follows the stream type's layout and reloads only when it changes", () => {
     const { e, sockets, changes } = setup();
     e.start();

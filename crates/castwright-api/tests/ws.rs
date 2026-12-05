@@ -209,6 +209,9 @@ async fn requests_get_replies_and_changes_reach_every_client() {
     );
     assert_eq!(hello["data"]["catalog"]["units"][0]["role"], "output");
     next(&mut b, |v| v["event"] == "hello").await;
+    // The same names on request, for clients that refresh after an edit.
+    let c = call(&mut a, 9, "catalog.get", json!({})).await;
+    assert_eq!(c["result"], hello["data"]["catalog"]);
 
     let r = call(&mut a, 1, "program.switch", json!({"scene": "overhead"})).await;
     assert_eq!(r["result"]["scene"], "overhead");

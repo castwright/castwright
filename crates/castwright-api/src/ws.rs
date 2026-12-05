@@ -8,7 +8,7 @@
 //! ← {"event": "program.scene", "data": {"scene": "overhead"}}
 //! ```
 //!
-//! Methods: `status.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
+//! Methods: `status.get`, `catalog.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
@@ -81,6 +81,7 @@ impl AppState {
         match method {
             "status.get" => Ok(self.status()),
             "filters.list" => Ok(crate::filter_kinds()),
+            "catalog.get" => Ok(serde_json::to_value(self.get_catalog()).unwrap_or_default()),
             "program.get" => self.get_program(),
             "program.switch" => self.switch(params(p)?),
             "live.get" => self.get_live(),
