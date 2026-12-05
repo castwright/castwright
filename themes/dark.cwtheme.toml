@@ -1,0 +1,48 @@
+# Castwright's built-in dark theme: the control page's own dark look.
+# Copy this file to make your own (see README.md in this folder).
+name = "Dark"
+author = "Castwright"
+version = "1.0.0"
+license = "CC0-1.0"
+description = "Castwright's own dark look."
+base = "dark"
+
+[colors]
+bg = "#151517"
+panel = "#1f1f22"
+border = "#3a3a40"
+fg = "#ececef"
+muted = "#a3a3ab"
+control-bg = "#2a2a2e"
+control-border = "#55555d"
+control-hover = "#34343a"
+accent = "#8fb0ff"
+accent-soft = "#24345c"
+danger = "#ff9a92"
+danger-soft = "#4a1f1c"
+warning = "#ffc66b"
+warning-soft = "#3d2e10"
+warning-border = "#f59e0b"
+ok = "#7fd6a0"
+ok-soft = "#173624"
+backdrop = "rgba(0, 0, 0, .45)"
+shadow = "rgba(0, 0, 0, .35)"
+track = "#2e2e33"
+live = "#d93a3f"
+live-deep = "#a8242a"
+on-live = "#ffffff"
+meter-ok = "#2fb46c"
+meter-warn = "#f0a020"
+meter-hot = "#e5484d"
+
+[fonts]
+ui = ["Inter", "Avenir", "Helvetica", "Arial", "sans-serif"]
+mono = ["ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"]
+
+[radii]
+panel = "8px"
+control = "6px"
+
+[spacing]
+gap = ".75rem"
+pad = ".85rem"

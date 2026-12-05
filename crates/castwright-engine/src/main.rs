@@ -431,6 +431,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let token = castwright_engine::api_token::load_or_create(&token_path)
         .map_err(|e| format!("API token at {}: {e}", token_path.display()))?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    let themes_dir = castwright_engine::themes::dir();
+    if let Some(d) = &themes_dir {
+        info!(themes = %d.display(), "user themes folder");
+    }
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
     let report = status.clone();
@@ -462,6 +466,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             data: Some(data),
             token: Some(token),
             catalog,
+            themes_dir,
         },
     );
     if let Some(router) = obs_websocket(&api).await {

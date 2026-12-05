@@ -10,7 +10,9 @@
 <style>
   /* Burnwright's design language: every colour is one of these, light first and dark when
      the system asks for it. Rules below use them and define no colours of their own, except
-     the on-air red and the meter, which read the same in both looks. */
+     the on-air red and the meter, which read the same in both looks. A theme
+     (themes/*.cwtheme.toml, castwright/castwright#167) sets the same variables in #cw-theme
+     below; the built-in dark and light themes are exactly these values. */
   :root {
     --cw-bg: #f1f1f4; --cw-panel: #ffffff; --cw-border: #d2d2d8; --cw-fg: #1d1d1f; --cw-muted: #5c5c63;
     --cw-control-bg: #ffffff; --cw-control-border: #b9b9c2; --cw-control-hover: #f0f2f8;
@@ -22,7 +24,10 @@
     --cw-track: #e4e4e8;
     --cw-live: #d93a3f; --cw-live-deep: #a8242a; --cw-on-live: #ffffff;
     --cw-meter-ok: #2fb46c; --cw-meter-warn: #f0a020; --cw-meter-hot: #e5484d;
-    --radius: 8px;
+    --cw-font: Inter, Avenir, Helvetica, Arial, sans-serif;
+    --cw-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --cw-radius: 8px; --cw-radius-control: 6px;
+    --cw-gap: .75rem; --cw-pad: .85rem;
     color-scheme: light;
   }
   @media (prefers-color-scheme: dark) {
@@ -41,14 +46,14 @@
 
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--cw-bg); color: var(--cw-fg);
-    font: 400 14px/1.45 Inter, Avenir, Helvetica, Arial, sans-serif;
+    font: 400 14px/1.45 var(--cw-font);
     font-synthesis: none; text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
     -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
   body { padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
     max(20px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
   button, input { font: inherit; color: inherit; }
-  button { font-weight: 500; cursor: pointer; touch-action: manipulation; border-radius: 6px;
+  button { font-weight: 500; cursor: pointer; touch-action: manipulation; border-radius: var(--cw-radius-control);
     border: 1px solid var(--cw-control-border); background: var(--cw-control-bg); }
   button:hover:not(:disabled) { background-color: var(--cw-control-hover); border-color: var(--cw-accent); }
   button:disabled { opacity: .5; cursor: default; }
@@ -62,13 +67,16 @@
   header { display: flex; align-items: center; gap: .5rem .75rem; flex-wrap: wrap; margin-bottom: .75rem; }
   .brand { font-size: 1.05rem; font-weight: 600; letter-spacing: .01em; margin-right: .25rem; }
   .conn, .stats > span { display: inline-flex; align-items: center; gap: .45em; padding: .15em .6em;
-    border: 1px solid var(--cw-border); border-radius: 6px; background: var(--cw-panel);
+    border: 1px solid var(--cw-border); border-radius: var(--cw-radius-control); background: var(--cw-panel);
     color: var(--cw-muted); font-size: .9em; white-space: nowrap; }
   .stats > span:empty { display: none; }
   .dot { width: .6em; height: .6em; border-radius: 50%; background: var(--cw-control-border); }
   .conn.up .dot { background: var(--cw-ok); }
   .conn.down { border-color: var(--cw-danger); background: var(--cw-danger-soft); color: var(--cw-danger); }
   .conn.down .dot { background: var(--cw-danger); }
+  .theme-pick { min-height: 28px; padding: 0 .4em; border-radius: var(--cw-radius-control);
+    border: 1px solid var(--cw-control-border); background: var(--cw-control-bg); color: var(--cw-fg); font: inherit; font-size: .9em; }
+  #theme-error { margin-bottom: .75rem; }
   .stats { margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
   .gauge .bar { width: 80px; height: 6px; border-radius: 3px; background: var(--cw-track); overflow: hidden; position: relative; }
   .gauge .fill { position: absolute; inset: 0 auto 0 0; background: var(--cw-accent); opacity: .45; }
@@ -77,14 +85,14 @@
   .gauge.hot .fill, .gauge.hot .own { background: var(--cw-warning-border); }
 
   /* ---- layout ---- */
-  main { display: grid; gap: .75rem; grid-template-columns: minmax(0, 1.6fr) minmax(17rem, 1fr); }
+  main { display: grid; gap: var(--cw-gap); grid-template-columns: minmax(0, 1.6fr) minmax(17rem, 1fr); }
   @media (max-width: 56rem) { main { grid-template-columns: minmax(0, 1fr); } }
-  .col { display: grid; gap: .75rem; align-content: start; min-width: 0; }
-  section { background: var(--cw-panel); border: 1px solid var(--cw-border); border-radius: var(--radius); padding: .85rem; min-width: 0; }
+  .col { display: grid; gap: var(--cw-gap); align-content: start; min-width: 0; }
+  section { background: var(--cw-panel); border: 1px solid var(--cw-border); border-radius: var(--cw-radius); padding: var(--cw-pad); min-width: 0; }
 
   /* ---- go live: hold to act ---- */
   .golive { display: grid; gap: .6rem; }
-  .hold { position: relative; overflow: hidden; width: 100%; min-height: 76px; border-radius: var(--radius);
+  .hold { position: relative; overflow: hidden; width: 100%; min-height: 76px; border-radius: var(--cw-radius);
     border: 2px solid var(--cw-live); background: var(--cw-control-bg); color: var(--cw-live);
     font-size: 1.4rem; font-weight: 700; letter-spacing: .02em; user-select: none; -webkit-user-select: none; }
   .hold:hover:not(:disabled) { border-color: var(--cw-live); background: var(--cw-danger-soft); }
@@ -113,7 +121,7 @@
   .seg button:hover:not(:disabled) { border-color: transparent; background: transparent; color: var(--cw-fg); }
   .seg button.on, .seg button.on:hover:not(:disabled) { border-color: var(--cw-border); background: var(--cw-panel); color: var(--cw-fg); }
   .scenes { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
-  .scene { min-height: 80px; padding: .6rem .7rem; border-radius: var(--radius); text-align: left;
+  .scene { min-height: 80px; padding: .6rem .7rem; border-radius: var(--cw-radius); text-align: left;
     display: flex; flex-direction: column; justify-content: space-between; gap: .4rem; }
   .scene .tag { align-self: flex-start; padding: 0 .35em; border: 1px solid transparent; border-radius: 4px;
     font-size: .7rem; font-weight: 700; letter-spacing: .06em; color: transparent; }
@@ -148,7 +156,7 @@
   .row .meta { grid-column: 1 / -1; color: var(--cw-muted); font-size: .85em; }
   .row .meta:empty { display: none; }
   .pill { display: inline-flex; align-items: center; gap: .4em; padding: .05em .55em; border: 1px solid var(--cw-border);
-    border-radius: 6px; font-size: .8rem; font-weight: 600; color: var(--cw-muted); white-space: nowrap; }
+    border-radius: var(--cw-radius-control); font-size: .8rem; font-weight: 600; color: var(--cw-muted); white-space: nowrap; }
   .pill::before { content: ""; width: .5em; height: .5em; border-radius: 50%; background: currentColor; opacity: .9; }
   .pill.live { border-color: transparent; background: var(--cw-ok-soft); color: var(--cw-ok); }
   .pill.stalled, .pill.starting { border-color: transparent; background: var(--cw-warning-soft); color: var(--cw-warning); }
@@ -157,7 +165,7 @@
 
   /* ---- preflight ---- */
   .preflight { list-style: none; margin: 0; padding: 0; display: grid; gap: .3rem; font-size: .92em; }
-  .preflight li { padding: .35rem .6rem; border-radius: 6px; border-left: 3px solid; }
+  .preflight li { padding: .35rem .6rem; border-radius: var(--cw-radius-control); border-left: 3px solid; }
   .preflight li.fatal { border-color: var(--cw-danger); background: var(--cw-danger-soft); }
   .preflight li.warning { border-color: var(--cw-warning); background: var(--cw-warning-soft); }
   .anyway { justify-self: start; min-height: 34px; padding: 0 .9em; border-color: var(--cw-danger); color: var(--cw-danger); font-weight: 600; }
@@ -165,11 +173,11 @@
   /* ---- stream info ---- */
   .info { display: grid; gap: .5rem; }
   .info label { display: grid; gap: .2rem; font-size: .85rem; color: var(--cw-muted); }
-  .info textarea { min-height: 64px; resize: vertical; padding: .3em .6em; border-radius: 6px;
+  .info textarea { min-height: 64px; resize: vertical; padding: .3em .6em; border-radius: var(--cw-radius-control);
     border: 1px solid var(--cw-control-border); background: var(--cw-control-bg); color: var(--cw-fg); font: inherit; }
-  .info select { min-height: 36px; border-radius: 6px; border: 1px solid var(--cw-control-border);
+  .info select { min-height: 36px; border-radius: var(--cw-radius-control); border: 1px solid var(--cw-control-border);
     background: var(--cw-control-bg); color: var(--cw-fg); font: inherit; }
-  .info input { min-height: 36px; padding: .3em .6em; border-radius: 6px; border: 1px solid var(--cw-control-border);
+  .info input { min-height: 36px; padding: .3em .6em; border-radius: var(--cw-radius-control); border: 1px solid var(--cw-control-border);
     background: var(--cw-control-bg); color: var(--cw-fg); font: inherit; }
   .info .actions { display: flex; align-items: center; gap: .6rem; }
   .info .actions button { min-height: 36px; padding: 0 1em; }
@@ -178,16 +186,17 @@
   /* ---- token overlay ---- */
   .overlay { position: fixed; inset: 0; background: var(--cw-backdrop); display: grid; place-items: center; padding: 20px; z-index: 10;
     -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
-  .card { width: 100%; max-width: 440px; background: var(--cw-panel); border: 1px solid var(--cw-border); border-radius: var(--radius);
+  .card { width: 100%; max-width: 440px; background: var(--cw-panel); border: 1px solid var(--cw-border); border-radius: var(--cw-radius);
     padding: 1.1rem; box-shadow: 0 6px 18px var(--cw-shadow); }
   .card h1 { font-size: 1.1rem; font-weight: 600; margin: 0 0 .4rem; }
   .card p { color: var(--cw-muted); margin: 0 0 .85rem; }
-  .card code { color: var(--cw-fg); font: .9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .card input { width: 100%; min-height: 40px; padding: .4em .7em; border-radius: 6px; border: 1px solid var(--cw-control-border);
-    background: var(--cw-control-bg); font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .card code { color: var(--cw-fg); font: .9em var(--cw-font-mono); }
+  .card input { width: 100%; min-height: 40px; padding: .4em .7em; border-radius: var(--cw-radius-control); border: 1px solid var(--cw-control-border);
+    background: var(--cw-control-bg); font: 14px var(--cw-font-mono); }
   .card button { margin-top: .6rem; min-height: 40px; padding: 0 1.1em; border-color: var(--cw-accent); background: var(--cw-accent); color: var(--cw-panel); font-weight: 600; }
   .card button:hover:not(:disabled) { background: var(--cw-accent); filter: brightness(1.08); }
 </style>
+<style id="cw-theme"></style>
 </head>
 <body>
 <header>
@@ -200,7 +209,9 @@
       VRAM <span class="bar"><span class="fill"></span><span class="own"></span></span><span class="num txt"></span>
     </span>
   </div>
+  <select class="theme-pick" id="theme" aria-label="Theme" title="Theme"><option value="">System</option></select>
 </header>
+<div class="error" id="theme-error" role="status" hidden></div>
 
 <main>
   <div class="col">
@@ -293,6 +304,68 @@ const el = (tag, cls, text) => {
   return e;
 };
 
+// ---- themes ----
+// A theme is a stylesheet of --cw-* variables the engine has already checked (data only: no
+// url() but data: images, no @import, nothing that runs). It goes in #cw-theme as text.
+const THEME_KEY = "castwright-theme";
+const authHeaders = () => {
+  const t = localStorage.getItem(TOKEN_KEY);
+  return t ? { Authorization: `Bearer ${t}` } : {};
+};
+
+// Picks can overlap on a slow link: only the latest one gets to apply.
+let themeSeq = 0;
+async function applyTheme(id) {
+  const style = $("cw-theme");
+  const seq = ++themeSeq;
+  if (!id) { style.textContent = ""; return; }
+  try {
+    const r = await fetch(`/themes/${encodeURIComponent(id)}.css`, { headers: authHeaders(), cache: "no-store" });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    const css = await r.text();
+    if (seq === themeSeq) style.textContent = css;
+  } catch (e) {
+    if (seq !== themeSeq) return;
+    style.textContent = "";
+    $("theme").value = "";
+    showThemeProblems([`Theme “${id}” couldn't be loaded: ${e.message}`]);
+  }
+}
+
+function showThemeProblems(lines) {
+  const box = $("theme-error");
+  box.replaceChildren(...lines.map((l) => el("div", null, l)));
+  box.hidden = lines.length === 0;
+}
+
+async function loadThemes() {
+  let themes;
+  try {
+    const r = await fetch("/themes", { headers: authHeaders(), cache: "no-store" });
+    if (!r.ok) return;
+    themes = (await r.json()).themes || [];
+  } catch { return; }
+  const sel = $("theme");
+  sel.replaceChildren(new Option("System", ""));
+  for (const t of themes.filter((t) => t.valid)) {
+    const o = new Option(t.builtin || !t.author ? t.name : `${t.name} · ${t.author}`, t.id);
+    if (t.description) o.title = t.description;
+    sel.add(o);
+  }
+  // A theme that fails its checks isn't offered; say why so its author can fix it.
+  showThemeProblems(themes.filter((t) => !t.valid).map((t) =>
+    `Theme “${t.name}” (${t.id}.cwtheme.toml) isn't offered: ${t.problems.join("; ")}`));
+  const want = localStorage.getItem(THEME_KEY) || "";
+  sel.value = themes.some((t) => t.valid && t.id === want) ? want : "";
+  await applyTheme(sel.value);
+}
+
+$("theme").addEventListener("change", (e) => {
+  localStorage.setItem(THEME_KEY, e.target.value);
+  applyTheme(e.target.value);
+});
+loadThemes();
+
 const state = {
   catalog: { scenes: [], units: [] },
   program: null, live: null, audio: null, status: null, meters: {}, preflight: null,
@@ -313,7 +386,7 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
   opened = false;
-  ws.onopen = () => { opened = true; retry = 1000; setConn(true); hideOverlay(); };
+  ws.onopen = () => { opened = true; retry = 1000; setConn(true); hideOverlay(); loadThemes(); };
   ws.onmessage = (m) => onMessage(JSON.parse(m.data));
   ws.onclose = async () => {
     setConn(false);
