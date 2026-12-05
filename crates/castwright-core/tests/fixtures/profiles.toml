@@ -1,0 +1,86 @@
+# Two rig profiles in one config: BENCH, and a test rig with a colour card and a loopback
+# destination. The logo and the stream encoder are shared; everything else belongs to one.
+schema_version = 1
+
+[[profile]]
+id = "bench"
+name = "BENCH"
+program_scene = "bench-main"
+
+[[profile]]
+id = "test"
+name = "Test rig"
+
+[[source]]
+id = "logo"
+name = "Logo"
+kind = "image"
+path = "logos/logo-round.png"
+
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "v4l2"
+device = "/dev/video0"
+profiles = ["bench"]
+
+[[source]]
+id = "mic"
+name = "Wireless mic"
+kind = "pipewire-audio"
+node = "alsa_input.usb-mic"
+profiles = ["bench"]
+
+[[source]]
+id = "bars"
+name = "Colour bars"
+kind = "color"
+color = "#3050a0"
+profiles = ["test"]
+
+[[scene]]
+id = "bench-main"
+name = "Bench"
+profiles = ["bench"]
+
+  [[scene.items]]
+  source = "pixy"
+
+  [[scene.items]]
+  source = "logo"
+
+[[scene]]
+id = "test-card"
+name = "Test card"
+profiles = ["test"]
+
+  [[scene.items]]
+  source = "bars"
+
+  [[scene.items]]
+  source = "logo"
+
+[[encoder]]
+id = "stream"
+codec = "h264"
+width = 1280
+height = 720
+fps = 30
+bitrate_kbps = 4500
+
+[[output]]
+id = "twitch"
+name = "Twitch"
+encoder = "stream"
+kind = "rtmp"
+url = "rtmp://live.twitch.tv/app"
+stream_key_ref = "keyring:castwright/twitch"
+profiles = ["bench"]
+
+[[output]]
+id = "loopback"
+name = "Loopback SRT"
+encoder = "stream"
+kind = "srt"
+uri = "srt://127.0.0.1:9999"
+profiles = ["test"]

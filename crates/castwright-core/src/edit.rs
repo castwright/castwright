@@ -68,6 +68,12 @@ pub enum Op {
     SetSource {
         source: Source,
     },
+    /// Make another rig profile active ([`crate::profiles`]). `null` is the default one (the
+    /// first). The engine refuses it while on air or recording.
+    SwitchProfile {
+        #[serde(default)]
+        profile: Option<Id>,
+    },
     /// Several ops as one change: they apply in order, all or none, and undo together.
     Batch {
         ops: Vec<Op>,
@@ -146,6 +152,10 @@ pub enum EditError {
     Invalid(Vec<Problem>),
     #[error("nothing to {0}")]
     Empty(&'static str),
+    #[error("this config has no profiles")]
+    NoProfiles,
+    #[error("no profile `{0}`")]
+    NoProfile(Id),
     /// The running engine can't take the change.
     #[error("{0}")]
     Refused(String),
@@ -296,6 +306,18 @@ impl Op {
                     .ok_or_else(|| EditError::NoSource(source.id.clone()))?;
                 let old = std::mem::replace(slot, source);
                 Op::SetSource { source: old }
+            }
+            Op::SwitchProfile { profile } => {
+                if c.profiles.is_empty() {
+                    return Err(EditError::NoProfiles);
+                }
+                if let Some(id) = &profile
+                    && c.profile(id).is_none()
+                {
+                    return Err(EditError::NoProfile(id.clone()));
+                }
+                let old = std::mem::replace(&mut c.active_profile, profile);
+                Op::SwitchProfile { profile: old }
             }
             Op::Batch { ops } => {
                 let mut inverses = Vec::with_capacity(ops.len());

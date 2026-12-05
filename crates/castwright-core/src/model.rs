@@ -89,6 +89,9 @@ pub struct Source {
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
+    /// The rig profiles this belongs to. Empty: every profile (shared).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Id>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -114,6 +117,8 @@ struct RawSource {
     volume: f64,
     #[serde(default)]
     fallback: Option<Fallback>,
+    #[serde(default)]
+    profiles: Vec<Id>,
     #[serde(flatten)]
     extra: toml::Table,
 }
@@ -124,7 +129,7 @@ impl From<RawSource> for Source {
         strip_keys_of(
             &mut extra,
             &r.kind,
-            &["id", "name", "audio", "volume", "fallback"],
+            &["id", "name", "audio", "volume", "fallback", "profiles"],
         );
         Self {
             id: r.id,
@@ -133,6 +138,7 @@ impl From<RawSource> for Source {
             audio: r.audio,
             volume: r.volume,
             fallback: r.fallback,
+            profiles: r.profiles,
             extra,
         }
     }
@@ -350,6 +356,9 @@ pub struct Scene {
     /// Bottom to top: later items draw over earlier ones.
     #[serde(default)]
     pub items: Vec<SceneItem>,
+    /// The rig profiles this belongs to. Empty: every profile (shared).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Id>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -780,6 +789,9 @@ pub struct Output {
     /// Castwright manages this destination's YouTube broadcast (castwright/castwright#98).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<YouTubeBroadcast>,
+    /// The rig profiles this belongs to. Empty: every profile (shared).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Id>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -812,6 +824,8 @@ struct RawOutput {
     kind: OutputKind,
     #[serde(default)]
     youtube: Option<YouTubeBroadcast>,
+    #[serde(default)]
+    profiles: Vec<Id>,
     #[serde(flatten)]
     extra: toml::Table,
 }
@@ -822,7 +836,7 @@ impl From<RawOutput> for Output {
         strip_keys_of(
             &mut extra,
             &r.kind,
-            &["id", "name", "encoder", "enabled", "youtube"],
+            &["id", "name", "encoder", "enabled", "youtube", "profiles"],
         );
         Self {
             id: r.id,
@@ -831,6 +845,7 @@ impl From<RawOutput> for Output {
             enabled: r.enabled,
             kind: r.kind,
             youtube: r.youtube,
+            profiles: r.profiles,
             extra,
         }
     }

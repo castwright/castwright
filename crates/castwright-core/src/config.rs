@@ -46,6 +46,12 @@ pub struct Config {
     /// Saved stream info, one per show: title, tags, Twitch category, YouTube description.
     #[serde(default, rename = "preset", skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<crate::presets::Preset>,
+    /// The active rig profile. Default: the first `[[profile]]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<Id>,
+    /// Rig profiles ([`crate::profiles`]): which sources, scenes and destinations run.
+    #[serde(default, rename = "profile", skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<crate::profiles::Profile>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -169,6 +175,27 @@ pub enum Problem {
     FallbackCycle {
         path: Vec<Id>,
     },
+    /// `profiles = [...]` names a profile with no `[[profile]]`. `owner` says whose:
+    /// "source `cam`", "scene `main`", "output `twitch`".
+    UnknownProfile {
+        owner: String,
+        profile: Id,
+    },
+    /// `active_profile` names a profile with no `[[profile]]`.
+    UnknownActiveProfile {
+        profile: Id,
+    },
+    /// A profile's `program_scene` isn't one of its scenes.
+    ProfileProgramScene {
+        profile: Id,
+        scene: Id,
+    },
+    /// The config is fine as a whole, but this profile's view of it isn't: a scene of the
+    /// profile shows a source that only another profile has, say.
+    InProfile {
+        profile: Id,
+        problem: Box<Problem>,
+    },
 }
 
 impl fmt::Display for Problem {
@@ -266,6 +293,19 @@ impl fmt::Display for Problem {
                     p.join(" → ")
                 )
             }
+            Problem::UnknownProfile { owner, profile } => {
+                write!(f, "{owner} names unknown profile `{profile}`")
+            }
+            Problem::UnknownActiveProfile { profile } => {
+                write!(f, "`active_profile` names unknown profile `{profile}`")
+            }
+            Problem::ProfileProgramScene { profile, scene } => write!(
+                f,
+                "profile `{profile}` starts on scene `{scene}`, which isn't one of its scenes"
+            ),
+            Problem::InProfile { profile, problem } => {
+                write!(f, "in profile `{profile}`: {problem}")
+            }
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -301,6 +341,8 @@ impl Config {
             data: Default::default(),
             preflight: Default::default(),
             presets: Vec::new(),
+            active_profile: None,
+            profiles: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -545,6 +587,65 @@ impl Config {
 
     /// Every problem with this config. Empty means valid.
     pub fn validate(&self) -> Vec<Problem> {
+        let mut problems = self.validate_shape();
+        self.validate_profiles(&mut problems);
+        problems
+    }
+
+    /// Profiles: known names, and — once the whole config is sound — each profile's own view
+    /// checked on its own, so no profile runs a scene that needs another profile's source.
+    fn validate_profiles(&self, problems: &mut Vec<Problem>) {
+        check_ids(problems, "profile", self.profiles.iter().map(|p| &p.id));
+        let known: BTreeSet<&Id> = self.profiles.iter().map(|p| &p.id).collect();
+        let mut tagged = |owner: String, tags: &[Id]| {
+            for t in tags.iter().filter(|t| !known.contains(t)) {
+                problems.push(Problem::UnknownProfile {
+                    owner: owner.clone(),
+                    profile: t.clone(),
+                });
+            }
+        };
+        for s in &self.sources {
+            tagged(format!("source `{}`", s.id), &s.profiles);
+        }
+        for s in &self.scenes {
+            tagged(format!("scene `{}`", s.id), &s.profiles);
+        }
+        for o in &self.outputs {
+            tagged(format!("output `{}`", o.id), &o.profiles);
+        }
+        if let Some(a) = &self.active_profile
+            && !known.contains(a)
+        {
+            problems.push(Problem::UnknownActiveProfile { profile: a.clone() });
+        }
+        for p in &self.profiles {
+            if let Some(scene) = &p.program_scene
+                && !self
+                    .scene(scene)
+                    .is_some_and(|s| crate::profiles::belongs(&s.profiles, &p.id))
+            {
+                problems.push(Problem::ProfileProgramScene {
+                    profile: p.id.clone(),
+                    scene: scene.clone(),
+                });
+            }
+        }
+        if !problems.is_empty() {
+            return;
+        }
+        for p in &self.profiles {
+            for problem in self.for_profile(p).validate_shape() {
+                problems.push(Problem::InProfile {
+                    profile: p.id.clone(),
+                    problem: Box::new(problem),
+                });
+            }
+        }
+    }
+
+    /// Everything but profiles.
+    fn validate_shape(&self) -> Vec<Problem> {
         let mut problems = Vec::new();
 
         check_ids(&mut problems, "source", self.sources.iter().map(|s| &s.id));

@@ -503,6 +503,7 @@ mod tests {
             kind,
             audio: AudioPolicy::Use,
             volume: 1.0,
+            profiles: Vec::new(),
             extra: Default::default(),
         }
     }
