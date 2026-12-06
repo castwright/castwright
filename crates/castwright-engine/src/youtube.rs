@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const API: &str = "https://www.googleapis.com/youtube/v3";
+/// `liveChatMessages.streamList`: a server-streaming call on its own host.
+const STREAM_API: &str = "https://youtube.googleapis.com/youtube/v3";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 /// Manage broadcasts and streams. (`youtube.force-ssl` would do too; there's nothing narrower.)
@@ -59,6 +61,10 @@ pub struct Api {
     token: String,
     /// Where the Data API answers; tests point it at a local server.
     base: String,
+    /// Where `streamList` answers.
+    stream_base: String,
+    /// Every call is counted here, so the live chat reader knows what's left of the day.
+    ledger: Option<std::sync::Arc<crate::youtube_chat::Ledger>>,
 }
 
 impl Api {
@@ -71,10 +77,104 @@ impl Api {
             agent,
             token,
             base: API.into(),
+            stream_base: STREAM_API.into(),
+            ledger: crate::youtube_chat::shared_ledger(),
         })
     }
 
+    /// An API at `base` (both hosts) with an access token already in hand, counting into
+    /// `ledger`. For tests against a local stand-in.
+    pub fn at(
+        base: &str,
+        token: &str,
+        ledger: Option<std::sync::Arc<crate::youtube_chat::Ledger>>,
+    ) -> Self {
+        Self {
+            agent: agent(),
+            token: token.into(),
+            base: base.into(),
+            stream_base: base.into(),
+            ledger,
+        }
+    }
+
+    /// Count a call against the day's quota.
+    fn charge(&self, method: &str, path: &str) {
+        if let Some(l) = &self.ledger {
+            l.charge(crate::youtube_chat::cost(method, path));
+        }
+    }
+
+    /// The live chat of broadcast `id`, if it has one (a broadcast's chat opens when it's
+    /// scheduled, and goes once it ends).
+    pub fn live_chat_id(&self, id: &str) -> Result<Option<String>, String> {
+        let l = self.get("liveBroadcasts", &[("part", "snippet"), ("id", id)])?;
+        if l["items"][0].is_null() {
+            return Err(format!("broadcast {id} not found"));
+        }
+        Ok(l["items"][0]["snippet"]["liveChatId"]
+            .as_str()
+            .map(str::to_string))
+    }
+
+    /// One `liveChatMessages.streamList` open: hands each JSON object the server pushes to
+    /// `each` as it arrives, until the server closes the stream. Billed per open.
+    pub fn stream_chat(
+        &self,
+        chat: &str,
+        page: Option<&str>,
+        each: &mut dyn FnMut(Value),
+    ) -> Result<(), crate::youtube_chat::OpenError> {
+        use crate::youtube_chat::{OpenError, Splitter};
+        use std::io::Read;
+        self.charge("GET", "liveChat/messages/stream");
+        let mut req = stream_agent()
+            .get(&format!("{}/liveChat/messages/stream", self.stream_base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .query("liveChatId", chat)
+            .query("part", "snippet")
+            .query("part", "authorDetails");
+        if let Some(p) = page {
+            req = req.query("pageToken", p);
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| OpenError::Other(format!("YouTube live chat: {e}")))?;
+        let status = resp.status().as_u16();
+        let mut reader = resp.body_mut().as_reader();
+        let mut split = Splitter::default();
+        let mut buf = [0u8; 8192];
+        let mut first_error = None;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                // Whatever arrived before a cut is kept; the next open carries on from it.
+                Err(e) if status == 200 => {
+                    return Err(OpenError::Other(format!("YouTube live chat: {e}")));
+                }
+                Err(_) => break,
+            };
+            for v in split.feed(&buf[..n]) {
+                if status == 200 {
+                    each(v);
+                } else if first_error.is_none() {
+                    first_error = Some(v);
+                }
+            }
+        }
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(OpenError::from_status(
+                status,
+                &first_error.unwrap_or(Value::Null),
+            ))
+        }
+    }
+
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+        self.charge("GET", path);
         let mut req = self
             .agent
             .get(&format!("{}/{path}", self.base))
@@ -91,6 +191,7 @@ impl Api {
         query: &[(&str, &str)],
         body: Option<Value>,
     ) -> Result<Value, String> {
+        self.charge("POST", path);
         let mut req = self
             .agent
             .post(&format!("{}/{path}", self.base))
@@ -106,6 +207,7 @@ impl Api {
     }
 
     fn put(&self, path: &str, query: &[(&str, &str)], body: Value) -> Result<Value, String> {
+        self.charge("PUT", path);
         let mut req = self
             .agent
             .put(&format!("{}/{path}", self.base))
@@ -400,6 +502,15 @@ impl Api {
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// For `streamList`: the server holds each open for about 10 s, pushing messages as they come.
+fn stream_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
         .http_status_as_error(false)
         .build()
         .into()
