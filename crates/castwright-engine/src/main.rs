@@ -443,6 +443,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             running: Mutex::default(),
             youtube: Arc::default(),
             youtube_pending: youtube_pending.clone(),
+            platforms: platforms.clone(),
             generation: Arc::default(),
         })
     });
@@ -474,9 +475,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(target_os = "linux"))]
     let editor: Option<Arc<dyn castwright_api::Editor>> = None;
 
+    // Sign in to Twitch now (off the async workers), so `status` says early whether stream
+    // events can be read.
+    {
+        let platforms = platforms.clone();
+        tokio::task::spawn_blocking(move || platforms.check_twitch_events());
+    }
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     {
         let (supervisor, status) = (supervisor.clone(), status.clone());
+        let platforms = platforms.clone();
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -506,8 +514,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .collect(),
                     );
                 }
-                *status.lock().unwrap() =
+                let mut report =
                     serde_json::json!({ "units": units, "stats": sampler.sample(now) });
+                // What the Twitch sign-in can do, once it has connected (never waits on it).
+                if let Some(access) = platforms.twitch_events() {
+                    report["platforms"] = serde_json::json!({ "twitch": access.to_json() });
+                }
+                *status.lock().unwrap() = report;
             }
         });
     }
@@ -1491,6 +1504,8 @@ struct LiveControl {
     /// A stream info change made before the broadcast existed: applied to the first
     /// `[output.youtube]` destination's broadcast when going live.
     youtube_pending: castwright_engine::stream_info::PendingYouTube,
+    /// The platform sign-ins, for preflight's Twitch event check.
+    platforms: Arc<castwright_engine::stream_info::Platforms>,
     /// Bumped on every off-air, so YouTube work for an earlier go-live stops touching state.
     generation: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -2006,11 +2021,16 @@ impl castwright_api::Live for LiveControl {
         let units = self.supervisor.lock().unwrap().snapshot(Instant::now());
         // Sources, destinations and keys all come from the running profile.
         let check = (*config).clone();
-        let report = castwright_core::preflight::check(
+        let mut report = castwright_core::preflight::check(
             &check,
             &scene,
             &castwright_engine::preflight::EngineFacts { units },
         );
+        report
+            .problems
+            .extend(castwright_engine::preflight::twitch_events(
+                self.platforms.check_twitch_events(),
+            ));
         for p in &report.problems {
             info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
         }
