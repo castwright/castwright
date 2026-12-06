@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Stream events over the API (#215): the follows, subs, gifts, cheers, Super Chats and raids
+//! the engine's [`Store`] holds, for the desk's hit list and for overlays.
+//!
+//! - Events: `stream.event` (each new one), `stream.ack` (one ticked off or back on) and
+//!   `stream.totals` (after a change, at most four a second).
+//! - `stream-events.get` / `GET /stream-events` {since?, kinds?, limit?}: the open session's
+//!   events, oldest first, with its totals and both leaderboards.
+//! - `GET /stream-events/totals`: the totals and leaderboards alone.
+//! - `stream-events.ack` {id, ack}: tick one off the hit list.
+//! - `stream-events.test` {kind, platform?, user?, amount?, message?}: a fake event for
+//!   trying overlays, flagged `test`, never in the totals; works off air too.
+//! - `POST /stream-events`: an event from a producer outside the engine (duplexchat, a
+//!   donation relay, a script). It's checked against the model, and its platform is always
+//!   `external`: only the engine's own clients ([`crate::Api::record_stream_event`]) speak for
+//!   Twitch or YouTube.
+//!
+//! A session opens when the stream goes live and closes when it ends with the broadcast. An
+//! end that keeps the broadcast (`end_broadcast: false`) keeps the session too, so the next
+//! go-live carries on its totals. After every change the `session.*` data keys follow the
+//! totals.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::http::StatusCode;
+use castwright_core::stream_events::{
+    Amount, Kind, Platform, Recorded, Store, StreamEvent, StreamEventError, User,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::Role;
+use crate::{ApiError, AppState, Reply};
+
+/// What `hello` and `stream-events.get` send when no limit is asked for.
+pub(crate) const RECENT: usize = 50;
+/// The most events one `stream-events.get` returns.
+const MAX_LIMIT: usize = 1000;
+/// `stream.totals` goes out at most this often.
+const TOTALS_EVERY: Duration = Duration::from_millis(250);
+
+pub(crate) type SharedStore = Arc<Mutex<Store>>;
+
+/// Holds `stream.totals` back to [`TOTALS_EVERY`].
+#[derive(Default)]
+pub(crate) struct Throttle {
+    last: Option<Instant>,
+    pending: bool,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn store_error(e: StreamEventError) -> ApiError {
+    match e {
+        StreamEventError::NotLive => ApiError::new(
+            StatusCode::CONFLICT,
+            "not live: only test events are taken off air",
+        ),
+        e @ StreamEventError::Io { .. } => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    }
+}
+
+/// `stream-events.get`'s parameters.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct GetParams {
+    /// Only events with a larger id.
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// Only these kinds.
+    #[serde(default)]
+    pub kinds: Option<Vec<Kind>>,
+    /// The most recent this many (default [`RECENT`]).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+impl GetParams {
+    /// From a query string: `since=12&kinds=gift,cheer&limit=20`.
+    pub(crate) fn from_query(
+        q: &std::collections::HashMap<String, String>,
+    ) -> Result<Self, ApiError> {
+        let bad = |what: &str| ApiError::new(StatusCode::BAD_REQUEST, format!("bad `{what}`"));
+        let since = q
+            .get("since")
+            .map(|s| s.parse().map_err(|_| bad("since")))
+            .transpose()?;
+        let limit = q
+            .get("limit")
+            .map(|s| s.parse().map_err(|_| bad("limit")))
+            .transpose()?;
+        let kinds = q
+            .get("kinds")
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.split(',')
+                    .map(|k| serde_json::from_value(Value::String(k.trim().into())))
+                    .collect::<Result<Vec<Kind>, _>>()
+                    .map_err(|_| bad("kinds"))
+            })
+            .transpose()?;
+        Ok(Self {
+            since,
+            kinds,
+            limit,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AckParams {
+    pub id: u64,
+    #[serde(default = "yes")]
+    pub ack: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `stream-events.test`'s parameters.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TestParams {
+    pub kind: Kind,
+    #[serde(default)]
+    pub platform: Option<Platform>,
+    /// A display name (default "Test viewer").
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub amount: Option<Amount>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// A sensible amount for a test event of `kind`.
+fn test_amount(kind: Kind) -> Option<Amount> {
+    use Kind::*;
+    Some(match kind {
+        Cheer => Amount::Bits { bits: 100 },
+        SuperChat | SuperSticker | Donation | Charity => Amount::Money {
+            micros: 5_000_000,
+            currency: "USD".into(),
+        },
+        Gift | MemberGift => Amount::Subs {
+            count: 5,
+            tier: None,
+        },
+        Sub | Resub | Member | MemberMilestone => Amount::Subs {
+            count: 1,
+            tier: None,
+        },
+        Raid => Amount::Viewers { viewers: 42 },
+        Follow | Redemption | HypeTrain => return None,
+    })
+}
+
+/// An event as a client sees it: an overlay gets the message only if it asked.
+pub(crate) fn event_json(e: &StreamEvent, role: Role) -> Value {
+    let mut v = serde_json::to_value(e).unwrap_or_default();
+    if matches!(role, Role::Overlay { messages: false })
+        && let Some(o) = v.as_object_mut()
+    {
+        o.remove("message");
+    }
+    v
+}
+
+impl AppState {
+    fn event_store(&self) -> Result<&SharedStore, ApiError> {
+        self.stream_events
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no stream events"))
+    }
+
+    /// The totals and both leaderboards (`null` totals off air).
+    fn totals_json(store: &Store) -> Value {
+        let session = store.session();
+        json!({
+            "session": session.map(|s| s.id),
+            "totals": session.map(|s| s.totals.clone()),
+            "leaderboard": session.map(|s| s.leaderboard()).unwrap_or_default(),
+            "all_time": store.all_time(),
+        })
+    }
+
+    /// `GET /stream-events/totals`.
+    pub(crate) fn stream_totals(&self) -> Reply {
+        let store = self.event_store()?.lock().unwrap();
+        Ok(Self::totals_json(&store))
+    }
+
+    /// `stream-events.get` / `GET /stream-events`.
+    pub(crate) fn stream_events(&self, p: GetParams, role: Role) -> Reply {
+        let store = self.event_store()?.lock().unwrap();
+        let limit = p.limit.unwrap_or(RECENT).min(MAX_LIMIT);
+        let events: Vec<&StreamEvent> = store
+            .session()
+            .map(|s| {
+                s.events
+                    .iter()
+                    .filter(|e| p.since.is_none_or(|since| e.id > since))
+                    .filter(|e| p.kinds.as_ref().is_none_or(|k| k.contains(&e.kind)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let skip = events.len().saturating_sub(limit);
+        let mut v = Self::totals_json(&store);
+        v["events"] = events[skip..].iter().map(|e| event_json(e, role)).collect();
+        Ok(v)
+    }
+
+    /// What `hello` carries: the totals and the last [`RECENT`] events.
+    pub(crate) fn stream_snapshot(&self, role: Role) -> Option<Value> {
+        self.stream_events(GetParams::default(), role).ok()
+    }
+
+    /// `stream-events.ack`.
+    pub(crate) fn stream_ack(&self, p: AckParams) -> Reply {
+        let found = self
+            .event_store()?
+            .lock()
+            .unwrap()
+            .ack(p.id, p.ack)
+            .map_err(store_error)?;
+        if !found {
+            return Err(ApiError::not_found(format!(
+                "no event {} in this stream",
+                p.id
+            )));
+        }
+        let data = json!({ "id": p.id, "ack": p.ack });
+        self.emit("stream.ack", data.clone());
+        Ok(data)
+    }
+
+    /// `stream-events.test`.
+    pub(crate) fn stream_test(&self, p: TestParams) -> Reply {
+        let e = StreamEvent {
+            id: 0,
+            platform_id: None,
+            at: castwright_core::stream_events::rfc3339(now_ms() / 1000),
+            platform: p.platform.unwrap_or(Platform::External),
+            kind: p.kind,
+            user: User {
+                display: p.user.unwrap_or_else(|| "Test viewer".into()),
+                ..User::default()
+            },
+            amount: p.amount.or_else(|| test_amount(p.kind)),
+            usd_cents: None,
+            message: p.message,
+            gifter_total: None,
+            test: true,
+            ack: false,
+        };
+        e.validate()
+            .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+        self.record(e)
+    }
+
+    /// `POST /stream-events`: from outside the engine, so `external`, never a test, and
+    /// checked first. A missing `at` is now.
+    pub(crate) fn stream_ingest(&self, mut body: Value) -> Reply {
+        let Some(o) = body.as_object_mut() else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "an event is a JSON object",
+            ));
+        };
+        o.entry("at")
+            .or_insert_with(|| castwright_core::stream_events::rfc3339(now_ms() / 1000).into());
+        o.insert("platform".into(), "external".into());
+        let mut e: StreamEvent = serde_json::from_value(body)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        e.test = false;
+        e.validate()
+            .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+        self.record(e)
+    }
+
+    /// Records `e` and tells everyone: `{"event": …}`, or `{"duplicate": true}` for a
+    /// redelivery.
+    pub(crate) fn record(&self, e: StreamEvent) -> Reply {
+        let recorded = self
+            .event_store()?
+            .lock()
+            .unwrap()
+            .record(e)
+            .map_err(store_error)?;
+        match recorded {
+            Recorded::Duplicate => Ok(json!({ "duplicate": true })),
+            Recorded::New(e) => {
+                self.emit("stream.event", event_json(&e, Role::Full));
+                if !e.test {
+                    self.totals_changed();
+                }
+                Ok(json!({ "event": event_json(&e, Role::Full) }))
+            }
+        }
+    }
+
+    /// Opens the session at go-live, and closes it at an end that ends the broadcast.
+    pub(crate) fn stream_live_changed(&self, live: bool, end_broadcast: bool) {
+        let Some(store) = &self.stream_events else {
+            return;
+        };
+        let r = {
+            let mut store = store.lock().unwrap();
+            if live {
+                store.open_session(now_ms()).map(|_| ())
+            } else if end_broadcast {
+                store.close_session(now_ms()).map(|_| ())
+            } else {
+                return;
+            }
+        };
+        if let Err(e) = r {
+            // The stream itself is fine; only its event log isn't.
+            self.emit("stream.error", json!({ "error": e.to_string() }));
+        }
+        self.totals_changed();
+    }
+
+    /// `stream.totals` now, or once [`TOTALS_EVERY`] has passed since the last one.
+    pub(crate) fn totals_changed(&self) {
+        let wait = {
+            let mut t = self.totals_throttle.lock().unwrap();
+            if t.pending {
+                return;
+            }
+            let wait = t.last.map_or(Duration::ZERO, |last| {
+                TOTALS_EVERY.saturating_sub(last.elapsed())
+            });
+            if wait.is_zero() {
+                t.last = Some(Instant::now());
+            } else {
+                t.pending = true;
+            }
+            wait
+        };
+        if wait.is_zero() {
+            self.send_totals();
+            return;
+        }
+        let s = self.clone();
+        let later = async move {
+            tokio::time::sleep(wait).await;
+            {
+                let mut t = s.totals_throttle.lock().unwrap();
+                t.pending = false;
+                t.last = Some(Instant::now());
+            }
+            s.send_totals();
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(later);
+            }
+            // No runtime (a blocking caller): send it now rather than never.
+            Err(_) => {
+                let mut t = self.totals_throttle.lock().unwrap();
+                t.pending = false;
+                t.last = Some(Instant::now());
+                drop(t);
+                self.send_totals();
+            }
+        }
+    }
+
+    /// `stream.totals`, and the `session.*` data keys to match.
+    fn send_totals(&self) {
+        let Some(store) = &self.stream_events else {
+            return;
+        };
+        let (v, counts) = {
+            let store = store.lock().unwrap();
+            let counts = store.session().map(|s| s.totals.session_counts());
+            (Self::totals_json(&store), counts)
+        };
+        if let (Some(data), Some(counts)) = (&self.data, counts) {
+            for (key, n) in counts {
+                // A valid key and a small value: this can't fail.
+                let _ = data.set(key, n.into(), "stream-events");
+            }
+        }
+        self.emit("stream.totals", v);
+    }
+}

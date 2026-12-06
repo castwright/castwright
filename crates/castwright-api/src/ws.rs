@@ -17,13 +17,25 @@
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
 //! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
-//! memory, loopback clients only: see [`crate::shm`]).
+//! memory, loopback clients only: see [`crate::shm`]),
+//! `stream-events.get` {since?, kinds?, limit?} (this stream's events, oldest first, with its
+//! totals and the stream and all-time gifter leaderboards), `stream-events.ack` {id, ack}
+//! (tick one off the hit list) and `stream-events.test` {kind, platform?, user?, amount?,
+//! message?} (a fake event for trying overlays, never counted). See [`crate::stream_events`].
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
-//! Events: `hello` (a full snapshot, first thing after connecting), `program.scene`, `live`,
+//! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
+//! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
 //! `audio.strip` (whoever made the change, HTTP or WebSocket), `status` every second
-//! (units, destination health, stats), and `audio.meters` ten times a second ({source: peak dBFS}).
+//! (units, destination health, stats), `audio.meters` ten times a second ({source: peak dBFS}),
+//! `stream.event` (each new stream event), `stream.ack` ({id, ack}) and `stream.totals` (the
+//! totals and leaderboards after a change, at most four a second).
+//!
+//! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
+//! `version` and `stream_events`, it may call `stream-events.get`, `data.get` and `data.watch`
+//! (on-air keys only), and it hears only `stream.*` events and on-air `data.changed`. Viewers'
+//! message text is left out unless it connected with `messages=1`.
 
 use std::time::Duration;
 
@@ -34,6 +46,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::auth::Role;
 use crate::{ApiError, AppState, LiveRequest, Reply, StripChange};
 
 const STATUS_EVERY: Duration = Duration::from_secs(1);
@@ -45,7 +58,8 @@ pub(crate) async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Response {
     let local = crate::shm::local(&ext);
-    ws.on_upgrade(move |socket| session(socket, s, local))
+    let role = Role::of(&ext);
+    ws.on_upgrade(move |socket| session(socket, s, local, role))
 }
 
 #[derive(Deserialize)]
@@ -84,9 +98,18 @@ fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, Api
     serde_json::from_value(p).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))
 }
 
+/// What an overlay connection may call.
+const OVERLAY_METHODS: &[&str] = &["stream-events.get", "data.get", "data.watch"];
+
 impl AppState {
     /// `local`: the client is on loopback (see [`crate::shm`]).
-    async fn dispatch(&self, method: &str, p: serde_json::Value, local: bool) -> Reply {
+    async fn dispatch(&self, method: &str, p: serde_json::Value, local: bool, role: Role) -> Reply {
+        if role.is_overlay() && !OVERLAY_METHODS.contains(&method) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("the overlay token can't call `{method}`"),
+            ));
+        }
         match method {
             "status.get" => Ok(self.status()),
             "filters.list" => Ok(crate::filter_kinds()),
@@ -120,7 +143,7 @@ impl AppState {
             }
             "data.get" => {
                 let KeysParams { keys } = params(p)?;
-                self.get_data(&keys)
+                self.get_data_as(&keys, role)
             }
             "data.set" => self.set_data(params(p)?),
             "audio.get" => self.get_audio(),
@@ -138,12 +161,15 @@ impl AppState {
             "themes.install" => self.theme_install(&params(p)?),
             "program.shm" => self.shm_lease(local, params(p)?),
             "program.shm.release" => self.shm_release(local),
+            "stream-events.get" => self.stream_events(params(p)?, role),
+            "stream-events.ack" => self.stream_ack(params(p)?),
+            "stream-events.test" => self.stream_test(params(p)?),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
 
     /// One text frame in, one reply out.
-    pub(crate) async fn handle(&self, text: &str, local: bool) -> serde_json::Value {
+    pub(crate) async fn handle(&self, text: &str, local: bool, role: Role) -> serde_json::Value {
         let call: Call = match serde_json::from_str(text) {
             Ok(c) => c,
             Err(e) => {
@@ -153,7 +179,7 @@ impl AppState {
                 );
             }
         };
-        match self.dispatch(&call.method, call.params, local).await {
+        match self.dispatch(&call.method, call.params, local, role).await {
             Ok(result) => serde_json::json!({ "id": call.id, "result": result }),
             Err(e) => error_json(call.id, e),
         }
@@ -178,10 +204,36 @@ fn event(name: &str, data: serde_json::Value) -> Message {
     Message::text(serde_json::json!({ "event": name, "data": data }).to_string())
 }
 
-async fn session(mut socket: WebSocket, s: AppState, local: bool) {
+/// The `hello` a connection gets.
+fn hello(s: &AppState, role: Role) -> Message {
+    if role.is_overlay() {
+        event("hello", s.overlay_snapshot(role))
+    } else {
+        event("hello", s.snapshot())
+    }
+}
+
+/// Whether a connection with `role` hears `e`, and what it hears.
+fn for_role(e: &crate::Event, role: Role) -> Option<serde_json::Value> {
+    match role {
+        Role::Full => Some(e.data.clone()),
+        Role::Overlay { .. } if e.event == "stream.event" => {
+            let ev = serde_json::from_value(e.data.clone()).ok()?;
+            Some(crate::stream_events::event_json(&ev, role))
+        }
+        Role::Overlay { .. } if e.event.starts_with("stream.") => Some(e.data.clone()),
+        Role::Overlay { .. } if e.event == "data.changed" => {
+            (e.data["on_air"].as_bool() == Some(true)).then(|| e.data.clone())
+        }
+        Role::Overlay { .. } => None,
+    }
+}
+
+async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
     let mut events = s.events.subscribe();
     let mut watch: Vec<String> = Vec::new();
-    if socket.send(event("hello", s.snapshot())).await.is_err() {
+    let overlay = role.is_overlay();
+    if socket.send(hello(&s, role)).await.is_err() {
         return;
     }
     let mut status = tokio::time::interval(STATUS_EVERY);
@@ -195,33 +247,35 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool) {
                 Some(Ok(Message::Text(t))) => match watch_call(&t) {
                     // Which data keys this connection hears about is its own business.
                     Some((id, keys)) => {
-                        let reply = s.get_data(&keys);
+                        let reply = s.get_data_as(&keys, role);
                         watch = keys;
                         Message::text(match reply {
                             Ok(result) => serde_json::json!({ "id": id, "result": result }),
                             Err(e) => error_json(id, e),
                         }.to_string())
                     }
-                    None => Message::text(s.handle(&t, local).await.to_string()),
+                    None => Message::text(s.handle(&t, local, role).await.to_string()),
                 },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => continue,
             },
             ev = events.recv() => match ev {
-                Ok(e) if e.event == "data.changed" => {
-                    let key = e.data["key"].as_str().unwrap_or_default();
-                    if !watch.iter().any(|p| castwright_core::data::matches(p, key)) {
-                        continue;
+                Ok(e) => {
+                    let Some(data) = for_role(&e, role) else { continue };
+                    if e.event == "data.changed" {
+                        let key = data["key"].as_str().unwrap_or_default();
+                        if !watch.iter().any(|p| castwright_core::data::matches(p, key)) {
+                            continue;
+                        }
                     }
-                    event(e.event, e.data)
+                    event(e.event, data)
                 }
-                Ok(e) => event(e.event, e.data),
                 // Too slow to keep up: start it over from a fresh snapshot.
-                Err(RecvError::Lagged(_)) => event("hello", s.snapshot()),
+                Err(RecvError::Lagged(_)) => hello(&s, role),
                 Err(RecvError::Closed) => break,
             },
-            _ = status.tick() => event("status", s.status()),
-            _ = meters.tick(), if s.audio.is_some() => match s.meters() {
+            _ = status.tick(), if !overlay => event("status", s.status()),
+            _ = meters.tick(), if !overlay && s.audio.is_some() => match s.meters() {
                 Some(m) => event("audio.meters", m),
                 None => continue,
             },

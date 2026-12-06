@@ -29,6 +29,30 @@ use serde::{Deserialize, Serialize};
 /// What the leaderboard shows for an anonymous gifter.
 pub const ANONYMOUS: &str = "Anonymous";
 
+/// Data channel keys for the counts (#215). The platform clients set `viewers.*`, `subs.*` and
+/// `followers.*`; the engine sets `session.*` from the open session's totals. `session.*` and
+/// `subs.*` are on air by default, `viewers.*` and `followers.*` aren't (`[data] on_air`
+/// decides). A viewer's name never becomes a key.
+pub mod keys {
+    pub const VIEWERS_TWITCH: &str = "viewers.twitch";
+    pub const VIEWERS_YOUTUBE: &str = "viewers.youtube";
+    pub const VIEWERS_TOTAL: &str = "viewers.total";
+    pub const SUBS_TWITCH: &str = "subs.twitch";
+    pub const SUBS_YOUTUBE: &str = "subs.youtube";
+    pub const FOLLOWERS_TWITCH: &str = "followers.twitch";
+    pub const SESSION_BITS: &str = "session.bits";
+    pub const SESSION_GIFTS: &str = "session.gifts";
+    pub const SESSION_MEMBERS: &str = "session.members";
+    pub const SESSION_SUPER_CHATS: &str = "session.super_chats";
+}
+
+/// The longest display name, login or user id an event may carry.
+pub const MAX_NAME: usize = 100;
+/// The longest viewer message an event may carry.
+pub const MAX_MESSAGE: usize = 1000;
+/// The longest platform id.
+pub const MAX_PLATFORM_ID: usize = 200;
+
 /// Where an event came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -173,6 +197,73 @@ pub struct StreamEvent {
 }
 
 impl StreamEvent {
+    /// Checks an event a producer outside the engine sent (`POST /stream-events`): sizes, the
+    /// time's shape, and an amount that fits the kind. Says what's wrong.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let too_long = |what: &str, s: &str, max: usize| {
+            (s.chars().count() > max).then(|| format!("`{what}` is longer than {max} characters"))
+        };
+        let names = [
+            (
+                "user.id",
+                self.user.id.as_deref().unwrap_or_default(),
+                MAX_NAME,
+            ),
+            (
+                "user.login",
+                self.user.login.as_deref().unwrap_or_default(),
+                MAX_NAME,
+            ),
+            ("user.display", self.user.display.as_str(), MAX_NAME),
+            (
+                "message",
+                self.message.as_deref().unwrap_or_default(),
+                MAX_MESSAGE,
+            ),
+            (
+                "platform_id",
+                self.platform_id.as_deref().unwrap_or_default(),
+                MAX_PLATFORM_ID,
+            ),
+        ];
+        if let Some(e) = names.iter().find_map(|(w, s, m)| too_long(w, s, *m)) {
+            return Err(e);
+        }
+        if !looks_like_rfc3339(&self.at) {
+            return Err(format!(
+                "`at` must be an RFC 3339 time like 2026-12-06T20:00:00Z, not `{}`",
+                self.at
+            ));
+        }
+        use Kind::*;
+        let fits = match (&self.amount, self.kind) {
+            (None, _) => true,
+            (Some(Amount::Bits { .. }), Cheer) => true,
+            (Some(Amount::Money { .. }), SuperChat | SuperSticker | Donation | Charity) => true,
+            (
+                Some(Amount::Subs { count, .. }),
+                Sub | Resub | Gift | Member | MemberMilestone | MemberGift,
+            ) => *count > 0,
+            (Some(Amount::Viewers { .. }), Raid | HypeTrain) => true,
+            _ => false,
+        };
+        if !fits {
+            return Err(format!(
+                "that amount doesn't fit a `{}` event",
+                serde_json::to_value(self.kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            ));
+        }
+        if let Some(Amount::Money { currency, .. }) = &self.amount
+            && !(currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(format!("`{currency}` isn't a three-letter currency code"));
+        }
+        Ok(())
+    }
+
     /// How many subs or memberships a gift event gave (1 if the amount is missing).
     fn gift_count(&self) -> u64 {
         match &self.amount {
@@ -184,6 +275,47 @@ impl StreamEvent {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// `2026-12-06T20:00:00Z`, with optional fractions and a `±hh:mm` offset. Shape only.
+fn looks_like_rfc3339(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    b.len() >= 20
+        && b.len() <= 40
+        && digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && matches!(b[10], b'T' | b't')
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19)
+}
+
+/// Seconds since the Unix epoch as RFC 3339 UTC, to the second.
+pub fn rfc3339(secs: u64) -> String {
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
 }
 
 /// One raid in a session's totals.
@@ -210,6 +342,21 @@ pub struct Totals {
 }
 
 impl Totals {
+    /// The `session.*` data keys and their values: bits, subs and memberships gifted, new
+    /// members, and Super Chats (stickers included).
+    pub fn session_counts(&self) -> [(&'static str, u64); 4] {
+        let count = |k: Kind| self.counts.get(&k).copied().unwrap_or(0);
+        [
+            (keys::SESSION_BITS, self.bits),
+            (keys::SESSION_GIFTS, self.gifts),
+            (keys::SESSION_MEMBERS, count(Kind::Member)),
+            (
+                keys::SESSION_SUPER_CHATS,
+                count(Kind::SuperChat) + count(Kind::SuperSticker),
+            ),
+        ]
+    }
+
     fn add(&mut self, e: &StreamEvent) {
         *self.counts.entry(e.kind).or_default() += 1;
         if let Some(cents) = e.usd_cents {
@@ -1070,6 +1217,82 @@ mod tests {
         assert!(json.get("message").is_none());
         assert!(json.get("test").is_none());
         assert_eq!(serde_json::from_value::<StreamEvent>(json).unwrap(), e);
+    }
+
+    #[test]
+    fn session_counts_come_from_the_totals() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        s.record(cheer("c1", 250)).unwrap();
+        s.record(gift(Platform::Twitch, "g1", user("Max"), 5))
+            .unwrap();
+        s.record(gift(Platform::Youtube, "g2", user("Yan"), 2))
+            .unwrap();
+        s.record(ev(Platform::Youtube, Kind::Member, "m1", user("Mo")))
+            .unwrap();
+        s.record(ev(Platform::Youtube, Kind::SuperChat, "sc1", user("Sy")))
+            .unwrap();
+        s.record(ev(Platform::Youtube, Kind::SuperSticker, "ss1", user("Sy")))
+            .unwrap();
+        assert_eq!(
+            s.session().unwrap().totals.session_counts(),
+            [
+                (keys::SESSION_BITS, 250),
+                (keys::SESSION_GIFTS, 7),
+                (keys::SESSION_MEMBERS, 1),
+                (keys::SESSION_SUPER_CHATS, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn validation_checks_sizes_times_and_amounts() {
+        let ok = cheer("c1", 10);
+        assert_eq!(ok.validate(), Ok(()));
+        let mut offset = ok.clone();
+        offset.at = "2026-12-06T20:00:00.123+01:00".into();
+        assert_eq!(offset.validate(), Ok(()));
+
+        let mut long = ok.clone();
+        long.user.display = "x".repeat(MAX_NAME + 1);
+        assert!(long.validate().unwrap_err().contains("user.display"));
+        let mut msg = ok.clone();
+        msg.message = Some("y".repeat(MAX_MESSAGE + 1));
+        assert!(msg.validate().unwrap_err().contains("message"));
+        let mut when = ok.clone();
+        when.at = "yesterday".into();
+        assert!(when.validate().unwrap_err().contains("RFC 3339"));
+
+        let mut bits_on_a_follow = ok.clone();
+        bits_on_a_follow.kind = Kind::Follow;
+        assert!(
+            bits_on_a_follow
+                .validate()
+                .unwrap_err()
+                .contains("`follow`")
+        );
+        let mut no_gifts = gift(Platform::External, "g", user("A"), 0);
+        no_gifts.kind = Kind::Gift;
+        assert!(no_gifts.validate().is_err());
+        let mut money = ev(Platform::External, Kind::Donation, "d", user("A"));
+        money.amount = Some(Amount::Money {
+            micros: 1,
+            currency: "dollars".into(),
+        });
+        assert!(money.validate().unwrap_err().contains("currency"));
+        money.amount = Some(Amount::Money {
+            micros: 1,
+            currency: "cad".into(),
+        });
+        assert_eq!(money.validate(), Ok(()));
+    }
+
+    #[test]
+    fn dates_are_rfc3339_utc() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_796_274_035), "2026-12-03T05:00:35Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert!(looks_like_rfc3339(&rfc3339(1_796_274_035)));
     }
 
     #[test]

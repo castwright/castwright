@@ -9,6 +9,7 @@ pub mod obs;
 mod obs_edit;
 mod preview;
 pub mod shm;
+mod stream_events;
 mod stream_type;
 pub mod ws;
 
@@ -325,6 +326,10 @@ pub(crate) struct AppState {
     program_shm: Option<Arc<ProgramShm>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
+    /// The read-only token for overlays ([`auth`]).
+    overlay_token: Option<Arc<str>>,
+    stream_events: Option<stream_events::SharedStore>,
+    totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
     catalog: Arc<Catalog>,
     themes_dir: Option<Arc<std::path::Path>>,
 }
@@ -414,6 +419,11 @@ pub struct Controls {
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
+    /// A second, read-only token for overlay pages: stream events and on-air data only.
+    /// Only means anything with `token` set.
+    pub overlay_token: Option<String>,
+    /// Stream events (follows, subs, gifts, …), their totals and leaderboards.
+    pub stream_events: Option<Arc<std::sync::Mutex<castwright_core::stream_events::Store>>>,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -670,6 +680,7 @@ impl AppState {
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.stream_live_changed(live, end_broadcast);
         self.emit("live", data.clone());
         // Going live records too, and going off air stops that recording: say so.
         if data["recording"].as_bool() != Some(was_recording) {
@@ -768,6 +779,15 @@ impl AppState {
             "live": self.get_live().ok(),
             "audio": self.get_audio().ok(),
             "status": self.status(),
+            "stream_events": self.stream_snapshot(auth::Role::Full),
+        })
+    }
+
+    /// What an overlay gets on connecting: stream events and on-air data, nothing else.
+    fn overlay_snapshot(&self, role: auth::Role) -> serde_json::Value {
+        serde_json::json!({
+            "version": castwright_core::VERSION,
+            "stream_events": self.stream_snapshot(role),
         })
     }
 
@@ -777,8 +797,9 @@ impl AppState {
             .ok_or_else(|| ApiError::not_found("no data channel"))
     }
 
-    /// Values for keys matching `keys` (every key when empty).
-    fn get_data(&self, keys: &[String]) -> Reply {
+    /// Values for keys matching `keys` (every key when empty), as `role` may see them: an
+    /// overlay only sees keys that may go on air.
+    fn get_data_as(&self, keys: &[String], role: auth::Role) -> Reply {
         let d = self.data_store()?;
         let values = if keys.is_empty() {
             d.all()
@@ -787,15 +808,21 @@ impl AppState {
         };
         let values: serde_json::Map<String, serde_json::Value> = values
             .iter()
+            .filter(|(_, e)| e.on_air || !role.is_overlay())
             .map(|(k, e)| (k.clone(), entry_json(e)))
             .collect();
         Ok(serde_json::json!({ "values": values }))
     }
 
     fn get_data_key(&self, key: &str) -> Reply {
+        self.get_data_key_as(key, auth::Role::Full)
+    }
+
+    fn get_data_key_as(&self, key: &str, role: auth::Role) -> Reply {
         let e = self
             .data_store()?
             .get(key)
+            .filter(|e| e.on_air || !role.is_overlay())
             .ok_or_else(|| ApiError::not_found(format!("no value for `{key}`")))?;
         Ok(data_json(key, &e))
     }
@@ -1006,6 +1033,9 @@ impl Api {
                 program_shm: controls.program_shm,
                 events,
                 token: controls.token.map(Arc::from),
+                overlay_token: controls.overlay_token.map(Arc::from),
+                stream_events: controls.stream_events,
+                totals_throttle: Arc::default(),
                 catalog: Arc::new(controls.catalog),
                 themes_dir: controls.themes_dir.map(Arc::from),
             },
@@ -1021,6 +1051,16 @@ impl Api {
     /// challenge–response auth; without one, serve it on loopback only.
     pub fn obs_router(&self, password: Option<String>) -> Router {
         obs::router(self.state.clone(), password)
+    }
+
+    /// Records a stream event from one of the engine's own platform clients (EventSub,
+    /// YouTube live chat, …) and announces it, keeping its platform. Returns the event as
+    /// stored (`{"event": …}`) or `{"duplicate": true}`.
+    pub fn record_stream_event(
+        &self,
+        e: castwright_core::stream_events::StreamEvent,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.state.record(e)
     }
 }
 
@@ -1112,7 +1152,12 @@ fn native_router(state: AppState) -> Router {
         )
         .route(
             "/data",
-            get(|State(s): State<AppState>| async move { s.get_data(&[]).map(Json) }).post(
+            get(
+                |State(s): State<AppState>, ext: axum::http::Extensions| async move {
+                    s.get_data_as(&[], auth::Role::of(&ext)).map(Json)
+                },
+            )
+            .post(
                 |State(s): State<AppState>, Json(req): Json<DataSet>| async move {
                     s.set_data(req).map(Json)
                 },
@@ -1122,10 +1167,33 @@ fn native_router(state: AppState) -> Router {
             "/data/{key}",
             get(
                 |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
                  axum::extract::Path(key): axum::extract::Path<String>| async move {
-                    s.get_data_key(&key).map(Json)
+                    s.get_data_key_as(&key, auth::Role::of(&ext)).map(Json)
                 },
             ),
+        )
+        .route(
+            "/stream-events",
+            get(
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let p = stream_events::GetParams::from_query(&q)?;
+                    s.stream_events(p, auth::Role::of(&ext)).map(Json)
+                },
+            )
+            .post(
+                |State(s): State<AppState>, Json(body): Json<serde_json::Value>| async move {
+                    s.stream_ingest(body).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/stream-events/totals",
+            get(|State(s): State<AppState>| async move { s.stream_totals().map(Json) }),
         )
         .route(
             "/profiles",

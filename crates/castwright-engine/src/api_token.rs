@@ -4,6 +4,10 @@
 //! created on first start. On Windows it's `%LOCALAPPDATA%\castwright\api-token`, whose
 //! default ACL is already owner-only. Never logged; `castwright-engine control-url` prints a
 //! link with it.
+//!
+//! The overlay token (read-only: stream events and on-air data, #215) works the same way:
+//! `CASTWRIGHT_OVERLAY_TOKEN` or `overlay-token` beside the API token, printed by
+//! `castwright-engine overlay-token`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,9 +26,23 @@ pub fn default_path() -> Option<PathBuf> {
     Some(state.join("castwright").join("api-token"))
 }
 
+/// Where the overlay token lives when `CASTWRIGHT_OVERLAY_TOKEN_FILE` doesn't say.
+pub fn default_overlay_path() -> Option<PathBuf> {
+    default_path().and_then(|p| p.parent().map(|d| d.join("overlay-token")))
+}
+
 /// The token, from the environment or the file, creating the file if it's missing.
 pub fn load_or_create(path: &Path) -> std::io::Result<String> {
-    if let Ok(t) = std::env::var("CASTWRIGHT_API_TOKEN")
+    load_or_create_from("CASTWRIGHT_API_TOKEN", path)
+}
+
+/// The overlay token, from `CASTWRIGHT_OVERLAY_TOKEN` or the file, created if missing.
+pub fn load_or_create_overlay(path: &Path) -> std::io::Result<String> {
+    load_or_create_from("CASTWRIGHT_OVERLAY_TOKEN", path)
+}
+
+fn load_or_create_from(env: &str, path: &Path) -> std::io::Result<String> {
+    if let Ok(t) = std::env::var(env)
         && !t.trim().is_empty()
     {
         return Ok(t.trim().to_string());

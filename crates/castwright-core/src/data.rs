@@ -21,8 +21,10 @@ pub const MAX_VALUE: usize = 16 * 1024;
 /// Words that keep a key off air even if the whitelist names it.
 const NEVER_ON_AIR: &[&str] = &["customer", "serial", "symptoms"];
 
-/// What goes on air when the config doesn't say: the bench's meters, now playing, and the job
-/// card's whitelisted fields (the same ones benchhud's own job card shows).
+/// What goes on air when the config doesn't say: the bench's meters, now playing, the job
+/// card's whitelisted fields (the same ones benchhud's own job card shows), this stream's
+/// totals and the sub counts. Viewer and follower counts aren't: they're for the desk unless
+/// `[data] on_air` names them.
 pub const DEFAULT_ON_AIR: &[&str] = &[
     "psu.*",
     "dmm.*",
@@ -32,6 +34,8 @@ pub const DEFAULT_ON_AIR: &[&str] = &[
     "job.board_id",
     "job.status",
     "job.external_ref",
+    "session.*",
+    "subs.*",
 ];
 
 /// The data channel's settings (`[data]` in the config).
@@ -324,6 +328,32 @@ mod tests {
         ] {
             assert!(!w.allows(off), "{off}");
         }
+    }
+
+    #[test]
+    fn stream_totals_and_subs_are_on_air_by_default_but_viewers_and_followers_are_not() {
+        use crate::stream_events::keys;
+        let w = Whitelist::default();
+        for on in [
+            keys::SESSION_BITS,
+            keys::SESSION_GIFTS,
+            keys::SESSION_MEMBERS,
+            keys::SESSION_SUPER_CHATS,
+            keys::SUBS_TWITCH,
+            keys::SUBS_YOUTUBE,
+        ] {
+            assert!(w.allows(on), "{on}");
+        }
+        for off in [
+            keys::VIEWERS_TWITCH,
+            keys::VIEWERS_YOUTUBE,
+            keys::VIEWERS_TOTAL,
+            keys::FOLLOWERS_TWITCH,
+        ] {
+            assert!(!w.allows(off), "{off}");
+        }
+        // Naming them in `[data] on_air` puts them on air.
+        assert!(Whitelist::new(["viewers.*"]).allows(keys::VIEWERS_TOTAL));
     }
 
     #[test]

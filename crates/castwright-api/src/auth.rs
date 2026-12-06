@@ -2,6 +2,12 @@
 //! The API token. Clients send it as `Authorization: Bearer <token>`, or as `?token=<token>`
 //! where they can't set headers (a browser's WebSocket). `/health` and the control page itself
 //! are open; the page reads the token from its URL fragment, which browsers never send.
+//!
+//! **The overlay token** (#215) is a second, read-only token for overlay pages and browser
+//! sources. It reads stream events (`GET /stream-events`, `GET /stream-events/totals`), on-air
+//! data (`GET /data`, `GET /data/{key}`) and watches both over `/ws`; anything else is refused
+//! with 403. So a leaked overlay URL can't switch scenes or go live. A viewer's message text
+//! only reaches an overlay that asks for it with `messages=1`.
 
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -38,11 +44,70 @@ pub(crate) fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-pub(crate) async fn require_token(State(s): State<AppState>, req: Request, next: Next) -> Response {
+/// Who a request is from, as far as the API cares. Handlers read it from the request's
+/// extensions; a request with none is [`Role::Full`] (no token configured, or an open path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Role {
+    /// The API token: everything.
+    #[default]
+    Full,
+    /// The overlay token: stream events and on-air data, read-only. `messages`: the overlay
+    /// asked for viewers' message text (`messages=1`).
+    Overlay { messages: bool },
+}
+
+impl Role {
+    pub(crate) fn of(ext: &axum::http::Extensions) -> Self {
+        ext.get::<Role>().copied().unwrap_or_default()
+    }
+
+    pub(crate) fn is_overlay(self) -> bool {
+        matches!(self, Role::Overlay { .. })
+    }
+}
+
+/// What the overlay token may reach: reads of stream events and data, and the WebSocket
+/// (whose methods are checked again there).
+fn overlay_may(req: &Request) -> bool {
+    let path = req.uri().path();
+    req.method() == axum::http::Method::GET
+        && (path == "/stream-events"
+            || path == "/stream-events/totals"
+            || path == "/data"
+            || path.starts_with("/data/")
+            || path == "/ws")
+}
+
+fn query_flag(req: &Request, name: &str) -> bool {
+    req.uri().query().is_some_and(|q| {
+        q.split('&')
+            .any(|kv| kv == format!("{name}=1") || kv == format!("{name}=true"))
+    })
+}
+
+pub(crate) async fn require_token(
+    State(s): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let Some(want) = &s.token else {
         return next.run(req).await;
     };
     if is_open(req.uri().path()) || presented(&req).is_some_and(|t| same(t, want)) {
+        return next.run(req).await;
+    }
+    if let Some(overlay) = &s.overlay_token
+        && presented(&req).is_some_and(|t| same(t, overlay))
+    {
+        if !overlay_may(&req) {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "the overlay token can only read stream events and on-air data",
+            )
+            .into_response();
+        }
+        let messages = query_flag(&req, "messages");
+        req.extensions_mut().insert(Role::Overlay { messages });
         return next.run(req).await;
     }
     ApiError::new(StatusCode::UNAUTHORIZED, "missing or wrong API token").into_response()
