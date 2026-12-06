@@ -201,7 +201,9 @@ pub enum SourceKind {
         #[serde(default = "default_browser_fps")]
         fps: u32,
     },
-    /// A PipeWire audio node, matched by node name.
+    /// PipeWire audio. `node` is an input's node name (a mic), an output's monitor
+    /// (`<sink name>.monitor`: what that output plays), or `@DEFAULT_MONITOR@` for what the
+    /// default output plays, following it when it changes.
     PipewireAudio { node: String },
     /// A window picked through the desktop portal. The restore token lives in engine state,
     /// not here: it changes on every start.

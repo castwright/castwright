@@ -422,3 +422,33 @@ fn every_filter_kind_round_trips_through_obs_settings() {
         None
     );
 }
+
+#[test]
+fn desktop_audio_imports_as_an_output_monitor() {
+    let mut col = collection();
+    let sources = col["sources"].as_array_mut().unwrap();
+    sources.push(
+        json!({"id": "pulse_output_capture", "name": "Desktop", "muted": false,
+                        "volume": 1.0, "settings": {"device_id": "default"}}),
+    );
+    sources.push(
+        json!({"id": "pulse_output_capture", "name": "Room", "muted": false,
+                        "volume": 1.0, "settings": {"device_id": "alsa_output.hdmi"}}),
+    );
+    sources.push(
+        json!({"id": "pulse_output_capture", "name": "Jack", "muted": false,
+                        "volume": 1.0, "settings": {"device_id": "alsa_output.jack.monitor"}}),
+    );
+    let c = import(&col, canvas(), &FakeProbe).config;
+    let node = |id: &str| match &c.source(&Id::new(id)).unwrap().kind {
+        SourceKind::PipewireAudio { node } => node.clone(),
+        k => panic!("{id}: {k:?}"),
+    };
+    assert_eq!(
+        node("desktop"),
+        "@DEFAULT_MONITOR@",
+        "follows the default output, as OBS does"
+    );
+    assert_eq!(node("room"), "alsa_output.hdmi.monitor");
+    assert_eq!(node("jack"), "alsa_output.jack.monitor");
+}

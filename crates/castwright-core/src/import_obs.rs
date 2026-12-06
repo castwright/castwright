@@ -382,17 +382,21 @@ impl Importer<'_> {
             }
             "pulse_input_capture" | "pulse_output_capture" => {
                 let node = st["device_id"].as_str().unwrap_or("default");
-                if node == "default" {
-                    self.note(format!(
-                        "`{name}`: OBS used the default device; name the PipeWire node in `node`"
-                    ));
-                }
-                if kind_id == "pulse_output_capture" {
-                    self.note(format!(
-                        "`{name}`: desktop-audio capture imported as a PipeWire node; point it at the monitor you want"
-                    ));
-                }
-                SourceKind::PipewireAudio { node: node.into() }
+                let output = kind_id == "pulse_output_capture";
+                let node = match (node, output) {
+                    // Desktop audio from the default output: follow it, as OBS does.
+                    ("default", true) => "@DEFAULT_MONITOR@".to_string(),
+                    ("default", false) => {
+                        self.note(format!(
+                            "`{name}`: OBS used the default device; name the PipeWire node in `node`"
+                        ));
+                        node.to_string()
+                    }
+                    // OBS names an output by its sink; the engine captures `<sink>.monitor`.
+                    (n, true) if !n.ends_with(".monitor") => format!("{n}.monitor"),
+                    (n, _) => n.to_string(),
+                };
+                SourceKind::PipewireAudio { node }
             }
             "pipewire-screen-capture-source" | "pipewire-window-capture-source" => {
                 self.note(format!(
