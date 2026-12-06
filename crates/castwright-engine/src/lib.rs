@@ -9,6 +9,7 @@ pub mod obs_password;
 pub mod preflight;
 pub mod profiles;
 pub mod secrets;
+pub mod shutdown;
 pub mod stats;
 pub mod stream_info;
 pub mod supervisor;
