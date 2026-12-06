@@ -21,10 +21,9 @@
 target/
 **/*.rs.bk
 
-# Tauri / web frontend
+# Web frontends (Stream Deck plugin)
 node_modules/
 dist/
-src-tauri/gen/
 
 # Local spike output and recordings
 *.mkv
