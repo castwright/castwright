@@ -58,51 +58,108 @@ const MAX_VOLUME: f64 = 4.0;
 const MAX_OFFSET_MS: u32 = 2000;
 const PEAK_WINDOW: Duration = Duration::from_millis(300);
 
+/// A strip while the mixer runs: its own bin, linked to a request pad on the `audiomixer`, so
+/// strips join and leave a running mix without touching the others.
+struct LiveStrip {
+    bin: gst::Bin,
+    pad: gst::Pad,
+    vol: gst::Element,
+    delay: gst::Element,
+}
+
+struct Entry {
+    strip: Strip,
+    /// Whether its source is on program. A strip off program is silent whatever its own mute
+    /// says; the API's `mute` stays the operator's.
+    on_air: bool,
+    /// Peak over the current window, written by the strip's meter probe.
+    peak: Arc<Mutex<(f32, Instant)>>,
+    live: Option<LiveStrip>,
+}
+
+impl Entry {
+    fn new(strip: Strip) -> Self {
+        Self {
+            strip,
+            on_air: true,
+            peak: Arc::new(Mutex::new((0.0, Instant::now()))),
+            live: None,
+        }
+    }
+
+    fn silent(&self) -> bool {
+        self.strip.mute || !self.on_air
+    }
+
+    /// Push the settings into the running strip, if it runs.
+    fn apply(&self) {
+        if let Some(l) = &self.live {
+            l.vol.set_property("volume", self.strip.volume);
+            l.vol.set_property("mute", self.silent());
+            l.delay.set_property(
+                "min-threshold-time",
+                u64::from(self.strip.offset_ms) * 1_000_000,
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    entries: Vec<Entry>,
+    /// The running pipeline's `audiomixer`, while it runs.
+    mix: Option<gst::Element>,
+}
+
 /// Shared between the mixer and the API. Settings survive mixer restarts.
 pub struct MixerControl {
-    strips: Mutex<Vec<Strip>>,
-    peaks: Mutex<Vec<(f32, Instant)>>,
-    /// Per strip: whether its source is on program. A strip off program is silent whatever
-    /// its own mute says; the API's `mute` stays the operator's.
-    on_air: Mutex<Vec<bool>>,
-    /// The running pipeline's per-strip `volume` and delay `queue`, while it runs.
-    live: Mutex<Vec<(gst::Element, gst::Element)>>,
+    state: Mutex<State>,
 }
 
 impl MixerControl {
     pub fn new(strips: Vec<Strip>) -> Self {
         Self {
-            on_air: Mutex::new(vec![true; strips.len()]),
-            peaks: Mutex::new(vec![(0.0, Instant::now()); strips.len()]),
-            strips: Mutex::new(strips),
-            live: Mutex::default(),
+            state: Mutex::new(State {
+                entries: strips.into_iter().map(Entry::new).collect(),
+                mix: None,
+            }),
         }
     }
 
-    /// A new set of strips, for a mixer about to restart (a rig profile switch). A strip for a
-    /// source that already had one keeps the operator's volume, mute and offset.
-    pub fn replace_strips(&self, strips: Vec<Strip>) {
-        let mut old = self.strips.lock().unwrap();
-        let strips: Vec<Strip> = strips
-            .into_iter()
-            .map(|s| {
-                old.iter()
-                    .find(|o| o.source == s.source)
-                    .cloned()
-                    .unwrap_or(s)
-            })
-            .collect();
-        *self.on_air.lock().unwrap() = vec![true; strips.len()];
-        *self.peaks.lock().unwrap() = vec![(0.0, Instant::now()); strips.len()];
-        *old = strips;
-    }
-
-    fn index(&self, source: &str) -> Option<usize> {
-        self.strips
-            .lock()
-            .unwrap()
-            .iter()
-            .position(|s| s.source == source)
+    /// A new set of strips. A strip for a source that already had one keeps the operator's
+    /// volume, mute and offset. While the mixer runs, new strips join the mix and gone ones
+    /// leave it; the strips that stay play on untouched, so an edit on air doesn't drop the
+    /// stream's sound.
+    pub fn replace_strips(&self, strips: Vec<Strip>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let mut old = std::mem::take(&mut state.entries);
+        let mut entries = Vec::with_capacity(strips.len());
+        for s in strips {
+            match old.iter().position(|o| o.strip.source == s.source) {
+                Some(i) => entries.push(old.remove(i)),
+                None => entries.push(Entry::new(s)),
+            }
+        }
+        let mut errors = Vec::new();
+        if let Some(mix) = state.mix.clone() {
+            for gone in old {
+                if let Some(live) = gone.live {
+                    detach(&mix, live);
+                }
+            }
+            for e in entries.iter_mut().filter(|e| e.live.is_none()) {
+                match attach(&mix, e) {
+                    Ok(live) => e.live = Some(live),
+                    Err(err) => errors.push(err),
+                }
+            }
+        }
+        state.entries = entries;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     /// Change a strip. `None` leaves a setting as it is. Values are clamped to their range.
@@ -113,67 +170,59 @@ impl MixerControl {
         mute: Option<bool>,
         offset_ms: Option<u32>,
     ) -> Result<Strip, String> {
-        let i = self
-            .index(source)
+        let mut state = self.state.lock().unwrap();
+        let e = state
+            .entries
+            .iter_mut()
+            .find(|e| e.strip.source == source)
             .ok_or_else(|| format!("no audio strip `{source}`"))?;
-        let strip = {
-            let mut strips = self.strips.lock().unwrap();
-            let s = &mut strips[i];
-            if let Some(v) = volume {
-                s.volume = v.clamp(0.0, MAX_VOLUME);
-            }
-            if let Some(m) = mute {
-                s.mute = m;
-            }
-            if let Some(o) = offset_ms {
-                s.offset_ms = o.min(MAX_OFFSET_MS);
-            }
-            s.clone()
-        };
-        let silent = strip.mute || !self.on_air.lock().unwrap()[i];
-        if let Some((vol, delay)) = self.live.lock().unwrap().get(i) {
-            vol.set_property("volume", strip.volume);
-            vol.set_property("mute", silent);
-            delay.set_property("min-threshold-time", u64::from(strip.offset_ms) * 1_000_000);
+        if let Some(v) = volume {
+            e.strip.volume = v.clamp(0.0, MAX_VOLUME);
         }
-        Ok(strip)
+        if let Some(m) = mute {
+            e.strip.mute = m;
+        }
+        if let Some(o) = offset_ms {
+            e.strip.offset_ms = o.min(MAX_OFFSET_MS);
+        }
+        e.apply();
+        Ok(e.strip.clone())
     }
 
     /// Which sources are on program, by id. Strips not named keep their state.
     pub fn set_on_air(&self, sources: &[(&str, bool)]) {
-        let strips = self.strips.lock().unwrap();
-        let mut on_air = self.on_air.lock().unwrap();
-        let live = self.live.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         for (source, on) in sources {
-            let Some(i) = strips.iter().position(|s| s.source == *source) else {
-                continue;
-            };
-            if on_air[i] != *on {
-                on_air[i] = *on;
-                if let Some((vol, _)) = live.get(i) {
-                    vol.set_property("mute", strips[i].mute || !on);
-                }
+            if let Some(e) = state.entries.iter_mut().find(|e| e.strip.source == *source)
+                && e.on_air != *on
+            {
+                e.on_air = *on;
+                e.apply();
             }
         }
     }
 
     /// Whether a strip's source is on program.
     pub fn on_air(&self, source: &str) -> Option<bool> {
-        let i = self.index(source)?;
-        Some(self.on_air.lock().unwrap()[i])
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .find(|e| e.strip.source == source)
+            .map(|e| e.on_air)
     }
 
     /// Every strip with its current peak.
     pub fn status(&self) -> Vec<StripStatus> {
-        let strips = self.strips.lock().unwrap().clone();
-        let peaks = self.peaks.lock().unwrap().clone();
-        strips
-            .into_iter()
-            .zip(peaks)
-            .map(|(strip, (p, at))| {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .map(|e| {
+                let (p, at) = *e.peak.lock().unwrap();
                 let p = if at.elapsed() > PEAK_WINDOW { 0.0 } else { p };
                 StripStatus {
-                    strip,
+                    strip: e.strip.clone(),
                     peak_db: if p > 0.0 {
                         20.0 * f64::from(p).log10()
                     } else {
@@ -183,13 +232,90 @@ impl MixerControl {
             })
             .collect()
     }
+}
 
-    fn record_peak(&self, i: usize, value: f32) {
-        if let Some(p) = self.peaks.lock().unwrap().get_mut(i)
-            && (p.1.elapsed() > PEAK_WINDOW || value > p.0)
-        {
-            *p = (value, Instant::now());
-        }
+fn record_peak(peak: &Mutex<(f32, Instant)>, value: f32) {
+    let mut p = peak.lock().unwrap();
+    if p.1.elapsed() > PEAK_WINDOW || value > p.0 {
+        *p = (value, Instant::now());
+    }
+}
+
+/// One strip's chain, from its source's channel to the mixer's input.
+fn strip_description(strip: &Strip, silent: bool) -> String {
+    format!(
+        "interaudiosrc channel={} ! audioconvert ! audioresample ! {MIX_CAPS} \
+         ! volume name=vol volume={} mute={silent} ! identity name=meter silent=true \
+         ! queue name=delay max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time={}",
+        audio_channel(&strip.source),
+        strip.volume,
+        u64::from(strip.offset_ms) * 1_000_000
+    )
+}
+
+/// Build a strip's bin, add it to the running pipeline and link it into the mix.
+fn attach(mix: &gst::Element, e: &Entry) -> Result<LiveStrip, String> {
+    let source = &e.strip.source;
+    let pipeline = mix
+        .parent()
+        .and_downcast::<gst::Bin>()
+        .ok_or("the mixer isn't in a pipeline")?;
+    let bin = gst::parse::bin_from_description(&strip_description(&e.strip, e.silent()), true)
+        .map_err(|err| format!("audio strip `{source}`: {err}"))?;
+    bin.set_property("name", format!("strip-{source}"));
+    let get = |n: &str| {
+        bin.by_name(n)
+            .ok_or_else(|| format!("audio strip `{source}` has no {n}"))
+    };
+    let (vol, delay, meter) = (get("vol")?, get("delay")?, get("meter")?);
+    if let Some(src) = meter.static_pad("src") {
+        let peak = e.peak.clone();
+        src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buf) = info.buffer()
+                && let Ok(map) = buf.map_readable()
+            {
+                record_peak(&peak, peak_f32(&map));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    let out = bin
+        .static_pad("src")
+        .ok_or_else(|| format!("audio strip `{source}` has no output"))?;
+    pipeline
+        .add(&bin)
+        .map_err(|err| format!("audio strip `{source}`: {err}"))?;
+    let Some(pad) = mix.request_pad_simple("sink_%u") else {
+        let _ = pipeline.remove(&bin);
+        return Err("the mixer has no free input".into());
+    };
+    let live = LiveStrip {
+        bin,
+        pad,
+        vol,
+        delay,
+    };
+    if let Err(err) = out.link(&live.pad) {
+        detach(mix, live);
+        return Err(format!("audio strip `{source}` won't link: {err}"));
+    }
+    if let Err(err) = live.bin.sync_state_with_parent() {
+        detach(mix, live);
+        return Err(format!("audio strip `{source}` won't start: {err}"));
+    }
+    Ok(live)
+}
+
+/// Take a strip out of the running mix. The rest play on.
+fn detach(mix: &gst::Element, live: LiveStrip) {
+    // Stop its threads first, so nothing pushes into a pad that's going away.
+    let _ = live.bin.set_state(gst::State::Null);
+    if let Some(out) = live.bin.static_pad("src") {
+        let _ = out.unlink(&live.pad);
+    }
+    mix.release_request_pad(&live.pad);
+    if let Some(pipeline) = live.bin.parent().and_downcast::<gst::Bin>() {
+        let _ = pipeline.remove(&live.bin);
     }
 }
 
@@ -206,25 +332,12 @@ impl MixerUnit {
         }
     }
 
+    /// The mix itself, without strips: those join once it runs, the same way they join later.
     pub fn description(&self) -> String {
-        let mut d = format!(
+        format!(
             "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false channel={PROGRAM_AUDIO_CHANNEL} \
              audiotestsrc is-live=true wave=silence ! {MIX_CAPS} ! mix. "
-        );
-        let on_air = self.control.on_air.lock().unwrap().clone();
-        for (i, s) in self.control.strips.lock().unwrap().iter().enumerate() {
-            let silent = s.mute || !on_air.get(i).copied().unwrap_or(true);
-            d += &format!(
-                "interaudiosrc channel={} ! audioconvert ! audioresample ! {MIX_CAPS} \
-                 ! volume name=vol{i} volume={} mute={} ! identity name=meter{i} silent=true \
-                 ! queue name=delay{i} max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time={} ! mix. ",
-                audio_channel(&s.source),
-                s.volume,
-                silent,
-                u64::from(s.offset_ms) * 1_000_000
-            );
-        }
-        d
+        )
     }
 }
 
@@ -241,38 +354,32 @@ impl Unit for MixerUnit {
     fn start(&mut self) -> Result<(), String> {
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(2));
         inner.start()?;
-        let n = self.control.strips.lock().unwrap().len();
-        let mut live = Vec::with_capacity(n);
-        for i in 0..n {
-            let vol = inner
-                .element(&format!("vol{i}"))
-                .ok_or("mixer strip has no volume")?;
-            let delay = inner
-                .element(&format!("delay{i}"))
-                .ok_or("mixer strip has no delay")?;
-            if let Some(pad) = inner
-                .element(&format!("meter{i}"))
-                .and_then(|m| m.static_pad("src"))
-            {
-                let control = self.control.clone();
-                pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                    if let Some(buf) = info.buffer()
-                        && let Ok(map) = buf.map_readable()
-                    {
-                        control.record_peak(i, peak_f32(&map));
-                    }
-                    gst::PadProbeReturn::Ok
-                });
+        let mix = inner.element("mix").ok_or("the mixer has no audiomixer")?;
+        let mut state = self.control.state.lock().unwrap();
+        for i in 0..state.entries.len() {
+            match attach(&mix, &state.entries[i]) {
+                Ok(live) => state.entries[i].live = Some(live),
+                Err(err) => {
+                    state.entries.iter_mut().for_each(|e| e.live = None);
+                    drop(state);
+                    inner.stop();
+                    return Err(err);
+                }
             }
-            live.push((vol, delay));
         }
-        *self.control.live.lock().unwrap() = live;
+        state.mix = Some(mix);
+        drop(state);
         self.inner = Some(inner);
         Ok(())
     }
 
     fn stop(&mut self) {
-        self.control.live.lock().unwrap().clear();
+        let mut state = self.control.state.lock().unwrap();
+        state.mix = None;
+        for e in &mut state.entries {
+            e.live = None;
+        }
+        drop(state);
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
         }
@@ -300,7 +407,8 @@ mod tests {
     fn replacing_strips_keeps_the_settings_of_strips_that_stay() {
         let ctl = MixerControl::new(vec![Strip::new("mic"), Strip::new("music")]);
         ctl.set("mic", Some(0.5), Some(true), Some(80)).unwrap();
-        ctl.replace_strips(vec![Strip::new("bars-tone"), Strip::new("mic")]);
+        ctl.replace_strips(vec![Strip::new("bars-tone"), Strip::new("mic")])
+            .unwrap();
         let s: Vec<_> = ctl.status().into_iter().map(|s| s.strip).collect();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].source, "bars-tone");
@@ -312,12 +420,8 @@ mod tests {
     }
 
     #[test]
-    fn description_has_a_strip_per_source_and_a_silent_clock() {
-        let mut mic = Strip::new("mic");
-        mic.offset_ms = 120;
-        mic.volume = 0.5;
-        let ctl = Arc::new(MixerControl::new(vec![mic, Strip::new("music")]));
-        let d = MixerUnit::new(ctl).description();
+    fn the_mix_has_a_silent_clock_and_strips_join_it() {
+        let d = MixerUnit::new(Arc::new(MixerControl::new(vec![Strip::new("mic")]))).description();
         assert!(
             d.starts_with("audiomixer name=mix ! audio/x-raw,format=F32LE"),
             "{d}"
@@ -328,35 +432,47 @@ mod tests {
         );
         assert!(d.contains("audiotestsrc is-live=true wave=silence"), "{d}");
         assert!(
-            d.contains("interaudiosrc channel=cw-audio-mic")
-                && d.contains("interaudiosrc channel=cw-audio-music"),
-            "{d}"
+            !d.contains("interaudiosrc"),
+            "strips join once it runs: {d}"
         );
-        assert!(d.contains("volume name=vol0 volume=0.5 mute=false"), "{d}");
-        assert!(d.contains("queue name=delay0 max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time=120000000"), "{d}");
+
+        let mut mic = Strip::new("mic");
+        mic.offset_ms = 120;
+        mic.volume = 0.5;
+        let d = strip_description(&mic, false);
+        assert!(d.starts_with("interaudiosrc channel=cw-audio-mic"), "{d}");
+        assert!(d.contains("volume name=vol volume=0.5 mute=false"), "{d}");
+        assert!(d.contains("queue name=delay max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time=120000000"), "{d}");
     }
 
     #[test]
     fn a_strip_off_program_is_silent_but_keeps_its_own_mute() {
-        let ctl = Arc::new(MixerControl::new(vec![
+        let ctl = MixerControl::new(vec![
             Strip::new("mic"),
             Strip::new("music").with_volume(0.3),
-        ]));
+        ]);
         ctl.set_on_air(&[("music", false), ("ghost", true)]);
         assert_eq!(ctl.on_air("music"), Some(false));
-        let d = MixerUnit::new(ctl.clone()).description();
-        assert!(d.contains("volume name=vol0 volume=1 mute=false"), "{d}");
-        assert!(d.contains("volume name=vol1 volume=0.3 mute=true"), "{d}");
+        let state = ctl.state.lock().unwrap();
+        assert!(!state.entries[0].silent());
+        assert!(state.entries[1].silent());
         assert!(
-            !ctl.status()[1].strip.mute,
+            !state.entries[1].strip.mute,
             "the operator's mute is untouched"
         );
+        drop(state);
         ctl.set_on_air(&[("music", true)]);
-        assert!(
-            MixerUnit::new(ctl)
-                .description()
-                .contains("vol1 volume=0.3 mute=false")
-        );
+        assert!(!ctl.state.lock().unwrap().entries[1].silent());
+    }
+
+    #[test]
+    fn replacing_strips_keeps_whether_a_strip_is_on_program() {
+        let ctl = MixerControl::new(vec![Strip::new("mic")]);
+        ctl.set_on_air(&[("mic", false)]);
+        ctl.replace_strips(vec![Strip::new("mic"), Strip::new("music")])
+            .unwrap();
+        assert_eq!(ctl.on_air("mic"), Some(false));
+        assert_eq!(ctl.on_air("music"), Some(true));
     }
 
     #[test]
@@ -373,7 +489,7 @@ mod tests {
     fn peaks_report_in_dbfs_and_expire() {
         let ctl = MixerControl::new(vec![Strip::new("mic")]);
         assert_eq!(ctl.status()[0].peak_db, f64::NEG_INFINITY);
-        ctl.record_peak(0, 0.5);
+        record_peak(&ctl.state.lock().unwrap().entries[0].peak, 0.5);
         let db = ctl.status()[0].peak_db;
         assert!((db - -6.02).abs() < 0.01, "{db}");
         let buf: Vec<u8> = [0.25f32, -0.75, 0.1]
