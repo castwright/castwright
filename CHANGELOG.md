@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.12](https://github.com/castwright/castwright/compare/v0.1.11...v0.1.12) (2026-12-06)
+
+
+### Features
+
+* **core:** stream event model, per-stream totals and gifter leaderboard ([d7ab6fd](https://github.com/castwright/castwright/commit/d7ab6fda15bc412b04c29f42817f9f91b60360f2))
+* **core:** stream event model, per-stream totals and gifter leaderboard ([f20203c](https://github.com/castwright/castwright/commit/f20203c7c9f8f0fcf968dae4c95d32e3655d84c9))
+
+
+### Bug Fixes
+
+* **mixer:** add and remove audio strips in the running mix ([f783b27](https://github.com/castwright/castwright/commit/f783b277044847fa77105ae0a53ce88cfd03f96b))
+* **mixer:** add and remove audio strips in the running mix ([f68267e](https://github.com/castwright/castwright/commit/f68267e30dd3d7fdbd120dba97b1465ef5417fa0))
+
 ## [0.1.11](https://github.com/castwright/castwright/compare/v0.1.10...v0.1.11) (2026-12-06)
 
 
