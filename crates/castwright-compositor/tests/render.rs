@@ -488,3 +488,41 @@ fn the_probe_names_the_adapter_the_gpu_opens() {
     let (name, _software) = castwright_compositor::probe().unwrap();
     assert_eq!(name, gpu.name());
 }
+
+#[test]
+fn a_bgra_readback_is_the_canvas_scaled_and_skips_while_in_flight() {
+    let Some(g) = gpu() else { return };
+    let mut c = Compositor::new(&g, W, H).unwrap();
+    let red = solid(&c, RED);
+    let blue = solid(&c, BLUE);
+    c.render(&[
+        Draw::new(&red, rect(0.0, 0.0, 32.0, 32.0)),
+        Draw::new(&blue, rect(32.0, 0.0, 32.0, 32.0)),
+    ])
+    .unwrap();
+    // Half size: 32×16, left red, right blue, BGRA and opaque.
+    let mut t = c.bgra_target(W / 2, H / 2).unwrap();
+    assert!(c.start_read_bgra(&mut t));
+    assert!(!c.start_read_bgra(&mut t), "one read in flight at a time");
+    let mut got = Vec::new();
+    let mut tries = 0;
+    while !c
+        .finish_read_bgra(&mut t, |data, stride| {
+            for row in data.chunks(stride).take((H / 2) as usize) {
+                got.extend_from_slice(&row[..(W / 2 * 4) as usize]);
+            }
+        })
+        .unwrap()
+    {
+        tries += 1;
+        assert!(tries < 2000, "the readback never finished");
+        c.poll();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(got.len(), (W / 2 * H / 2 * 4) as usize);
+    let px = |x: usize, y: usize| &got[(y * (W / 2) as usize + x) * 4..][..4];
+    assert_eq!(px(2, 8), [0, 0, 255, 255], "red, as BGRA");
+    assert_eq!(px(29, 8), [255, 0, 0, 255], "blue, as BGRA");
+    // Collected: the next one can start.
+    assert!(c.start_read_bgra(&mut t));
+}

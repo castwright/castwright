@@ -157,6 +157,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             layouts: None,
             stream_info: None,
             data: None,
+            program_shm: None,
             token: None,
             themes_dir: None,
             catalog: Catalog {

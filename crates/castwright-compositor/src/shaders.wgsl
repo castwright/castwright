@@ -182,3 +182,9 @@ fn fs_uv(v: FOut) -> @location(0) vec2f {
     let cr = 128.0 / 255.0 + dot(c, vec3f(0.439216, -0.398942, -0.040274));
     return vec2f(cb, cr);
 }
+
+// The canvas scaled for a BGRA preview target (the GPU stores it as BGRA), opaque.
+@fragment
+fn fs_copy(v: FOut) -> @location(0) vec4f {
+    return vec4f(textureSample(canvas_t, csamp, v.uv).rgb, 1.0);
+}

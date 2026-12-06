@@ -14,7 +14,9 @@
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
 //! tags?}}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?},
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
-//! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it).
+//! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
+//! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
+//! memory, loopback clients only: see [`crate::shm`]).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting), `program.scene`, `live`,
@@ -36,8 +38,13 @@ use crate::{ApiError, AppState, LiveRequest, Reply, StripChange};
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 const METERS_EVERY: Duration = Duration::from_millis(100);
 
-pub(crate) async fn upgrade(State(s): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| session(socket, s))
+pub(crate) async fn upgrade(
+    State(s): State<AppState>,
+    ext: axum::http::Extensions,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let local = crate::shm::local(&ext);
+    ws.on_upgrade(move |socket| session(socket, s, local))
 }
 
 #[derive(Deserialize)]
@@ -77,7 +84,8 @@ fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, Api
 }
 
 impl AppState {
-    async fn dispatch(&self, method: &str, p: serde_json::Value) -> Reply {
+    /// `local`: the client is on loopback (see [`crate::shm`]).
+    async fn dispatch(&self, method: &str, p: serde_json::Value, local: bool) -> Reply {
         match method {
             "status.get" => Ok(self.status()),
             "filters.list" => Ok(crate::filter_kinds()),
@@ -126,12 +134,14 @@ impl AppState {
             }
             "themes.check" => self.theme_check(&params(p)?),
             "themes.install" => self.theme_install(&params(p)?),
+            "program.shm" => self.shm_lease(local, params(p)?),
+            "program.shm.release" => self.shm_release(local),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
 
     /// One text frame in, one reply out.
-    pub(crate) async fn handle(&self, text: &str) -> serde_json::Value {
+    pub(crate) async fn handle(&self, text: &str, local: bool) -> serde_json::Value {
         let call: Call = match serde_json::from_str(text) {
             Ok(c) => c,
             Err(e) => {
@@ -141,7 +151,7 @@ impl AppState {
                 );
             }
         };
-        match self.dispatch(&call.method, call.params).await {
+        match self.dispatch(&call.method, call.params, local).await {
             Ok(result) => serde_json::json!({ "id": call.id, "result": result }),
             Err(e) => error_json(call.id, e),
         }
@@ -166,7 +176,7 @@ fn event(name: &str, data: serde_json::Value) -> Message {
     Message::text(serde_json::json!({ "event": name, "data": data }).to_string())
 }
 
-async fn session(mut socket: WebSocket, s: AppState) {
+async fn session(mut socket: WebSocket, s: AppState, local: bool) {
     let mut events = s.events.subscribe();
     let mut watch: Vec<String> = Vec::new();
     if socket.send(event("hello", s.snapshot())).await.is_err() {
@@ -190,7 +200,7 @@ async fn session(mut socket: WebSocket, s: AppState) {
                             Err(e) => error_json(id, e),
                         }.to_string())
                     }
-                    None => Message::text(s.handle(&t).await.to_string()),
+                    None => Message::text(s.handle(&t, local).await.to_string()),
                 },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => continue,

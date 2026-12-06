@@ -335,6 +335,33 @@ impl Nv12Target {
     }
 }
 
+/// A BGRA copy of the canvas at one size, and the buffer it's read back through. One read in
+/// flight at a time: [`Compositor::start_read_bgra`] skips while one is.
+pub struct BgraTarget {
+    width: u32,
+    height: u32,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    buf: wgpu::Buffer,
+    /// Bytes per row in `buf` (the GPU's copy alignment).
+    padded: u32,
+    in_flight: bool,
+    state: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+impl BgraTarget {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    /// Whether a read is started and not yet collected.
+    pub fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+}
+
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -349,6 +376,7 @@ pub struct Compositor {
     out_bind: wgpu::BindGroup,
     p_y: wgpu::RenderPipeline,
     p_uv: wgpu::RenderPipeline,
+    p_bgra: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     uniform_stride: u64,
     /// 1×1 opaque white: the mask of an unmasked layer, and the UV plane of an RGBA one.
@@ -687,6 +715,13 @@ impl Compositor {
             wgpu::TextureFormat::Rg8Unorm,
             None,
         );
+        let p_bgra = pipe(
+            &out_bgl,
+            "vs_full",
+            "fs_copy",
+            wgpu::TextureFormat::Bgra8Unorm,
+            None,
+        );
         let out_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cw-out"),
             layout: &out_bgl,
@@ -733,6 +768,7 @@ impl Compositor {
             out_bind,
             p_y,
             p_uv,
+            p_bgra,
             uniforms,
             uniform_stride,
             white,
@@ -1081,6 +1117,117 @@ impl Compositor {
             }
         }
         read.buf.unmap();
+        Ok(true)
+    }
+
+    /// A `width`×`height` BGRA target, for [`Compositor::start_read_bgra`].
+    pub fn bgra_target(&self, width: u32, height: u32) -> Result<BgraTarget, Error> {
+        if width == 0 || height == 0 {
+            return Err(Error::Invalid(format!("BGRA output {width}×{height}")));
+        }
+        let tex = texture(
+            &self.device,
+            width,
+            height,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cw-readback-bgra"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Ok(BgraTarget {
+            width,
+            height,
+            view: tex.create_view(&Default::default()),
+            tex,
+            buf,
+            padded,
+            in_flight: false,
+            state: Arc::default(),
+        })
+    }
+
+    /// Scale the canvas into `t` on the GPU and start reading it back, without waiting:
+    /// [`Compositor::poll`] moves it along and [`Compositor::finish_read_bgra`] collects it.
+    /// Returns false, doing nothing, while the previous read is still in flight: a frame
+    /// skipped, never queued.
+    pub fn start_read_bgra(&self, t: &mut BgraTarget) -> bool {
+        if t.in_flight {
+            return false;
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cw-bgra"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.p_bgra);
+            pass.set_bind_group(0, &self.out_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            t.tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &t.buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(t.padded),
+                    rows_per_image: None,
+                },
+            },
+            t.tex.size(),
+        );
+        self.queue.submit([enc.finish()]);
+        let set = t.state.clone();
+        t.buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            *set.lock().unwrap() = Some(r.map_err(|e| e.to_string()));
+        });
+        t.in_flight = true;
+        true
+    }
+
+    /// If the read [`Compositor::start_read_bgra`] started is done, hand `f` the frame (rows
+    /// `stride` bytes apart, each at least `width × 4`) and return `Ok(true)`; `Ok(false)`
+    /// while the GPU hasn't got to it.
+    pub fn finish_read_bgra(
+        &self,
+        t: &mut BgraTarget,
+        f: impl FnOnce(&[u8], usize),
+    ) -> Result<bool, Error> {
+        if !t.in_flight {
+            return Ok(false);
+        }
+        match t.state.lock().unwrap().take() {
+            None => return Ok(false),
+            Some(Err(e)) => {
+                t.in_flight = false;
+                return Err(Error::Readback(e));
+            }
+            Some(Ok(())) => {}
+        }
+        t.in_flight = false;
+        {
+            let data = t
+                .buf
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| Error::Readback(format!("{e:?}")))?;
+            f(&data, t.padded as usize);
+        }
+        t.buf.unmap();
         Ok(true)
     }
 
