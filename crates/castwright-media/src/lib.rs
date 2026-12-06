@@ -202,6 +202,55 @@ fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The names that mean "whatever the system is playing": the default output's monitor, by
+/// PulseAudio's names for it.
+pub const DEFAULT_MONITOR_NAMES: [&str; 2] = ["@DEFAULT_MONITOR@", "@DEFAULT_SINK@.monitor"];
+
+/// What a `pipewire-audio` source's `node` names.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AudioTarget<'a> {
+    /// An input node (a mic, a capture card), by its node name.
+    Input(&'a str),
+    /// What an output (sink) plays, from its `….monitor` name. PipeWire has no node by that
+    /// name: the monitor ports belong to the sink, so the stream targets the sink and asks to
+    /// capture it.
+    Output(&'a str),
+    /// What the default output plays, following it when it changes.
+    DefaultOutput,
+}
+
+pub fn audio_target(node: &str) -> AudioTarget<'_> {
+    if DEFAULT_MONITOR_NAMES.contains(&node) {
+        return AudioTarget::DefaultOutput;
+    }
+    match node.strip_suffix(".monitor") {
+        Some(sink) if !sink.is_empty() => AudioTarget::Output(sink),
+        _ => AudioTarget::Input(node),
+    }
+}
+
+fn pipewire_audio_src(node: &str) -> String {
+    // A named node must fail when it's missing, not silently capture the default one
+    // (dont-fallback), and must not move to another device later (dont-reconnect).
+    const PINNED: &str = "node.dont-fallback=true,node.dont-reconnect=true";
+    match audio_target(node) {
+        AudioTarget::Input(n) => format!(
+            "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
+             stream-properties=\"props,{PINNED}\"",
+            quoted(n)
+        ),
+        AudioTarget::Output(sink) => format!(
+            "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
+             stream-properties=\"props,stream.capture.sink=true,{PINNED}\"",
+            quoted(sink)
+        ),
+        // No target: PipeWire links it to the default output and moves it when that changes.
+        AudioTarget::DefaultOutput => "pipewiresrc do-timestamp=true \
+             stream-properties=\"props,stream.capture.sink=true\""
+            .into(),
+    }
+}
+
 fn raw_caps(width: Option<u32>, height: Option<u32>, fps: Option<u32>) -> String {
     let mut c = String::new();
     if let Some(w) = width {
@@ -316,11 +365,8 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
             tail(SYSTEM_ALPHA)
         )),
         SourceKind::PipewireAudio { node } => Some(format!(
-            // dont-fallback: a missing mic must fail, not silently capture the default one.
-            "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
-             stream-properties=\"props,node.dont-fallback=true,node.dont-reconnect=true\" \
-             ! audio/x-raw ! {}",
-            quoted(node),
+            "{} ! audio/x-raw ! {}",
+            pipewire_audio_src(node),
             audio_tail(source, true, hosted)
         )),
         SourceKind::Color { color } => Some(format!(
@@ -803,6 +849,61 @@ mod tests {
         assert!(
             d.contains("interaudiosink sync=false"),
             "a mic is paced by its device: {d}"
+        );
+    }
+
+    #[test]
+    fn a_monitor_name_captures_the_sink_it_belongs_to() {
+        let out = src(SourceKind::PipewireAudio {
+            node: "alsa_output.pci-0000_05_00.1.hdmi-stereo-extra1.monitor".into(),
+        });
+        let d = source_pipeline(&out, VA).unwrap();
+        assert!(
+            d.starts_with(
+                r#"pipewiresrc target-object="alsa_output.pci-0000_05_00.1.hdmi-stereo-extra1""#
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains("stream.capture.sink=true")
+                && d.contains("node.dont-fallback=true")
+                && d.contains("on-disconnect=error"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn the_default_monitor_follows_the_default_output() {
+        for name in DEFAULT_MONITOR_NAMES {
+            let out = src(SourceKind::PipewireAudio { node: name.into() });
+            let d = source_pipeline(&out, VA).unwrap();
+            assert!(!d.contains("target-object"), "{d}");
+            assert!(d.contains("stream.capture.sink=true"), "{d}");
+            assert!(
+                !d.contains("dont-fallback") && !d.contains("dont-reconnect"),
+                "{d}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_targets() {
+        assert_eq!(
+            audio_target("alsa_input.usb-Mic"),
+            AudioTarget::Input("alsa_input.usb-Mic")
+        );
+        assert_eq!(
+            audio_target("speakers.monitor"),
+            AudioTarget::Output("speakers")
+        );
+        assert_eq!(audio_target(".monitor"), AudioTarget::Input(".monitor"));
+        assert_eq!(
+            audio_target("@DEFAULT_MONITOR@"),
+            AudioTarget::DefaultOutput
+        );
+        assert_eq!(
+            audio_target("@DEFAULT_SINK@.monitor"),
+            AudioTarget::DefaultOutput
         );
     }
 
