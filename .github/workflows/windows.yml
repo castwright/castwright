@@ -1,0 +1,74 @@
+name: windows
+
+# R18 (#198): how far a native Windows build gets today. Not a required check: it runs on
+# spike branches and by hand, and each step runs even when an earlier one fails so one run
+# lists everything that breaks.
+on:
+  push:
+    branches: ["spike/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: check, test, engine smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo check --workspace --exclude castwright-browser --all-targets --locked --keep-going
+      - name: cargo clippy
+        if: always()
+        run: cargo clippy --workspace --exclude castwright-browser --all-targets --locked --keep-going
+      - name: cargo test
+        if: always()
+        run: cargo test --workspace --exclude castwright-browser --locked --no-fail-fast
+
+      - name: Engine smoke test
+        if: always()
+        shell: pwsh
+        run: |
+          cargo build -p castwright-engine --locked
+          $env:CASTWRIGHT_BIND = "127.0.0.1:4466"
+          $p = Start-Process -FilePath .\target\debug\castwright-engine.exe -PassThru -NoNewWindow `
+            -RedirectStandardError engine.err
+          $ok = $false
+          foreach ($i in 1..50) {
+            try { $r = Invoke-RestMethod http://127.0.0.1:4466/health; if ($r.status -eq "ok") { $ok = $true; break } } catch {}
+            Start-Sleep -Milliseconds 200
+          }
+          Get-Content engine.err -ErrorAction SilentlyContinue | Select-Object -Last 40
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { throw "engine never reported healthy" }
+
+  desk:
+    name: desk (Tauri on WebView2)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desk/src-tauri
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+      - name: Frontend build
+        working-directory: desk
+        run: |
+          npm ci
+          npm run build
+      - name: cargo check (desk)
+        if: always()
+        working-directory: desk/src-tauri
+        run: cargo check --all-targets --locked
