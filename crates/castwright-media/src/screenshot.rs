@@ -5,8 +5,10 @@
 //!
 //! The frame is the one the compositor would take next (a mailbox sample, or a browser view's
 //! shared-memory frame), so a screenshot costs the source nothing. Encoding runs in a
-//! short-lived pipeline of its own.
+//! pipeline of its own; JPEG encoders stay running between frames, so a
+//! preview stream doesn't build one per frame.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use castwright_core::frame_shm::FrameReader;
@@ -126,74 +128,160 @@ fn encode(sample: &gst::Sample, shot: Shot) -> Result<Vec<u8>, String> {
         size("height").ok_or("frame has no height")?,
     );
     let (ow, oh) = fit((w, h), shot.width, shot.height);
-    let (format, encoder) = match shot.format {
-        ImageFormat::Png => ("RGB", "pngenc".to_string()),
-        ImageFormat::Jpeg => (
-            "I420",
-            match shot.quality {
-                Some(q) => format!("jpegenc quality={}", q.min(100)),
-                None => "jpegenc".into(),
-            },
-        ),
-    };
-    let desc = format!(
-        "appsrc name=src ! videoconvert ! videoscale \
-         ! video/x-raw,format={format},width={ow},height={oh},pixel-aspect-ratio=1/1 \
-         ! {encoder} ! appsink name=out sync=false"
-    );
-    let pipeline = gst::parse::launch(&desc)
-        .map_err(|e| format!("encoder: {e}"))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "encoder isn't a pipeline")?;
-    let result = run(&pipeline, sample, caps);
-    let _ = pipeline.set_state(gst::State::Null);
-    result
+    match shot.format {
+        // pngenc ends its stream after one frame, so a PNG gets a pipeline of its own.
+        ImageFormat::Png => {
+            let enc = Encoder::new(&caps, ow, oh, "RGB", "pngenc")?;
+            enc.push_buffer(sample, 0)?;
+            let _ = enc.src.end_of_stream();
+            enc.pull()
+        }
+        ImageFormat::Jpeg => jpeg(sample, caps, ow, oh, shot.quality),
+    }
 }
 
-fn run(pipeline: &gst::Pipeline, sample: &gst::Sample, caps: gst::Caps) -> Result<Vec<u8>, String> {
-    let src = pipeline
-        .by_name("src")
-        .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
-        .ok_or("encoder has no source")?;
-    let out = pipeline
-        .by_name("out")
-        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
-        .ok_or("encoder has no sink")?;
-    src.set_caps(Some(&caps));
-    src.set_format(gst::Format::Time);
-    pipeline
-        .set_state(gst::State::Playing)
-        .map_err(|e| format!("encoder won't run: {e}"))?;
-    let mut buf = sample.buffer().ok_or("frame has no data")?.copy();
-    {
-        let b = buf.make_mut();
-        b.set_pts(gst::ClockTime::ZERO);
-        b.set_dts(gst::ClockTime::NONE);
-        b.set_duration(gst::ClockTime::NONE);
+/// What a kept JPEG encoder was built for: the frames it takes and what it makes.
+type JpegKey = (String, u32, u32, Option<u8>);
+
+/// JPEG encoders kept running between frames. The preview asks for ten frames a second at
+/// one size, and building a pipeline for each cost the engine half a core on the G11.
+static JPEGS: Mutex<Vec<(JpegKey, Encoder)>> = Mutex::new(Vec::new());
+
+/// How many idle JPEG encoders to keep: a few previews and a screenshot tool at once.
+const KEEP_JPEGS: usize = 4;
+
+fn jpeg(
+    sample: &gst::Sample,
+    caps: gst::Caps,
+    ow: u32,
+    oh: u32,
+    quality: Option<u8>,
+) -> Result<Vec<u8>, String> {
+    let key: JpegKey = (caps.to_string(), ow, oh, quality);
+    let kept = {
+        let mut jpegs = JPEGS.lock().unwrap();
+        jpegs
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| jpegs.remove(i).1)
+    };
+    let mut enc = match kept {
+        Some(enc) => enc,
+        None => {
+            let jpegenc = match quality {
+                Some(q) => format!("jpegenc quality={}", q.min(100)),
+                None => "jpegenc".into(),
+            };
+            Encoder::new(&caps, ow, oh, "I420", &jpegenc)?
+        }
+    };
+    enc.frames += 1;
+    enc.push_buffer(sample, enc.frames)?;
+    // An encoder that failed is dropped, not kept: the next frame builds a fresh one.
+    let jpeg = enc.pull()?;
+    let mut jpegs = JPEGS.lock().unwrap();
+    jpegs.push((key, enc));
+    if jpegs.len() > KEEP_JPEGS {
+        jpegs.remove(0); // the least recently used
     }
-    src.push_buffer(buf)
-        .map_err(|e| format!("encoder refused the frame: {e}"))?;
-    let _ = src.end_of_stream();
-    let encoded = out
-        .try_pull_sample(gst::ClockTime::from_mseconds(
-            ENCODE_TIMEOUT.as_millis() as u64
-        ))
-        .ok_or_else(|| {
-            pipeline
-                .bus()
-                .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]))
-                .and_then(|m| match m.view() {
-                    gst::MessageView::Error(e) => Some(format!("encoding failed: {}", e.error())),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "encoding timed out".into())
-        })?;
-    let map = encoded
-        .buffer()
-        .ok_or("encoder gave no data")?
-        .map_readable()
-        .map_err(|_| "encoder data unreadable")?;
-    Ok(map.as_slice().to_vec())
+    Ok(jpeg)
+}
+
+/// `appsrc ! videoscale ! videoconvert ! encoder ! appsink`, scaling first so the colour
+/// conversion runs on the small picture, not the full canvas.
+struct Encoder {
+    pipeline: gst::Pipeline,
+    src: gst_app::AppSrc,
+    out: gst_app::AppSink,
+    frames: u64,
+}
+
+impl Encoder {
+    fn new(
+        caps: &gst::Caps,
+        ow: u32,
+        oh: u32,
+        format: &str,
+        encoder: &str,
+    ) -> Result<Self, String> {
+        let desc = format!(
+            "appsrc name=src ! videoscale \
+             ! video/x-raw,width={ow},height={oh},pixel-aspect-ratio=1/1 \
+             ! videoconvert ! video/x-raw,format={format} \
+             ! {encoder} ! appsink name=out sync=false"
+        );
+        let pipeline = gst::parse::launch(&desc)
+            .map_err(|e| format!("encoder: {e}"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| "encoder isn't a pipeline")?;
+        let src = pipeline
+            .by_name("src")
+            .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            .ok_or("encoder has no source")?;
+        let out = pipeline
+            .by_name("out")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("encoder has no sink")?;
+        src.set_caps(Some(caps));
+        src.set_format(gst::Format::Time);
+        let enc = Self {
+            pipeline,
+            src,
+            out,
+            frames: 0,
+        };
+        enc.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| format!("encoder won't run: {e}"))?;
+        Ok(enc)
+    }
+
+    /// Pushes `sample`'s frame as frame `n`: timestamps only ever go forward.
+    fn push_buffer(&self, sample: &gst::Sample, n: u64) -> Result<(), String> {
+        let mut buf = sample.buffer().ok_or("frame has no data")?.copy();
+        {
+            let b = buf.make_mut();
+            b.set_pts(gst::ClockTime::from_mseconds(n * 100));
+            b.set_dts(gst::ClockTime::NONE);
+            b.set_duration(gst::ClockTime::NONE);
+        }
+        self.src
+            .push_buffer(buf)
+            .map(|_| ())
+            .map_err(|e| format!("encoder refused the frame: {e}"))
+    }
+
+    fn pull(&self) -> Result<Vec<u8>, String> {
+        let encoded = self
+            .out
+            .try_pull_sample(gst::ClockTime::from_mseconds(
+                ENCODE_TIMEOUT.as_millis() as u64
+            ))
+            .ok_or_else(|| {
+                self.pipeline
+                    .bus()
+                    .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]))
+                    .and_then(|m| match m.view() {
+                        gst::MessageView::Error(e) => {
+                            Some(format!("encoding failed: {}", e.error()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "encoding timed out".into())
+            })?;
+        let map = encoded
+            .buffer()
+            .ok_or("encoder gave no data")?
+            .map_readable()
+            .map_err(|_| "encoder data unreadable")?;
+        Ok(map.as_slice().to_vec())
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +338,33 @@ mod tests {
         };
         let jpg = screenshot(&mailbox("BGRA", 64, 48), shot).unwrap();
         assert_eq!(&jpg[..3], b"\xff\xd8\xff", "JPEG start-of-image");
+    }
+
+    #[test]
+    fn a_kept_jpeg_encoder_makes_every_frame_and_follows_size_changes() {
+        let src = mailbox("BGRA", 1920, 1080);
+        let shot = |w| Shot {
+            format: ImageFormat::Jpeg,
+            width: Some(w),
+            height: None,
+            quality: Some(61),
+        };
+        for _ in 0..5 {
+            let jpg = screenshot(&src, shot(640)).unwrap();
+            assert_eq!(&jpg[..3], b"\xff\xd8\xff");
+        }
+        let small = screenshot(&src, shot(160)).unwrap();
+        let big = screenshot(&src, shot(640)).unwrap();
+        assert!(
+            small.len() < big.len(),
+            "a smaller picture is a smaller file"
+        );
+        let kept = JPEGS.lock().unwrap();
+        assert!(kept.len() <= KEEP_JPEGS);
+        assert!(
+            kept.iter()
+                .any(|((_, w, _, q), _)| *w == 640 && *q == Some(61))
+        );
     }
 
     #[test]
