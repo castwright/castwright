@@ -161,6 +161,17 @@ impl Platforms {
         self.twitch(|api| Ok(api.event_access().clone())).ok()
     }
 
+    /// The signed-in Twitch channel's user id, for EventSub conditions. Blocks.
+    pub fn twitch_broadcaster(&self) -> Result<String, String> {
+        self.twitch(|api| Ok(api.broadcaster_id().to_string()))
+    }
+
+    /// Creates one EventSub subscription with the Twitch sign-in, signing in again once if the
+    /// token was refused. Blocks.
+    pub fn twitch_subscribe(&self, body: &Value) -> Result<(), String> {
+        self.twitch(|api| api.create_subscription(body))
+    }
+
     /// The broadcast the next go-live uses on the YouTube destination (`None` if there isn't
     /// one yet), and `f` run on it.
     fn youtube<T>(

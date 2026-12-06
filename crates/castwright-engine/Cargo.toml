@@ -15,7 +15,10 @@ castwright-core.workspace = true
 castwright-media.workspace = true
 castwright-api.workspace = true
 axum.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+# The Twitch EventSub socket (#217), over the same rustls (ring) that ureq uses.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

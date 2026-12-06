@@ -28,6 +28,18 @@ jobs:
             pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             mesa-vulkan-drivers
+      # The Twitch CLI's mock EventSub server, for the EventSub client's tests (#217). Pinned
+      # and checked; the tests talk only to the mock on loopback, never to twitch.tv.
+      - name: Twitch CLI
+        env:
+          VERSION: 1.1.24
+          SHA256: 9cae4e9cd52e66fb4dda6b633b3276a4450a28a83dea7a4651a42a67372eed8f
+        run: |
+          f="twitch-cli_${VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/twitchdev/twitch-cli/releases/download/v${VERSION}/$f"
+          echo "$SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/twitch-cli_${VERSION}_Linux_x86_64/twitch" /usr/local/bin/twitch
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -38,6 +50,7 @@ jobs:
       - run: cargo test --workspace --exclude castwright-browser --locked
         env:
           CW_REQUIRE_GPU: "1"
+          CW_REQUIRE_TWITCH_CLI: "1"
 
       - name: Engine smoke test
         run: |

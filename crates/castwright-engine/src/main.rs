@@ -491,9 +491,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tokio::task::spawn_blocking(move || platforms.check_twitch_events());
     }
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
+    // The Twitch EventSub client, once started (with the stream events store, below).
+    let eventsub: Arc<std::sync::OnceLock<castwright_engine::eventsub::EventSub>> = Arc::default();
     {
         let (supervisor, status) = (supervisor.clone(), status.clone());
         let platforms = platforms.clone();
+        let eventsub = eventsub.clone();
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -529,6 +532,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(access) = platforms.twitch_events() {
                     report["platforms"] = serde_json::json!({ "twitch": access.to_json() });
                 }
+                if let Some(client) = eventsub.get() {
+                    report["platforms"]["twitch"]["eventsub"] = client.status_json();
+                }
                 *status.lock().unwrap() = report;
             }
         });
@@ -557,6 +563,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let events_on = stream_events.is_some();
+    let events_platforms = platforms.clone();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     if let Some(d) = &themes_dir {
@@ -590,6 +598,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     let _ = events_api.set(api.clone());
+    // Twitch events into the store: a task of its own that waits for a sign-in with the event
+    // scopes, and whose drops and crashes never reach program output.
+    if events_on {
+        let recorder = api.clone();
+        let client = castwright_engine::eventsub::EventSub::new();
+        client.spawn(
+            castwright_engine::eventsub::Config::default(),
+            events_platforms,
+            Arc::new(move |e| {
+                let kind = e.kind;
+                if let Err(err) = recorder.record_stream_event(e) {
+                    tracing::debug!(?kind, "Twitch event not recorded: {}", err.message);
+                }
+            }),
+        );
+        let _ = eventsub.set(client);
+    }
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
