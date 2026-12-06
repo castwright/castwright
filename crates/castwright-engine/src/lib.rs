@@ -18,3 +18,4 @@ pub mod themes;
 pub mod tokens;
 pub mod twitch;
 pub mod youtube;
+pub mod youtube_chat;

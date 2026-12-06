@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.13](https://github.com/castwright/castwright/compare/v0.1.12...v0.1.13) (2026-12-06)
+
+
+### Features
+
+* **api:** stream events over WebSocket and HTTP, an overlay token and count keys ([45bfb3b](https://github.com/castwright/castwright/commit/45bfb3b461e5899744b970d12d9a98bef12db537))
+* **api:** stream events over WebSocket and HTTP, an overlay token and count keys ([a5df81c](https://github.com/castwright/castwright/commit/a5df81c1599e9a16d9ebb0fe7a324e75a712651d))
+* **engine:** Twitch sign-in asks for read-only event scopes and reports missing ones ([0bc3cf9](https://github.com/castwright/castwright/commit/0bc3cf9d1e463cc11ea20f2c12ec5a59c0e454c3))
+* **engine:** Twitch sign-in asks for read-only event scopes and reports missing ones ([d812fa0](https://github.com/castwright/castwright/commit/d812fa09f9107d90e6ce71886f6be52b9e8a4b5d))
+
 ## [0.1.12](https://github.com/castwright/castwright/compare/v0.1.11...v0.1.12) (2026-12-06)
 
 

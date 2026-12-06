@@ -433,6 +433,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .with_presets(config.presets.clone(), Some(data.clone()))
             .with_youtube_pending(youtube_pending.clone()),
     );
+    // Every YouTube call counts against the day's quota, the live chat reader's too (#219).
+    castwright_engine::youtube_chat::share_ledger(castwright_engine::youtube_chat::Ledger::open(
+        stream_events_dir().map(|d| d.with_file_name("youtube-quota.json")),
+        castwright_engine::youtube_chat::DAILY_QUOTA,
+    ));
+    // Where the engine's own platform clients record stream events, once the API is up.
+    let events_api: Arc<std::sync::OnceLock<castwright_api::Api>> = Arc::default();
     #[cfg(target_os = "linux")]
     let live_control: Option<Arc<LiveControl>> = any_outputs.then(|| {
         Arc::new(LiveControl {
@@ -445,6 +452,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             youtube_pending: youtube_pending.clone(),
             platforms: platforms.clone(),
             generation: Arc::default(),
+            events_api: events_api.clone(),
+            youtube_chat: Arc::default(),
         })
     });
     #[cfg(target_os = "linux")]
@@ -588,6 +597,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             themes_dir,
         },
     );
+    let _ = events_api.set(api.clone());
     // Twitch events into the store: a task of its own that waits for a sign-in with the event
     // scopes, and whose drops and crashes never reach program output.
     if events_on {
@@ -1533,6 +1543,10 @@ struct LiveControl {
     platforms: Arc<castwright_engine::stream_info::Platforms>,
     /// Bumped on every off-air, so YouTube work for an earlier go-live stops touching state.
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Where YouTube live chat events are recorded.
+    events_api: Arc<std::sync::OnceLock<castwright_api::Api>>,
+    /// The first `[output.youtube]` destination's live chat reader, while live.
+    youtube_chat: Arc<Mutex<Option<castwright_engine::youtube_chat::Reader>>>,
 }
 
 /// What going live and recording each started: their output units, and the encoders they use.
@@ -1590,6 +1604,42 @@ struct YouTubeLive {
     error: Option<String>,
 }
 
+/// Start reading YouTube live chat events for `broadcast` (#219), replacing any reader from an
+/// earlier go-live. It runs on its own thread: a failure there costs the events, not the
+/// stream. `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets the shortest reopen gap (20 s; 10 s at
+/// the least).
+#[cfg(target_os = "linux")]
+fn start_youtube_chat(
+    broadcast: &str,
+    events_api: &std::sync::OnceLock<castwright_api::Api>,
+    chat: &Mutex<Option<castwright_engine::youtube_chat::Reader>>,
+) {
+    use castwright_engine::youtube_chat::{Cadence, Ledger, Reader};
+    let Some(api) = events_api.get().cloned() else {
+        return;
+    };
+    let ledger = castwright_engine::youtube_chat::shared_ledger()
+        .unwrap_or_else(|| Ledger::open(None, castwright_engine::youtube_chat::DAILY_QUOTA));
+    let cadence = std::env::var("CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map(|s| Cadence::with_min(Duration::from_secs(s)))
+        .unwrap_or_default();
+    let reader = Reader::spawn(
+        broadcast.to_string(),
+        Arc::new(castwright_engine::youtube::Api::connect),
+        ledger,
+        Arc::new(move |e: castwright_core::stream_events::StreamEvent| {
+            api.record_stream_event(e)
+                .map(|v| v.get("event").is_some())
+                .map_err(|e| e.message)
+        }),
+        cadence,
+    );
+    info!(broadcast, "youtube live chat events");
+    *chat.lock().unwrap() = Some(reader);
+}
+
 /// How long after going live the broadcast may take to go on air.
 #[cfg(target_os = "linux")]
 const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
@@ -1637,6 +1687,7 @@ impl LiveControl {
         let shared = self.youtube.clone();
         let pending = self.youtube_pending.clone();
         let generation = self.generation.clone();
+        let (events_api, chat) = (self.events_api.clone(), self.youtube_chat.clone());
         let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             use castwright_engine::youtube::{Api, Template};
@@ -1691,6 +1742,9 @@ impl LiveControl {
                             e.broadcast = Some(b.clone());
                             e.state = "waiting";
                         });
+                        if Some(id) == first.as_ref() && current() {
+                            start_youtube_chat(&b.id, &events_api, &chat);
+                        }
                         b
                     }
                     Err(err) => {
@@ -2008,6 +2062,8 @@ impl castwright_api::Live for LiveControl {
                 // Whatever is still setting up a broadcast stops here.
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Dropping the reader stops it.
+                self.youtube_chat.lock().unwrap().take();
                 self.finish_youtube(end_broadcast);
             }
             _ => {}
@@ -2065,9 +2121,12 @@ impl castwright_api::Live for LiveControl {
     fn details(&self) -> serde_json::Value {
         let yt = self.youtube.lock().unwrap();
         if yt.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!({ "youtube": *yt })
+            return serde_json::Value::Null;
         }
+        let mut d = serde_json::json!({ "youtube": *yt });
+        if let Some(r) = &*self.youtube_chat.lock().unwrap() {
+            d["youtube_events"] = r.status();
+        }
+        d
     }
 }
