@@ -1,0 +1,1004 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Twitch EventSub over WebSocket (Phase 2d, #217): follows, subs, gifts, bits, raids,
+//! redemptions, hype trains and charity donations, as [`StreamEvent`]s.
+//!
+//! The engine connects out to Twitch (no public URL), and within the 10 seconds Twitch allows
+//! it subscribes to [`TOPICS`] with the broadcaster's own sign-in (each costs 0).
+//!
+//! - **Keepalive:** Twitch sends a message at least every `keepalive_timeout_seconds`. A socket
+//!   silent for longer than that is dead and gets replaced.
+//! - **`session_reconnect`:** the new URL is opened and its welcome awaited before the old
+//!   socket is let go, and whatever the old one still had is read first, so nothing falls in
+//!   between. Subscriptions carry over.
+//! - **Revocation:** the type and Twitch's reason go into `status`; the rest keep running.
+//! - **Drops:** a new socket after a backoff (1 s, doubling to a minute), subscribing again.
+//!   Twitch doesn't replay what happened in between, so [`EventSub::sessions`] ticks for the
+//!   counts reader (#218) to read the counts again.
+//!
+//! It runs as its own supervised task on the async runtime: Helix calls go to the blocking
+//! pool, a panic is caught and restarted, and nothing here can reach program output.
+//!
+//! What's kept is the model's fields only. No payload, token or viewer message is ever
+//! logged: the log names the subscription type and Twitch's error text, nothing else.
+//!
+//! R19 (#213) decided the set: `channel.bits.use` instead of `channel.cheer` (never both, or
+//! bits count twice); new subs only where `!is_gift`, since each gifted sub also arrives as
+//! `channel.subscribe`; anonymity from `is_anonymous`; hype train v2.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use castwright_core::stream_events::{
+    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User,
+};
+use futures_util::StreamExt;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tracing::{debug, info, warn};
+
+/// Twitch's EventSub WebSocket.
+pub const WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
+
+/// What a subscription's condition names.
+#[derive(Debug, Clone, Copy)]
+enum Cond {
+    Broadcaster,
+    /// `channel.follow` v2 also wants a moderator: the broadcaster is one.
+    BroadcasterAsModerator,
+    /// Raids *to* the channel.
+    ToBroadcaster,
+}
+
+/// One EventSub subscription type.
+#[derive(Debug, Clone, Copy)]
+pub struct Topic {
+    pub name: &'static str,
+    pub version: &'static str,
+    cond: Cond,
+}
+
+const fn topic(name: &'static str, version: &'static str, cond: Cond) -> Topic {
+    Topic {
+        name,
+        version,
+        cond,
+    }
+}
+
+/// What the engine subscribes to: only types that become a [`StreamEvent`]. Goals, removals
+/// and go-live have no place in the model yet (#259).
+pub const TOPICS: &[Topic] = &[
+    topic("channel.bits.use", "1", Cond::Broadcaster),
+    topic("channel.subscribe", "1", Cond::Broadcaster),
+    topic("channel.subscription.message", "1", Cond::Broadcaster),
+    topic("channel.subscription.gift", "1", Cond::Broadcaster),
+    topic("channel.follow", "2", Cond::BroadcasterAsModerator),
+    topic("channel.raid", "1", Cond::ToBroadcaster),
+    topic(
+        "channel.channel_points_custom_reward_redemption.add",
+        "1",
+        Cond::Broadcaster,
+    ),
+    topic("channel.hype_train.begin", "2", Cond::Broadcaster),
+    topic("channel.charity_campaign.donate", "1", Cond::Broadcaster),
+];
+
+impl Topic {
+    /// The `POST /eventsub/subscriptions` body for this type on `session`.
+    pub fn body(&self, broadcaster: &str, session: &str) -> Value {
+        let condition = match self.cond {
+            Cond::Broadcaster => json!({ "broadcaster_user_id": broadcaster }),
+            Cond::BroadcasterAsModerator => {
+                json!({ "broadcaster_user_id": broadcaster, "moderator_user_id": broadcaster })
+            }
+            Cond::ToBroadcaster => json!({ "to_broadcaster_user_id": broadcaster }),
+        };
+        json!({
+            "type": self.name,
+            "version": self.version,
+            "condition": condition,
+            "transport": { "method": "websocket", "session_id": session },
+        })
+    }
+}
+
+// ---------- mapping ----------
+
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn text(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The user in `e` whose fields start with `prefix` (`user`, `from_broadcaster_user`).
+fn user(e: &Value, prefix: &str, anonymous: bool) -> User {
+    let f = |suffix: &str| text(&e[format!("{prefix}_{suffix}")]).map(|s| clip(&s, MAX_NAME));
+    if anonymous {
+        // Real anonymous gifts have null user fields; the mock fills in a placeholder. Neither
+        // is anybody's.
+        return User {
+            anonymous: true,
+            ..User::default()
+        };
+    }
+    User {
+        id: f("id"),
+        login: f("login"),
+        display: f("name").unwrap_or_default(),
+        anonymous: false,
+    }
+}
+
+/// `1000` → `Tier 1`.
+fn tier(e: &Value) -> Option<String> {
+    match e["tier"].as_str()? {
+        "1000" => Some("Tier 1".into()),
+        "2000" => Some("Tier 2".into()),
+        "3000" => Some("Tier 3".into()),
+        other => Some(clip(other, 20)),
+    }
+}
+
+/// A sub's rough price in US cents, for goals and sorting.
+fn tier_cents(e: &Value) -> u64 {
+    match e["tier"].as_str() {
+        Some("2000") => 999,
+        Some("3000") => 2499,
+        _ => 499,
+    }
+}
+
+/// The viewer's text: a string, or a `{ "text": … }` message object.
+fn message(v: &Value) -> Option<String> {
+    text(v)
+        .or_else(|| text(&v["text"]))
+        .map(|s| clip(&s, MAX_MESSAGE))
+}
+
+/// `{ value, decimal_places, currency }` → micros.
+fn money(a: &Value) -> Option<Amount> {
+    let value = a["value"].as_u64()?;
+    let places = a["decimal_places"].as_u64().unwrap_or(2) as u32;
+    let micros = if places <= 6 {
+        value.checked_mul(10u64.pow(6 - places))?
+    } else {
+        value / 10u64.checked_pow(places - 6)?
+    };
+    let currency = a["currency"].as_str()?.to_uppercase();
+    (currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then_some(Amount::Money { micros, currency })
+}
+
+/// One EventSub notification as a [`StreamEvent`], or `None` when it isn't one: a gifted sub's
+/// own `channel.subscribe` (the gift already counts it), or a type the engine doesn't map.
+/// `message_id` is Twitch's, kept as `platform_id` so a redelivery is dropped by the store;
+/// `at` is the message's timestamp.
+pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option<StreamEvent> {
+    let mut ev = StreamEvent {
+        id: 0,
+        platform_id: Some(clip(message_id, MAX_PLATFORM_ID)).filter(|s| !s.is_empty()),
+        at: at.to_owned(),
+        platform: Platform::Twitch,
+        kind: Kind::Follow,
+        user: User::default(),
+        amount: None,
+        usd_cents: None,
+        message: None,
+        gifter_total: None,
+        test: false,
+        ack: false,
+    };
+    match sub_type {
+        "channel.follow" => {
+            ev.user = user(e, "user", false);
+        }
+        "channel.subscribe" => {
+            if e["is_gift"].as_bool() == Some(true) {
+                return None;
+            }
+            ev.kind = Kind::Sub;
+            ev.user = user(e, "user", false);
+            ev.amount = Some(Amount::Subs {
+                count: 1,
+                tier: tier(e),
+            });
+            ev.usd_cents = Some(tier_cents(e));
+        }
+        "channel.subscription.message" => {
+            ev.kind = Kind::Resub;
+            ev.user = user(e, "user", false);
+            ev.amount = Some(Amount::Subs {
+                count: 1,
+                tier: tier(e),
+            });
+            ev.usd_cents = Some(tier_cents(e));
+            ev.message = message(&e["message"]);
+        }
+        "channel.subscription.gift" => {
+            let anonymous = e["is_anonymous"].as_bool() == Some(true);
+            let count = e["total"]
+                .as_u64()
+                .unwrap_or(1)
+                .clamp(1, u64::from(u32::MAX)) as u32;
+            ev.kind = Kind::Gift;
+            ev.user = user(e, "user", anonymous);
+            ev.amount = Some(Amount::Subs {
+                count,
+                tier: tier(e),
+            });
+            ev.usd_cents = Some(tier_cents(e) * u64::from(count));
+            // Twitch's all-time count for this gifter: null when anonymous, or when they hide it.
+            ev.gifter_total = (!anonymous)
+                .then(|| e["cumulative_total"].as_u64())
+                .flatten();
+        }
+        "channel.bits.use" | "channel.cheer" => {
+            let bits = e["bits"].as_u64()?;
+            ev.kind = Kind::Cheer;
+            ev.user = user(e, "user", e["is_anonymous"].as_bool() == Some(true));
+            ev.amount = Some(Amount::Bits { bits });
+            ev.usd_cents = Some(bits);
+            ev.message = message(&e["message"]);
+        }
+        "channel.raid" => {
+            ev.kind = Kind::Raid;
+            ev.user = user(e, "from_broadcaster_user", false);
+            ev.amount = Some(Amount::Viewers {
+                viewers: e["viewers"].as_u64().unwrap_or(0),
+            });
+        }
+        "channel.channel_points_custom_reward_redemption.add" => {
+            ev.kind = Kind::Redemption;
+            ev.user = user(e, "user", false);
+            ev.message = message(&e["user_input"]);
+        }
+        "channel.hype_train.begin" => {
+            ev.kind = Kind::HypeTrain;
+        }
+        "channel.charity_campaign.donate" => {
+            let amount = money(&e["amount"])?;
+            ev.kind = Kind::Charity;
+            ev.user = user(e, "user", false);
+            if let Amount::Money { micros, currency } = &amount
+                && currency == "USD"
+            {
+                ev.usd_cents = Some(micros / 10_000);
+            }
+            ev.amount = Some(amount);
+        }
+        _ => return None,
+    }
+    Some(ev)
+}
+
+// ---------- status ----------
+
+/// What `status` says about the client, under `platforms.twitch.eventsub`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Status {
+    /// `starting`, `waiting` (not signed in, or the sign-in lacks the event scopes),
+    /// `connecting`, `live` or `offline`.
+    pub state: &'static str,
+    /// Why it's waiting or offline, or what Twitch last revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The types Twitch accepted on the current socket.
+    pub subscribed: Vec<&'static str>,
+    /// Types Twitch refused, and why.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed: BTreeMap<&'static str, String>,
+    /// Types Twitch revoked, and its reason (`authorization_revoked`, `user_removed`,
+    /// `version_removed`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub revoked: BTreeMap<String, String>,
+    /// Notifications received.
+    pub events: u64,
+    /// `session_reconnect` moves (no gap).
+    pub reconnects: u32,
+    /// New sockets after a drop or a crash (events in between are lost).
+    pub restarts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_in_ms: Option<u64>,
+}
+
+/// Why a revocation happened, for whoever's at the desk.
+fn revoked_because(status: &str) -> &'static str {
+    match status {
+        // The Twitch CLI's mock says `revoked`.
+        "authorization_revoked" | "revoked" => {
+            "the Twitch sign-in was revoked; sign in again with `castwright-engine twitch-login`"
+        }
+        "user_removed" => "the Twitch account no longer exists or was suspended",
+        "moderator_removed" => "the channel no longer lets this sign-in moderate",
+        "version_removed" => "Twitch retired this subscription version; Castwright needs an update",
+        _ => "Twitch gave no known reason",
+    }
+}
+
+/// A close code from Twitch, in words.
+fn closed_because(code: CloseCode, reason: &str) -> String {
+    let why = match u16::from(code) {
+        4000 => "Twitch had an internal error",
+        4001 => "Twitch says the client sent it a message",
+        4002 => "a ping went unanswered",
+        4003 => "the socket wasn't used (no subscription within 10 s)",
+        4004 => "the reconnect took too long",
+        4005 => "network timeout",
+        4006 => "network error",
+        4007 => "the reconnect URL was invalid",
+        _ if reason.is_empty() => "Twitch closed the socket",
+        _ => reason,
+    };
+    format!("{why} ({})", u16::from(code))
+}
+
+// ---------- the client ----------
+
+/// What the client needs from the Twitch sign-in. The engine's is [`crate::stream_info::Platforms`];
+/// tests point one at the Twitch CLI's mock.
+pub trait Helix: Send + Sync + 'static {
+    /// Whether events can be read: `Err` says why not (not signed in, missing scopes). Blocks.
+    fn ready(&self) -> Result<(), String>;
+    /// The signed-in channel's user id. Blocks.
+    fn broadcaster(&self) -> Result<String, String>;
+    /// Creates one subscription. Blocks.
+    fn subscribe(&self, body: &Value) -> Result<(), String>;
+}
+
+impl Helix for crate::stream_info::Platforms {
+    fn ready(&self) -> Result<(), String> {
+        if crate::twitch::stored_client_id().is_none() {
+            return Err("not signed in to Twitch (`castwright-engine twitch-login`)".into());
+        }
+        match self.check_twitch_events() {
+            None => Err("couldn't sign in to Twitch; stream info says why".into()),
+            Some(crate::twitch::EventAccess::Missing(m)) => {
+                Err(crate::twitch::EventAccess::Missing(m)
+                    .problem()
+                    .unwrap_or_default())
+            }
+            // Ready, or Twitch didn't say: try, and let the subscriptions answer.
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn broadcaster(&self) -> Result<String, String> {
+        self.twitch_broadcaster()
+    }
+
+    fn subscribe(&self, body: &Value) -> Result<(), String> {
+        self.twitch_subscribe(body)
+    }
+}
+
+/// Where the stream events go: the engine records them through the API.
+pub type Sink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
+
+/// Timings. The defaults are Twitch's; tests shorten them.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub ws_url: String,
+    /// First wait after a drop; it doubles up to `backoff_max`.
+    pub backoff: Duration,
+    pub backoff_max: Duration,
+    /// A socket that lasted this long resets the backoff.
+    pub stable_after: Duration,
+    /// How often to look again while not signed in (or missing scopes).
+    pub wait_ready: Duration,
+    /// How long to wait for a welcome.
+    pub welcome_timeout: Duration,
+    /// Allowed on top of Twitch's keepalive before a silent socket counts as dead.
+    pub keepalive_grace: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ws_url: WS_URL.into(),
+            backoff: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            stable_after: Duration::from_secs(60),
+            wait_ready: Duration::from_secs(60),
+            welcome_timeout: Duration::from_secs(15),
+            keepalive_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The client's handle: its status, and a counter of sessions.
+#[derive(Clone)]
+pub struct EventSub {
+    status: Arc<Mutex<Status>>,
+    sessions: Arc<watch::Sender<u64>>,
+}
+
+impl Default for EventSub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventSub {
+    pub fn new() -> Self {
+        Self {
+            status: Arc::new(Mutex::new(Status {
+                state: "starting",
+                ..Status::default()
+            })),
+            sessions: Arc::new(watch::channel(0).0),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn status_json(&self) -> Value {
+        serde_json::to_value(self.status()).unwrap_or(Value::Null)
+    }
+
+    /// Bumps each time a socket has subscribed. Past the first, events since the last socket
+    /// were lost: re-read the counts.
+    pub fn sessions(&self) -> watch::Receiver<u64> {
+        self.sessions.subscribe()
+    }
+
+    /// Runs the client until the runtime stops.
+    pub fn spawn(
+        &self,
+        cfg: Config,
+        helix: Arc<dyn Helix>,
+        sink: Sink,
+    ) -> tokio::task::JoinHandle<()> {
+        let ctx = Arc::new(Ctx {
+            cfg,
+            helix,
+            sink,
+            status: self.status.clone(),
+            sessions: self.sessions.clone(),
+        });
+        tokio::spawn(supervise(ctx))
+    }
+}
+
+struct Ctx {
+    cfg: Config,
+    helix: Arc<dyn Helix>,
+    sink: Sink,
+    status: Arc<Mutex<Status>>,
+    sessions: Arc<watch::Sender<u64>>,
+}
+
+impl Ctx {
+    fn set(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.status.lock().unwrap());
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(format!("the Twitch call crashed: {e}")))
+}
+
+/// Keeps a session going: waits for a sign-in that can read events, runs a session, and after
+/// a drop or a crash starts another after a backoff.
+async fn supervise(ctx: Arc<Ctx>) {
+    let mut backoff = ctx.cfg.backoff;
+    loop {
+        let helix = ctx.helix.clone();
+        if let Err(why) = blocking(move || helix.ready()).await {
+            debug!("Twitch events waiting: {why}");
+            let wait = ctx.cfg.wait_ready;
+            ctx.set(|s| {
+                s.state = "waiting";
+                s.message = Some(why);
+                s.subscribed.clear();
+                s.retry_in_ms = Some(wait.as_millis() as u64);
+            });
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        ctx.set(|s| {
+            s.state = "connecting";
+            s.retry_in_ms = None;
+        });
+        let started = Instant::now();
+        // Its own task, so a panic ends up here as an error instead of taking the loop down.
+        let why = match tokio::spawn(session(ctx.clone())).await {
+            Ok(Ok(())) => "the socket ended".to_string(),
+            Ok(Err(e)) => e,
+            Err(e) if e.is_panic() => "the EventSub client crashed".to_string(),
+            Err(e) => e.to_string(),
+        };
+        if started.elapsed() >= ctx.cfg.stable_after {
+            backoff = ctx.cfg.backoff;
+        }
+        warn!(
+            retry_in = ?backoff,
+            "Twitch events dropped: {why}; events until the next socket are lost"
+        );
+        ctx.set(|s| {
+            s.state = "offline";
+            s.message = Some(why);
+            s.subscribed.clear();
+            s.restarts += 1;
+            s.retry_in_ms = Some(backoff.as_millis() as u64);
+        });
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(ctx.cfg.backoff_max);
+    }
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+enum Frame {
+    Json(Value),
+    Closed(String),
+}
+
+/// The next JSON message, waiting at most `wait`. Pings are answered by the socket itself.
+async fn next(ws: &mut Ws, wait: Duration) -> Result<Frame, String> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let msg = match tokio::time::timeout_at(deadline, ws.next()).await {
+            Err(_) => {
+                return Err(format!(
+                    "no message from Twitch in {} s (keepalive missed)",
+                    wait.as_secs()
+                ));
+            }
+            Ok(None) => return Ok(Frame::Closed("the socket ended".into())),
+            Ok(Some(Err(e))) => return Err(format!("Twitch socket: {e}")),
+            Ok(Some(Ok(m))) => m,
+        };
+        match msg {
+            Message::Text(t) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                    return Ok(Frame::Json(v));
+                }
+            }
+            Message::Close(c) => {
+                return Ok(Frame::Closed(c.map_or_else(
+                    || "Twitch closed the socket".into(),
+                    |c| closed_because(c.code, &c.reason),
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Welcome {
+    id: String,
+    keepalive: Duration,
+}
+
+/// Opens `url` and waits for its welcome.
+async fn open(url: &str, wait: Duration) -> Result<(Ws, Welcome), String> {
+    let (mut ws, _) = tokio::time::timeout(wait, tokio_tungstenite::connect_async(url))
+        .await
+        .map_err(|_| "Twitch didn't answer the socket in time".to_string())?
+        .map_err(|e| format!("couldn't open the Twitch socket: {e}"))?;
+    loop {
+        match next(&mut ws, wait).await? {
+            Frame::Closed(why) => return Err(why),
+            Frame::Json(v) if v["metadata"]["message_type"] == "session_welcome" => {
+                let s = &v["payload"]["session"];
+                let id = s["id"]
+                    .as_str()
+                    .ok_or("Twitch's welcome had no session id")?
+                    .to_string();
+                let keepalive =
+                    Duration::from_secs(s["keepalive_timeout_seconds"].as_u64().unwrap_or(10));
+                return Ok((ws, Welcome { id, keepalive }));
+            }
+            Frame::Json(_) => {}
+        }
+    }
+}
+
+/// What a message asks of the session.
+enum Then {
+    Carry,
+    Reconnect(String),
+    AllRevoked(String),
+}
+
+/// One message from Twitch.
+fn handle(ctx: &Ctx, v: &Value) -> Then {
+    let meta = &v["metadata"];
+    match meta["message_type"].as_str().unwrap_or_default() {
+        "notification" => {
+            let ty = meta["subscription_type"].as_str().unwrap_or_default();
+            ctx.set(|s| s.events += 1);
+            match to_event(
+                ty,
+                meta["message_id"].as_str().unwrap_or_default(),
+                meta["message_timestamp"].as_str().unwrap_or_default(),
+                &v["payload"]["event"],
+            ) {
+                Some(e) => {
+                    debug!(r#type = ty, kind = ?e.kind, "Twitch event");
+                    (ctx.sink)(e);
+                }
+                None => debug!(r#type = ty, "Twitch event not kept"),
+            }
+            Then::Carry
+        }
+        "session_reconnect" => match v["payload"]["session"]["reconnect_url"].as_str() {
+            Some(url) => Then::Reconnect(url.to_string()),
+            None => Then::Carry,
+        },
+        "revocation" => {
+            let sub = &v["payload"]["subscription"];
+            let ty = sub["type"].as_str().unwrap_or("?").to_string();
+            let why = sub["status"].as_str().unwrap_or("?").to_string();
+            warn!(r#type = %ty, status = %why, "Twitch revoked a subscription: {}", revoked_because(&why));
+            let message = format!("Twitch revoked {ty}: {}", revoked_because(&why));
+            let mut left = 0;
+            ctx.set(|s| {
+                s.subscribed.retain(|t| *t != ty);
+                s.revoked.insert(ty, why);
+                s.message = Some(message.clone());
+                left = s.subscribed.len();
+            });
+            if left == 0 {
+                Then::AllRevoked(message)
+            } else {
+                Then::Carry
+            }
+        }
+        _ => Then::Carry,
+    }
+}
+
+/// One socket: welcome, subscribe, then read until it drops. Moves to a new socket on
+/// `session_reconnect` without ending.
+async fn session(ctx: Arc<Ctx>) -> Result<(), String> {
+    let (mut ws, welcome) = open(&ctx.cfg.ws_url, ctx.cfg.welcome_timeout).await?;
+    let helix = ctx.helix.clone();
+    let id = welcome.id.clone();
+    let (accepted, failed) = blocking(move || {
+        let broadcaster = helix.broadcaster()?;
+        let mut accepted = Vec::new();
+        let mut failed = BTreeMap::new();
+        for t in TOPICS {
+            match helix.subscribe(&t.body(&broadcaster, &id)) {
+                Ok(()) => accepted.push(t.name),
+                Err(e) => {
+                    failed.insert(t.name, e);
+                }
+            }
+        }
+        Ok((accepted, failed))
+    })
+    .await?;
+    for (t, e) in &failed {
+        warn!(r#type = t, "Twitch refused a subscription: {e}");
+    }
+    if accepted.is_empty() {
+        return Err(match failed.values().next() {
+            Some(e) => format!("Twitch took no subscriptions: {e}"),
+            None => "nothing to subscribe to".into(),
+        });
+    }
+    info!(
+        subscribed = accepted.len(),
+        refused = failed.len(),
+        "Twitch events live"
+    );
+    ctx.set(|s| {
+        for t in &accepted {
+            s.revoked.remove(*t);
+        }
+        s.state = "live";
+        s.message = None;
+        s.subscribed = accepted;
+        s.failed = failed;
+        s.retry_in_ms = None;
+    });
+    ctx.sessions.send_modify(|n| *n += 1);
+
+    let mut keepalive = welcome.keepalive;
+    loop {
+        let v = match next(&mut ws, keepalive + ctx.cfg.keepalive_grace).await? {
+            Frame::Closed(why) => return Err(why),
+            Frame::Json(v) => v,
+        };
+        match handle(&ctx, &v) {
+            Then::Carry => {}
+            Then::AllRevoked(why) => return Err(why),
+            Then::Reconnect(url) => {
+                let (new, w) = open(&url, ctx.cfg.welcome_timeout).await?;
+                // Whatever the old socket still holds came before the new welcome: read it,
+                // then let it go. The store drops anything that arrives twice.
+                let mut old = std::mem::replace(&mut ws, new);
+                while let Ok(Frame::Json(v)) = next(&mut old, Duration::from_millis(500)).await {
+                    if let Then::AllRevoked(why) = handle(&ctx, &v) {
+                        return Err(why);
+                    }
+                }
+                drop(old);
+                keepalive = w.keepalive;
+                info!("Twitch moved the events socket");
+                ctx.set(|s| s.reconnects += 1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: &str = "2026-12-06T08:51:07.256832Z";
+
+    fn map(ty: &str, event: Value) -> Option<StreamEvent> {
+        to_event(ty, "msg-1", AT, &event)
+    }
+
+    #[test]
+    fn a_follow_keeps_the_user_and_nothing_else() {
+        let e = map(
+            "channel.follow",
+            json!({"user_id": "59843052", "user_login": "testfromuser", "user_name": "TestFromUser",
+                   "broadcaster_user_id": "1", "followed_at": AT}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Follow);
+        assert_eq!(e.platform, Platform::Twitch);
+        assert_eq!(e.platform_id.as_deref(), Some("msg-1"));
+        assert_eq!(e.at, AT);
+        assert_eq!(e.user.id.as_deref(), Some("59843052"));
+        assert_eq!(e.user.login.as_deref(), Some("testfromuser"));
+        assert_eq!(e.user.display, "TestFromUser");
+        assert_eq!((e.amount, e.message, e.usd_cents), (None, None, None));
+    }
+
+    #[test]
+    fn a_gifted_subs_own_subscribe_is_not_a_new_sub() {
+        let ev = json!({"user_id": "5678", "user_login": "a", "user_name": "A", "tier": "1000",
+                        "is_gift": true});
+        assert_eq!(map("channel.subscribe", ev), None);
+        let ev = json!({"user_id": "5678", "user_login": "a", "user_name": "A", "tier": "2000",
+                        "is_gift": false});
+        let e = map("channel.subscribe", ev).unwrap();
+        assert_eq!(e.kind, Kind::Sub);
+        assert_eq!(
+            e.amount,
+            Some(Amount::Subs {
+                count: 1,
+                tier: Some("Tier 2".into())
+            })
+        );
+        assert_eq!(e.usd_cents, Some(999));
+    }
+
+    #[test]
+    fn a_resub_carries_its_message_text_only() {
+        let e = map(
+            "channel.subscription.message",
+            json!({"user_id": "1", "user_login": "a", "user_name": "A", "tier": "1000",
+                   "message": {"text": "Hello twitchdevLeek", "emotes": [{"begin": 6, "end": 18}]},
+                   "cumulative_months": 80}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Resub);
+        assert_eq!(e.message.as_deref(), Some("Hello twitchdevLeek"));
+    }
+
+    #[test]
+    fn a_named_gift_feeds_cumulative_total_and_an_anonymous_one_hides_everything() {
+        let e = map(
+            "channel.subscription.gift",
+            json!({"user_id": "9", "user_login": "gifter", "user_name": "Gifter", "tier": "1000",
+                   "total": 5, "is_anonymous": false, "cumulative_total": 284}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Gift);
+        assert_eq!(e.gifter_total, Some(284));
+        assert_eq!(
+            e.amount,
+            Some(Amount::Subs {
+                count: 5,
+                tier: Some("Tier 1".into())
+            })
+        );
+        assert_eq!(e.usd_cents, Some(5 * 499));
+        assert_eq!(e.user.shown(), "Gifter");
+
+        // The mock's placeholder user on an anonymous gift.
+        let e = map(
+            "channel.subscription.gift",
+            json!({"user_id": "274598607", "user_login": "ananonymousgifter",
+                   "user_name": "ananonymousgifter", "tier": "1000", "total": 3,
+                   "is_anonymous": true, "cumulative_total": null}),
+        )
+        .unwrap();
+        assert!(e.user.anonymous);
+        assert_eq!(e.user.id, None);
+        assert_eq!(e.user.shown(), "Anonymous");
+        assert_eq!(e.gifter_total, None);
+
+        // Twitch's real anonymous gift: null user fields.
+        let e = map(
+            "channel.subscription.gift",
+            json!({"user_id": null, "user_login": null, "user_name": null, "tier": "1000",
+                   "total": 1, "is_anonymous": true, "cumulative_total": null}),
+        )
+        .unwrap();
+        assert!(e.user.anonymous);
+    }
+
+    #[test]
+    fn bits_use_is_a_cheer_power_ups_included() {
+        // From the docs: the CLI can't mock channel.bits.use.
+        let e = map(
+            "channel.bits.use",
+            json!({"broadcaster_user_id": "1337", "user_id": "141981764", "user_login": "twitchdev",
+                   "user_name": "TwitchDev", "bits": 2, "type": "cheer", "power_up": null,
+                   "message": {"text": "cheer1 hi cheer1", "fragments": []}}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Cheer);
+        assert_eq!(e.amount, Some(Amount::Bits { bits: 2 }));
+        assert_eq!(e.usd_cents, Some(2));
+        assert_eq!(e.message.as_deref(), Some("cheer1 hi cheer1"));
+
+        let e = map(
+            "channel.bits.use",
+            json!({"user_id": "1", "user_login": "a", "user_name": "A", "bits": 50,
+                   "type": "power_up", "message": null,
+                   "power_up": {"type": "celebration", "emote": null, "message_effect_id": "cosmic-abyss"}}),
+        )
+        .unwrap();
+        assert_eq!(e.amount, Some(Amount::Bits { bits: 50 }));
+        assert_eq!(e.message, None);
+    }
+
+    #[test]
+    fn a_raid_is_from_the_raider_with_its_viewers() {
+        let e = map(
+            "channel.raid",
+            json!({"to_broadcaster_user_id": "1", "from_broadcaster_user_id": "73952249",
+                   "from_broadcaster_user_login": "raider", "from_broadcaster_user_name": "Raider",
+                   "viewers": 11303}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Raid);
+        assert_eq!(e.user.display, "Raider");
+        assert_eq!(e.amount, Some(Amount::Viewers { viewers: 11303 }));
+    }
+
+    #[test]
+    fn redemptions_hype_trains_and_charity() {
+        let e = map(
+            "channel.channel_points_custom_reward_redemption.add",
+            json!({"user_id": "6", "user_login": "a", "user_name": "A",
+                   "user_input": "Test Input From CLI", "reward": {"title": "Hydrate"}}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Redemption);
+        assert_eq!(e.message.as_deref(), Some("Test Input From CLI"));
+
+        // v2, from the docs.
+        let e = map(
+            "channel.hype_train.begin",
+            json!({"id": "1b0AsbInCHZW2SQFQkCzqN07Ib2", "broadcaster_user_id": "1337",
+                   "total": 137, "progress": 137, "goal": 500, "level": 2, "type": "regular",
+                   "top_contributions": [{"user_id": "123", "user_login": "pogchamp",
+                                          "user_name": "PogChamp", "type": "bits", "total": 50}]}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::HypeTrain);
+        assert_eq!(e.user, User::default());
+
+        let e = map(
+            "channel.charity_campaign.donate",
+            json!({"user_id": "4", "user_login": "a", "user_name": "A",
+                   "amount": {"value": 10000, "decimal_places": 2, "currency": "USD"}}),
+        )
+        .unwrap();
+        assert_eq!(e.kind, Kind::Charity);
+        assert_eq!(
+            e.amount,
+            Some(Amount::Money {
+                micros: 100_000_000,
+                currency: "USD".into()
+            })
+        );
+        assert_eq!(e.usd_cents, Some(10_000));
+        let e = map(
+            "channel.charity_campaign.donate",
+            json!({"user_id": "4", "user_name": "A",
+                   "amount": {"value": 500, "decimal_places": 0, "currency": "jpy"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            e.amount,
+            Some(Amount::Money {
+                micros: 500_000_000,
+                currency: "JPY".into()
+            })
+        );
+        assert_eq!(e.usd_cents, None);
+    }
+
+    #[test]
+    fn every_mapped_event_passes_the_models_own_checks_and_oversized_text_is_clipped() {
+        let long = "x".repeat(5000);
+        let e = map(
+            "channel.subscription.message",
+            json!({"user_id": long, "user_login": long, "user_name": long, "tier": "1000",
+                   "message": {"text": long}}),
+        )
+        .unwrap();
+        e.validate().unwrap();
+        assert_eq!(e.message.unwrap().chars().count(), MAX_MESSAGE);
+    }
+
+    #[test]
+    fn unknown_types_and_broken_amounts_are_dropped() {
+        assert_eq!(map("channel.ban", json!({"user_id": "1"})), None);
+        assert_eq!(map("channel.bits.use", json!({"user_id": "1"})), None);
+        assert_eq!(
+            map(
+                "channel.charity_campaign.donate",
+                json!({"amount": {"value": 1, "currency": "dollars"}})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn every_topic_maps_and_raids_and_follows_have_their_own_conditions() {
+        let sample = json!({"user_id": "1", "user_name": "A", "bits": 1, "viewers": 1,
+                            "amount": {"value": 1, "decimal_places": 2, "currency": "USD"}});
+        for t in TOPICS {
+            assert!(map(t.name, sample.clone()).is_some(), "{}", t.name);
+        }
+        assert!(
+            !TOPICS.iter().any(|t| t.name == "channel.cheer"),
+            "bits.use and cheer would count bits twice"
+        );
+        let raid = TOPICS.iter().find(|t| t.name == "channel.raid").unwrap();
+        assert_eq!(
+            raid.body("42", "s1")["condition"],
+            json!({"to_broadcaster_user_id": "42"})
+        );
+        let follow = TOPICS.iter().find(|t| t.name == "channel.follow").unwrap();
+        let b = follow.body("42", "s1");
+        assert_eq!(
+            b["condition"],
+            json!({"broadcaster_user_id": "42", "moderator_user_id": "42"})
+        );
+        assert_eq!(
+            b["transport"],
+            json!({"method": "websocket", "session_id": "s1"})
+        );
+        assert_eq!(b["version"], "2");
+    }
+
+    #[test]
+    fn close_codes_and_revocations_read_as_words() {
+        assert_eq!(
+            closed_because(CloseCode::from(4003), ""),
+            "the socket wasn't used (no subscription within 10 s) (4003)"
+        );
+        assert!(revoked_because("authorization_revoked").contains("twitch-login"));
+        assert_eq!(
+            revoked_because("revoked"),
+            revoked_because("authorization_revoked")
+        );
+    }
+}

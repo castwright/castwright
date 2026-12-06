@@ -4,6 +4,7 @@
 
 pub mod api_token;
 pub mod data_feed;
+pub mod eventsub;
 pub mod obs_import;
 pub mod obs_password;
 pub mod preflight;

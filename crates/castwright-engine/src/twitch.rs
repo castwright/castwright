@@ -307,6 +307,22 @@ impl Api {
         &self.events
     }
 
+    /// The signed-in channel's user id.
+    pub fn broadcaster_id(&self) -> &str {
+        &self.broadcaster
+    }
+
+    /// Creates one EventSub subscription (#217) with this sign-in's token.
+    pub fn create_subscription(&self, body: &Value) -> Result<(), String> {
+        create_subscription(
+            &self.agent,
+            &self.endpoints.helix,
+            &self.client_id,
+            &self.token,
+            body,
+        )
+    }
+
     /// The channel signed in as: its login name.
     pub fn login_name(&self) -> Result<String, String> {
         let me = self.get("users", &[("id", &self.broadcaster)])?;
@@ -413,6 +429,38 @@ impl Api {
             .call();
         read(r, path)
     }
+}
+
+/// `POST {helix}/eventsub/subscriptions`. Accepted (202), or already there (409), is fine;
+/// anything else comes back as Twitch's own message, with the status so a refused token
+/// (401) reads as one. The token is never in the error.
+pub fn create_subscription(
+    agent: &ureq::Agent,
+    helix: &str,
+    client_id: &str,
+    token: &str,
+    body: &Value,
+) -> Result<(), String> {
+    let r = agent
+        .post(format!("{helix}/eventsub/subscriptions"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Client-Id", client_id)
+        .send_json(body);
+    let mut resp = r.map_err(|e| format!("Twitch subscription: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 202 || status == 409 || (200..300).contains(&status) {
+        return Ok(());
+    }
+    let b: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    Err(format!(
+        "Twitch subscription: HTTP {status}: {}",
+        api_error(&b, status)
+    ))
+}
+
+/// An HTTP client for Twitch with the engine's timeouts.
+pub fn http_agent() -> ureq::Agent {
+    agent()
 }
 
 fn agent() -> ureq::Agent {
