@@ -125,3 +125,44 @@ fn strips_meter_mute_and_survive_a_dead_source() {
     out.set_state(gst::State::Null).unwrap();
     mic.set_state(gst::State::Null).unwrap();
 }
+
+#[test]
+fn strips_join_and_leave_a_running_mix() {
+    let Some(mic) = fake_source("j-mic", 0.5) else {
+        return;
+    };
+    let Some(music) = fake_source("j-music", 0.25) else {
+        return;
+    };
+    let ctl = Arc::new(MixerControl::new(vec![Strip::new("j-mic")]));
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    assert!(wait(|| peak(&ctl, "j-mic") > -7.0), "{:?}", ctl.status());
+    ctl.set("j-mic", Some(0.5), None, None).unwrap();
+
+    // Added while it runs: heard at once, and the mic keeps its settings and keeps playing.
+    ctl.replace_strips(vec![Strip::new("j-mic"), Strip::new("j-music")])
+        .unwrap();
+    assert!(
+        wait(|| peak(&ctl, "j-music") > -13.0),
+        "the new strip meters: {:?}",
+        ctl.status()
+    );
+    assert_eq!(ctl.status()[0].strip.volume, 0.5);
+    assert!(wait(|| peak(&ctl, "j-mic") > -13.0), "{:?}", ctl.status());
+
+    // Removed while it runs: gone, and the music plays on.
+    ctl.replace_strips(vec![Strip::new("j-music")]).unwrap();
+    assert_eq!(ctl.status().len(), 1);
+    sleep(Duration::from_millis(400));
+    assert!(wait(|| peak(&ctl, "j-music") > -13.0), "{:?}", ctl.status());
+    assert!(
+        matches!(mixer.health(), UnitHealth::Live { .. }),
+        "the mix keeps running: {:?}",
+        mixer.health()
+    );
+
+    mixer.stop();
+    mic.set_state(gst::State::Null).unwrap();
+    music.set_state(gst::State::Null).unwrap();
+}
