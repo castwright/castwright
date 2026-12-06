@@ -284,9 +284,12 @@ mod tests {
     #[test]
     fn layouts_are_kept_per_profile_on_disk() {
         let dir = std::env::temp_dir().join(format!(
-            "castwright-layouts-{}-{:?}",
+            "castwright-layouts-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let store = LayoutStore::new(Some(dir.join("layouts")));
         assert_eq!(store.get("bench").unwrap(), None);

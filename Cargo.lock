@@ -531,6 +531,7 @@ dependencies = [
  "castwright-api",
  "castwright-core",
  "castwright-media",
+ "getrandom 0.3.4",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
