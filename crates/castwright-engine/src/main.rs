@@ -522,17 +522,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
+    // Ctrl-C and SIGTERM both stop the engine the same way: units stop, and the program's
+    // shared-memory file goes with the compositor (castwright/castwright#207).
+    let stop = castwright_engine::shutdown::signal()?;
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
     // With each client's address: the program in shared memory is for loopback clients only.
-    axum::serve(
+    let serve = axum::serve(
         listener,
         api.router()
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("shutting down");
-    })
-    .await?;
+    .with_graceful_shutdown(async move {
+        let by = stop.await;
+        info!(by, "shutting down");
+        let _ = stopping.send(());
+    });
+    // An open connection (a desk's `/ws`) would hold a graceful shutdown forever: give them
+    // a moment, then stop the units anyway.
+    tokio::select! {
+        r = serve => r?,
+        _ = async {
+            if stopped.await.is_ok() {
+                tokio::time::sleep(castwright_engine::shutdown::GRACE).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => warn!("connections still open after {:?}; stopping anyway", castwright_engine::shutdown::GRACE),
+    }
     supervisor.lock().unwrap().stop_all();
     Ok(())
 }
@@ -1280,12 +1296,17 @@ fn program_unit(
     if let Some(png) = preview {
         unit = unit.preview_png(png);
     }
-    // The program in shared memory for desks on this machine, while one leases it.
+    // The program in shared memory for desks on this machine, while one leases it. Files a
+    // killed or crashed engine left behind go first; a running engine's stay.
+    let shm_dir = castwright_core::program_shm::ProgramShm::default_dir();
+    for gone in castwright_core::program_shm::ProgramShm::sweep_stale(
+        &shm_dir,
+        castwright_core::program_shm::ProgramShm::pid_alive,
+    ) {
+        info!(file = %gone.display(), "removed a program file left by a stopped engine");
+    }
     let shm = Arc::new(castwright_core::program_shm::ProgramShm::new(
-        castwright_core::program_shm::ProgramShm::default_dir(),
-        c.width,
-        c.height,
-        c.fps,
+        shm_dir, c.width, c.height, c.fps,
     ));
     let unit = unit.encode_sizes(sizes).program_shm(shm.clone());
     let (control, still) = (unit.control(), unit.program());

@@ -75,6 +75,38 @@ impl ProgramShm {
         }
     }
 
+    /// Delete program files in `dir` left by engines that are gone (killed, or crashed):
+    /// `castwright-<pid>-program-*.cwbf` where `alive(pid)` is false. Never this process's
+    /// own. Returns what it removed.
+    pub fn sweep_stale(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let me = std::process::id();
+        let mut removed = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(stale_pid) else {
+                continue;
+            };
+            if pid == me || alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::remove_file(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+        removed
+    }
+
+    /// Whether `pid` is a running process, by `/proc` (Linux). Elsewhere it answers yes, so
+    /// [`ProgramShm::sweep_stale`] with it removes nothing.
+    pub fn pid_alive(pid: u32) -> bool {
+        let proc = Path::new("/proc");
+        !proc.is_dir() || proc.join(pid.to_string()).exists()
+    }
+
     /// Ask for (or renew) the program at `width × height` and `fps`. A missing width is the
     /// canvas's (capped at 1280); a missing height follows the canvas's aspect ratio; a
     /// missing rate is the canvas's. Sizes are capped at the canvas and rounded down to even.
@@ -137,6 +169,21 @@ impl ProgramShm {
         }
         want.clone()
     }
+}
+
+/// The PID in a program file's name, `castwright-<pid>-program-<w>x<h>.cwbf`.
+fn stale_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("castwright-")?;
+    let (pid, rest) = rest.split_once('-')?;
+    let size = rest.strip_prefix("program-")?.strip_suffix(".cwbf")?;
+    let (w, h) = size.split_once('x')?;
+    if !(w.bytes().all(|b| b.is_ascii_digit()) && h.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok()
 }
 
 /// The compositor's end: one open file at a time.
@@ -377,5 +424,33 @@ mod tests {
         assert!(Path::new(&l.path).exists());
         drop(sink);
         assert!(!Path::new(&l.path).exists());
+    }
+
+    #[test]
+    fn sweeping_removes_only_dead_engines_files() {
+        let d = dir("sweep");
+        let me = std::process::id();
+        let names = [
+            "castwright-111-program-800x450.cwbf".to_string(), // dead
+            "castwright-222-program-1280x720.cwbf".to_string(), // alive
+            format!("castwright-{me}-program-640x360.cwbf"),   // this process
+            "castwright-111-preview.cwbf".to_string(),         // not a program file
+            "castwright-x1-program-8x8.cwbf".to_string(),      // not a PID
+            "other-111-program-8x8.cwbf".to_string(),
+        ];
+        for n in &names {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let removed = ProgramShm::sweep_stale(&d, |pid| pid == 222);
+        assert_eq!(removed, vec![d.join(&names[0])]);
+        for n in &names[1..] {
+            assert!(d.join(n).exists(), "{n} should stay");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn this_process_counts_as_alive() {
+        assert!(ProgramShm::pid_alive(std::process::id()));
     }
 }
