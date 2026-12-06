@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.14](https://github.com/castwright/castwright/compare/v0.1.13...v0.1.14) (2026-12-06)
+
+
+### Features
+
+* **engine:** Twitch EventSub client turns Twitch events into stream events ([f4f57d5](https://github.com/castwright/castwright/commit/f4f57d52d55ccc9c4105566f47670bcac8ece31f))
+* **engine:** Twitch EventSub client turns Twitch events into stream events ([5325cce](https://github.com/castwright/castwright/commit/5325cce9deefaf4337fe0e35c948215dcd292aab))
+* **engine:** YouTube live chat events through streamList, with a quota ledger ([09c1436](https://github.com/castwright/castwright/commit/09c1436d7e8518a5f86bbe6a3080e9f822773607))
+* **engine:** YouTube live chat events through streamList, with a quota ledger ([00d23f7](https://github.com/castwright/castwright/commit/00d23f782bd52ac7ae3394307172ae335e2d1a71))
+
 ## [0.1.13](https://github.com/castwright/castwright/compare/v0.1.12...v0.1.13) (2026-12-06)
 
 
