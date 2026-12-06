@@ -289,22 +289,9 @@ fn twitch_status() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Read one line from the terminal with echo off.
-#[cfg(unix)]
+/// Read one line from the terminal with echo off (Unix and Windows consoles).
 fn rpassword_line() -> std::io::Result<String> {
-    use std::io::BufRead;
-    let echo = |on: bool| {
-        std::process::Command::new("stty")
-            .arg(if on { "echo" } else { "-echo" })
-            .stdin(std::process::Stdio::inherit())
-            .status()
-    };
-    echo(false)?;
-    let mut line = String::new();
-    let r = std::io::stdin().lock().read_line(&mut line);
-    let _ = echo(true);
-    eprintln!();
-    r.map(|_| line)
+    rpassword::read_password()
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
