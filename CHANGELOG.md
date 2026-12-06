@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.9](https://github.com/castwright/castwright/compare/v0.1.8...v0.1.9) (2026-12-06)
+
+
+### Bug Fixes
+
+* build, test and start the engine on Windows (R18 spike) ([8a77d81](https://github.com/castwright/castwright/commit/8a77d814be1a5b17207654b0cebd715e25d46458))
+* **engine:** build on Windows — rpassword prompt, unix-only test gated, keyring windows-native, desk .ico ([7ffeb68](https://github.com/castwright/castwright/commit/7ffeb68f123a75877d188147d1ab27d58bf2d926))
+* Windows test and startup fixes — LF checkout, OS random token under LOCALAPPDATA, taskkill ([4961c37](https://github.com/castwright/castwright/commit/4961c37a86a0ecce895aff1959d82ab424955ef4))
+
+
+### Performance Improvements
+
+* **media:** keep JPEG encoders running between preview frames ([43902c9](https://github.com/castwright/castwright/commit/43902c98ca8f5c27f366107a89dec2187ccf6709))
+* **media:** keep JPEG encoders running between preview frames ([73623df](https://github.com/castwright/castwright/commit/73623dfe6dd33b654e521b001e41ccd4607a96e7))
+
 ## [0.1.8](https://github.com/castwright/castwright/compare/v0.1.7...v0.1.8) (2026-12-05)
 
 
