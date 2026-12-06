@@ -78,6 +78,26 @@ fn pw_dump() -> Option<Value> {
     serde_json::from_slice(&buf).ok()
 }
 
+/// A name for people. PipeWire's description, except for a screen's audio: there the
+/// description names the GPU's audio controller and the nick names the screen, so it's the
+/// nick and which port ("LG TV (HDMI 2)").
+fn display_name(p: &Value, node: &str) -> String {
+    let get = |k: &str| p[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let desc = get("node.description");
+    if let (Some(d), Some(nick)) = (desc, get("node.nick"))
+        && (d.contains("HDMI") || d.contains("DisplayPort"))
+    {
+        let port = d.rfind('(').filter(|_| d.ends_with(')')).map(|i| &d[i..]);
+        return match port {
+            Some(port) => format!("{nick} {port}"),
+            None => nick.to_string(),
+        };
+    }
+    desc.or_else(|| get("node.nick"))
+        .unwrap_or(node)
+        .to_string()
+}
+
 /// The list from a `pw-dump` document.
 pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
     let objects = dump.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -112,11 +132,7 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
         let Some(node) = p["node.name"].as_str() else {
             continue;
         };
-        let name = ["node.description", "node.nick", "node.name"]
-            .iter()
-            .find_map(|k| p[*k].as_str().filter(|s| !s.is_empty()))
-            .unwrap_or(node)
-            .to_string();
+        let name = display_name(p, node);
         match p["media.class"].as_str() {
             Some(c) if c.starts_with("Audio/Source") => inputs.push(AudioDevice {
                 kind: DeviceKind::Input,
@@ -225,6 +241,27 @@ mod tests {
             };
             assert_eq!(crate::audio_target(&d.node), want, "{d:?}");
         }
+    }
+
+    #[test]
+    fn a_screens_audio_is_named_after_the_screen() {
+        let mut d = dump();
+        d.as_array_mut().unwrap().push(json!({"type": "PipeWire:Interface:Node", "info": {"props": {
+            "media.class": "Audio/Sink", "node.name": "hdmi2", "node.nick": "LG TV",
+            "node.description": "Raven/Raven2/Fenghuang HDMI/DP Audio Controller Digital Stereo (HDMI 2)"}}}));
+        d.as_array_mut().unwrap().push(
+            json!({"type": "PipeWire:Interface:Node", "info": {"props": {
+            "media.class": "Audio/Source", "node.name": "tuner2", "node.nick": "ClearClick",
+            "node.description": "ClearClick Mono"}}}),
+        );
+        let l = from_dump(&d);
+        let name = |n: &str| l.iter().find(|x| x.node == n).unwrap().name.clone();
+        assert_eq!(name("hdmi2.monitor"), "LG TV (HDMI 2)");
+        assert_eq!(
+            name("tuner2"),
+            "ClearClick Mono",
+            "other devices keep their description"
+        );
     }
 
     #[test]
