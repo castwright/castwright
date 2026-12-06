@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.10](https://github.com/castwright/castwright/compare/v0.1.9...v0.1.10) (2026-12-06)
+
+
+### Features
+
+* **engine:** program frames over shared memory for local desks ([8d2b5df](https://github.com/castwright/castwright/commit/8d2b5df0db46ef5056ec653be1935e2967f98db2))
+
+
+### Bug Fixes
+
+* **engine:** keep shared-memory frames on the rate asked despite tick jitter ([3b8db63](https://github.com/castwright/castwright/commit/3b8db63f10358a2231c2b738f9180a8d02c66703))
+* **engine:** stop on SIGTERM like Ctrl-C so the shared-memory program file is removed ([e3e68fa](https://github.com/castwright/castwright/commit/e3e68fa1c64883c3f4db01e7dc6f860b0bc779d5))
+* **engine:** stop on SIGTERM like Ctrl-C so the shared-memory program file is removed ([dabb2c5](https://github.com/castwright/castwright/commit/dabb2c5b3de28d6e7d0d0329499550405c22d017))
+* **media:** capture an output's .monitor and the default output ([9764bbb](https://github.com/castwright/castwright/commit/9764bbbdcbf372af99c84ae0b6870860d83570a1))
+* **media:** capture an output's .monitor and the default output ([b2284be](https://github.com/castwright/castwright/commit/b2284be16b3eb9ab29d2c1d79b12c610a3f771ab))
+
 ## [0.1.9](https://github.com/castwright/castwright/compare/v0.1.8...v0.1.9) (2026-12-06)
 
 
