@@ -8,6 +8,7 @@ mod auth;
 pub mod obs;
 mod obs_edit;
 mod preview;
+pub mod shm;
 mod stream_type;
 pub mod ws;
 
@@ -19,6 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use castwright_core::Health;
 use castwright_core::data::DataStore;
+use castwright_core::program_shm::ProgramShm;
 use serde::Deserialize;
 
 /// Produces the current `/status` document: units, their states, stats.
@@ -300,6 +302,7 @@ pub(crate) struct AppState {
     /// The active `[[stream_type]]`'s id ([`stream_type`]). Starts empty.
     stream_type: Arc<std::sync::Mutex<Option<String>>>,
     data: Option<Arc<DataStore>>,
+    program_shm: Option<Arc<ProgramShm>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
     catalog: Arc<Catalog>,
@@ -386,6 +389,8 @@ pub struct Controls {
     pub stream_info: Option<Arc<dyn StreamInfo>>,
     /// The data channel: live values from benchhud and API clients.
     pub data: Option<Arc<DataStore>>,
+    /// The program in shared memory, for desks on this machine ([`shm`]).
+    pub program_shm: Option<Arc<ProgramShm>>,
     /// When set, every control route and the WebSocket need this token
     /// (`Authorization: Bearer …` or `?token=…`). `/health` and the control page stay open.
     pub token: Option<String>,
@@ -973,6 +978,7 @@ impl Api {
                 stream_info: controls.stream_info,
                 stream_type: Arc::default(),
                 data: controls.data,
+                program_shm: controls.program_shm,
                 events,
                 token: controls.token.map(Arc::from),
                 catalog: Arc::new(controls.catalog),
@@ -1162,6 +1168,21 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route("/preview", get(preview::preview))
+        .route(
+            "/program/shm",
+            post(
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(req): Json<shm::ShmRequest>| async move {
+                    s.shm_lease(shm::local(&ext), req).map(Json)
+                },
+            )
+            .delete(
+                |State(s): State<AppState>, ext: axum::http::Extensions| async move {
+                    s.shm_release(shm::local(&ext)).map(Json)
+                },
+            ),
+        )
         .route("/ws", get(ws::upgrade))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -136,6 +136,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         layouts: None,
         stream_info: None,
         data: Some(Arc::new(castwright_core::data::DataStore::default())),
+        program_shm: None,
         token: token.map(Into::into),
         themes_dir: None,
         catalog: castwright_api::Catalog {
@@ -486,4 +487,50 @@ async fn data_values_are_set_read_and_watched_by_pattern() {
     assert_eq!(r["error"]["code"], 400);
     assert_eq!(http_get(addr, "/data/psu.watts", None).await, 200);
     assert_eq!(http_get(addr, "/data/nope", None).await, 404);
+}
+
+#[tokio::test]
+async fn a_loopback_client_leases_the_program_in_shared_memory() {
+    use castwright_core::program_shm::ProgramShm;
+    let shm = Arc::new(ProgramShm::new(std::env::temp_dir(), 1280, 720, 30));
+    let app = router_with(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            program_shm: Some(shm.clone()),
+            token: Some("t0k".into()),
+            ..Controls::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=t0k"))
+        .await
+        .unwrap();
+    let r = call(&mut ws, 1, "program.shm", json!({"width": 640, "fps": 15})).await;
+    let lease = &r["result"];
+    assert_eq!(
+        (lease["width"].as_u64(), lease["height"].as_u64()),
+        (Some(640), Some(360))
+    );
+    assert_eq!(lease["fps"], 15.0);
+    assert!(shm.current(std::time::Instant::now()).is_some());
+    let r = call(&mut ws, 2, "program.shm.release", Value::Null).await;
+    assert_eq!(r["result"]["released"], true);
+    assert!(shm.current(std::time::Instant::now()).is_none());
+
+    // A server that doesn't know who's connected can't tell a local client: refused.
+    let addr = serve(None).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let r = call(&mut ws, 1, "program.shm", json!({})).await;
+    assert_eq!(r["error"]["code"], 403);
 }

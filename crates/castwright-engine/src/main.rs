@@ -346,6 +346,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
     #[allow(unused_mut)] // only the Linux build has a program compositor and mixer yet
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
+    #[allow(unused_mut)] // set with the program compositor, on Linux
+    let mut program_shm: Option<Arc<castwright_core::program_shm::ProgramShm>> = None;
     #[allow(unused_mut, unused_assignments)] // set unconditionally on Linux
     let mut audio: Option<Arc<dyn castwright_api::Audio>> = None;
     #[cfg(target_os = "linux")]
@@ -377,9 +379,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(scene) = config.starting_scene() {
             info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
             match program_unit(&config, &scene.id) {
-                Ok((unit, switch, control, still)) => {
+                Ok((unit, switch, control, still, shm)) => {
                     sup.add("program", unit, now);
                     program = Some(switch);
+                    program_shm = Some(shm);
                     program_frames = Some(still);
                     scene_items = Some(Arc::new(Items {
                         current: current.clone(),
@@ -510,6 +513,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ))),
             stream_info: Some(platforms),
             data: Some(data),
+            program_shm,
             token: Some(token),
             catalog,
             themes_dir,
@@ -518,12 +522,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
-    axum::serve(listener, api.router())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("shutting down");
-        })
-        .await?;
+    // With each client's address: the program in shared memory is for loopback clients only.
+    axum::serve(
+        listener,
+        api.router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("shutting down");
+    })
+    .await?;
     supervisor.lock().unwrap().stop_all();
     Ok(())
 }
@@ -940,6 +949,7 @@ type ProgramParts = (
     Arc<dyn castwright_api::Program>,
     Arc<castwright_media::compositor::ProgramControl>,
     castwright_media::frames::Mailbox,
+    Arc<castwright_core::program_shm::ProgramShm>,
 );
 
 /// Stills for obs-websocket's `GetSourceScreenshot`: a source's latest frame from the frame
@@ -1270,11 +1280,18 @@ fn program_unit(
     if let Some(png) = preview {
         unit = unit.preview_png(png);
     }
-    let unit = unit.encode_sizes(sizes);
+    // The program in shared memory for desks on this machine, while one leases it.
+    let shm = Arc::new(castwright_core::program_shm::ProgramShm::new(
+        castwright_core::program_shm::ProgramShm::default_dir(),
+        c.width,
+        c.height,
+        c.fps,
+    ));
+    let unit = unit.encode_sizes(sizes).program_shm(shm.clone());
     let (control, still) = (unit.control(), unit.program());
     let unit: Box<dyn castwright_core::unit::Unit> = Box::new(unit);
     let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));
-    Ok((unit, switch, control, still))
+    Ok((unit, switch, control, still, shm))
 }
 
 #[cfg(not(target_os = "linux"))]

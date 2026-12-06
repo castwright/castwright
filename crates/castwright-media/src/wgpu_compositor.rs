@@ -56,6 +56,8 @@ pub struct WgpuCompositorUnit {
     rendered: Arc<AtomicU64>,
     window: Option<(Instant, u64)>,
     measured: Option<f32>,
+    /// Local clients' program in shared memory (castwright/castwright#201).
+    shm: Option<Arc<castwright_core::program_shm::ProgramShm>>,
 }
 
 /// The adapter the compositor would render on: its name, and whether it's a software
@@ -98,6 +100,7 @@ impl WgpuCompositorUnit {
             rendered: Arc::default(),
             window: None,
             measured: None,
+            shm: None,
         })
     }
 
@@ -120,6 +123,13 @@ impl WgpuCompositorUnit {
                 self.encode_sizes.push(s);
             }
         }
+        self
+    }
+
+    /// Write the program into shared memory for local clients that lease it, scaled on the
+    /// GPU to the size they asked for.
+    pub fn program_shm(mut self, shm: Arc<castwright_core::program_shm::ProgramShm>) -> Self {
+        self.shm = Some(shm);
         self
     }
 
@@ -556,6 +566,7 @@ struct Render {
     tap: gst_app::AppSrc,
     feeds: Arc<ProgramFeeds>,
     rendered: Arc<AtomicU64>,
+    shm: Option<Arc<castwright_core::program_shm::ProgramShm>>,
 }
 
 fn run_render(r: Render) {
@@ -876,6 +887,12 @@ fn render_loop(r: &Render) -> Result<(), String> {
     // The tap's readback in flight: collected when the GPU gets to it, never waited for.
     let mut tap_read: Option<castwright_compositor::Readback> = None;
     let mut pending: std::collections::VecDeque<Pending> = Default::default();
+    // The program in shared memory: the file, and its GPU target while a client leases it.
+    let mut shm = r
+        .shm
+        .clone()
+        .map(castwright_core::program_shm::ShmSink::new);
+    let mut shm_target: Option<castwright_compositor::BgraTarget> = None;
     // Monotonic, so frame timestamps never step backwards.
     let clock = gst::SystemClock::obtain();
     // Masks and LUTs, decoded once each and kept across scene edits.
@@ -1111,6 +1128,27 @@ fn render_loop(r: &Render) -> Result<(), String> {
             tap_read = Some(comp.start_read_nv12(t));
             last_tap = Some(Instant::now());
         }
+        // Shared memory: scaled on the GPU, read back without waiting. A frame comes due while
+        // the last one is still on its way back is skipped.
+        if let Some(sink) = &mut shm {
+            match sink.due(started) {
+                Some((w, h)) => {
+                    if shm_target
+                        .as_ref()
+                        .is_none_or(|t| (t.width(), t.height()) != (w, h) && !t.in_flight())
+                    {
+                        shm_target = Some(comp.bgra_target(w, h).map_err(|e| e.to_string())?);
+                    }
+                    if let Some(t) = &mut shm_target
+                        && (t.width(), t.height()) == (w, h)
+                    {
+                        comp.start_read_bgra(t);
+                    }
+                }
+                None if sink.path().is_none() => shm_target = None,
+                None => {}
+            }
+        }
         // VA frames: published once the GPU has finished them, without waiting here.
         comp.poll();
         if let (Some(read), Some(t)) = (&tap_read, &tap_target)
@@ -1120,6 +1158,11 @@ fn render_loop(r: &Render) -> Result<(), String> {
         {
             let _ = r.tap.push_buffer(nv12_buffer(&nv12, t.width(), t.height()));
             tap_read = None;
+        }
+        if let (Some(sink), Some(t)) = (&mut shm, &mut shm_target) {
+            let (w, h) = (t.width(), t.height());
+            comp.finish_read_bgra(t, |bgra, stride| sink.write(bgra, w, h, stride))
+                .map_err(|e| e.to_string())?;
         }
         while pending
             .front()
@@ -1188,6 +1231,7 @@ impl Unit for WgpuCompositorUnit {
             tap,
             feeds: self.feeds.clone(),
             rendered: self.rendered.clone(),
+            shm: self.shm.clone(),
         };
         let thread = std::thread::Builder::new()
             .name("cw-wgpu".into())
