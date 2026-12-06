@@ -1,0 +1,4 @@
+# R19 fixtures
+
+- `twitch/*.json`: payloads recorded from `twitch event trigger <type>` (Twitch CLI 1.1.24, mock data, no real accounts). The `event` object is the same over webhook and WebSocket. Hype train is v1 here; Twitch's current version is v2 (adds `type`, `is_shared_train`, `shared_train_participants`, `all_time_high_*`), so #217 needs a hand-made v2 fixture. The CLI can't trigger `channel.bits.use`, `channel.chat.notification`, `channel.chat.message_delete` or `channel.chat.clear_user_messages`; those fixtures are written from the docs in #217.
+- `youtube/*.json`: written by hand from the Live Streaming API reference (there's no YouTube mock). Ids and names are made up. `streamlist-page.json` holds one of each type the engine keeps, plus a plain chat line and a tombstone it ignores.

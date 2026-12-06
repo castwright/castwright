@@ -1,0 +1,13 @@
+{
+  "kind": "youtube#videoListResponse",
+  "items": [
+    {
+      "id": "TESTVIDEO",
+      "liveStreamingDetails": {
+        "actualStartTime": "2026-12-06T08:00:00Z",
+        "concurrentViewers": "37",
+        "activeLiveChatId": "TEST_CHAT"
+      }
+    }
+  ]
+}

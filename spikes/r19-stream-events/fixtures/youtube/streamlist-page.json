@@ -1,0 +1,267 @@
+{
+  "kind": "youtube#liveChatMessageListResponse",
+  "etag": "x",
+  "nextPageToken": "TOKEN_AFTER_MSG9",
+  "pageInfo": {
+    "totalResults": 9,
+    "resultsPerPage": 9
+  },
+  "items": [
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e1",
+      "id": "MSG1",
+      "snippet": {
+        "type": "textMessageEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCviewerOne000000000000",
+        "publishedAt": "2026-12-06T09:00:01+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "hi",
+        "textMessageDetails": {
+          "messageText": "hi"
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCviewerOne000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCviewerOne000000000000",
+        "displayName": "Viewer One",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": false,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e2",
+      "id": "MSG2",
+      "snippet": {
+        "type": "superChatEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCviewerOne000000000000",
+        "publishedAt": "2026-12-06T09:00:02+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "$5.00 from Viewer One: for the bench",
+        "superChatDetails": {
+          "amountMicros": "5000000",
+          "currency": "USD",
+          "amountDisplayString": "$5.00",
+          "userComment": "for the bench",
+          "tier": 2
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCviewerOne000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCviewerOne000000000000",
+        "displayName": "Viewer One",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": false,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e3",
+      "id": "MSG3",
+      "snippet": {
+        "type": "superStickerEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCviewerOne000000000000",
+        "publishedAt": "2026-12-06T09:00:03+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "CA$2.00 sticker",
+        "superStickerDetails": {
+          "amountMicros": "2000000",
+          "currency": "CAD",
+          "amountDisplayString": "CA$2.00",
+          "tier": 1,
+          "superStickerMetadata": {
+            "stickerId": "sticker1",
+            "altText": "thumbs up",
+            "altTextLanguage": "en"
+          }
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCviewerOne000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCviewerOne000000000000",
+        "displayName": "Viewer One",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": false,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e4",
+      "id": "MSG4",
+      "snippet": {
+        "type": "newSponsorEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCmember0000000000000",
+        "publishedAt": "2026-12-06T09:00:04+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "Welcome to Bench Crew!",
+        "newSponsorDetails": {
+          "memberLevelName": "Bench Crew",
+          "isUpgrade": false
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCmember0000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCmember0000000000000",
+        "displayName": "New Member",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": true,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e5",
+      "id": "MSG5",
+      "snippet": {
+        "type": "memberMilestoneChatEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCmember0000000000000",
+        "publishedAt": "2026-12-06T09:00:05+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "six months",
+        "memberMilestoneChatDetails": {
+          "memberLevelName": "Bench Crew",
+          "memberMonth": 6,
+          "userComment": "six months"
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCmember0000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCmember0000000000000",
+        "displayName": "New Member",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": true,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e6",
+      "id": "MSG6",
+      "snippet": {
+        "type": "membershipGiftingEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCgifter00000000000000",
+        "publishedAt": "2026-12-06T09:00:06+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "Gift Giver gifted 5 memberships",
+        "membershipGiftingDetails": {
+          "giftMembershipsCount": 5,
+          "giftMembershipsLevelName": "Bench Crew"
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCgifter00000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCgifter00000000000000",
+        "displayName": "Gift Giver",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": true,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e7",
+      "id": "MSG7",
+      "snippet": {
+        "type": "giftMembershipReceivedEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCviewerOne000000000000",
+        "publishedAt": "2026-12-06T09:00:07+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "received a gift",
+        "giftMembershipReceivedDetails": {
+          "memberLevelName": "Bench Crew",
+          "gifterChannelId": "UCgifter00000000000000",
+          "associatedMembershipGiftingMessageId": "MSG6"
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCviewerOne000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCviewerOne000000000000",
+        "displayName": "Viewer One",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": false,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e8",
+      "id": "MSG8",
+      "snippet": {
+        "type": "userBannedEvent",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCmod000000000000000000",
+        "publishedAt": "2026-12-06T09:00:08+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": "",
+        "userBannedDetails": {
+          "bannedUserDetails": {
+            "channelId": "UCtroll00000000000000",
+            "channelUrl": "http://www.youtube.com/channel/UCtroll00000000000000",
+            "displayName": "Troll",
+            "profileImageUrl": "https://example.invalid/t.jpg"
+          },
+          "banType": "temporary",
+          "banDurationSeconds": 300
+        }
+      },
+      "authorDetails": {
+        "channelId": "UCmod000000000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCmod000000000000000000",
+        "displayName": "A Moderator",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": false,
+        "isChatModerator": false
+      }
+    },
+    {
+      "kind": "youtube#liveChatMessage",
+      "etag": "e9",
+      "id": "MSG9",
+      "snippet": {
+        "type": "tombstone",
+        "liveChatId": "TEST_CHAT",
+        "authorChannelId": "UCviewerOne000000000000",
+        "publishedAt": "2026-12-06T09:00:09+00:00",
+        "hasDisplayContent": true,
+        "displayMessage": ""
+      },
+      "authorDetails": {
+        "channelId": "UCviewerOne000000000000",
+        "channelUrl": "http://www.youtube.com/channel/UCviewerOne000000000000",
+        "displayName": "Viewer One",
+        "profileImageUrl": "https://example.invalid/p.jpg",
+        "isVerified": false,
+        "isChatOwner": false,
+        "isChatSponsor": false,
+        "isChatModerator": false
+      }
+    }
+  ]
+}

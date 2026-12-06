@@ -1,0 +1,12 @@
+{
+  "error": {
+    "code": 403,
+    "message": "The live chat is no longer live.",
+    "errors": [
+      {
+        "reason": "liveChatEnded",
+        "domain": "youtube.liveChat"
+      }
+    ]
+  }
+}

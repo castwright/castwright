@@ -1,0 +1,30 @@
+{"data":{"id":"4b47a9c9_cba0850e","keepalive":10},"t_ms":3,"what":"welcome"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.follow"},"t_ms":6,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.subscribe"},"t_ms":7,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.subscription.message"},"t_ms":9,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.subscription.gift"},"t_ms":10,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.cheer"},"t_ms":12,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.raid"},"t_ms":13,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.channel_points_custom_reward_redemption.add"},"t_ms":14,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.hype_train.begin"},"t_ms":16,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.goal.progress"},"t_ms":17,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"channel.charity_campaign.donate"},"t_ms":19,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"stream.online"},"t_ms":20,"what":"subscribe"}
+{"data":{"cost":0,"max_total_cost":10,"status":202,"total_cost":0,"type":"stream.offline"},"t_ms":22,"what":"subscribe"}
+{"data":12,"t_ms":22,"what":"subscribed"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"19718796","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","followed_at":"2026-12-06T08:52:25.644601Z","user_id":"40695812","user_login":"testFromUser","user_name":"testFromUser"},"type":"channel.follow","version":"2"},"t_ms":3674,"what":"event"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"10819181","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","is_gift":false,"tier":"1000","user_id":"95411586","user_login":"testFromUser","user_name":"testFromUser"},"type":"channel.subscribe","version":"1"},"t_ms":3970,"what":"event"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"66628911","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","cumulative_total":15,"is_anonymous":false,"tier":"1000","total":5,"user_id":"20948805","user_login":"testFromUser","user_name":"testFromUser"},"type":"channel.subscription.gift","version":"1"},"t_ms":4086,"what":"event"}
+{"data":{"dup":false,"event":{"bits":100,"broadcaster_user_id":"10797715","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","is_anonymous":false,"message":"This is a test event.","user_id":"68370277","user_login":"testFromUser","user_name":"testFromUser"},"type":"channel.cheer","version":"1"},"t_ms":4290,"what":"event"}
+{"data":{"dup":false,"event":{"from_broadcaster_user_id":"66134621","from_broadcaster_user_login":"testFromUser","from_broadcaster_user_name":"testFromUser","to_broadcaster_user_id":"48182249","to_broadcaster_user_login":"testBroadcaster","to_broadcaster_user_name":"testBroadcaster","viewers":13592},"type":"channel.raid","version":"1"},"t_ms":4402,"what":"event"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"27508973","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","id":"11733443","started_at":"2026-12-06T08:52:26.496947Z","type":"live"},"type":"stream.online","version":"1"},"t_ms":4526,"what":"event"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"40345126","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","cumulative_total":null,"is_anonymous":true,"tier":"1000","total":3,"user_id":"274598607","user_login":"ananonymousgifter","user_name":"ananonymousgifter"},"type":"channel.subscription.gift","version":"1"},"t_ms":4653,"what":"event"}
+{"data":{"url":"ws://127.0.0.1:18419/ws?reconnect_id=NGI0N2E5YzlfY2JhMDg1MGU"},"t_ms":6881,"what":"reconnect"}
+{"data":{"id":"8bdecc58_2b0df2af","type":"session_welcome"},"t_ms":6881,"what":"welcome_after_reconnect"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"53118010","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","followed_at":"2026-12-06T08:52:31.988357Z","user_id":"98570060","user_login":"testFromUser","user_name":"testFromUser"},"type":"channel.follow","version":"2"},"t_ms":10012,"what":"event"}
+{"data":{"dup":false,"event":{"bits":100,"broadcaster_user_id":"26371320","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster","is_anonymous":false,"message":"This is a test event.","user_id":"97947614","user_login":"testFromUser","user_name":"testFromUser"},"type":"channel.cheer","version":"1"},"t_ms":10123,"what":"event"}
+{"data":{"dup":false,"event":{"broadcaster_user_id":"97452316","broadcaster_user_login":"testBroadcaster","broadcaster_user_name":"testBroadcaster"},"type":"stream.offline","version":"1"},"t_ms":10233,"what":"event"}
+{"data":null,"t_ms":16883,"what":"keepalive"}
+{"data":null,"t_ms":26883,"what":"keepalive"}
+{"data":null,"t_ms":36882,"what":"keepalive"}
+{"data":null,"t_ms":45002,"what":"done"}
