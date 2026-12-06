@@ -1137,6 +1137,16 @@ impl Editor {
             }
         }
         let plan = source_plan(&old, next);
+        // The mixer's strips are fixed while it runs. Off air, a restart costs nothing, so an
+        // edit that adds or removes an audio source restarts it with the new strips. On air it
+        // would drop the stream's sound for a moment, so the mix waits for the next restart.
+        let off_air = !on_air.live && !on_air.recording;
+        let strips = mixer_strips(next);
+        let strip_ids = |s: &[castwright_media::mixer::Strip]| {
+            s.iter().map(|s| s.source.clone()).collect::<Vec<_>>()
+        };
+        let running: Vec<_> = self.mix.status().into_iter().map(|s| s.strip).collect();
+        let restart_mixer = switching || (off_air && strip_ids(&strips) != strip_ids(&running));
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
         for id in plan.restart.iter().chain(&plan.start) {
@@ -1146,11 +1156,11 @@ impl Editor {
             let restart = plan.restart.contains(id);
             if restart {
                 sup.remove(id.as_str());
-            } else if !switching
+            } else if !restart_mixer
                 && source.audio == castwright_core::model::AudioPolicy::Use
                 && !source.kind.has_video()
             {
-                warn!(source = %source.id, "a new audio source is mixed after a restart");
+                warn!(source = %source.id, "a new audio source added on air is mixed after a restart");
             }
             match source_unit(source) {
                 Some(unit) => sup.add(id.as_str(), unit, now),
@@ -1162,15 +1172,18 @@ impl Editor {
             sup.remove(id.as_str());
             info!(source = %id, "source removed");
         }
-        if switching {
-            // Off air, so a mixer restart costs nothing: its strips become the profile's.
-            self.mix.replace_strips(mixer_strips(next));
+        if restart_mixer {
+            // Strips that stay keep their volume, mute and offset.
+            self.mix.replace_strips(strips);
             sup.remove("mixer");
             sup.add(
                 "mixer",
                 Box::new(castwright_media::mixer::MixerUnit::new(self.mix.clone())),
                 now,
             );
+            info!(strips = self.mix.status().len(), "audio mixer restarted");
+        }
+        if switching {
             self.platforms.set_youtube_output(youtube_output(next));
             info!(
                 profile = ?next.active_profile,
@@ -1350,6 +1363,23 @@ fn mixer_unit(
                 .into_iter()
                 .find(|s| s.source == source)
                 .ok_or_else(|| format!("no audio strip `{source}`"))
+        }
+        fn devices(&self) -> Vec<castwright_api::AudioDevice> {
+            use castwright_media::audio_devices::DeviceKind;
+            castwright_media::audio_devices::list()
+                .into_iter()
+                .map(|d| castwright_api::AudioDevice {
+                    kind: match d.kind {
+                        DeviceKind::System => "system",
+                        DeviceKind::Input => "input",
+                        DeviceKind::Output => "output",
+                    },
+                    node: d.node,
+                    name: d.name,
+                    default: d.default,
+                    following: d.following,
+                })
+                .collect()
         }
     }
     fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {

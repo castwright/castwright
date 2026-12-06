@@ -206,6 +206,26 @@ pub trait Audio: Send + Sync {
     fn strips(&self) -> Vec<StripInfo>;
     /// Change a strip; `None` leaves a setting as it is. `Err` when there's no such strip.
     fn set(&self, source: &str, change: StripChange) -> Result<StripInfo, String>;
+    /// What a `pipewire-audio` source can capture, for the desks' pickers.
+    fn devices(&self) -> Vec<AudioDevice> {
+        Vec::new()
+    }
+}
+
+/// Something a `pipewire-audio` source can capture.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AudioDevice {
+    /// `system` (whatever the default output plays), `input` or `output` (what one output
+    /// plays).
+    pub kind: &'static str,
+    /// The value for the source's `node`.
+    pub node: String,
+    pub name: String,
+    /// The system's default input or output right now.
+    pub default: bool,
+    /// For System audio: the output it's following now, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub following: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -711,6 +731,11 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no mixer running"))?;
         Ok(serde_json::json!({ "strips": a.strips() }))
+    }
+
+    fn get_audio_devices(&self) -> Reply {
+        let devices = self.audio.as_ref().map(|a| a.devices()).unwrap_or_default();
+        Ok(serde_json::json!({ "devices": devices }))
     }
 
     fn set_strip(&self, source: &str, change: StripChange) -> Reply {

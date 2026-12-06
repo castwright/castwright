@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What a `pipewire-audio` source can capture, for the desks' pickers: what the system is
+//! playing, every input and every output, read from `pw-dump`.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::DEFAULT_MONITOR_NAMES;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// Whatever the default output plays, following it when it changes.
+    System,
+    /// A mic, a capture card's audio, a tuner's input.
+    Input,
+    /// What one output plays (its monitor).
+    Output,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub kind: DeviceKind,
+    /// The value for a source's `node`.
+    pub node: String,
+    /// A name for people: PipeWire's description.
+    pub name: String,
+    /// The system's default input or output right now. For System audio: the output it's
+    /// following, by name.
+    pub default: bool,
+    pub following: Option<String>,
+}
+
+/// How long `pw-dump` gets before the list comes back with System audio only.
+const PW_DUMP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// System audio first, then inputs, then outputs, each by name. Without PipeWire (or when
+/// `pw-dump` fails) only System audio is listed, on Linux, and nothing elsewhere.
+pub fn list() -> Vec<AudioDevice> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    match pw_dump() {
+        Some(dump) => from_dump(&dump),
+        None => from_dump(&Value::Array(Vec::new())),
+    }
+}
+
+fn pw_dump() -> Option<Value> {
+    let mut child = Command::new("pw-dump")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        out.read_to_end(&mut buf).map(|_| buf)
+    });
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed() < PW_DUMP_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let buf = reader.join().ok()?.ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+/// A name for people. PipeWire's description, except for a screen's audio: there the
+/// description names the GPU's audio controller and the nick names the screen, so it's the
+/// nick and which port ("LG TV (HDMI 2)").
+fn display_name(p: &Value, node: &str) -> String {
+    let get = |k: &str| p[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let desc = get("node.description");
+    if let (Some(d), Some(nick)) = (desc, get("node.nick"))
+        && (d.contains("HDMI") || d.contains("DisplayPort"))
+    {
+        let port = d.rfind('(').filter(|_| d.ends_with(')')).map(|i| &d[i..]);
+        return match port {
+            Some(port) => format!("{nick} {port}"),
+            None => nick.to_string(),
+        };
+    }
+    desc.or_else(|| get("node.nick"))
+        .unwrap_or(node)
+        .to_string()
+}
+
+/// The list from a `pw-dump` document.
+pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
+    let objects = dump.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut default_sink = None;
+    let mut default_source = None;
+    for o in objects {
+        let is_default_meta = o["type"].as_str().is_some_and(|t| t.ends_with(":Metadata"))
+            && o["props"]["metadata.name"] == "default";
+        if !is_default_meta {
+            continue;
+        }
+        for m in o["metadata"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let name = m["value"]["name"].as_str().map(str::to_string);
+            match m["key"].as_str() {
+                Some("default.audio.sink") => default_sink = name,
+                Some("default.audio.source") => default_source = name,
+                _ => {}
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for o in objects {
+        if !o["type"].as_str().is_some_and(|t| t.ends_with(":Node")) {
+            continue;
+        }
+        let p = &o["info"]["props"];
+        let Some(node) = p["node.name"].as_str() else {
+            continue;
+        };
+        let name = display_name(p, node);
+        match p["media.class"].as_str() {
+            Some(c) if c.starts_with("Audio/Source") => inputs.push(AudioDevice {
+                kind: DeviceKind::Input,
+                node: node.to_string(),
+                name,
+                default: default_source.as_deref() == Some(node),
+                following: None,
+            }),
+            Some(c) if c.starts_with("Audio/Sink") => outputs.push(AudioDevice {
+                kind: DeviceKind::Output,
+                node: format!("{node}.monitor"),
+                name,
+                default: default_sink.as_deref() == Some(node),
+                following: None,
+            }),
+            _ => {}
+        }
+    }
+    let following = outputs.iter().find(|d| d.default).map(|d| d.name.clone());
+    inputs.sort_by(|a, b| a.name.cmp(&b.name).then(a.node.cmp(&b.node)));
+    outputs.sort_by(|a, b| a.name.cmp(&b.name).then(a.node.cmp(&b.node)));
+    let mut all = vec![AudioDevice {
+        kind: DeviceKind::System,
+        node: DEFAULT_MONITOR_NAMES[0].to_string(),
+        name: "System audio".to_string(),
+        default: false,
+        following,
+    }];
+    all.extend(inputs);
+    all.extend(outputs);
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(class: &str, name: &str, desc: &str) -> Value {
+        json!({"type": "PipeWire:Interface:Node",
+               "info": {"props": {"media.class": class, "node.name": name, "node.description": desc}}})
+    }
+
+    fn dump() -> Value {
+        json!([
+            {"type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"},
+             "metadata": [
+                {"subject": 0, "key": "default.audio.sink", "value": {"name": "hdmi"}},
+                {"subject": 0, "key": "default.audio.source", "value": {"name": "mic"}}
+             ]},
+            {"type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "settings"},
+             "metadata": [{"key": "default.audio.sink", "value": {"name": "nope"}}]},
+            node("Audio/Sink", "hdmi", "LG TV"),
+            node("Audio/Sink", "jack", "Analog out"),
+            node("Audio/Source", "mic", "DJI Mic"),
+            node("Audio/Source", "tuner", "ClearClick"),
+            node("Audio/Source/Virtual", "remap", "A remap"),
+            node("Stream/Output/Audio", "firefox", "Firefox"),
+            node("Video/Source", "cam", "Camera"),
+            {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink"}}},
+            {"type": "PipeWire:Interface:Port", "info": {}}
+        ])
+    }
+
+    #[test]
+    fn system_audio_first_then_inputs_then_outputs() {
+        let l = from_dump(&dump());
+        let rows: Vec<_> = l
+            .iter()
+            .map(|d| (d.kind, d.node.as_str(), d.name.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (DeviceKind::System, "@DEFAULT_MONITOR@", "System audio"),
+                (DeviceKind::Input, "remap", "A remap"),
+                (DeviceKind::Input, "tuner", "ClearClick"),
+                (DeviceKind::Input, "mic", "DJI Mic"),
+                (DeviceKind::Output, "jack.monitor", "Analog out"),
+                (DeviceKind::Output, "hdmi.monitor", "LG TV"),
+            ]
+        );
+    }
+
+    #[test]
+    fn defaults_and_what_system_audio_follows() {
+        let l = from_dump(&dump());
+        assert_eq!(l[0].following.as_deref(), Some("LG TV"));
+        let defaults: Vec<_> = l
+            .iter()
+            .filter(|d| d.default)
+            .map(|d| d.node.as_str())
+            .collect();
+        assert_eq!(defaults, ["mic", "hdmi.monitor"]);
+    }
+
+    #[test]
+    fn every_listed_node_opens_as_what_it_says() {
+        for d in from_dump(&dump()) {
+            let want = match d.kind {
+                DeviceKind::System => crate::AudioTarget::DefaultOutput,
+                DeviceKind::Input => crate::AudioTarget::Input(&d.node),
+                DeviceKind::Output => {
+                    crate::AudioTarget::Output(d.node.trim_end_matches(".monitor"))
+                }
+            };
+            assert_eq!(crate::audio_target(&d.node), want, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_screens_audio_is_named_after_the_screen() {
+        let mut d = dump();
+        d.as_array_mut().unwrap().push(json!({"type": "PipeWire:Interface:Node", "info": {"props": {
+            "media.class": "Audio/Sink", "node.name": "hdmi2", "node.nick": "LG TV",
+            "node.description": "Raven/Raven2/Fenghuang HDMI/DP Audio Controller Digital Stereo (HDMI 2)"}}}));
+        d.as_array_mut().unwrap().push(
+            json!({"type": "PipeWire:Interface:Node", "info": {"props": {
+            "media.class": "Audio/Source", "node.name": "tuner2", "node.nick": "ClearClick",
+            "node.description": "ClearClick Mono"}}}),
+        );
+        let l = from_dump(&d);
+        let name = |n: &str| l.iter().find(|x| x.node == n).unwrap().name.clone();
+        assert_eq!(name("hdmi2.monitor"), "LG TV (HDMI 2)");
+        assert_eq!(
+            name("tuner2"),
+            "ClearClick Mono",
+            "other devices keep their description"
+        );
+    }
+
+    #[test]
+    fn no_pipewire_still_offers_system_audio() {
+        let l = from_dump(&json!(null));
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].kind, DeviceKind::System);
+        assert_eq!(l[0].following, None);
+    }
+}

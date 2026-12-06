@@ -54,6 +54,24 @@ impl castwright_api::Audio for FakeAudio {
         }
         Ok(s.clone())
     }
+    fn devices(&self) -> Vec<castwright_api::AudioDevice> {
+        vec![
+            castwright_api::AudioDevice {
+                kind: "system",
+                node: "@DEFAULT_MONITOR@".into(),
+                name: "System audio".into(),
+                default: false,
+                following: Some("LG TV".into()),
+            },
+            castwright_api::AudioDevice {
+                kind: "input",
+                node: "mic".into(),
+                name: "DJI Mic".into(),
+                default: true,
+                following: None,
+            },
+        ]
+    }
 }
 
 /// The engine's editor without an engine: a document with nowhere to save.
@@ -233,6 +251,15 @@ async fn requests_get_replies_and_changes_reach_every_client() {
     )
     .await;
     assert_eq!(r["result"]["mute"], true);
+    let d = call(&mut b, 3, "audio.devices", json!(null)).await;
+    assert_eq!(
+        d["result"]["devices"],
+        json!([
+            {"kind": "system", "node": "@DEFAULT_MONITOR@", "name": "System audio",
+             "default": false, "following": "LG TV"},
+            {"kind": "input", "node": "mic", "name": "DJI Mic", "default": true}
+        ])
+    );
     next(&mut a, |v| {
         v["event"] == "audio.strip" && v["data"]["mute"] == true
     })

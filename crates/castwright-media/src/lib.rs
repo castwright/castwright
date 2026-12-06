@@ -8,6 +8,7 @@ use std::path::Path;
 
 use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color};
 
+pub mod audio_devices;
 pub mod browser;
 #[cfg(feature = "gst")]
 pub mod compositor;
