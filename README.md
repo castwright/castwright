@@ -29,7 +29,7 @@ What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ
 | Media | GStreamer (`gstreamer-rs`) — capture, hardware encode/decode, SRT, RTMP |
 | Compositor | wgpu + WGSL — Vulkan on Linux, Metal on macOS |
 | Control API | tokio + axum over WebSocket |
-| UI | Tauri |
+| Desk | Qt (PySide6), in [castwright/desk](https://github.com/castwright/desk) |
 
 **Platforms:** Linux (KDE Plasma Wayland first) and macOS as a universal binary — Apple Silicon and Intel. Windows isn't planned.
 

@@ -50,25 +50,3 @@ jobs:
           Get-Content engine.err -ErrorAction SilentlyContinue | Select-Object -Last 40
           Stop-Process -Id $p.Id -Force
           if (-not $ok) { throw "engine never reported healthy" }
-
-  desk:
-    name: desk (Tauri on WebView2)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desk/src-tauri
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 20
-      - name: Frontend build
-        working-directory: desk
-        run: |
-          npm ci
-          npm run build
-      - name: cargo check (desk)
-        if: always()
-        working-directory: desk/src-tauri
-        run: cargo check --all-targets --locked
