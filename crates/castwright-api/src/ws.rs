@@ -12,7 +12,8 @@
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
-//! tags?}}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?},
+//! tags?}}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?}, `audio.devices`
+//! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
 //! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
@@ -123,6 +124,7 @@ impl AppState {
             }
             "data.set" => self.set_data(params(p)?),
             "audio.get" => self.get_audio(),
+            "audio.devices" => self.get_audio_devices(),
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;
                 self.set_strip(&source, change)

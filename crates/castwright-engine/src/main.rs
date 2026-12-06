@@ -1351,6 +1351,23 @@ fn mixer_unit(
                 .find(|s| s.source == source)
                 .ok_or_else(|| format!("no audio strip `{source}`"))
         }
+        fn devices(&self) -> Vec<castwright_api::AudioDevice> {
+            use castwright_media::audio_devices::DeviceKind;
+            castwright_media::audio_devices::list()
+                .into_iter()
+                .map(|d| castwright_api::AudioDevice {
+                    kind: match d.kind {
+                        DeviceKind::System => "system",
+                        DeviceKind::Input => "input",
+                        DeviceKind::Output => "output",
+                    },
+                    node: d.node,
+                    name: d.name,
+                    default: d.default,
+                    following: d.following,
+                })
+                .collect()
+        }
     }
     fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {
         castwright_api::StripInfo {
