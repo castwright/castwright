@@ -1,0 +1,1310 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! YouTube live chat events (castwright/castwright#219): Super Chats, Super Stickers, new
+//! members, milestones and gifted memberships from the broadcast's live chat, recorded as
+//! [`StreamEvent`]s. Plain chat is left to duplexchat.
+//!
+//! The reader holds `liveChatMessages.streamList` open. YouTube closes each open after about
+//! 10 s and bills 5 units per open, however busy the chat (measured in R19, #213), so the
+//! reader reopens on a cadence with the last page token: 20 s by default, stretched toward
+//! 60 s as the day's quota runs down. Never `liveChatMessages.list`: polling it burns the day.
+//!
+//! The [`Ledger`] counts every YouTube call, the broadcast ones too, per Pacific day (when
+//! YouTube resets the quota). At 70 % it warns; at 90 % the reader stops reopening, so going
+//! live and ending a broadcast always have quota left.
+//!
+//! The reader runs on a thread of its own and restarts itself after a panic. Nothing in it
+//! touches program output: a failure costs the events, not the stream. Only the event fields
+//! of the model are kept, and nothing from a payload or a token is logged.
+
+use castwright_core::stream_events::{
+    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// YouTube's default daily quota.
+pub const DAILY_QUOTA: u64 = 10_000;
+/// What one `streamList` open costs.
+pub const OPEN_COST: u64 = 5;
+/// Warn from here (percent of the day's quota).
+const WARN_AT: u64 = 70;
+/// Stop reopening from here, keeping the rest for going live and ending.
+const CUT_AT: u64 = 90;
+
+/// What a Data API call costs, by method and path. Lists are 1 unit; writes (insert, update,
+/// bind, transition) 50; a `streamList` open 5.
+pub fn cost(method: &str, path: &str) -> u64 {
+    match (method, path) {
+        (_, p) if p.starts_with("liveChat/messages") => OPEN_COST,
+        ("GET", _) => 1,
+        _ => 50,
+    }
+}
+
+// ---------- quota ledger ----------
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Day {
+    /// The Pacific date, `2026-12-06`.
+    day: String,
+    units: u64,
+}
+
+/// Units spent today, per Pacific day, shared by every YouTube call in the engine. Kept on
+/// disk so a restart mid-stream doesn't forget what's been spent.
+#[derive(Debug)]
+pub struct Ledger {
+    budget: u64,
+    path: Option<PathBuf>,
+    today: Mutex<Day>,
+}
+
+static SHARED: OnceLock<Arc<Ledger>> = OnceLock::new();
+
+/// Make `l` the ledger every [`crate::youtube::Api`] counts into.
+pub fn share_ledger(l: Arc<Ledger>) {
+    let _ = SHARED.set(l);
+}
+
+/// The engine's ledger, once [`share_ledger`] has set it.
+pub fn shared_ledger() -> Option<Arc<Ledger>> {
+    SHARED.get().cloned()
+}
+
+impl Ledger {
+    /// A ledger for a `budget`-unit day, kept at `path` if given (what's there is read back).
+    pub fn open(path: Option<PathBuf>, budget: u64) -> Arc<Self> {
+        let today = path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Arc::new(Self {
+            budget,
+            path,
+            today: Mutex::new(today),
+        })
+    }
+
+    /// Count `units` spent now.
+    pub fn charge(&self, units: u64) {
+        self.charge_at(units, now_secs());
+    }
+
+    fn charge_at(&self, units: u64, now: u64) {
+        let snapshot = {
+            let mut t = self.today.lock().unwrap();
+            roll(&mut t, now);
+            t.units += units;
+            t.clone()
+        };
+        if let Some(p) = &self.path {
+            // Best effort: a ledger that can't be saved still counts in memory.
+            let tmp = p.with_extension("tmp");
+            if let Ok(b) = serde_json::to_vec(&snapshot)
+                && std::fs::write(&tmp, b).is_ok()
+            {
+                let _ = std::fs::rename(&tmp, p);
+            }
+        }
+    }
+
+    /// Units spent today.
+    pub fn used(&self) -> u64 {
+        self.used_at(now_secs())
+    }
+
+    fn used_at(&self, now: u64) -> u64 {
+        let mut t = self.today.lock().unwrap();
+        roll(&mut t, now);
+        t.units
+    }
+
+    fn cut(&self) -> u64 {
+        self.budget * CUT_AT / 100
+    }
+
+    /// Whether another `streamList` open stays under the 90 % cut.
+    pub fn events_allowed(&self) -> bool {
+        self.used() + OPEN_COST <= self.cut()
+    }
+
+    /// Past 70 % of the day.
+    pub fn warning(&self) -> bool {
+        self.used() * 100 >= self.budget * WARN_AT
+    }
+
+    /// How long to wait between opens so the opens left under the cut last `left`: never
+    /// shorter than `min`, never longer than `max`.
+    pub fn gap(&self, left: Duration, min: Duration, max: Duration) -> Duration {
+        let opens = self.cut().saturating_sub(self.used()) / OPEN_COST;
+        if opens == 0 {
+            return max;
+        }
+        (left / opens.min(u32::MAX as u64) as u32).clamp(min, max)
+    }
+
+    pub fn status(&self) -> Value {
+        let used = self.used();
+        let day = self.today.lock().unwrap().day.clone();
+        json!({
+            "day": day,
+            "used": used,
+            "budget": self.budget,
+            "warning": used * 100 >= self.budget * WARN_AT,
+            "cut": used + OPEN_COST > self.cut(),
+        })
+    }
+}
+
+/// Start a new day's count once the Pacific date changes.
+fn roll(t: &mut Day, now: u64) {
+    let day = pacific_day(now);
+    if t.day != day {
+        *t = Day { day, units: 0 };
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil date of a day count.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if m <= 2 {
+            yoe + era * 400 + 1
+        } else {
+            yoe + era * 400
+        },
+        m,
+        d,
+    )
+}
+
+/// The `n`th Sunday (1-based) of a month, as a day count.
+fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
+    let first = days_from_civil(y, m, 1);
+    let weekday = (first + 4).rem_euclid(7); // 1970-01-01 was a Thursday; 0 = Sunday
+    first + (7 - weekday) % 7 + 7 * (n - 1)
+}
+
+/// The date in US Pacific time (where YouTube's quota day turns over) at `secs` since the
+/// epoch: UTC−7 from the second Sunday of March, 02:00, to the first Sunday of November, 02:00;
+/// UTC−8 otherwise.
+pub fn pacific_day(secs: u64) -> String {
+    let secs = secs as i64;
+    let (y, _, _) = civil_from_days((secs - 8 * 3600).div_euclid(86_400));
+    let dst_from = nth_sunday(y, 3, 2) * 86_400 + 10 * 3600; // 02:00 PST
+    let dst_to = nth_sunday(y, 11, 1) * 86_400 + 9 * 3600; // 02:00 PDT
+    let offset = if (dst_from..dst_to).contains(&secs) {
+        7
+    } else {
+        8
+    };
+    let (y, m, d) = civil_from_days((secs - offset * 3600).div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+// ---------- the stream's framing ----------
+
+/// Splits a stream of JSON (an array, or objects one after another) into its top-level
+/// objects as the bytes arrive.
+#[derive(Default)]
+pub struct Splitter {
+    /// The object being read, from its opening brace.
+    buf: Vec<u8>,
+    depth: u32,
+    in_str: bool,
+    esc: bool,
+}
+
+impl Splitter {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Value> {
+        let mut out = Vec::new();
+        for &b in bytes {
+            if self.depth == 0 {
+                // Between objects: the array's brackets and commas.
+                if b == b'{' {
+                    self.buf.clear();
+                    self.buf.push(b);
+                    self.depth = 1;
+                }
+                continue;
+            }
+            self.buf.push(b);
+            if self.in_str {
+                match (self.esc, b) {
+                    (true, _) => self.esc = false,
+                    (false, b'\\') => self.esc = true,
+                    (false, b'"') => self.in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_str = true,
+                b'{' => self.depth += 1,
+                b'}' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        if let Ok(v) = serde_json::from_slice(&self.buf) {
+                            out.push(v);
+                        }
+                        self.buf.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Why an open failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenError {
+    /// The chat is over (`liveChatEnded`, `liveChatNotFound`, `liveChatDisabled`).
+    Ended,
+    /// The access token expired: sign in again.
+    Unauthorized,
+    /// YouTube says the quota or rate is used up.
+    Quota,
+    /// Anything else: try again after a while.
+    Other(String),
+}
+
+impl OpenError {
+    pub fn from_status(status: u16, body: &Value) -> Self {
+        let reason = body["error"]["errors"][0]["reason"].as_str().unwrap_or("");
+        match (status, reason) {
+            (401, _) => Self::Unauthorized,
+            (_, "liveChatEnded" | "liveChatNotFound" | "liveChatDisabled") => Self::Ended,
+            (_, "quotaExceeded" | "rateLimitExceeded" | "dailyLimitExceeded") => Self::Quota,
+            _ => Self::Other(format!(
+                "YouTube live chat: {}",
+                body["error"]["message"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("HTTP {status}"))
+            )),
+        }
+    }
+}
+
+// ---------- mapping ----------
+
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// A live chat message as a stream event, if it's one of the paid or membership kinds.
+/// Plain chat, removals and the per-recipient `giftMembershipReceivedEvent` give `None`: a
+/// gift is counted once, from the gifter's `membershipGiftingEvent`.
+pub fn to_event(item: &Value) -> Option<StreamEvent> {
+    let s = &item["snippet"];
+    let money = |d: &Value| {
+        Some(Amount::Money {
+            micros: d["amountMicros"].as_str()?.parse().ok()?,
+            currency: d["currency"].as_str()?.to_ascii_uppercase(),
+        })
+    };
+    let level = |d: &Value, key: &str| d[key].as_str().map(|l| clip(l, MAX_NAME));
+    let text = |d: &Value| {
+        d["userComment"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(|c| clip(c, MAX_MESSAGE))
+    };
+    let (kind, amount, message) = match s["type"].as_str()? {
+        "superChatEvent" => {
+            let d = &s["superChatDetails"];
+            (Kind::SuperChat, Some(money(d)?), text(d))
+        }
+        "superStickerEvent" => (
+            Kind::SuperSticker,
+            Some(money(&s["superStickerDetails"])?),
+            None,
+        ),
+        "newSponsorEvent" => {
+            let d = &s["newSponsorDetails"];
+            let tier = level(d, "memberLevelName");
+            (Kind::Member, Some(Amount::Subs { count: 1, tier }), None)
+        }
+        "memberMilestoneChatEvent" => {
+            let d = &s["memberMilestoneChatDetails"];
+            let tier = level(d, "memberLevelName");
+            (
+                Kind::MemberMilestone,
+                Some(Amount::Subs { count: 1, tier }),
+                text(d),
+            )
+        }
+        "membershipGiftingEvent" => {
+            let d = &s["membershipGiftingDetails"];
+            let count = d["giftMembershipsCount"]
+                .as_u64()?
+                .clamp(1, u32::MAX as u64) as u32;
+            let tier = level(d, "giftMembershipsLevelName");
+            (Kind::MemberGift, Some(Amount::Subs { count, tier }), None)
+        }
+        _ => return None,
+    };
+    let usd_cents = match &amount {
+        Some(Amount::Money { micros, currency }) if currency == "USD" => Some(micros / 10_000),
+        _ => None,
+    };
+    let a = &item["authorDetails"];
+    let id = item["id"].as_str()?;
+    if id.is_empty() || id.chars().count() > MAX_PLATFORM_ID {
+        return None;
+    }
+    let e = StreamEvent {
+        id: 0,
+        platform_id: Some(id.to_string()),
+        at: s["publishedAt"].as_str()?.to_string(),
+        platform: Platform::Youtube,
+        kind,
+        user: User {
+            id: a["channelId"]
+                .as_str()
+                .or(s["authorChannelId"].as_str())
+                .map(|c| clip(c, MAX_NAME)),
+            login: None,
+            display: clip(a["displayName"].as_str().unwrap_or_default(), MAX_NAME),
+            anonymous: false,
+        },
+        amount,
+        usd_cents,
+        message,
+        gifter_total: None,
+        test: false,
+        ack: false,
+    };
+    e.validate().ok()?;
+    Some(e)
+}
+
+/// What kind of message an item is, for the log: no names, no text.
+fn item_type(item: &Value) -> &str {
+    item["snippet"]["type"].as_str().unwrap_or("?")
+}
+
+// ---------- the reader ----------
+
+/// Where events go: `Ok(true)` for a new one, `Ok(false)` for one already recorded.
+pub type Sink = Arc<dyn Fn(StreamEvent) -> Result<bool, String> + Send + Sync>;
+/// Signs in (again, after a token expires).
+pub type Connect = Arc<dyn Fn() -> Result<crate::youtube::Api, String> + Send + Sync>;
+
+/// How often to reopen.
+#[derive(Debug, Clone)]
+pub struct Cadence {
+    /// The shortest gap between opens (default 20 s; never under 10 s outside tests).
+    pub min: Duration,
+    /// The longest (60 s).
+    pub max: Duration,
+    /// How long the stream is planned to run, to spread the quota over (6 h).
+    pub planned: Duration,
+    /// After a failed open: the first wait, doubling up to `max`.
+    pub retry: Duration,
+}
+
+impl Default for Cadence {
+    fn default() -> Self {
+        Self {
+            min: Duration::from_secs(20),
+            max: Duration::from_secs(60),
+            planned: Duration::from_secs(6 * 3600),
+            retry: Duration::from_secs(5),
+        }
+    }
+}
+
+impl Cadence {
+    /// The default cadence with its shortest gap set to `min` (at least 10 s).
+    pub fn with_min(min: Duration) -> Self {
+        let d = Self::default();
+        Self {
+            min: min.clamp(Duration::from_secs(10), d.max),
+            ..d
+        }
+    }
+}
+
+/// What `/live` shows of the reader.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Status {
+    /// `connecting`, `reading`, `paused` (quota), `ended`, `stopped` or `error`.
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub opens: u64,
+    /// New events recorded.
+    pub events: u64,
+    pub gap_s: u64,
+    pub restarts: u32,
+}
+
+struct Shared {
+    status: Mutex<Status>,
+    stop: AtomicBool,
+    /// The last page token: kept across restarts so nothing is counted twice.
+    page: Mutex<Option<String>>,
+}
+
+/// A running reader. Stops when dropped or [`Reader::stop`]ped.
+pub struct Reader {
+    shared: Arc<Shared>,
+    ledger: Arc<Ledger>,
+}
+
+impl Reader {
+    /// Start reading broadcast `broadcast`'s live chat on a thread of its own.
+    pub fn spawn(
+        broadcast: String,
+        connect: Connect,
+        ledger: Arc<Ledger>,
+        sink: Sink,
+        cadence: Cadence,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            status: Mutex::new(Status {
+                state: "connecting",
+                ..Default::default()
+            }),
+            stop: AtomicBool::new(false),
+            page: Mutex::new(None),
+        });
+        let (s, l) = (shared.clone(), ledger.clone());
+        std::thread::Builder::new()
+            .name("youtube-chat".into())
+            .spawn(move || supervise(&broadcast, &connect, &l, &sink, &cadence, &s))
+            .expect("spawn the YouTube live chat reader");
+        Self { shared, ledger }
+    }
+
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn status(&self) -> Value {
+        let mut v = serde_json::to_value(&*self.shared.status.lock().unwrap()).unwrap_or_default();
+        v["quota"] = self.ledger.status();
+        v
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, PartialEq)]
+enum Exit {
+    Stopped,
+    Ended,
+}
+
+/// Run the reader, restarting it after a panic (with a growing wait), until it's stopped or
+/// the chat ends.
+fn supervise(
+    broadcast: &str,
+    connect: &Connect,
+    ledger: &Arc<Ledger>,
+    sink: &Sink,
+    cadence: &Cadence,
+    shared: &Arc<Shared>,
+) {
+    let mut wait = cadence.retry;
+    loop {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(broadcast, connect, ledger, sink, cadence, shared)
+        }));
+        let set = |state, error: Option<String>| {
+            let mut st = shared.status.lock().unwrap();
+            st.state = state;
+            st.error = error;
+        };
+        match r {
+            Ok(Exit::Stopped) => return set("stopped", None),
+            Ok(Exit::Ended) => {
+                tracing::info!("youtube live chat ended");
+                return set("ended", None);
+            }
+            Err(_) => {
+                tracing::warn!("youtube live chat reader crashed; restarting");
+                set("error", Some("the reader crashed; restarting".into()));
+                shared.status.lock().unwrap().restarts += 1;
+                if !sleep(wait, &shared.stop) {
+                    return set("stopped", None);
+                }
+                wait = (wait * 2).min(cadence.max);
+            }
+        }
+    }
+}
+
+/// Sleep `d`, waking early (`false`) if stopped.
+fn sleep(d: Duration, stop: &AtomicBool) -> bool {
+    let until = Instant::now() + d;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return true;
+        }
+        std::thread::sleep((until - now).min(Duration::from_millis(50)));
+    }
+}
+
+fn run(
+    broadcast: &str,
+    connect: &Connect,
+    ledger: &Ledger,
+    sink: &Sink,
+    cadence: &Cadence,
+    shared: &Shared,
+) -> Exit {
+    let stop = &shared.stop;
+    let set = |state: &'static str, error: Option<String>| {
+        let mut st = shared.status.lock().unwrap();
+        st.state = state;
+        st.error = error;
+    };
+    let started = Instant::now();
+    let mut failures = 0u32;
+    let mut warned = false;
+    let backoff = |failures: u32| {
+        (cadence.retry * 2u32.saturating_pow(failures.saturating_sub(1).min(16))).min(cadence.max)
+    };
+
+    // Sign in and find the chat.
+    let (mut api, chat) = loop {
+        if stop.load(Ordering::SeqCst) {
+            return Exit::Stopped;
+        }
+        let found = connect().and_then(|api| match api.live_chat_id(broadcast) {
+            Ok(Some(chat)) => Ok((api, chat)),
+            Ok(None) => Err("the broadcast has no live chat (yet)".into()),
+            Err(e) => Err(e),
+        });
+        match found {
+            Ok(f) => break f,
+            Err(e) => {
+                failures += 1;
+                tracing::warn!("youtube live chat: {e}");
+                set("error", Some(e));
+                if !sleep(backoff(failures), stop) {
+                    return Exit::Stopped;
+                }
+            }
+        }
+    };
+    failures = 0;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Exit::Stopped;
+        }
+        if !ledger.events_allowed() {
+            set(
+                "paused",
+                Some("90 % of today's YouTube quota is used; events wait for tomorrow".into()),
+            );
+            if !sleep(cadence.max, stop) {
+                return Exit::Stopped;
+            }
+            continue;
+        }
+        let opened = Instant::now();
+        let page = shared.page.lock().unwrap().clone();
+        let mut ended = false;
+        let (mut new, mut seen) = (0u64, 0u64);
+        let r = api.stream_chat(&chat, page.as_deref(), &mut |response| {
+            for item in response["items"].as_array().into_iter().flatten() {
+                seen += 1;
+                let Some(e) = to_event(item) else { continue };
+                let kind = item_type(item).to_string();
+                match sink(e) {
+                    Ok(true) => new += 1,
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(kind, "youtube live chat: not recorded: {err}"),
+                }
+            }
+            // After the items, so a cut mid-response re-reads them (and the store drops them).
+            if let Some(p) = response["nextPageToken"].as_str() {
+                *shared.page.lock().unwrap() = Some(p.to_string());
+            }
+            if response.get("offlineAt").is_some_and(|o| !o.is_null()) {
+                ended = true;
+            }
+        });
+        {
+            let mut st = shared.status.lock().unwrap();
+            st.opens += 1;
+            st.events += new;
+        }
+        if new > 0 {
+            tracing::info!(new, messages = seen, "youtube live chat events");
+        }
+        match r {
+            Ok(()) if ended => return Exit::Ended,
+            Ok(()) => {
+                failures = 0;
+                set("reading", None);
+            }
+            Err(OpenError::Ended) => return Exit::Ended,
+            Err(OpenError::Unauthorized) => match connect() {
+                Ok(a) => {
+                    api = a;
+                    continue;
+                }
+                Err(e) => {
+                    failures += 1;
+                    set("error", Some(e));
+                }
+            },
+            Err(OpenError::Quota) => {
+                set("paused", Some("YouTube says the quota is used up".into()));
+                if !sleep(cadence.max * 5, stop) {
+                    return Exit::Stopped;
+                }
+                continue;
+            }
+            Err(OpenError::Other(e)) => {
+                failures += 1;
+                tracing::warn!("{e}");
+                set("error", Some(e));
+            }
+        }
+        if ledger.warning() && !std::mem::replace(&mut warned, true) {
+            tracing::warn!(
+                used = ledger.used(),
+                "youtube: over 70 % of today's quota is used"
+            );
+        }
+        let gap = if failures > 0 {
+            backoff(failures)
+        } else {
+            let left = cadence
+                .planned
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_secs(3600));
+            ledger.gap(left, cadence.min, cadence.max)
+        };
+        shared.status.lock().unwrap().gap_s = gap.as_secs();
+        if !sleep(gap.saturating_sub(opened.elapsed()), stop) {
+            return Exit::Stopped;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn utc(y: i64, m: i64, d: i64, h: i64) -> u64 {
+        (days_from_civil(y, m, d) * 86_400 + h * 3600) as u64
+    }
+
+    #[test]
+    fn the_quota_day_turns_over_at_pacific_midnight() {
+        // Winter: UTC−8.
+        assert_eq!(pacific_day(utc(2026, 12, 6, 7)), "2026-12-05");
+        assert_eq!(pacific_day(utc(2026, 12, 6, 8)), "2026-12-06");
+        // Summer: UTC−7.
+        assert_eq!(pacific_day(utc(2026, 7, 1, 6)), "2026-06-30");
+        assert_eq!(pacific_day(utc(2026, 7, 1, 7)), "2026-07-01");
+        // 2026: DST from Sunday 8 March 10:00 UTC to Sunday 1 November 09:00 UTC.
+        assert_eq!(pacific_day(utc(2026, 3, 8, 9)), "2026-03-08"); // 01:00 PST
+        assert_eq!(pacific_day(utc(2026, 3, 9, 6)), "2026-03-08"); // 23:00 PDT
+        assert_eq!(pacific_day(utc(2026, 3, 9, 7)), "2026-03-09");
+        assert_eq!(pacific_day(utc(2026, 11, 2, 7)), "2026-11-01"); // 23:00 PST
+        assert_eq!(pacific_day(utc(2026, 11, 2, 8)), "2026-11-02");
+    }
+
+    #[test]
+    fn the_ledger_resets_each_day_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("cw-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("youtube-quota.json");
+        let _ = std::fs::remove_file(&path);
+        let l = Ledger::open(Some(path.clone()), DAILY_QUOTA);
+        let day1 = utc(2026, 12, 6, 20);
+        l.charge_at(50, day1);
+        l.charge_at(5, day1);
+        assert_eq!(l.used_at(day1), 55);
+        let again = Ledger::open(Some(path.clone()), DAILY_QUOTA);
+        assert_eq!(again.used_at(day1), 55, "read back after a restart");
+        assert_eq!(again.used_at(utc(2026, 12, 7, 8)), 0, "a new Pacific day");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cadence_stretches_as_the_quota_runs_down() {
+        let (min, max) = (Duration::from_secs(20), Duration::from_secs(60));
+        let six_h = Duration::from_secs(6 * 3600);
+        let l = Ledger::open(None, DAILY_QUOTA);
+        assert_eq!(l.gap(six_h, min, max), min, "a fresh day affords 20 s");
+        l.charge(6_000);
+        // 3,000 units left under the cut = 600 opens over 6 h = 36 s.
+        assert_eq!(l.gap(six_h, min, max), Duration::from_secs(36));
+        l.charge(2_800);
+        assert_eq!(l.gap(six_h, min, max), max);
+        assert!(l.warning());
+        assert!(l.events_allowed(), "8,800 + 5 is still under 9,000");
+        l.charge(196);
+        assert!(!l.events_allowed(), "8,996 + 5 crosses the 90 % cut");
+        assert_eq!(Cadence::with_min(Duration::from_secs(1)).min.as_secs(), 10);
+    }
+
+    #[test]
+    fn costs_follow_youtubes_table() {
+        assert_eq!(cost("GET", "liveBroadcasts"), 1);
+        assert_eq!(cost("POST", "liveBroadcasts/transition"), 50);
+        assert_eq!(cost("PUT", "videos"), 50);
+        assert_eq!(cost("GET", "liveChat/messages/stream"), 5);
+    }
+
+    #[test]
+    fn objects_are_split_as_they_arrive() {
+        let mut s = Splitter::default();
+        let text = r#"[{"a": "x}{\"", "b": {"c": 1}},
+{"items": []}]"#;
+        let mut got = Vec::new();
+        for chunk in text.as_bytes().chunks(3) {
+            got.extend(s.feed(chunk));
+        }
+        assert_eq!(
+            got,
+            vec![json!({"a": "x}{\"", "b": {"c": 1}}), json!({"items": []})]
+        );
+    }
+
+    // ---------- against a stand-in for YouTube ----------
+
+    fn author(id: &str, name: &str) -> Value {
+        json!({"channelId": id, "displayName": name, "channelUrl": "http://x.invalid",
+               "profileImageUrl": "https://x.invalid/p.jpg", "isChatSponsor": false})
+    }
+
+    fn msg(id: &str, kind: &str, details: (&str, Value), who: (&str, &str)) -> Value {
+        let mut snippet = json!({"type": kind, "liveChatId": "CHAT", "authorChannelId": who.0,
+                                 "publishedAt": "2026-12-06T09:00:01+00:00",
+                                 "hasDisplayContent": true, "displayMessage": "shown"});
+        if !details.0.is_empty() {
+            snippet[details.0] = details.1;
+        }
+        json!({"kind": "youtube#liveChatMessage", "id": id, "snippet": snippet,
+               "authorDetails": author(who.0, who.1)})
+    }
+
+    /// One of each kind (shapes from R19's fixtures), plus what's ignored.
+    fn every_kind() -> Vec<Value> {
+        let viewer = ("UCviewer", "Viewer One");
+        let member = ("UCmember", "New Member");
+        vec![
+            msg(
+                "M1",
+                "textMessageEvent",
+                ("textMessageDetails", json!({"messageText": "hi"})),
+                viewer,
+            ),
+            msg(
+                "M2",
+                "superChatEvent",
+                (
+                    "superChatDetails",
+                    json!({"amountMicros": "5000000",
+                "currency": "USD", "amountDisplayString": "$5.00", "userComment": "for the bench", "tier": 2}),
+                ),
+                viewer,
+            ),
+            msg(
+                "M3",
+                "superStickerEvent",
+                (
+                    "superStickerDetails",
+                    json!({"amountMicros": "2000000",
+                "currency": "CAD", "amountDisplayString": "CA$2.00", "tier": 1,
+                "superStickerMetadata": {"stickerId": "s1", "altText": "thumbs up"}}),
+                ),
+                viewer,
+            ),
+            msg(
+                "M4",
+                "newSponsorEvent",
+                (
+                    "newSponsorDetails",
+                    json!({"memberLevelName": "Bench Crew",
+                "isUpgrade": false}),
+                ),
+                member,
+            ),
+            msg(
+                "M5",
+                "memberMilestoneChatEvent",
+                (
+                    "memberMilestoneChatDetails",
+                    json!({
+                "memberLevelName": "Bench Crew", "memberMonth": 6, "userComment": "six months"}),
+                ),
+                member,
+            ),
+            msg(
+                "M6",
+                "membershipGiftingEvent",
+                (
+                    "membershipGiftingDetails",
+                    json!({
+                "giftMembershipsCount": 5, "giftMembershipsLevelName": "Bench Crew"}),
+                ),
+                ("UCgifter", "Gift Giver"),
+            ),
+            msg(
+                "M7",
+                "giftMembershipReceivedEvent",
+                (
+                    "giftMembershipReceivedDetails",
+                    json!({
+                "memberLevelName": "Bench Crew", "gifterChannelId": "UCgifter",
+                "associatedMembershipGiftingMessageId": "M6"}),
+                ),
+                viewer,
+            ),
+            msg(
+                "M8",
+                "userBannedEvent",
+                (
+                    "userBannedDetails",
+                    json!({"banType": "temporary",
+                "bannedUserDetails": {"channelId": "UCtroll", "displayName": "Troll"}}),
+                ),
+                ("UCmod", "Mod"),
+            ),
+            msg("M9", "tombstone", ("", Value::Null), viewer),
+        ]
+    }
+
+    #[test]
+    fn each_paid_and_membership_kind_maps_to_the_model() {
+        let got: Vec<_> = every_kind().iter().filter_map(to_event).collect();
+        let kinds: Vec<_> = got
+            .iter()
+            .map(|e| (e.platform_id.as_deref().unwrap(), e.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("M2", Kind::SuperChat),
+                ("M3", Kind::SuperSticker),
+                ("M4", Kind::Member),
+                ("M5", Kind::MemberMilestone),
+                ("M6", Kind::MemberGift),
+            ],
+            "chat, gift receipts, bans and tombstones aren't events"
+        );
+        let sc = &got[0];
+        assert_eq!(sc.platform, Platform::Youtube);
+        assert_eq!(
+            sc.amount,
+            Some(Amount::Money {
+                micros: 5_000_000,
+                currency: "USD".into()
+            })
+        );
+        assert_eq!(sc.usd_cents, Some(500));
+        assert_eq!(sc.message.as_deref(), Some("for the bench"));
+        assert_eq!(sc.user.display, "Viewer One");
+        assert_eq!(sc.user.id.as_deref(), Some("UCviewer"));
+        assert_eq!(sc.at, "2026-12-06T09:00:01+00:00");
+        assert_eq!(got[1].usd_cents, None, "no conversion between currencies");
+        assert_eq!(
+            got[2].amount,
+            Some(Amount::Subs {
+                count: 1,
+                tier: Some("Bench Crew".into())
+            })
+        );
+        assert_eq!(got[3].message.as_deref(), Some("six months"));
+        assert_eq!(
+            got[4].amount,
+            Some(Amount::Subs {
+                count: 5,
+                tier: Some("Bench Crew".into())
+            })
+        );
+        for e in &got {
+            let v = serde_json::to_value(e).unwrap().to_string();
+            assert!(
+                !v.contains("profileImageUrl") && !v.contains("channelUrl"),
+                "only model fields: {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_fields_are_clipped_and_broken_items_skipped() {
+        let long = "x".repeat(MAX_MESSAGE + 50);
+        let item = msg(
+            "L1",
+            "superChatEvent",
+            (
+                "superChatDetails",
+                json!({"amountMicros": "1000000",
+            "currency": "USD", "userComment": long}),
+            ),
+            ("UC1", &"n".repeat(MAX_NAME + 10)),
+        );
+        let e = to_event(&item).unwrap();
+        assert_eq!(e.message.unwrap().chars().count(), MAX_MESSAGE);
+        assert_eq!(e.user.display.chars().count(), MAX_NAME);
+        let no_amount = msg(
+            "L2",
+            "superChatEvent",
+            ("superChatDetails", json!({})),
+            ("UC1", "a"),
+        );
+        assert_eq!(to_event(&no_amount), None);
+    }
+
+    /// The stand-in's state: which open this is, and what each request was.
+    #[derive(Default)]
+    struct Fake {
+        opens: Vec<Option<String>>,
+        requests: Vec<String>,
+    }
+
+    type Answer = Box<dyn Fn(&str, &mut Fake) -> (u16, Vec<String>) + Send>;
+
+    /// A stand-in for the Data API: answers by path. A streaming answer is several chunks,
+    /// sent with a pause between them, like `streamList` pushing messages.
+    fn fake(answer: Answer) -> (String, Arc<Mutex<Fake>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(Fake::default()));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let mut c = conn.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&req).to_string();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                let (status, chunks) = {
+                    let mut f = st.lock().unwrap();
+                    f.requests.push(path.clone());
+                    answer(&path, &mut f)
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                for chunk in chunks {
+                    let _ = write!(c, "{:x}\r\n{chunk}\r\n", chunk.len());
+                    let _ = c.flush();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = write!(c, "0\r\n\r\n");
+            }
+        });
+        (base, state)
+    }
+
+    fn page_token(path: &str) -> Option<String> {
+        path.split(['?', '&'])
+            .find_map(|kv| kv.strip_prefix("pageToken="))
+            .map(str::to_string)
+    }
+
+    fn broadcast_answer(path: &str) -> Option<(u16, Vec<String>)> {
+        path.starts_with("/liveBroadcasts").then(|| {
+            (
+                200,
+                vec![
+                    json!({"items": [{"id": "B1", "snippet": {"liveChatId": "CHAT"}}]}).to_string(),
+                ],
+            )
+        })
+    }
+
+    fn quick() -> Cadence {
+        Cadence {
+            min: Duration::from_millis(30),
+            max: Duration::from_millis(200),
+            planned: Duration::from_secs(6 * 3600),
+            retry: Duration::from_millis(30),
+        }
+    }
+
+    /// A sink that de-dups by platform id, like the store.
+    fn store() -> (Sink, Arc<Mutex<Vec<StreamEvent>>>) {
+        let got = Arc::new(Mutex::new(Vec::<StreamEvent>::new()));
+        let g = got.clone();
+        let sink: Sink = Arc::new(move |e: StreamEvent| {
+            let mut g = g.lock().unwrap();
+            if g.iter().any(|x| x.platform_id == e.platform_id) {
+                return Ok(false);
+            }
+            g.push(e);
+            Ok(true)
+        });
+        (sink, got)
+    }
+
+    fn connect_to(base: &str, ledger: &Arc<Ledger>) -> Connect {
+        let (base, ledger) = (base.to_string(), ledger.clone());
+        Arc::new(move || {
+            Ok(crate::youtube::Api::at(
+                &base,
+                "test-token",
+                Some(ledger.clone()),
+            ))
+        })
+    }
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn every_kind_arrives_over_the_stream_and_a_reopen_carries_on_without_duplicates() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            assert!(path.starts_with("/liveChat/messages/stream"), "{path}");
+            assert!(
+                !path.contains("liveChat/messages?"),
+                "never liveChatMessages.list"
+            );
+            f.opens.push(page_token(path));
+            let all = every_kind();
+            let resp = |items: &[Value], next: &str| {
+                json!({"kind": "youtube#liveChatMessageListResponse", "items": items,
+                       "nextPageToken": next})
+                .to_string()
+            };
+            match f.opens.len() {
+                // The first open: two pushes as the chat goes, then the server closes.
+                1 => (
+                    200,
+                    vec![
+                        "[".into(),
+                        resp(&all[..4], "P1"),
+                        ",".into(),
+                        resp(&all[4..7], "P2"),
+                        "]".into(),
+                    ],
+                ),
+                // The cut: half a response, then the connection drops.
+                2 => (
+                    200,
+                    vec!["[".into(), resp(&all[7..], "P3")[..40].to_string()],
+                ),
+                // Resumed from P2 (P3 never arrived whole): YouTube sends M8–M9 again, and a
+                // repeat of M6 that the store must drop.
+                3 => (
+                    200,
+                    vec![resp(
+                        &[all[5].clone(), all[7].clone(), all[8].clone()],
+                        "P3",
+                    )],
+                ),
+                _ => (200, vec![resp(&[], "P3")]),
+            }
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let (sink, got) = store();
+        let r = Reader::spawn(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger.clone(),
+            sink,
+            quick(),
+        );
+        wait_for("four opens", || r.status()["opens"].as_u64() >= Some(4));
+        r.stop();
+        let ids: Vec<_> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.platform_id.clone().unwrap())
+            .collect();
+        assert_eq!(ids, ["M2", "M3", "M4", "M5", "M6"], "each kind once");
+        let f = fake_state.lock().unwrap();
+        assert_eq!(
+            &f.opens[..4],
+            &[
+                None,
+                Some("P2".into()),
+                Some("P2".into()),
+                Some("P3".into())
+            ]
+        );
+        assert!(
+            f.requests.iter().all(|p| !p.contains("test-token")),
+            "the token stays in the header"
+        );
+        let st = r.status();
+        assert!(st["opens"].as_u64().unwrap() >= 4);
+        assert_eq!(st["events"], 5);
+        // One broadcast lookup (1 unit) and 5 units per open.
+        let opens = st["opens"].as_u64().unwrap();
+        assert!(
+            ledger.used() > OPEN_COST * opens,
+            "5 per open, and the lookup"
+        );
+    }
+
+    #[test]
+    fn the_reader_stops_reopening_at_the_quota_cut() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            (
+                200,
+                vec![json!({"items": [], "nextPageToken": "P"}).to_string()],
+            )
+        }));
+        // A 1,000-unit day with 875 spent; the cut is 900. The chat lookup makes it 876, then
+        // four opens fit (881, 886, 891, 896): a fifth would cross the cut.
+        let ledger = Ledger::open(None, 1_000);
+        ledger.charge(875);
+        let (sink, _) = store();
+        let r = Reader::spawn(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger.clone(),
+            sink,
+            quick(),
+        );
+        wait_for("the pause", || r.status()["state"] == "paused");
+        std::thread::sleep(Duration::from_millis(300));
+        r.stop();
+        let opens = fake_state.lock().unwrap().opens.len();
+        assert_eq!(opens, 4, "876 after the lookup, then four opens to 896");
+        assert!(
+            ledger.used() <= 900,
+            "never past the cut: {}",
+            ledger.used()
+        );
+        let st = r.status();
+        assert_eq!(st["quota"]["cut"], true);
+        assert_eq!(st["quota"]["warning"], true);
+    }
+
+    #[test]
+    fn an_ended_chat_stops_the_reader_and_an_expired_token_signs_in_again() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            match f.opens.len() {
+                1 => (401, vec![json!({"error": {"code": 401, "message": "expired"}}).to_string()]),
+                _ => (403, vec![json!({"error": {"code": 403, "message": "The live chat is no longer live.",
+                    "errors": [{"reason": "liveChatEnded"}]}}).to_string()]),
+            }
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let signins = Arc::new(Mutex::new(0));
+        let (s, b, l) = (signins.clone(), base.clone(), ledger.clone());
+        let connect: Connect = Arc::new(move || {
+            *s.lock().unwrap() += 1;
+            Ok(crate::youtube::Api::at(&b, "t", Some(l.clone())))
+        });
+        let (sink, _) = store();
+        let r = Reader::spawn("B1".into(), connect, ledger, sink, quick());
+        wait_for("the end", || r.status()["state"] == "ended");
+        assert_eq!(*signins.lock().unwrap(), 2, "signed in again after the 401");
+        assert_eq!(fake_state.lock().unwrap().opens.len(), 2);
+    }
+
+    #[test]
+    fn a_panic_in_the_sink_restarts_the_reader_from_the_same_page() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            let all = every_kind();
+            (
+                200,
+                vec![json!({"items": [all[1]], "nextPageToken": "P1"}).to_string()],
+            )
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let sink: Sink = Arc::new(move |_| {
+            let n = {
+                let mut n = c.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            if n == 1 {
+                panic!("a bug in the sink");
+            }
+            Ok(n == 2)
+        });
+        let r = Reader::spawn(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            sink,
+            quick(),
+        );
+        wait_for("a restart and a second open", || {
+            r.status()["restarts"] == 1 && fake_state.lock().unwrap().opens.len() >= 2
+        });
+        wait_for("reading again", || r.status()["state"] == "reading");
+        r.stop();
+        // The first open crashed before its page token was kept, so the restart re-read it.
+        assert_eq!(fake_state.lock().unwrap().opens[1], None);
+        assert_eq!(r.status()["events"], 1);
+    }
+}
