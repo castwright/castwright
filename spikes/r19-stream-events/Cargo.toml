@@ -13,4 +13,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"]
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 ureq = { version = "3", features = ["json"] }
+# Same keyring setup as the engine, so the probe reads the YouTube sign-in the same way.
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native"] }

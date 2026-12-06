@@ -6,6 +6,7 @@ Spike for castwright/castwright#213, under the Phase 2d epic #212. It checks the
 - `run-mock.sh`: starts the mock server (`twitch event websocket start-server -S`), runs the client, triggers events, forces a reconnect, then checks that an unused socket gets closed. Output goes in `results/`.
 - `fixtures/`: Twitch payloads recorded from the CLI, and YouTube payloads written from the API reference. #217 and #219 use them as test data.
 - `quota.py`: YouTube quota for one stream, by how often the live-chat stream is reopened.
+- `src/bin/yt_probe.rs`: the YouTube billing probe (`create`, `opens`, `post`). It runs where the engine's YouTube sign-in lives and never prints it. Results are in `results/youtube-billing.md`.
 
 ```bash
 brew install twitchdev/twitch/twitch-cli
@@ -21,3 +22,4 @@ python3 quota.py
 - **Gift recipients:** each gifted sub also arrives as `channel.subscribe` with `is_gift: true`. Count gifts from `channel.subscription.gift`, and new subs only from `channel.subscribe` where `!is_gift`, or gifts get counted twice.
 - **The CLI can't mock** `channel.bits.use`, `channel.chat.*`, or hype train v2. Those fixtures come from the docs.
 - **YouTube `streamList` closes on the server after about 10 s** (30 s RPC deadline). Keeping it open really means reopening it with the last `pageToken`. At 5 units per open, every 10 s costs 1,872 units an hour, so a 4-hour stream would use 75 % of the daily quota. See `quota.py` and the write-up on #213.
+- **YouTube billing, measured on an unlisted test broadcast:** `streamList` is billed **5 units per open, not per response**. 5 opens, 6 chat posts and 10 list/insert calls came to exactly 155 units on the quota page; per-response billing would have been 175. One open delivered 3 responses as lines arrived. Reopening 25 s later with the page token returned exactly the lines posted in the gap. See `results/youtube-billing.md`.
