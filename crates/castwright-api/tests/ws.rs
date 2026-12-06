@@ -156,6 +156,8 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         data: Some(Arc::new(castwright_core::data::DataStore::default())),
         program_shm: None,
         token: token.map(Into::into),
+        overlay_token: None,
+        stream_events: None,
         themes_dir: None,
         catalog: castwright_api::Catalog {
             scenes: vec![castwright_api::Named {

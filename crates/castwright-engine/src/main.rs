@@ -46,13 +46,14 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["twitch-login", client_id] => return twitch_login(Some(client_id)),
         ["twitch-status"] => return twitch_status(),
         ["control-url"] => return control_url(),
+        ["overlay-token"] => return overlay_token(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         // Started by the engine itself, one per source: see castwright_media::host.
         #[cfg(target_os = "linux")]
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | twitch-login [<client-id>] | twitch-status | control-url | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | twitch-login [<client-id>] | twitch-status | control-url | overlay-token | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -140,6 +141,34 @@ fn api_token_path() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .or_else(castwright_engine::api_token::default_path)
         .unwrap_or_else(|| "api-token".into())
+}
+
+fn overlay_token_path() -> std::path::PathBuf {
+    std::env::var_os("CASTWRIGHT_OVERLAY_TOKEN_FILE")
+        .map(std::path::PathBuf::from)
+        .or_else(castwright_engine::api_token::default_overlay_path)
+        .unwrap_or_else(|| "overlay-token".into())
+}
+
+/// `castwright-engine overlay-token`: print the read-only token overlay pages and browser
+/// sources use (`?token=…`). It reads stream events and on-air data, nothing else.
+fn overlay_token() -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "{}",
+        castwright_engine::api_token::load_or_create_overlay(&overlay_token_path())?
+    );
+    Ok(())
+}
+
+/// Where stream events are kept: `CASTWRIGHT_STREAM_EVENTS_DIR`, or `stream-events` beside
+/// the API token.
+fn stream_events_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CASTWRIGHT_STREAM_EVENTS_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            castwright_engine::api_token::default_path()
+                .and_then(|p| p.parent().map(|d| d.join("stream-events")))
+        })
 }
 
 /// `castwright-engine control-url`: print the control page's address with the API token in
@@ -489,6 +518,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let token_path = api_token_path();
     let token = castwright_engine::api_token::load_or_create(&token_path)
         .map_err(|e| format!("API token at {}: {e}", token_path.display()))?;
+    let overlay_path = overlay_token_path();
+    let overlay_token = castwright_engine::api_token::load_or_create_overlay(&overlay_path)
+        .map_err(|e| format!("overlay token at {}: {e}", overlay_path.display()))?;
+    // A store that can't open costs the stream events, not the stream.
+    let stream_events = stream_events_dir().and_then(|dir| {
+        match castwright_core::stream_events::Store::open(&dir) {
+            Ok(store) => {
+                let r = store.replay();
+                info!(dir = %dir.display(), sessions = r.sessions, events = r.events, skipped_lines = r.skipped_lines, live = store.session().is_some(), "stream events");
+                Some(Arc::new(std::sync::Mutex::new(store)))
+            }
+            Err(e) => {
+                warn!("stream events are off: {e}");
+                None
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     if let Some(d) = &themes_dir {
@@ -515,6 +561,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             data: Some(data),
             program_shm,
             token: Some(token),
+            overlay_token: Some(overlay_token),
+            stream_events,
             catalog,
             themes_dir,
         },
