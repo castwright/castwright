@@ -143,6 +143,24 @@ impl Platforms {
         with(&self.twitch, twitch::Api::connect, f)
     }
 
+    /// Whether the Twitch sign-in can read stream events, as last checked: `None` when not
+    /// signed in or not connected yet. Never touches the network, so `status` can ask.
+    pub fn twitch_events(&self) -> Option<twitch::EventAccess> {
+        self.twitch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|api| api.event_access().clone())
+    }
+
+    /// Connect to Twitch if signed in and not connected yet, so [`Self::twitch_events`] has
+    /// an answer. Blocks. `None` when not signed in or Twitch can't be reached (stream info
+    /// says why).
+    pub fn check_twitch_events(&self) -> Option<twitch::EventAccess> {
+        twitch::stored_client_id()?;
+        self.twitch(|api| Ok(api.event_access().clone())).ok()
+    }
+
     /// The broadcast the next go-live uses on the YouTube destination (`None` if there isn't
     /// one yet), and `f` run on it.
     fn youtube<T>(

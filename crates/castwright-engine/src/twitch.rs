@@ -3,6 +3,11 @@
 //! language, read and set through Helix (`GET`/`PATCH /channels`, scope
 //! `channel:manage:broadcast`).
 //!
+//! Stream events (Phase 2d, #216) need read-only scopes on top: [`EVENT_SCOPES`]. The sign-in
+//! asks for all of them. A sign-in made before them keeps setting stream info; events then say
+//! "sign in again" and list what's missing ([`Api::event_access`]), read from the token's
+//! granted scopes (`/oauth2/validate`) when connecting. Tokens are never logged.
+//!
 //! Signing in: `castwright-engine twitch-login <client-id>`, Twitch's device-code flow. The
 //! client is a "Public" application registered in the Twitch developer console, so there's no
 //! client secret to keep. Castwright prints a short code; whoever owns the channel enters it at
@@ -16,7 +21,83 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// Set the channel's title, category, tags and language. Nothing else.
-const SCOPE: &str = "channel:manage:broadcast";
+const STREAM_INFO_SCOPE: &str = "channel:manage:broadcast";
+
+/// Read-only scopes for stream events and counts (R19, #213): subs and gifts, bits, follows,
+/// redemptions, hype trains, goals, charity, and chat removals (to drop a banned user's
+/// events). None of them writes to the channel.
+pub const EVENT_SCOPES: &[&str] = &[
+    "channel:read:subscriptions",
+    "bits:read",
+    "moderator:read:followers",
+    "channel:read:redemptions",
+    "channel:read:hype_train",
+    "channel:read:goals",
+    "channel:read:charity",
+    "user:read:chat",
+];
+
+/// Everything the sign-in asks for, space-separated as Twitch wants it.
+fn scope_param() -> String {
+    std::iter::once(STREAM_INFO_SCOPE)
+        .chain(EVENT_SCOPES.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the sign-in can read stream events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventAccess {
+    /// Every event scope was granted.
+    Ready,
+    /// Signed in before the event scopes: these are missing.
+    Missing(Vec<&'static str>),
+    /// Twitch didn't say which scopes the token has (validate failed).
+    Unknown(String),
+}
+
+impl EventAccess {
+    /// From the scopes a token was granted.
+    pub fn from_granted(granted: &[String]) -> Self {
+        let missing: Vec<&'static str> = EVENT_SCOPES
+            .iter()
+            .copied()
+            .filter(|s| !granted.iter().any(|g| g == s))
+            .collect();
+        if missing.is_empty() {
+            Self::Ready
+        } else {
+            Self::Missing(missing)
+        }
+    }
+
+    /// What to tell whoever's at the desk, or `None` when there's nothing to say.
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Self::Ready => None,
+            Self::Missing(m) => Some(format!(
+                "sign in to Twitch again to read events (`castwright-engine twitch-login`): this sign-in is missing {}",
+                m.join(", ")
+            )),
+            Self::Unknown(why) => Some(format!(
+                "couldn't check the Twitch sign-in's event scopes: {why}"
+            )),
+        }
+    }
+
+    /// For `status`: `{"events": "ready"}`, or why not and what's missing.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Ready => json!({ "events": "ready" }),
+            Self::Missing(m) => json!({
+                "events": "sign_in_again",
+                "missing_scopes": m,
+                "message": self.problem(),
+            }),
+            Self::Unknown(_) => json!({ "events": "unknown", "message": self.problem() }),
+        }
+    }
+}
 /// Where the sign-in lives in the keyring.
 pub const KEYRING_ACCOUNT: &str = "twitch-oauth";
 
@@ -132,6 +213,7 @@ pub struct Api {
     client_id: String,
     token: String,
     broadcaster: String,
+    events: EventAccess,
 }
 
 impl Api {
@@ -178,13 +260,51 @@ impl Api {
             client_id: creds.client_id,
             token,
             broadcaster: String::new(),
+            events: EventAccess::Unknown("not checked yet".into()),
         };
         let me = api.get("users", &[])?;
         api.broadcaster = me["data"][0]["id"]
             .as_str()
             .ok_or("Twitch: the sign-in names no user")?
             .to_string();
+        api.events = match api.granted_scopes() {
+            Ok(granted) => EventAccess::from_granted(&granted),
+            Err(e) => EventAccess::Unknown(e),
+        };
+        match &api.events {
+            EventAccess::Ready => tracing::info!("Twitch signed in; stream events can be read"),
+            EventAccess::Missing(m) => tracing::warn!(
+                missing = %m.join(" "),
+                "Twitch signed in without the event scopes: stream info works, events need `castwright-engine twitch-login` again"
+            ),
+            EventAccess::Unknown(why) => {
+                tracing::warn!("Twitch signed in; couldn't check its event scopes: {why}")
+            }
+        }
         Ok(api)
+    }
+
+    /// The scopes the current token was granted, from `/oauth2/validate`.
+    fn granted_scopes(&self) -> Result<Vec<String>, String> {
+        let r = self
+            .agent
+            .get(format!("{}/validate", self.endpoints.id))
+            .header("Authorization", &format!("OAuth {}", self.token))
+            .call();
+        let v = read(r, "token check")?;
+        Ok(v["scopes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Whether this sign-in can read stream events, as checked when it connected.
+    pub fn event_access(&self) -> &EventAccess {
+        &self.events
     }
 
     /// The channel signed in as: its login name.
@@ -361,7 +481,7 @@ pub struct DeviceCode {
 pub fn start_login(endpoints: &Endpoints, client_id: &str) -> Result<DeviceCode, String> {
     let r = agent()
         .post(format!("{}/device", endpoints.id))
-        .send_form([("client_id", client_id), ("scopes", SCOPE)]);
+        .send_form([("client_id", client_id), ("scopes", scope_param().as_str())]);
     let b = read(r, "sign-in")?;
     let field = |k: &str| {
         b[k].as_str()
@@ -390,9 +510,10 @@ pub fn finish_login(
             return Err("the code expired before it was approved — run the sign-in again".into());
         }
         std::thread::sleep(wait);
+        let scopes = scope_param();
         let r = agent.post(format!("{}/token", endpoints.id)).send_form([
             ("client_id", client_id),
-            ("scopes", SCOPE),
+            ("scopes", scopes.as_str()),
             ("device_code", code.device_code.as_str()),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ]);
@@ -605,6 +726,151 @@ mod tests {
         }
     }
 
+    /// Twitch with a sign-in from before the event scopes.
+    fn old_sign_in(method: &str, path: &str, body: &str) -> (u16, String) {
+        match (method, path) {
+            ("POST", "/oauth2/token") => (
+                200,
+                json!({"access_token": "ACCESS-0123456789", "refresh_token": "REFRESH-9876543210"})
+                    .to_string(),
+            ),
+            ("GET", "/oauth2/validate") => (
+                200,
+                json!({"client_id": "cid", "login": "yolorepair", "user_id": "42",
+                       "scopes": [STREAM_INFO_SCOPE], "expires_in": 14000})
+                .to_string(),
+            ),
+            _ => twitch(method, path, body),
+        }
+    }
+
+    /// Twitch with a sign-in that has every scope.
+    fn full_sign_in(method: &str, path: &str, body: &str) -> (u16, String) {
+        match (method, path) {
+            ("GET", "/oauth2/validate") => {
+                let mut scopes = vec![STREAM_INFO_SCOPE];
+                scopes.extend(EVENT_SCOPES);
+                (
+                    200,
+                    json!({"client_id": "cid", "login": "yolorepair", "user_id": "42",
+                           "scopes": scopes, "expires_in": 14000})
+                    .to_string(),
+                )
+            }
+            _ => old_sign_in(method, path, body),
+        }
+    }
+
+    /// Connects against `answer` with a log subscriber on, returning the API and the log.
+    fn connect_logged(answer: fn(&str, &str, &str) -> (u16, String)) -> (Api, String) {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let (base, _) = fake(answer);
+        let api = tracing::subscriber::with_default(sub, || {
+            Api::connect_with(
+                endpoints(&base),
+                Credentials {
+                    client_id: "cid".into(),
+                    refresh_token: "REFRESH-OLD-5555".into(),
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (api, log)
+    }
+
+    fn assert_no_tokens(log: &str) {
+        for secret in [
+            "ACCESS-0123456789",
+            "REFRESH-9876543210",
+            "REFRESH-OLD-5555",
+        ] {
+            assert!(!log.contains(secret), "a token reached the log: {log}");
+        }
+    }
+
+    #[test]
+    fn an_old_sign_in_keeps_stream_info_and_says_which_event_scopes_are_missing() {
+        let (api, log) = connect_logged(old_sign_in);
+        assert_eq!(
+            api.channel().unwrap().title,
+            "Old title",
+            "stream info still works"
+        );
+        let EventAccess::Missing(missing) = api.event_access() else {
+            panic!("{:?}", api.event_access())
+        };
+        assert_eq!(missing.as_slice(), EVENT_SCOPES);
+        let msg = api.event_access().problem().unwrap();
+        assert!(
+            msg.contains("twitch-login") && msg.contains("bits:read"),
+            "{msg}"
+        );
+        let status = api.event_access().to_json();
+        assert_eq!(status["events"], "sign_in_again");
+        assert_eq!(
+            status["missing_scopes"].as_array().unwrap().len(),
+            EVENT_SCOPES.len()
+        );
+        assert!(log.contains("without the event scopes"), "{log}");
+        assert_no_tokens(&log);
+    }
+
+    #[test]
+    fn a_full_sign_in_can_read_events() {
+        let (api, log) = connect_logged(full_sign_in);
+        assert_eq!(api.event_access(), &EventAccess::Ready);
+        assert_eq!(api.event_access().problem(), None);
+        assert_eq!(api.event_access().to_json(), json!({"events": "ready"}));
+        assert!(log.contains("stream events can be read"), "{log}");
+        assert_no_tokens(&log);
+    }
+
+    #[test]
+    fn a_failed_scope_check_is_unknown_not_fatal() {
+        // The plain fake has no /oauth2/validate.
+        let (api, log) = connect_logged(twitch);
+        assert!(
+            matches!(api.event_access(), EventAccess::Unknown(_)),
+            "{:?}",
+            api.event_access()
+        );
+        assert_eq!(api.event_access().to_json()["events"], "unknown");
+        assert!(api.channel().is_ok());
+        assert_no_tokens(&log);
+    }
+
+    #[test]
+    fn the_sign_in_asks_for_every_scope() {
+        let p = scope_param();
+        assert!(p.starts_with("channel:manage:broadcast "));
+        for s in EVENT_SCOPES {
+            assert!(p.split(' ').any(|x| x == *s), "{s}");
+        }
+        assert!(
+            !p.contains("manage:") || p.matches("manage:").count() == 1,
+            "only stream info writes: {p}"
+        );
+    }
+
     fn connected(base: &str) -> (Api, Option<Credentials>) {
         let mut kept = None;
         let api = Api::connect_with(
@@ -716,7 +982,7 @@ mod tests {
     #[test]
     fn the_device_flow_waits_for_approval() {
         static POLLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let (base, _) = fake(|_, path, _| match path {
+        let (base, seen) = fake(|_, path, _| match path {
             "/oauth2/device" => (
                 200,
                 json!({"device_code": "dc", "user_code": "ABCD-EFGH",
@@ -730,7 +996,8 @@ mod tests {
             ),
             "/oauth2/token" => (
                 200,
-                json!({"access_token": "at", "refresh_token": "rt", "scope": [SCOPE]}).to_string(),
+                json!({"access_token": "at", "refresh_token": "rt", "scope": [STREAM_INFO_SCOPE]})
+                    .to_string(),
             ),
             _ => (404, String::new()),
         });
@@ -740,5 +1007,14 @@ mod tests {
         let creds = finish_login(&ep, "cid", &code).unwrap();
         assert_eq!(creds.refresh_token, "rt");
         assert_eq!(POLLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap();
+        let device = seen
+            .iter()
+            .find(|r| r.starts_with("POST /oauth2/device"))
+            .unwrap();
+        assert!(
+            device.contains("bits%3Aread") && device.contains("channel%3Amanage%3Abroadcast"),
+            "{device}"
+        );
     }
 }

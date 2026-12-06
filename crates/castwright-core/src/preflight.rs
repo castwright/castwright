@@ -49,6 +49,8 @@ pub enum Area {
     Key,
     Disk,
     Gpu,
+    /// A platform sign-in: Twitch or YouTube.
+    Platform,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

@@ -97,9 +97,40 @@ pub fn vram() -> Option<(u64, u64)> {
     })
 }
 
+/// Preflight's word on the Twitch sign-in's event scopes: a warning, never fatal. Stream info
+/// keeps working with an older sign-in; only events need the new one.
+pub fn twitch_events(
+    access: Option<crate::twitch::EventAccess>,
+) -> Option<castwright_core::preflight::Problem> {
+    use castwright_core::preflight::{Area, Problem, Severity};
+    let message = access?.problem()?;
+    Some(Problem {
+        severity: Severity::Warning,
+        area: Area::Platform,
+        subject: "twitch".into(),
+        message,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_twitch_event_scopes_are_a_warning_and_a_full_sign_in_is_quiet() {
+        use crate::twitch::EventAccess;
+        use castwright_core::preflight::Severity;
+        assert_eq!(twitch_events(None), None, "not signed in: nothing to say");
+        assert_eq!(twitch_events(Some(EventAccess::Ready)), None);
+        let p = twitch_events(Some(EventAccess::Missing(vec!["bits:read"]))).unwrap();
+        assert_eq!(p.severity, Severity::Warning);
+        assert_eq!(p.subject, "twitch");
+        assert!(
+            p.message.contains("bits:read") && p.message.contains("twitch-login"),
+            "{}",
+            p.message
+        );
+    }
 
     #[test]
     fn unit_states_map_to_source_states() {
