@@ -141,6 +141,8 @@ mod tests {
         assert_eq!(super::v4l2_size("nothing"), None);
     }
 
+    // `/dev/v4l/by-id` is Linux-only; the test builds its links with Unix symlinks.
+    #[cfg(unix)]
     #[test]
     fn finds_the_by_id_link_for_a_device() {
         let dir = std::env::temp_dir().join(format!("cw-byid-{}", std::process::id()));

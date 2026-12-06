@@ -1,0 +1,5 @@
+# Keep LF on every platform: tests compare config text byte for byte, and a Windows
+# checkout would otherwise turn fixtures into CRLF.
+* text=auto eol=lf
+*.png binary
+*.ico binary

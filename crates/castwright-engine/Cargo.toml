@@ -24,7 +24,11 @@ tracing-subscriber.workspace = true
 ureq = { version = "3", features = ["json"] }
 sha2 = "0.10"
 base64 = "0.22"
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native"] }
+# Reads a secret from the console with echo off, on Unix and Windows.
+rpassword = "7"
+# The API token's random bytes, from the OS on every platform.
+getrandom = "0.3"
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native", "windows-native"] }
 
 [target.'cfg(unix)'.dependencies]
 # statvfs, for the free space preflight checks.

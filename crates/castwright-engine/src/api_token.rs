@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The API token every control client presents. `CASTWRIGHT_API_TOKEN` wins; otherwise it's
 //! kept in `$XDG_STATE_HOME/castwright/api-token` (default `~/.local/state/…`, mode 0600),
-//! created on first start. Never logged; `castwright-engine control-url` prints a link with it.
+//! created on first start. On Windows it's `%LOCALAPPDATA%\castwright\api-token`, whose
+//! default ACL is already owner-only. Never logged; `castwright-engine control-url` prints a
+//! link with it.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+pub fn default_path() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    Some(local.join("castwright").join("api-token"))
+}
+
+#[cfg(not(windows))]
 pub fn default_path() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -40,7 +49,7 @@ pub fn load_or_create(path: &Path) -> std::io::Result<String> {
 /// 32 random bytes as hex.
 fn generate() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 

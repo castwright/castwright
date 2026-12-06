@@ -136,8 +136,14 @@ fn a_helper_crash_fails_every_view_and_a_restart_respawns_it() {
     ));
 
     let pid = host.pid().unwrap();
+    #[cfg(unix)]
     std::process::Command::new("kill")
         .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    #[cfg(windows)]
+    std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
         .status()
         .unwrap();
     let h = settle(&mut a, 5, |h| matches!(h, UnitHealth::Failed(_)));
