@@ -206,12 +206,13 @@ impl ShmSink {
             o.writer.beat();
             o.beat = now;
         }
-        if now < o.next {
+        let period = Duration::from_secs_f64(1.0 / want.fps);
+        // A quarter of a period early still counts: compositor ticks jitter by a millisecond
+        // or two, and a tick just short of the grid would otherwise wait a whole extra tick.
+        if now + period / 4 < o.next {
             return None;
         }
-        let period = Duration::from_secs_f64(1.0 / want.fps);
         // Keep to the grid; after a stall, start a new one rather than bursting to catch up.
-        // Half a period of slack, so a tick that lands a hair early still counts.
         o.next += period;
         if o.next + period / 2 <= now {
             o.next = now + period;
@@ -253,13 +254,17 @@ mod tests {
         d
     }
 
-    /// Runs a 60 Hz compositor for `secs` of simulated time from `start`, writing a frame
-    /// whenever one is due. Returns how many were written.
+    /// Runs a 60 Hz compositor for `secs` of simulated time from `start`, its ticks up to 2 ms
+    /// late as real ones are, writing a frame whenever one is due. Returns how many were
+    /// written.
     fn run(sink: &mut ShmSink, start: Instant, from: f64, secs: f64) -> u32 {
         let mut n = 0;
         let mut t = from;
+        let mut i = 0u32;
         while t < from + secs {
-            let now = start + Duration::from_secs_f64(t);
+            i += 1;
+            let late = f64::from((i * 7) % 5) * 0.0005;
+            let now = start + Duration::from_secs_f64(t + late);
             if let Some((w, h)) = sink.due(now) {
                 sink.write(&vec![n as u8; (w * h * 4) as usize], w, h, (w * 4) as usize);
                 n += 1;
@@ -285,9 +290,14 @@ mod tests {
         assert_eq!(out.len(), 64 * 36 * 4);
         assert!(out.iter().all(|&b| b == (n - 1) as u8), "the last frame");
 
+        // Half the canvas rate, from jittery ticks: every other tick, not fewer.
+        shm.lease_at(Some(64), None, Some(30.0), start, LEASE);
+        let n = run(&mut sink, start, 2.0, 2.0);
+        assert!((59..=61).contains(&n), "{n} frames in 2 s at 30 fps");
+
         // At the canvas rate, every tick.
         shm.lease_at(Some(64), None, Some(60.0), start, LEASE);
-        let n = run(&mut sink, start, 2.0, 1.0);
+        let n = run(&mut sink, start, 4.0, 1.0);
         assert!((59..=61).contains(&n), "{n} frames in 1 s at 60 fps");
     }
 
