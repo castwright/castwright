@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.11](https://github.com/castwright/castwright/compare/v0.1.10...v0.1.11) (2026-12-06)
+
+
+### Features
+
+* **api:** list PipeWire audio devices for the desks ([88751b9](https://github.com/castwright/castwright/commit/88751b95c2b765f2593152448cf590fb130e0816))
+* **api:** list PipeWire audio devices for the desks ([d2228e2](https://github.com/castwright/castwright/commit/d2228e2af457eebea9e81ffbdbec7ea695824256))
+* **api:** name a screen's audio after the screen ([30344c8](https://github.com/castwright/castwright/commit/30344c8ff8c49d0bb085f6a1ee5c08cef9dff9c3))
+
+
+### Bug Fixes
+
+* **engine:** restart the mixer off air when an edit changes its sources ([5e8d7bb](https://github.com/castwright/castwright/commit/5e8d7bba99d2bb546077dc4b8ceaec8787d47809))
+
 ## [0.1.10](https://github.com/castwright/castwright/compare/v0.1.9...v0.1.10) (2026-12-06)
 
 
