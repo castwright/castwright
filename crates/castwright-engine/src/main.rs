@@ -493,10 +493,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     // The Twitch EventSub client, once started (with the stream events store, below).
     let eventsub: Arc<std::sync::OnceLock<castwright_engine::eventsub::EventSub>> = Arc::default();
+    // The Twitch counts reader (#218): viewers, subs and followers into the data channel.
+    let twitch_counts = castwright_engine::twitch_counts::TwitchCounts::new();
     {
         let (supervisor, status) = (supervisor.clone(), status.clone());
         let platforms = platforms.clone();
         let eventsub = eventsub.clone();
+        let twitch_counts = twitch_counts.clone();
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -535,6 +538,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(client) = eventsub.get() {
                     report["platforms"]["twitch"]["eventsub"] = client.status_json();
                 }
+                report["platforms"]["twitch"]["counts"] = twitch_counts.status_json();
                 *status.lock().unwrap() = report;
             }
         });
@@ -565,6 +569,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let events_on = stream_events.is_some();
     let events_platforms = platforms.clone();
+    let counts_platforms = platforms.clone();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     if let Some(d) = &themes_dir {
@@ -588,7 +593,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ),
             ))),
             stream_info: Some(platforms),
-            data: Some(data),
+            data: Some(data.clone()),
             program_shm,
             token: Some(token),
             overlay_token: Some(overlay_token),
@@ -600,13 +605,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = events_api.set(api.clone());
     // Twitch events into the store: a task of its own that waits for a sign-in with the event
     // scopes, and whose drops and crashes never reach program output.
+    let mut sessions = None;
     if events_on {
         let recorder = api.clone();
+        let counts = twitch_counts.clone();
         let client = castwright_engine::eventsub::EventSub::new();
+        sessions = Some(client.sessions());
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,
             Arc::new(move |e| {
+                counts.on_event(&e);
                 let kind = e.kind;
                 if let Err(err) = recorder.record_stream_event(e) {
                     tracing::debug!(?kind, "Twitch event not recorded: {}", err.message);
@@ -615,6 +624,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         let _ = eventsub.set(client);
     }
+    // Counts don't need the events store; with EventSub they also follow its events.
+    twitch_counts.spawn(
+        castwright_engine::twitch_counts::Config::default(),
+        counts_platforms,
+        data,
+        sessions,
+    );
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
