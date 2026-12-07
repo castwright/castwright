@@ -129,7 +129,12 @@ impl Ledger {
 
     /// Whether another `streamList` open stays under the 90 % cut.
     pub fn events_allowed(&self) -> bool {
-        self.used() + OPEN_COST <= self.cut()
+        self.allows(OPEN_COST)
+    }
+
+    /// Whether spending `units` more stays under the 90 % cut.
+    pub fn allows(&self, units: u64) -> bool {
+        self.used() + units <= self.cut()
     }
 
     /// Past 70 % of the day.
@@ -575,7 +580,7 @@ fn supervise(
 }
 
 /// Sleep `d`, waking early (`false`) if stopped.
-fn sleep(d: Duration, stop: &AtomicBool) -> bool {
+pub(crate) fn sleep(d: Duration, stop: &AtomicBool) -> bool {
     let until = Instant::now() + d;
     loop {
         if stop.load(Ordering::SeqCst) {
