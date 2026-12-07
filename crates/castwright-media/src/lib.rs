@@ -24,6 +24,8 @@ pub mod output;
 #[cfg(feature = "gst")]
 pub mod pipeline;
 #[cfg(feature = "gst")]
+pub mod scene_still;
+#[cfg(feature = "gst")]
 pub mod screenshot;
 #[cfg(feature = "gst")]
 pub mod srt;

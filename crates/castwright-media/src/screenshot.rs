@@ -118,6 +118,22 @@ pub fn fit(frame: (u32, u32), width: Option<u32>, height: Option<u32>) -> (u32, 
     }
 }
 
+/// Encode a tightly packed RGBA picture as `shot` asks (a scene still, say).
+pub fn encode_rgba(rgba: Vec<u8>, width: u32, height: u32, shot: Shot) -> Result<Vec<u8>, String> {
+    gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "RGBA")
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("framerate", gst::Fraction::new(0, 1))
+        .build();
+    let sample = gst::Sample::builder()
+        .buffer(&gst::Buffer::from_mut_slice(rgba))
+        .caps(&caps)
+        .build();
+    encode(&sample, shot)
+}
+
 fn encode(sample: &gst::Sample, shot: Shot) -> Result<Vec<u8>, String> {
     gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
     let caps = sample.caps().ok_or("frame has no format")?.to_owned();

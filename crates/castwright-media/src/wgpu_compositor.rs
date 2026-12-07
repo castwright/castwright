@@ -440,36 +440,8 @@ impl Slot {
                     self.last_buffer = Some(buf);
                     return Ok(());
                 }
-                let info = gst_video::VideoInfo::from_caps(&caps).map_err(|e| e.to_string())?;
-                // VideoFrame maps the buffer the way its own layout says (VideoMeta, several
-                // memories), so plane data and strides always agree.
-                let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buf.as_ref(), &info)
-                    .map_err(|_| "couldn't map the frame".to_string())?;
-                let plane = |i: u32| frame.plane_data(i).unwrap_or(&[]);
-                let stride =
-                    |i: usize| frame.plane_stride().get(i).copied().unwrap_or(0).max(0) as u32;
-                let pixels = match info.format() {
-                    gst_video::VideoFormat::Nv12 => Pixels::Nv12 {
-                        y: plane(0),
-                        y_stride: stride(0),
-                        uv: plane(1),
-                        uv_stride: stride(1),
-                        matrix: matrix(&info),
-                    },
-                    gst_video::VideoFormat::Bgra => Pixels::Bgra {
-                        data: plane(0),
-                        stride: stride(0),
-                    },
-                    gst_video::VideoFormat::Rgba => Pixels::Rgba {
-                        data: plane(0),
-                        stride: stride(0),
-                    },
-                    f => return Err(format!("frames in {f:?}, which the compositor can't take")),
-                };
-                comp.upload(&mut self.texture, info.width(), info.height(), pixels)
-                    .map_err(|e| e.to_string())?;
+                upload_system(comp, &mut self.texture, &buf, &caps)?;
                 self.current = None;
-                drop(frame);
                 self.last_buffer = Some(buf);
             }
             FrameSource::Shm(path) => {
@@ -500,6 +472,43 @@ impl Slot {
         }
         Ok(())
     }
+}
+
+/// Upload a frame in system memory (NV12, BGRA or RGBA) into `texture`.
+pub(crate) fn upload_system(
+    comp: &Compositor,
+    texture: &mut Option<SourceTexture>,
+    buf: &gst::Buffer,
+    caps: &gst::CapsRef,
+) -> Result<(), String> {
+    let info = gst_video::VideoInfo::from_caps(caps).map_err(|e| e.to_string())?;
+    // VideoFrame maps the buffer the way its own layout says (VideoMeta, several
+    // memories), so plane data and strides always agree.
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buf.as_ref(), &info)
+        .map_err(|_| "couldn't map the frame".to_string())?;
+    let plane = |i: u32| frame.plane_data(i).unwrap_or(&[]);
+    let stride = |i: usize| frame.plane_stride().get(i).copied().unwrap_or(0).max(0) as u32;
+    let pixels = match info.format() {
+        gst_video::VideoFormat::Nv12 => Pixels::Nv12 {
+            y: plane(0),
+            y_stride: stride(0),
+            uv: plane(1),
+            uv_stride: stride(1),
+            matrix: matrix(&info),
+        },
+        gst_video::VideoFormat::Bgra => Pixels::Bgra {
+            data: plane(0),
+            stride: stride(0),
+        },
+        gst_video::VideoFormat::Rgba => Pixels::Rgba {
+            data: plane(0),
+            stride: stride(0),
+        },
+        f => return Err(format!("frames in {f:?}, which the compositor can't take")),
+    };
+    comp.upload(texture, info.width(), info.height(), pixels)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Decode a mask image to RGBA at the layer's size, once.
