@@ -30,6 +30,10 @@ libloading = { version = "0.8", optional = true }
 cosmic-text = { version = "0.19", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# statvfs, for a recording's free disk space.
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Sockets, fd passing and shared memory between the engine and its source hosts.
 libc = "0.2"

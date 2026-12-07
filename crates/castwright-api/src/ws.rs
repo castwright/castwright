@@ -8,7 +8,8 @@
 //! ← {"event": "program.scene", "data": {"scene": "overhead"}}
 //! ```
 //!
-//! Methods: `status.get`, `catalog.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
+//! Methods: `status.get`, `stats.get`, `stats.reset` (zero this session's counters; see
+//! [`crate::stats`]), `catalog.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
@@ -31,7 +32,8 @@
 //! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
 //! `audio.strip` (whoever made the change, HTTP or WebSocket), `status` every second
-//! (units, destination health, stats), `audio.meters` ten times a second ({source: peak dBFS}),
+//! (units, destination health, stats), `stats` every second and after a reset (the Stats
+//! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),
 //! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
 //! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text)
 //! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
@@ -119,6 +121,8 @@ impl AppState {
         }
         match method {
             "status.get" => Ok(self.status()),
+            "stats.get" => Ok(self.stats()),
+            "stats.reset" => Ok(self.stats_reset()),
             "filters.list" => Ok(crate::filter_kinds()),
             "catalog.get" => Ok(serde_json::to_value(self.get_catalog()).unwrap_or_default()),
             "program.get" => self.get_program(),
@@ -251,8 +255,9 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
         return;
     }
     let mut status = tokio::time::interval(STATUS_EVERY);
+    let mut stats = tokio::time::interval(STATUS_EVERY);
     let mut meters = tokio::time::interval(METERS_EVERY);
-    for t in [&mut status, &mut meters] {
+    for t in [&mut status, &mut stats, &mut meters] {
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     }
     loop {
@@ -289,6 +294,7 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                 Err(RecvError::Closed) => break,
             },
             _ = status.tick(), if !overlay => event("status", s.status()),
+            _ = stats.tick(), if !overlay => event("stats", s.stats()),
             _ = meters.tick(), if !overlay && s.audio.is_some() => match s.meters() {
                 Some(m) => event("audio.meters", m),
                 None => continue,
