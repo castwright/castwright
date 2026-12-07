@@ -224,9 +224,12 @@ impl AppState {
         Ok(v)
     }
 
-    /// What `hello` carries: the totals and the last [`RECENT`] events.
+    /// What `hello` carries: the totals, the last [`RECENT`] events, and the alert queue's
+    /// state (`alerts`, [`crate::alerts`]).
     pub(crate) fn stream_snapshot(&self, role: Role) -> Option<Value> {
-        self.stream_events(GetParams::default(), role).ok()
+        let mut v = self.stream_events(GetParams::default(), role).ok()?;
+        v["alerts"] = self.alerts_state(role);
+        Some(v)
     }
 
     /// `stream-events.ack`.
@@ -310,6 +313,7 @@ impl AppState {
                 if !e.test {
                     self.totals_changed();
                 }
+                self.alert_event(&e);
                 Ok(json!({ "event": event_json(&e, Role::Full) }))
             }
         }
@@ -328,6 +332,7 @@ impl AppState {
         if !removed.is_empty() {
             self.emit("stream.removed", data.clone());
         }
+        self.alerts_removed(&removed);
         if !removed.hidden.is_empty() {
             self.totals_changed();
         }

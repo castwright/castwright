@@ -4,6 +4,7 @@
 //! Nothing here touches media or the network. The engine, the API and the media layer all
 //! depend on this crate; it depends on none of them.
 
+pub mod alerts;
 pub mod config;
 pub mod data;
 pub mod edit;

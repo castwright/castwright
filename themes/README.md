@@ -110,6 +110,11 @@ their options). Each loads the active theme last, so a theme's CSS block can res
 `.cw-footnote`, the all-time note that YouTube counts start when Castwright did. Hide that
 note with `.cw-footnote { display: none }`.
 
+The alert box (`/overlays/alerts`) uses `.cw-alert`, `.cw-alert-kind`, `.cw-alert-text`,
+`.cw-alert-message`, `.cw-alert-time` and `.cw-alert-bar`. The box also carries its platform
+(`.cw-twitch`, `.cw-youtube`, `.cw-external`) and kind (`.cw-kind-gift`, `.cw-kind-raid`, …), so
+a theme can give one kind its own look. Its accent is `--cw-alert-accent`.
+
 ## What the CSS can't do
 
 The CSS block is for small touches the tokens don't cover. It's checked so that a theme

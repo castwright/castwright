@@ -611,6 +611,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             token: Some(token),
             overlay_token: Some(overlay_token),
             stream_events,
+            alerts: config.alerts.clone(),
             catalog,
             themes_dir,
         },

@@ -23,6 +23,9 @@
 //! totals and the stream and all-time gifter leaderboards), `stream-events.ack` {id, ack}
 //! (tick one off the hit list) and `stream-events.test` {kind, platform?, user?, amount?,
 //! message?} (a fake event for trying overlays, never counted). See [`crate::stream_events`].
+//! `stream-events.alerts` {pause?, skip?} (pause or resume the alert queue, skip the alert on
+//! screen; no params reads its state) and `stream-events.replay` {id} (that event's alert
+//! again, never counted). See [`crate::alerts`].
 //! `themes.list`, `themes.get` {id}, `themes.check` {id, text}, `themes.install` {id, text,
 //! replace?}, `themes.active` (the active theme's id) and `themes.use` {id} (make it active:
 //! the look overlays wear, served at `/themes/active.css`).
@@ -39,6 +42,7 @@
 //! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
 //! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text)
 //! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
+//! `stream.alerts` ({paused, queued, current}: the alert queue after any change),
 //! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress).
 //!
@@ -190,6 +194,8 @@ impl AppState {
             "stream-events.get" => self.stream_events(params(p)?, role),
             "stream-events.ack" => self.stream_ack(params(p)?),
             "stream-events.test" => self.stream_test(params(p)?),
+            "stream-events.alerts" => self.alerts_control(params(p)?),
+            "stream-events.replay" => self.alerts_replay(params(p)?),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
@@ -246,6 +252,9 @@ fn for_role(e: &crate::Event, role: Role) -> Option<serde_json::Value> {
         Role::Overlay { .. } if e.event == "stream.event" => {
             let ev = serde_json::from_value(e.data.clone()).ok()?;
             Some(crate::stream_events::event_json(&ev, role))
+        }
+        Role::Overlay { .. } if e.event == "stream.alerts" => {
+            Some(crate::alerts::state_for(&e.data, role))
         }
         Role::Overlay { .. } if e.event.starts_with("stream.") => Some(e.data.clone()),
         // Only the id: the overlay fetches `/themes/active.css` again.

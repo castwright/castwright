@@ -163,6 +163,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             themes_dir: None,
             overlay_token: None,
             stream_events: None,
+            alerts: Default::default(),
             catalog: Catalog {
                 scenes: vec![
                     named("scope", "Scope Camera"),

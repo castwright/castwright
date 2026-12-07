@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The alert box. A theme's own css may restyle any .cw-alert* class here; the platform and
+   kind are on the box as classes (.cw-twitch, .cw-kind-gift, …) for per-kind looks. */
+body.cw-alerts-page {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+}
+body.cw-pos-top { align-items: flex-start; }
+body.cw-pos-bottom { align-items: flex-end; }
+
+.cw-alert {
+  --cw-alert-accent: var(--cw-overlay-accent);
+  box-sizing: border-box;
+  min-width: 14em;
+  max-width: min(32em, 94vw);
+  margin: 0.6em;
+  padding: 0.7em 1em 0.6em;
+  border-radius: 0.6em;
+  border-top: 0.25em solid var(--cw-alert-accent);
+  background: var(--cw-overlay-bg);
+  text-align: center;
+  animation: cw-alert-in 420ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+.cw-alert.cw-twitch { --cw-alert-accent: var(--cw-twitch); }
+.cw-alert.cw-youtube { --cw-alert-accent: var(--cw-youtube); }
+.cw-alert.cw-leave { animation: cw-alert-out 300ms ease-in forwards; }
+
+.cw-alert p { margin: 0; }
+
+.cw-alert-kind {
+  font-size: 0.7em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--cw-alert-accent);
+  filter: brightness(1.35);
+}
+
+.cw-alert-text {
+  margin-top: 0.15em !important;
+  font-size: 1.35em;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.cw-alert-message {
+  margin-top: 0.35em !important;
+  font-size: 0.85em;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+.cw-alert-time {
+  height: 0.18em;
+  margin-top: 0.55em;
+  border-radius: 0.1em;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.cw-alert-bar {
+  height: 100%;
+  background: var(--cw-alert-accent);
+  transform-origin: left;
+}
+
+@keyframes cw-alert-in {
+  from { opacity: 0; transform: translateY(0.6em) scale(0.92); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes cw-alert-out {
+  to { opacity: 0; transform: translateY(-0.4em) scale(0.97); }
+}
+@keyframes cw-alert-bar {
+  from { transform: scaleX(var(--cw-from, 1)); }
+  to { transform: scaleX(0); }
+}
