@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.21](https://github.com/castwright/castwright/compare/v0.1.20...v0.1.21) (2026-12-07)
+
+
+### Features
+
+* **api:** a still of any scene, on program or not ([2ec3c81](https://github.com/castwright/castwright/commit/2ec3c813bc64dfad3d7db0cb4f5d76c58f1800f4))
+
 ## [0.1.20](https://github.com/castwright/castwright/compare/v0.1.19...v0.1.20) (2026-12-07)
 
 
