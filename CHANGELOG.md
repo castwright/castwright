@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.15](https://github.com/castwright/castwright/compare/v0.1.14...v0.1.15) (2026-12-07)
+
+
+### Features
+
+* **engine:** Twitch counts — viewers, subs and followers ([4f39e47](https://github.com/castwright/castwright/commit/4f39e479c7fe0d05951d0b35e29e080af71f06f9))
+* **engine:** Twitch counts — viewers, subs and followers into the data channel ([1457207](https://github.com/castwright/castwright/commit/1457207100f153a1dcfd98e5ebbaf726583cc06e))
+* **themes:** overlay tokens and the active theme at /themes/active.css ([e835e3f](https://github.com/castwright/castwright/commit/e835e3ff5ddaa42f2c3475c0d51678f8c90d2ca1))
+* **themes:** overlay tokens and the active theme at /themes/active.css ([03fbb9c](https://github.com/castwright/castwright/commit/03fbb9c9453c313c5509f2545b123f49ee3da98b))
+
 ## [0.1.14](https://github.com/castwright/castwright/compare/v0.1.13...v0.1.14) (2026-12-06)
 
 
