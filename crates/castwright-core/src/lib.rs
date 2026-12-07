@@ -8,6 +8,7 @@ pub mod config;
 pub mod data;
 pub mod edit;
 pub mod frame_shm;
+pub mod goals;
 pub mod import_obs;
 pub mod keep_layout;
 pub mod model;

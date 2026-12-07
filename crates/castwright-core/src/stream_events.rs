@@ -822,6 +822,12 @@ impl Store {
         &self.replay
     }
 
+    /// The last engine id handed out (0 before the first). Ids only grow, across sessions and
+    /// restarts, so "every event after id N" is a point in time (goals use it, #224).
+    pub fn last_id(&self) -> u64 {
+        self.next_id - 1
+    }
+
     /// The open session, if live.
     pub fn session(&self) -> Option<&Session> {
         self.current.as_ref().map(|c| &c.session)

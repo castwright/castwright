@@ -81,6 +81,7 @@ fn overlay_may(req: &Request) -> bool {
     req.method() == axum::http::Method::GET
         && (path == "/stream-events"
             || path == "/stream-events/totals"
+            || path == "/goals"
             || path == "/data"
             || path.starts_with("/data/")
             || path == "/themes/active.css"
