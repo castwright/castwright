@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.17](https://github.com/castwright/castwright/compare/v0.1.16...v0.1.17) (2026-12-07)
+
+
+### Features
+
+* **overlays:** engine-served overlay pages and the gifter leaderboard ([7cca74a](https://github.com/castwright/castwright/commit/7cca74a8f977435b7afd413b43fb73035383531e))
+* **overlays:** engine-served overlay pages and the gifter leaderboard ([dfa5f7f](https://github.com/castwright/castwright/commit/dfa5f7f1271455c7a145482eab3c7461cd7489a4))
+* **stats:** stats for a Stats dock: bytes sent, network drops, encoder lag, render time ([7d31120](https://github.com/castwright/castwright/commit/7d311203a0882b3a9aab162dfd885adc1fb09eb2))
+* **stats:** stats for a Stats dock: bytes sent, network drops, encoder lag, render time ([7e46a66](https://github.com/castwright/castwright/commit/7e46a66f17f99aad5c856990bc6285ac05c675b8))
+
 ## [0.1.16](https://github.com/castwright/castwright/compare/v0.1.15...v0.1.16) (2026-12-07)
 
 
