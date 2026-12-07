@@ -26,84 +26,9 @@ impl Probe for FakeProbe {
 
 const SECRET: &str = "s3cr3t-token";
 
-fn item(name: &str, extra: Value) -> Value {
-    let mut v = json!({
-        "name": name, "visible": true, "rot": 0.0, "align": 5,
-        "bounds_type": 0, "bounds_align": 0, "bounds": {"x": 0.0, "y": 0.0},
-        "crop_left": 0, "crop_top": 0, "crop_right": 0, "crop_bottom": 0,
-        "pos": {"x": 0.0, "y": 0.0}, "scale": {"x": 1.0, "y": 1.0}
-    });
-    for (k, val) in extra.as_object().unwrap() {
-        v[k] = val.clone();
-    }
-    v
-}
-
+/// The BENCH-shaped collection, shared with the API's import tests (`castwright-api/tests/import_obs.rs`).
 fn collection() -> Value {
-    json!({
-        "name": "Bench",
-        "current_program_scene": "Scope Camera",
-        "scene_order": [
-            {"name": "Starting Soon"}, {"name": "Overhead Camera"},
-            {"name": "Scope Camera"}, {"name": "Terminal"}, {"name": "Overhead Background"}
-        ],
-        "groups": [],
-        "DesktopAudioDevice1": {"id": "pulse_output_capture", "name": "Desktop Audio"},
-        "sources": [
-            {"id": "v4l2_input", "name": "PIXY", "muted": false, "volume": 1.0,
-             "settings": {"device_id": "/dev/video0", "pixelformat": 1196444237u64,
-                          "resolution": (1280u64 << 32) | 720},
-             "filters": [{"id": "mask_filter", "name": "Rounded", "enabled": true,
-                          "settings": {"image_path": "/srv/mask.png", "type": "mask_alpha_filter.effect"}}]},
-            {"id": "v4l2_input", "name": "BenchHud", "muted": false, "volume": 1.0,
-             "settings": {"device_id": "/dev/video10", "pixelformat": 861030210u64}},
-            {"id": "ffmpeg_source", "name": "Mevo SRT", "muted": true, "volume": 0.0,
-             "settings": {"is_local_file": false, "input": "udp://127.0.0.1:4202?timeout=15000000&overrun_nonfatal=1"}},
-            {"id": "browser_source", "name": "HUD Meter", "muted": false, "volume": 1.0,
-             "settings": {"url": format!("http://127.0.0.1:8080/meter?token={SECRET}"),
-                          "width": 400, "height": 200, "css": "body { opacity: 0.8; }"}},
-            {"id": "browser_source", "name": "Alerts", "muted": true, "volume": 1.0,
-             "settings": {"url": format!("https://alerts.example/{SECRET}#k"), "width": 1920, "height": 1080,
-                          "reroute_audio": true}},
-            {"id": "browser_source", "name": "Intro Screen", "muted": false, "volume": 1.0,
-             "settings": {"is_local_file": true, "local_file": "/srv/intro.html", "width": 1920, "height": 1080}},
-            {"id": "image_source", "name": "Logo", "muted": false, "volume": 1.0,
-             "settings": {"file": "/srv/logo.png"}},
-            {"id": "pulse_input_capture", "name": "Mic", "muted": false, "volume": 1.0,
-             "settings": {"device_id": "alsa_input.usb-Mic.analog-stereo"}},
-            {"id": "ffmpeg_source", "name": "Stream Music", "muted": false, "volume": 0.3,
-             "settings": {"is_local_file": true, "local_file": "/srv/music.wav", "looping": true}},
-            {"id": "pipewire-screen-capture-source", "name": "Terminal Window", "muted": false, "volume": 1.0,
-             "settings": {"RestoreToken": "not-reusable"}},
-            {"id": "text_ft2_source_v2", "name": "Caption", "muted": false, "volume": 1.0, "settings": {}},
-            {"id": "scene", "name": "Overhead Background", "settings": {"items": [
-                item("Mevo SRT", json!({"rot": 180.0, "pos": {"x": 1920.0, "y": 1080.0}}))
-             ]},
-             "filters": [{"id": "color_filter", "name": "Dim", "enabled": true,
-                          "settings": {"color_multiply": 4288256409u64}}]},
-            {"id": "scene", "name": "Overhead Camera", "settings": {"items": [
-                item("Mevo SRT", json!({"rot": 180.0, "pos": {"x": 1920.0, "y": 1080.0}})),
-                item("PIXY", json!({"pos": {"x": 1380.0, "y": 640.0}, "scale": {"x": 0.375, "y": 0.375}})),
-                item("Caption", json!({}))
-             ]}},
-            {"id": "scene", "name": "Scope Camera", "settings": {"items": [
-                item("BenchHud", json!({"scale": {"x": 1.5, "y": 1.5}})),
-                item("HUD Meter", json!({"align": 6, "pos": {"x": 1920.0, "y": 0.0}})),
-                item("Alerts", json!({"crop_right": 1187, "crop_bottom": 463, "scale": {"x": 0.7, "y": 0.7}})),
-                item("Logo", json!({"visible": false, "locked": true, "pos": {"x": 40.0, "y": 40.0}, "scale": {"x": 0.25, "y": 0.25}}))
-             ]}},
-            {"id": "scene", "name": "Terminal", "settings": {"items": [
-                item("Overhead Background", json!({})),
-                item("Terminal Window", json!({"bounds_type": 2, "bounds_align": 5,
-                    "bounds": {"x": 1050.0, "y": 895.0}, "pos": {"x": 870.0, "y": 185.0}, "crop_top": 35}))
-             ]}},
-            {"id": "scene", "name": "Starting Soon", "settings": {"items": [
-                item("Intro Screen", json!({})),
-                item("Stream Music", json!({})),
-                item("Mic", json!({}))
-             ]}}
-        ]
-    })
+    serde_json::from_str(include_str!("fixtures/bench-obs.json")).unwrap()
 }
 
 fn canvas() -> Canvas {

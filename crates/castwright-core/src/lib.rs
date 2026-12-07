@@ -11,6 +11,7 @@ pub mod edit;
 pub mod frame_shm;
 pub mod goals;
 pub mod import_obs;
+pub mod import_plan;
 pub mod keep_layout;
 pub mod model;
 pub mod preflight;

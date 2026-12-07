@@ -1,0 +1,514 @@
+{
+  "DesktopAudioDevice1": {
+    "id": "pulse_output_capture",
+    "name": "Desktop Audio"
+  },
+  "current_program_scene": "Scope Camera",
+  "groups": [],
+  "name": "Bench",
+  "scene_order": [
+    {
+      "name": "Starting Soon"
+    },
+    {
+      "name": "Overhead Camera"
+    },
+    {
+      "name": "Scope Camera"
+    },
+    {
+      "name": "Terminal"
+    },
+    {
+      "name": "Overhead Background"
+    }
+  ],
+  "sources": [
+    {
+      "filters": [
+        {
+          "enabled": true,
+          "id": "mask_filter",
+          "name": "Rounded",
+          "settings": {
+            "image_path": "/srv/mask.png",
+            "type": "mask_alpha_filter.effect"
+          }
+        }
+      ],
+      "id": "v4l2_input",
+      "muted": false,
+      "name": "PIXY",
+      "settings": {
+        "device_id": "/dev/video0",
+        "pixelformat": 1196444237,
+        "resolution": 5497558139600
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "v4l2_input",
+      "muted": false,
+      "name": "BenchHud",
+      "settings": {
+        "device_id": "/dev/video10",
+        "pixelformat": 861030210
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "ffmpeg_source",
+      "muted": true,
+      "name": "Mevo SRT",
+      "settings": {
+        "input": "udp://127.0.0.1:4202?timeout=15000000&overrun_nonfatal=1",
+        "is_local_file": false
+      },
+      "volume": 0.0
+    },
+    {
+      "id": "browser_source",
+      "muted": false,
+      "name": "HUD Meter",
+      "settings": {
+        "css": "body { opacity: 0.8; }",
+        "height": 200,
+        "url": "http://127.0.0.1:8080/meter?token=s3cr3t-token",
+        "width": 400
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "browser_source",
+      "muted": true,
+      "name": "Alerts",
+      "settings": {
+        "height": 1080,
+        "reroute_audio": true,
+        "url": "https://alerts.example/s3cr3t-token#k",
+        "width": 1920
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "browser_source",
+      "muted": false,
+      "name": "Intro Screen",
+      "settings": {
+        "height": 1080,
+        "is_local_file": true,
+        "local_file": "/srv/intro.html",
+        "width": 1920
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "image_source",
+      "muted": false,
+      "name": "Logo",
+      "settings": {
+        "file": "/srv/logo.png"
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "pulse_input_capture",
+      "muted": false,
+      "name": "Mic",
+      "settings": {
+        "device_id": "alsa_input.usb-Mic.analog-stereo"
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "ffmpeg_source",
+      "muted": false,
+      "name": "Stream Music",
+      "settings": {
+        "is_local_file": true,
+        "local_file": "/srv/music.wav",
+        "looping": true
+      },
+      "volume": 0.3
+    },
+    {
+      "id": "pipewire-screen-capture-source",
+      "muted": false,
+      "name": "Terminal Window",
+      "settings": {
+        "RestoreToken": "not-reusable"
+      },
+      "volume": 1.0
+    },
+    {
+      "id": "text_ft2_source_v2",
+      "muted": false,
+      "name": "Caption",
+      "settings": {},
+      "volume": 1.0
+    },
+    {
+      "filters": [
+        {
+          "enabled": true,
+          "id": "color_filter",
+          "name": "Dim",
+          "settings": {
+            "color_multiply": 4288256409
+          }
+        }
+      ],
+      "id": "scene",
+      "name": "Overhead Background",
+      "settings": {
+        "items": [
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Mevo SRT",
+            "pos": {
+              "x": 1920.0,
+              "y": 1080.0
+            },
+            "rot": 180.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "scene",
+      "name": "Overhead Camera",
+      "settings": {
+        "items": [
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Mevo SRT",
+            "pos": {
+              "x": 1920.0,
+              "y": 1080.0
+            },
+            "rot": 180.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "PIXY",
+            "pos": {
+              "x": 1380.0,
+              "y": 640.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 0.375,
+              "y": 0.375
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Caption",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "scene",
+      "name": "Scope Camera",
+      "settings": {
+        "items": [
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "BenchHud",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.5,
+              "y": 1.5
+            },
+            "visible": true
+          },
+          {
+            "align": 6,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "HUD Meter",
+            "pos": {
+              "x": 1920.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 463,
+            "crop_left": 0,
+            "crop_right": 1187,
+            "crop_top": 0,
+            "name": "Alerts",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 0.7,
+              "y": 0.7
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "locked": true,
+            "name": "Logo",
+            "pos": {
+              "x": 40.0,
+              "y": 40.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 0.25,
+              "y": 0.25
+            },
+            "visible": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "scene",
+      "name": "Terminal",
+      "settings": {
+        "items": [
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Overhead Background",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 1050.0,
+              "y": 895.0
+            },
+            "bounds_align": 5,
+            "bounds_type": 2,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 35,
+            "name": "Terminal Window",
+            "pos": {
+              "x": 870.0,
+              "y": 185.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "scene",
+      "name": "Starting Soon",
+      "settings": {
+        "items": [
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Intro Screen",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Stream Music",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          },
+          {
+            "align": 5,
+            "bounds": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "bounds_align": 0,
+            "bounds_type": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "crop_top": 0,
+            "name": "Mic",
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "rot": 0.0,
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "visible": true
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -627,6 +627,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             goals,
             catalog,
             themes_dir,
+            obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
+            obs_dirs: None,
         },
     );
     let _ = events_api.set(api.clone());

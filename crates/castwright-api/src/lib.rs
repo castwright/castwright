@@ -8,6 +8,7 @@ pub mod accounts;
 mod alerts;
 mod auth;
 mod goals;
+pub mod import_obs;
 pub mod obs;
 mod obs_edit;
 pub mod overlays;
@@ -343,6 +344,8 @@ pub(crate) struct AppState {
     alerts: Arc<alerts::Alerts>,
     catalog: Arc<Catalog>,
     themes_dir: Option<Arc<std::path::Path>>,
+    obs_probe: Option<import_obs::ObsProbe>,
+    obs_dirs: Arc<Vec<std::path::PathBuf>>,
     /// The active theme's id: what overlays wear (`GET /themes/active.css`). Kept in the
     /// themes folder's `.active` file when there is a folder.
     active_theme: Arc<std::sync::Mutex<String>>,
@@ -451,6 +454,10 @@ pub struct Controls {
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
     pub themes_dir: Option<std::path::PathBuf>,
+    /// Reads picture sizes an OBS import needs ([`import_obs`]). Default: from image files.
+    pub obs_probe: Option<import_obs::ObsProbe>,
+    /// Where to look for OBS scene collections. Default: [`import_obs::default_obs_dirs`].
+    pub obs_dirs: Option<Vec<std::path::PathBuf>>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1122,6 +1129,12 @@ impl Api {
                         .unwrap_or_else(|| "dark".into()),
                 )),
                 themes_dir: controls.themes_dir.map(Arc::from),
+                obs_probe: controls.obs_probe,
+                obs_dirs: Arc::new(
+                    controls
+                        .obs_dirs
+                        .unwrap_or_else(import_obs::default_obs_dirs),
+                ),
                 stats_base: Arc::default(),
                 started: std::time::Instant::now(),
             },
@@ -1413,6 +1426,7 @@ fn native_router(state: AppState) -> Router {
         .merge(accounts::routes())
         .merge(overlays::routes())
         .merge(goals::routes())
+        .merge(import_obs::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

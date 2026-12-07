@@ -161,6 +161,8 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             program_shm: None,
             token: None,
             themes_dir: None,
+            obs_probe: None,
+            obs_dirs: None,
             overlay_token: None,
             stream_events: None,
             alerts: Default::default(),
