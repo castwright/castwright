@@ -224,6 +224,8 @@ fn event(kind: Kind) -> StreamEvent {
         gifter_total: None,
         test: false,
         ack: false,
+        hidden: false,
+        message_removed: false,
     }
 }
 

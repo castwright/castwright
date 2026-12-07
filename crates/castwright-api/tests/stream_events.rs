@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use castwright_api::{Controls, Live};
 use castwright_core::data::DataStore;
-use castwright_core::stream_events::{Platform, Store, StreamEvent, User, keys};
+use castwright_core::stream_events::{Platform, Removal, Store, StreamEvent, User, keys};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -399,9 +399,107 @@ async fn the_engines_own_clients_keep_their_platform() {
             gifter_total: None,
             test: false,
             ack: false,
+            hidden: false,
+            message_removed: false,
         })
         .unwrap();
     assert_eq!(r["event"]["platform"], "twitch");
+}
+
+#[tokio::test]
+async fn a_removed_user_leaves_the_feed_and_the_boards_but_not_the_totals() {
+    let s = serve("removal").await;
+    go_live(&s, true, true).await;
+    let (mut overlay, _) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    for (n, who) in [(5, "Troll"), (2, "Pat")] {
+        let (code, body) = http(s.addr, "POST", "/stream-events", Some(gift(n, who)), TOKEN).await;
+        assert_eq!(code, 200, "{body}");
+    }
+
+    // The engine's clients speak for a platform; ingested events are `external`.
+    let troll = User {
+        id: Some("Troll".into()),
+        display: "Troll".into(),
+        ..User::default()
+    };
+    let removed = s
+        .api
+        .remove_stream_events(&Removal {
+            platform: Platform::External,
+            user: troll.clone(),
+            message_id: None,
+        })
+        .unwrap();
+    assert_eq!(removed, json!({"hidden": [1], "messages": []}));
+
+    let frame = next(&mut overlay, |v| v["event"] == "stream.removed").await;
+    assert_eq!(frame["data"], json!({"hidden": [1], "messages": []}));
+    assert!(!frame.to_string().contains("Troll"), "ids only: {frame}");
+    let totals = next(&mut overlay, |v| {
+        v["event"] == "stream.totals"
+            && v["data"]["leaderboard"].as_array().map(Vec::len) == Some(1)
+    })
+    .await;
+    assert_eq!(totals["data"]["totals"]["gifts"], 7, "{totals}");
+    assert_eq!(totals["data"]["leaderboard"][0]["display"], "Pat");
+
+    for token in [TOKEN, OVERLAY] {
+        let (code, body) = http(s.addr, "GET", "/stream-events", None, token).await;
+        assert_eq!(code, 200, "{body}");
+        let ids: Vec<u64> = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [2], "{body}");
+    }
+    let (_late, hello) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    assert_eq!(
+        hello["data"]["stream_events"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{hello}"
+    );
+
+    // One deleted message: text only, and nothing at all when it matches nothing.
+    let pat = User {
+        id: Some("Pat".into()),
+        ..User::default()
+    };
+    let removed = s
+        .api
+        .remove_stream_events(&Removal {
+            platform: Platform::External,
+            user: pat,
+            message_id: Some("chat-1".into()),
+        })
+        .unwrap();
+    assert_eq!(removed, json!({"hidden": [], "messages": [2]}));
+    let frame = next(&mut overlay, |v| v["event"] == "stream.removed").await;
+    assert_eq!(frame["data"]["messages"], json!([2]));
+    let (_, body) = http(s.addr, "GET", "/stream-events", None, TOKEN).await;
+    assert!(body["events"][0].get("message").is_none(), "{body}");
+    assert_eq!(body["events"][0]["message_removed"], true);
+
+    let removed = s
+        .api
+        .remove_stream_events(&Removal {
+            platform: Platform::Twitch,
+            user: troll,
+            message_id: None,
+        })
+        .unwrap();
+    assert_eq!(removed, json!({"hidden": [], "messages": []}));
+    assert!(
+        drain(&mut overlay, Duration::from_millis(300))
+            .await
+            .iter()
+            .all(|v| v["event"] != "stream.removed"),
+        "a removal that changes nothing says nothing"
+    );
 }
 
 #[tokio::test]

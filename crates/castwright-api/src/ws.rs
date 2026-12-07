@@ -32,9 +32,11 @@
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
 //! `audio.strip` (whoever made the change, HTTP or WebSocket), `status` every second
 //! (units, destination health, stats), `audio.meters` ten times a second ({source: peak dBFS}),
-//! `stream.event` (each new stream event), `stream.ack` ({id, ack}) and `stream.totals` (the
-//! totals and leaderboards after a change, at most four a second), `themes.changed` ({id}, a
-//! theme installed) and `themes.active` ({id}, the active theme changed or was reinstalled).
+//! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
+//! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text)
+//! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
+//! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
+//! changed or was reinstalled).
 //!
 //! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
 //! `version` and `stream_events`, it may call `stream-events.get`, `data.get` and `data.watch`

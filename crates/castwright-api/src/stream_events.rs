@@ -2,8 +2,15 @@
 //! Stream events over the API (#215): the follows, subs, gifts, cheers, Super Chats and raids
 //! the engine's [`Store`] holds, for the desk's hit list and for overlays.
 //!
-//! - Events: `stream.event` (each new one), `stream.ack` (one ticked off or back on) and
-//!   `stream.totals` (after a change, at most four a second).
+//! - Events: `stream.event` (each new one), `stream.ack` (one ticked off or back on),
+//!   `stream.removed` (a moderator's removal, below) and `stream.totals` (after a change, at
+//!   most four a second).
+//! - `stream.removed` {hidden: [id…], messages: [id…]}: drop the `hidden` events from the hit
+//!   list and every overlay, and drop the message text of the `messages` ones. It carries
+//!   engine ids only, never a name. Hidden events are never served again (`hello`,
+//!   `stream-events.get`); they still count in the totals, but their user leaves both
+//!   leaderboards and the raid list, so a `stream.totals` follows. See
+//!   [`castwright_core::stream_events`] for the rules.
 //! - `stream-events.get` / `GET /stream-events` {since?, kinds?, limit?}: the open session's
 //!   events, oldest first, with its totals and both leaderboards.
 //! - `GET /stream-events/totals`: the totals and leaderboards alone.
@@ -25,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use castwright_core::stream_events::{
-    Amount, Kind, Platform, Recorded, Store, StreamEvent, StreamEventError, User,
+    Amount, Kind, Platform, Recorded, Removal, Store, StreamEvent, StreamEventError, User,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -205,6 +212,7 @@ impl AppState {
             .map(|s| {
                 s.events
                     .iter()
+                    .filter(|e| !e.hidden)
                     .filter(|e| p.since.is_none_or(|since| e.id > since))
                     .filter(|e| p.kinds.as_ref().is_none_or(|k| k.contains(&e.kind)))
                     .collect()
@@ -258,6 +266,8 @@ impl AppState {
             gifter_total: None,
             test: true,
             ack: false,
+            hidden: false,
+            message_removed: false,
         };
         e.validate()
             .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
@@ -303,6 +313,25 @@ impl AppState {
                 Ok(json!({ "event": event_json(&e, Role::Full) }))
             }
         }
+    }
+
+    /// Applies a moderator's removal and tells everyone (`stream.removed`), unless it changed
+    /// nothing. Returns what changed.
+    pub(crate) fn remove(&self, r: &Removal) -> Reply {
+        let removed = self
+            .event_store()?
+            .lock()
+            .unwrap()
+            .remove(r)
+            .map_err(store_error)?;
+        let data = serde_json::to_value(&removed).unwrap_or_default();
+        if !removed.is_empty() {
+            self.emit("stream.removed", data.clone());
+        }
+        if !removed.hidden.is_empty() {
+            self.totals_changed();
+        }
+        Ok(data)
     }
 
     /// Opens the session at go-live, and closes it at an end that ends the broadcast.

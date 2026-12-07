@@ -18,6 +18,14 @@
 //! - **Anonymous gifts count toward the totals and show as "Anonymous"**, one row per gift.
 //!   They're never merged with each other, or with a named gifter who happens to share an id.
 //! - **Test events (`test: true`) never reach the totals or the leaderboard.**
+//! - **A removal ([`Removal`]) takes a user off every overlay, not out of the totals** (#259).
+//!   When a moderator clears a user's chat (a ban, a timeout), that user's events this stream
+//!   are hidden: the API stops serving them, and their name leaves both leaderboards and the
+//!   raid list. Their bits, money and gifts stay in the totals and the `session.*` keys,
+//!   because the money was real and a goal bar going backwards on air looks broken. When one
+//!   message is deleted, only text goes: the event with that id loses its message, or, when
+//!   no event has that id (Twitch's sub and bits events carry no chat id), every message of
+//!   that user's this stream does. Erring toward less text on air is the safe side.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -159,6 +167,16 @@ pub enum Amount {
     Viewers {
         viewers: u64,
     },
+    /// A hype train: the level reached, its total so far (Twitch's points: bits, with a sub
+    /// counted at its price), the goal for the next level, and whether it ended.
+    HypeTrain {
+        level: u32,
+        total: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ended: bool,
+    },
 }
 
 /// One event, from either platform.
@@ -194,6 +212,12 @@ pub struct StreamEvent {
     /// Ticked off the hit list.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ack: bool,
+    /// Taken off the hit list and overlays by a [`Removal`]. Set by the store only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// Its message was deleted by a [`Removal`] (and `message` is gone). Set by the store only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub message_removed: bool,
 }
 
 impl StreamEvent {
@@ -245,6 +269,7 @@ impl StreamEvent {
                 Sub | Resub | Gift | Member | MemberMilestone | MemberGift,
             ) => *count > 0,
             (Some(Amount::Viewers { .. }), Raid | HypeTrain) => true,
+            (Some(Amount::HypeTrain { .. }), HypeTrain) => true,
             _ => false,
         };
         if !fits {
@@ -367,11 +392,13 @@ impl Totals {
             Some(Amount::Money { micros, currency }) => {
                 *self.money.entry(currency.to_uppercase()).or_default() += micros;
             }
-            Some(Amount::Viewers { viewers }) if e.kind == Kind::Raid => self.raids.push(Raid {
-                platform: e.platform,
-                from: e.user.shown().to_owned(),
-                viewers: *viewers,
-            }),
+            Some(Amount::Viewers { viewers }) if e.kind == Kind::Raid && !e.hidden => {
+                self.raids.push(Raid {
+                    platform: e.platform,
+                    from: e.user.shown().to_owned(),
+                    viewers: *viewers,
+                })
+            }
             _ => {}
         }
         if e.kind.is_gift() {
@@ -398,6 +425,33 @@ enum GifterKey {
     Named(Platform, String),
     /// Each anonymous gift is its own row, keyed by the event.
     Anonymous(u64),
+}
+
+/// A moderator took a user's chat away (#259). Platform clients send these; the store hides
+/// or strips that user's events in the open session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    pub platform: Platform,
+    /// Whose. Matched like the leaderboard matches gifters: by id, else login, else name.
+    pub user: User,
+    /// One deleted message (the platform's chat id); `None` clears all of the user's events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// What a [`Removal`] changed: engine ids. Both empty when it touched nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Removed {
+    /// Events now hidden: clients drop them.
+    pub hidden: Vec<u64>,
+    /// Events that lost their message: clients drop the text.
+    pub messages: Vec<u64>,
+}
+
+impl Removed {
+    pub fn is_empty(&self) -> bool {
+        self.hidden.is_empty() && self.messages.is_empty()
+    }
 }
 
 /// One stream: go-live to end.
@@ -438,14 +492,72 @@ impl Session {
         if let Some(pid) = &e.platform_id {
             self.seen.insert((e.platform, pid.clone()));
         }
-        if !e.test {
-            self.totals.add(&e);
-            if e.kind.is_gift() {
-                self.add_gift(&e);
-            }
-        }
+        self.count(&e);
         self.events.push(e);
         true
+    }
+
+    /// Adds an event to the totals and the leaderboard: never a test, and a hidden one only to
+    /// the totals.
+    fn count(&mut self, e: &StreamEvent) {
+        if !e.test {
+            self.totals.add(e);
+            if e.kind.is_gift() && !e.hidden {
+                self.add_gift(e);
+            }
+        }
+    }
+
+    /// Applies a removal; says which events changed.
+    fn remove(&mut self, r: &Removal) -> Removed {
+        let mut out = Removed::default();
+        let Some(who) = r.user.key() else {
+            return out;
+        };
+        let theirs =
+            |e: &StreamEvent| e.platform == r.platform && e.user.key() == Some(who.clone());
+        match &r.message_id {
+            None => {
+                for e in self.events.iter_mut().filter(|e| !e.hidden && theirs(e)) {
+                    e.hidden = true;
+                    out.hidden.push(e.id);
+                }
+            }
+            Some(mid) => {
+                let exact = self.events.iter().any(|e| {
+                    e.platform == r.platform && e.platform_id.as_deref() == Some(mid.as_str())
+                });
+                for e in self.events.iter_mut().filter(|e| {
+                    e.message.is_some()
+                        && if exact {
+                            e.platform == r.platform
+                                && e.platform_id.as_deref() == Some(mid.as_str())
+                        } else {
+                            theirs(e)
+                        }
+                }) {
+                    e.message = None;
+                    e.message_removed = true;
+                    out.messages.push(e.id);
+                }
+            }
+        }
+        if !out.hidden.is_empty() {
+            self.recount();
+        }
+        out
+    }
+
+    /// Totals and leaderboard again from the events, after some were hidden.
+    fn recount(&mut self) {
+        self.totals = Totals::default();
+        self.gifters.clear();
+        self.gifter_index.clear();
+        let events = std::mem::take(&mut self.events);
+        for e in &events {
+            self.count(e);
+        }
+        self.events = events;
     }
 
     fn add_gift(&mut self, e: &StreamEvent) {
@@ -521,7 +633,11 @@ impl AllTime {
             row.count += g.count;
             row.display.clone_from(&g.display);
         }
-        for e in s.events.iter().filter(|e| !e.test && e.kind.is_gift()) {
+        for e in s
+            .events
+            .iter()
+            .filter(|e| !e.test && !e.hidden && e.kind.is_gift())
+        {
             if let (Some(total), Some(k)) = (e.gifter_total, e.user.key()) {
                 let best = self.reported.entry((e.platform, k)).or_default();
                 *best = (*best).max(total);
@@ -602,6 +718,7 @@ enum Line {
     Open { at_ms: u64 },
     Event(Box<StreamEvent>),
     Ack { id: u64, ack: bool },
+    Remove(Box<Removal>),
     Close { at_ms: u64 },
 }
 
@@ -690,6 +807,9 @@ impl Store {
                 Ok(Line::Ack { id, ack }) => {
                     session.ack(id, ack);
                 }
+                Ok(Line::Remove(r)) => {
+                    session.remove(&r);
+                }
                 Ok(Line::Close { .. }) => session.closed = true,
                 Err(_) => self.replay.skipped_lines += 1,
             }
@@ -747,6 +867,8 @@ impl Store {
     /// test events are taken (for designing overlays off air); they get an id but aren't kept.
     pub fn record(&mut self, mut e: StreamEvent) -> Result<Recorded> {
         e.ack = false;
+        e.hidden = false;
+        e.message_removed = false;
         let Some(open) = self.current.as_mut() else {
             if e.test {
                 e.id = self.next_id;
@@ -780,6 +902,27 @@ impl Store {
         }
         append(&mut open.file, &open.path, &Line::Ack { id, ack })?;
         Ok(open.session.ack(id, ack))
+    }
+
+    /// Applies a moderator's removal to the open session (see the module's rules). Off air,
+    /// or when it matches nothing, nothing changes and nothing is written.
+    pub fn remove(&mut self, r: &Removal) -> Result<Removed> {
+        let Some(open) = self.current.as_mut() else {
+            return Ok(Removed::default());
+        };
+        // Try it on a copy first: a removal that changes nothing isn't worth a line.
+        let mut trial = open.session.clone();
+        let removed = trial.remove(r);
+        if removed.is_empty() {
+            return Ok(removed);
+        }
+        append(
+            &mut open.file,
+            &open.path,
+            &Line::Remove(Box::new(r.clone())),
+        )?;
+        open.session = trial;
+        Ok(removed)
     }
 
     /// Gifters across every session, this one included, most gifts first. Twitch gifters
@@ -846,6 +989,8 @@ mod tests {
             gifter_total: None,
             test: false,
             ack: false,
+            hidden: false,
+            message_removed: false,
         }
     }
 
@@ -1293,6 +1438,243 @@ mod tests {
         assert_eq!(rfc3339(1_796_274_035), "2026-12-03T05:00:35Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert!(looks_like_rfc3339(&rfc3339(1_796_274_035)));
+    }
+
+    fn clear(platform: Platform, who: User) -> Removal {
+        Removal {
+            platform,
+            user: who,
+            message_id: None,
+        }
+    }
+
+    fn said(e: StreamEvent, text: &str) -> StreamEvent {
+        StreamEvent {
+            message: Some(text.to_owned()),
+            ..e
+        }
+    }
+
+    #[test]
+    fn a_cleared_user_leaves_the_boards_but_their_money_stays_counted() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        s.record(gift(Platform::Twitch, "g1", user("Troll"), 5))
+            .unwrap();
+        s.record(gift(Platform::Twitch, "g2", user("Pat"), 2))
+            .unwrap();
+        let mut raid = ev(Platform::Twitch, Kind::Raid, "r1", user("Troll"));
+        raid.amount = Some(Amount::Viewers { viewers: 9 });
+        s.record(raid).unwrap();
+        s.record(StreamEvent {
+            user: user("Troll"),
+            ..cheer("c1", 100)
+        })
+        .unwrap();
+        // Same name on YouTube: another person.
+        s.record(ev(Platform::Youtube, Kind::Member, "y1", user("Troll")))
+            .unwrap();
+        let anon = User {
+            anonymous: true,
+            ..user("Troll")
+        };
+        s.record(gift(Platform::Twitch, "g3", anon, 1)).unwrap();
+
+        let removed = s.remove(&clear(Platform::Twitch, user("Troll"))).unwrap();
+        assert_eq!(removed.hidden, [1, 3, 4]);
+        assert!(removed.messages.is_empty());
+
+        let session = s.session().unwrap();
+        let shown: Vec<u64> = session
+            .events
+            .iter()
+            .filter(|e| !e.hidden)
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(shown, [2, 5, 6], "anonymous gifts are nobody's to remove");
+        let t = &session.totals;
+        assert_eq!((t.gifts, t.bits, t.counts[&Kind::Raid]), (8, 100, 1));
+        assert!(t.raids.is_empty(), "the raider's name is off the list");
+        let board: Vec<_> = session
+            .leaderboard()
+            .into_iter()
+            .map(|g| (g.display, g.count))
+            .collect();
+        assert_eq!(board, [("Pat".to_owned(), 2), (ANONYMOUS.to_owned(), 1)]);
+        assert!(s.all_time().iter().all(|g| g.display != "Troll"));
+
+        // Again: nothing left to hide, and nothing written.
+        assert!(
+            s.remove(&clear(Platform::Twitch, user("Troll")))
+                .unwrap()
+                .is_empty()
+        );
+        // Later events from them show: a timeout ends.
+        let Recorded::New(e) = s
+            .record(gift(Platform::Twitch, "g4", user("Troll"), 1))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(!e.hidden);
+        assert_eq!(s.session().unwrap().leaderboard()[0].display, "Pat");
+    }
+
+    #[test]
+    fn removals_survive_a_restart_and_the_closed_session() {
+        let d = TempDir::new();
+        {
+            let mut s = live(&d);
+            s.record(gift(Platform::Twitch, "g1", user("Troll"), 5))
+                .unwrap();
+            s.record(said(cheer("c1", 10), "rude")).unwrap();
+            s.remove(&clear(Platform::Twitch, user("Troll"))).unwrap();
+            s.remove(&Removal {
+                platform: Platform::Twitch,
+                user: user("Cheerer"),
+                message_id: Some("chat-9".into()),
+            })
+            .unwrap();
+        }
+        let mut s = Store::open(&d.0).unwrap();
+        let session = s.session().unwrap();
+        assert!(session.events[0].hidden);
+        assert_eq!(session.events[1].message, None);
+        assert!(session.events[1].message_removed);
+        assert_eq!(session.totals.gifts, 5);
+        assert!(session.leaderboard().is_empty());
+        s.close_session(2_000).unwrap();
+        drop(s);
+        let s = Store::open(&d.0).unwrap();
+        assert!(s.all_time().is_empty(), "{:?}", s.all_time());
+    }
+
+    #[test]
+    fn a_deleted_message_strips_text_only() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        // YouTube: the Super Chat's id is its chat id.
+        let mut sc1 = said(
+            ev(Platform::Youtube, Kind::SuperChat, "chat-1", user("Yan")),
+            "one",
+        );
+        sc1.usd_cents = Some(500);
+        s.record(sc1).unwrap();
+        s.record(said(
+            ev(Platform::Youtube, Kind::SuperChat, "chat-2", user("Yan")),
+            "two",
+        ))
+        .unwrap();
+        let one = |mid: &str| Removal {
+            platform: Platform::Youtube,
+            user: user("Yan"),
+            message_id: Some(mid.into()),
+        };
+        let removed = s.remove(&one("chat-1")).unwrap();
+        assert_eq!(
+            removed,
+            Removed {
+                hidden: vec![],
+                messages: vec![1]
+            }
+        );
+        let session = s.session().unwrap();
+        assert_eq!(session.events[0].message, None);
+        assert!(!session.events[0].hidden, "the Super Chat still happened");
+        assert_eq!(session.events[1].message.as_deref(), Some("two"));
+        assert_eq!(session.totals.usd_cents, 500);
+
+        // Twitch: resubs and bits carry no chat id, so any deleted line of theirs strips all.
+        s.record(said(
+            ev(Platform::Twitch, Kind::Resub, "t1", user("Tia")),
+            "hi",
+        ))
+        .unwrap();
+        s.record(ev(Platform::Twitch, Kind::Follow, "t2", user("Tia")))
+            .unwrap();
+        s.record(said(
+            ev(Platform::Twitch, Kind::Resub, "t3", user("Max")),
+            "yo",
+        ))
+        .unwrap();
+        let removed = s
+            .remove(&Removal {
+                platform: Platform::Twitch,
+                user: user("Tia"),
+                message_id: Some("some-chat-line".into()),
+            })
+            .unwrap();
+        assert_eq!(removed.messages, [3]);
+        assert_eq!(
+            s.session().unwrap().events[4].message.as_deref(),
+            Some("yo")
+        );
+    }
+
+    #[test]
+    fn removals_off_air_or_for_nobody_change_nothing() {
+        let d = TempDir::new();
+        let mut s = Store::open(&d.0).unwrap();
+        assert!(
+            s.remove(&clear(Platform::Twitch, user("A")))
+                .unwrap()
+                .is_empty()
+        );
+        let mut s = live(&d);
+        s.record(cheer("c1", 1)).unwrap();
+        assert!(
+            s.remove(&clear(Platform::Twitch, User::default()))
+                .unwrap()
+                .is_empty()
+        );
+        let anon = User {
+            anonymous: true,
+            ..User::default()
+        };
+        assert!(s.remove(&clear(Platform::Twitch, anon)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn producers_cannot_send_hidden_or_stripped_events() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let mut e = said(cheer("c1", 1), "hi");
+        e.hidden = true;
+        e.message_removed = true;
+        let Recorded::New(e) = s.record(e).unwrap() else {
+            panic!()
+        };
+        assert!(!e.hidden && !e.message_removed);
+    }
+
+    #[test]
+    fn a_hype_train_carries_its_level_and_total() {
+        let a = Amount::HypeTrain {
+            level: 3,
+            total: 1200,
+            goal: Some(1800),
+            ended: false,
+        };
+        let json = r#"{"level":3,"total":1200,"goal":1800}"#;
+        assert_eq!(serde_json::to_string(&a).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Amount>(json).unwrap(), a);
+        let end: Amount = serde_json::from_str(r#"{"level":4,"total":2000,"ended":true}"#).unwrap();
+        assert!(matches!(end, Amount::HypeTrain { ended: true, .. }));
+        let mut e = ev(Platform::Twitch, Kind::HypeTrain, "h1", User::default());
+        e.amount = Some(a.clone());
+        assert_eq!(e.validate(), Ok(()));
+        e.kind = Kind::Cheer;
+        assert!(e.validate().is_err());
+        // Not money, bits or gifts: no totals change.
+        let d = TempDir::new();
+        let mut s = live(&d);
+        s.record(StreamEvent {
+            amount: Some(a),
+            ..ev(Platform::Twitch, Kind::HypeTrain, "h1", User::default())
+        })
+        .unwrap();
+        let t = &s.session().unwrap().totals;
+        assert_eq!((t.bits, t.gifts, t.usd_cents), (0, 0, 0));
     }
 
     #[test]
