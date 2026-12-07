@@ -20,9 +20,11 @@ toml.workspace = true
 sha2 = "0.10"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 tokio-tungstenite = "0.29"
+tracing-subscriber.workspace = true
