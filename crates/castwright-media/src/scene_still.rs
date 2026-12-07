@@ -463,7 +463,7 @@ mod tests {
         s.rgba[i..i + 4].try_into().unwrap()
     }
 
-    fn shown<'a>(s: &'a Still, id: &str) -> Option<Shown> {
+    fn shown(s: &Still, id: &str) -> Option<Shown> {
         s.sources.iter().find(|(i, _)| i == id).map(|(_, s)| *s)
     }
 
