@@ -8,7 +8,7 @@ A live streaming and production app for streamers, DJs and VJs — built around 
 
 It started as "OBS crashed mid-set again" and turned into an actual project. A source dies, a browser overlay hangs, a plugin falls over — the program output keeps rolling and the dead piece shows as offline. Crash isolation beats features.
 
-> **Status: pre-alpha, research phase.** There's no code to run yet. Phase 0 is answering the hard questions first — see the [`spike` issues](https://github.com/castwright/castwright/issues?q=label%3Aspike). Nothing gets built until the plan is agreed.
+> **Status: pre-1.0, in use.** The engine runs a real bench stream to Twitch and YouTube, driven by the Qt [desk](https://github.com/castwright/desk). Expect rough edges and frequent releases, and pin a version if you depend on one.
 
 ## What it's for
 
@@ -18,6 +18,8 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
+- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships feed a hit list, stream totals, goals, an alert box and a gifter leaderboard. The engine serves these as overlay pages, themed with the same tokens as the desk.
+- **Imports from OBS.** `castwright-engine import-obs` turns an OBS scene collection into a Castwright config, and the import notes tell you what didn't carry over.
 
 What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ booth, a venue stream over SRT — and the answer to everything else is no until it isn't.
 
@@ -31,7 +33,19 @@ What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ
 | Control API | tokio + axum over WebSocket |
 | Desk | Qt (PySide6), in [castwright/desk](https://github.com/castwright/desk) |
 
-**Platforms:** Linux (KDE Plasma Wayland first) and macOS as a universal binary — Apple Silicon and Intel. Windows isn't planned.
+**Platforms:** Linux (KDE Plasma Wayland) first, then macOS (Apple Silicon and Intel). Windows comes later, as its own phase.
+
+## Build it
+
+There are no prebuilt engine binaries yet, so build from source. You need Rust (stable) and GStreamer's development packages. On Debian or Ubuntu:
+
+```bash
+sudo apt install pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+cargo build --release -p castwright-engine
+```
+
+Hardware encode wants your GPU's VA-API (Linux) or VideoToolbox (macOS) plugins. The compositor needs a Vulkan or Metal driver. If a config has scenes to draw and there is no driver, the engine refuses to start and tells you which one to install.
 
 ## License
 
