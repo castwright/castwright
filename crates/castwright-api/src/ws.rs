@@ -55,14 +55,16 @@
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
 //! would have added), `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
-//! an OBS import went in, beside its `scene.edited`).
+//! an OBS import went in, beside its `scene.edited`), `overlay-token.rotated` (`{}`: the
+//! overlay token changed; fetch it again).
 //!
 //! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
 //! `version`, `stream_events` and `goals`, it may call `stream-events.get`, `goals.get`,
 //! `data.get` and `data.watch` (on-air keys only), and it hears only `stream.*` and `goals*`
 //! events, on-air `data.changed` and
 //! `themes.active` (fetch `/themes/active.css` again). Viewers'
-//! message text is left out unless it connected with `messages=1`.
+//! message text is left out unless it connected with `messages=1`. Rotating the overlay token
+//! closes every overlay connection.
 
 use std::time::Duration;
 
@@ -292,6 +294,7 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
     let mut events = s.events.subscribe();
     let mut watch: Vec<String> = Vec::new();
     let overlay = role.is_overlay();
+    let mut rotated = s.overlay_token.watch();
     if socket.send(hello(&s, role)).await.is_err() {
         return;
     }
@@ -334,6 +337,11 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                 Err(RecvError::Lagged(_)) => hello(&s, role),
                 Err(RecvError::Closed) => break,
             },
+            // The token this connection came in with is no longer good: hang up.
+            _ = rotated.changed(), if overlay => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
             _ = status.tick(), if !overlay => event("status", s.status()),
             _ = stats.tick(), if !overlay => event("stats", s.stats()),
             _ = meters.tick(), if !overlay && s.audio.is_some() => match s.meters() {

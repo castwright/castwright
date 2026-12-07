@@ -11,6 +11,7 @@ mod goals;
 pub mod import_obs;
 pub mod obs;
 mod obs_edit;
+pub mod overlay_token;
 pub mod overlays;
 mod preview;
 pub mod shm;
@@ -334,8 +335,8 @@ pub(crate) struct AppState {
     program_shm: Option<Arc<ProgramShm>>,
     events: tokio::sync::broadcast::Sender<Event>,
     token: Option<Arc<str>>,
-    /// The read-only token for overlays ([`auth`]).
-    overlay_token: Option<Arc<str>>,
+    /// The read-only token for overlays ([`auth`]); a rotate swaps it ([`overlay_token`]).
+    overlay_token: overlay_token::OverlayToken,
     stream_events: Option<stream_events::SharedStore>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
@@ -444,6 +445,9 @@ pub struct Controls {
     /// A second, read-only token for overlay pages: stream events and on-air data only.
     /// Only means anything with `token` set.
     pub overlay_token: Option<String>,
+    /// Makes, keeps and returns a new overlay token, for `POST /overlay-token/rotate`
+    /// ([`overlay_token`]). Without it, rotating is refused.
+    pub rotate_overlay_token: Option<overlay_token::RotateOverlayToken>,
     /// Stream events (follows, subs, gifts, …), their totals and leaderboards.
     pub stream_events: Option<Arc<std::sync::Mutex<castwright_core::stream_events::Store>>>,
     /// `[alerts]`: which kinds the alert box plays, and how ([`alerts`]).
@@ -1115,7 +1119,10 @@ impl Api {
                 program_shm: controls.program_shm,
                 events,
                 token: controls.token.map(Arc::from),
-                overlay_token: controls.overlay_token.map(Arc::from),
+                overlay_token: overlay_token::OverlayToken::new(
+                    controls.overlay_token,
+                    controls.rotate_overlay_token,
+                ),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 totals_throttle: Arc::default(),
@@ -1425,6 +1432,7 @@ fn native_router(state: AppState) -> Router {
         .route("/ws", get(ws::upgrade))
         .merge(accounts::routes())
         .merge(overlays::routes())
+        .merge(overlay_token::routes())
         .merge(goals::routes())
         .merge(import_obs::routes())
         .layer(axum::middleware::from_fn_with_state(

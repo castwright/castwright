@@ -7,7 +7,8 @@
 //!
 //! The overlay token (read-only: stream events and on-air data, #215) works the same way:
 //! `CASTWRIGHT_OVERLAY_TOKEN` or `overlay-token` beside the API token, printed by
-//! `castwright-engine overlay-token`.
+//! `castwright-engine overlay-token`. `POST /overlay-token/rotate` replaces it with
+//! [`rotate_overlay`], unless it comes from the environment.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,46 @@ pub fn load_or_create_overlay(path: &Path) -> std::io::Result<String> {
     load_or_create_from("CASTWRIGHT_OVERLAY_TOKEN", path)
 }
 
+/// A new overlay token, written over the file at `path` (mode 0600). Refused when
+/// `CASTWRIGHT_OVERLAY_TOKEN` is set: the next start would bring the old one back.
+pub fn rotate_overlay(path: &Path) -> Result<String, String> {
+    rotate_from("CASTWRIGHT_OVERLAY_TOKEN", path)
+}
+
+fn rotate_from(env: &str, path: &Path) -> Result<String, String> {
+    if std::env::var(env).is_ok_and(|t| !t.trim().is_empty()) {
+        return Err(format!(
+            "the overlay token comes from {env}; change it there and restart the engine"
+        ));
+    }
+    let token = generate().map_err(|e| format!("couldn't make a new overlay token: {e}"))?;
+    write_private(path, &token).map_err(|e| {
+        format!(
+            "couldn't save the new overlay token to {}: {e}",
+            path.display()
+        )
+    })?;
+    Ok(token)
+}
+
+/// Writes `token` to `path` (mode 0600 on Unix) through a temporary file beside it, so a
+/// crash never leaves half a token.
+fn write_private(path: &Path, token: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("new");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp)?;
+    f.write_all(token.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
 fn load_or_create_from(env: &str, path: &Path) -> std::io::Result<String> {
     if let Ok(t) = std::env::var(env)
         && !t.trim().is_empty()
@@ -53,14 +94,7 @@ fn load_or_create_from(env: &str, path: &Path) -> std::io::Result<String> {
         return Ok(t.trim().to_string());
     }
     let token = generate()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(path)?.write_all(token.as_bytes())?;
+    write_private(path, &token)?;
     Ok(token)
 }
 
@@ -90,5 +124,39 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotating_replaces_the_file_privately() {
+        let dir = std::env::temp_dir().join(format!("cw-overlay-rotate-{}", std::process::id()));
+        let path = dir.join("castwright/overlay-token");
+        let env = "CASTWRIGHT_TEST_UNSET_OVERLAY_TOKEN";
+        let old = load_or_create_from(env, &path).unwrap();
+        let new = rotate_from(env, &path).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(new.len(), 64);
+        assert_eq!(
+            load_or_create_from(env, &path).unwrap(),
+            new,
+            "kept for the next start"
+        );
+        assert!(!path.with_extension("new").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotating_a_token_from_the_environment_is_refused() {
+        let dir = std::env::temp_dir().join(format!("cw-overlay-env-{}", std::process::id()));
+        let path = dir.join("overlay-token");
+        // PATH is always set: it stands in for CASTWRIGHT_OVERLAY_TOKEN.
+        let why = rotate_from("PATH", &path).unwrap_err();
+        assert!(why.contains("PATH"), "{why}");
+        assert!(!path.exists(), "nothing written");
     }
 }
