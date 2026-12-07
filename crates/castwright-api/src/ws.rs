@@ -28,6 +28,9 @@
 //! the look overlays wear, served at `/themes/active.css`).
 //! `accounts.sign-in` {platform} and `accounts.cancel` {platform} (a device-code sign-in run
 //! by the engine; see [`crate::accounts`]).
+//! `goals.get`, `goals.set` {id?, preset, target, window?, label?, weights?, tier_points?},
+//! `goals.reset` {id} and `goals.delete` {id} (progress bars over the stream events; see
+//! [`crate::goals`]).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
@@ -41,11 +44,14 @@
 //! `stream.linked` ({gift, recipients: [id…]}: gifted subs that came before their gift)
 //! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
 //! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
-//! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress).
+//! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
+//! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
+//! would have added).
 //!
 //! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
-//! `version` and `stream_events`, it may call `stream-events.get`, `data.get` and `data.watch`
-//! (on-air keys only), and it hears only `stream.*` events, on-air `data.changed` and
+//! `version`, `stream_events` and `goals`, it may call `stream-events.get`, `goals.get`,
+//! `data.get` and `data.watch` (on-air keys only), and it hears only `stream.*` and `goals*`
+//! events, on-air `data.changed` and
 //! `themes.active` (fetch `/themes/active.css` again). Viewers'
 //! message text is left out unless it connected with `messages=1`.
 
@@ -111,7 +117,7 @@ fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, Api
 }
 
 /// What an overlay connection may call.
-const OVERLAY_METHODS: &[&str] = &["stream-events.get", "data.get", "data.watch"];
+const OVERLAY_METHODS: &[&str] = &["stream-events.get", "data.get", "data.watch", "goals.get"];
 
 impl AppState {
     /// `local`: the client is on loopback (see [`crate::shm`]).
@@ -191,6 +197,10 @@ impl AppState {
             "stream-events.get" => self.stream_events(params(p)?, role),
             "stream-events.ack" => self.stream_ack(params(p)?),
             "stream-events.test" => self.stream_test(params(p)?),
+            "goals.get" => self.goals_get(),
+            "goals.set" => self.goals_set(params(p)?),
+            "goals.reset" => self.goals_reset(&params::<crate::goals::GoalId>(p)?.id),
+            "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
@@ -249,6 +259,9 @@ fn for_role(e: &crate::Event, role: Role) -> Option<serde_json::Value> {
             Some(crate::stream_events::event_json(&ev, role))
         }
         Role::Overlay { .. } if e.event.starts_with("stream.") => Some(e.data.clone()),
+        Role::Overlay { .. } if e.event == "goals" || e.event == "goals.test" => {
+            Some(e.data.clone())
+        }
         // Only the id: the overlay fetches `/themes/active.css` again.
         Role::Overlay { .. } if e.event == "themes.active" => Some(e.data.clone()),
         Role::Overlay { .. } if e.event == "data.changed" => {

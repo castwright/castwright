@@ -73,53 +73,88 @@ pub struct Page {
 }
 
 /// Every overlay page, in the order the picker lists them.
-pub const PAGES: &[Page] = &[Page {
-    name: "leaderboard",
-    title: "Gifter leaderboard",
-    description: "Top gifters across Twitch gifted subs and YouTube gifted memberships, \
+pub const PAGES: &[Page] = &[
+    Page {
+        name: "leaderboard",
+        title: "Gifter leaderboard",
+        description: "Top gifters across Twitch gifted subs and YouTube gifted memberships, \
                   this stream or all time.",
-    options: &[
-        PageOption {
-            name: "limit",
-            kind: OptionKind::Int { min: 1, max: 20 },
-            default: "5",
-            label: "Rows",
-            help: "How many gifters to show.",
-        },
-        PageOption {
-            name: "period",
-            kind: OptionKind::Choice {
-                choices: &["session", "all"],
+        options: &[
+            PageOption {
+                name: "limit",
+                kind: OptionKind::Int { min: 1, max: 20 },
+                default: "5",
+                label: "Rows",
+                help: "How many gifters to show.",
             },
-            default: "session",
-            label: "Period",
-            help: "This stream, or all time. All time starts from Twitch's own count for \
+            PageOption {
+                name: "period",
+                kind: OptionKind::Choice {
+                    choices: &["session", "all"],
+                },
+                default: "session",
+                label: "Period",
+                help: "This stream, or all time. All time starts from Twitch's own count for \
                    Twitch gifters, and from when Castwright started counting for YouTube.",
-        },
-        PageOption {
-            name: "title",
-            kind: OptionKind::Text { max: 60 },
-            default: "Top gifters",
-            label: "Heading",
-            help: "The heading over the rows. Empty hides it.",
-        },
-        PageOption {
-            name: "badges",
-            kind: OptionKind::Flag,
-            default: "on",
-            label: "Platform badges",
-            help: "A Twitch or YouTube badge on each row.",
-        },
-        PageOption {
-            name: "footnote",
-            kind: OptionKind::Flag,
-            default: "on",
-            label: "YouTube footnote",
-            help: "All time only: a note that YouTube counts start when Castwright did.",
-        },
-    ],
-    html: include_str!("../ui/overlays/leaderboard.html"),
-}];
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "Top gifters",
+                label: "Heading",
+                help: "The heading over the rows. Empty hides it.",
+            },
+            PageOption {
+                name: "badges",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Platform badges",
+                help: "A Twitch or YouTube badge on each row.",
+            },
+            PageOption {
+                name: "footnote",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "YouTube footnote",
+                help: "All time only: a note that YouTube counts start when Castwright did.",
+            },
+        ],
+        html: include_str!("../ui/overlays/leaderboard.html"),
+    },
+    Page {
+        name: "goal",
+        title: "Goal bar",
+        description: "One goal's progress bar: subs and members, support in dollars, \
+                      followers, gifts or a custom mix, across both platforms (#224).",
+        options: &[
+            PageOption {
+                name: "id",
+                kind: OptionKind::Text { max: 32 },
+                default: "",
+                label: "Goal",
+                help: "Which goal to show, by id (goals.get lists them). Empty shows the \
+                       first goal.",
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "",
+                label: "Heading",
+                help: "Text over the bar. Empty uses the goal's label.",
+            },
+            PageOption {
+                name: "numbers",
+                kind: OptionKind::Choice {
+                    choices: &["count", "percent", "both", "none"],
+                },
+                default: "count",
+                label: "Numbers",
+                help: "Progress and target (\"$40 / $100\"), a percentage, both, or none.",
+            },
+        ],
+        html: include_str!("../ui/overlays/goal.html"),
+    },
+];
 
 /// The pages' shared and per-page files.
 const ASSETS: &[(&str, &str, &str)] = &[
@@ -142,6 +177,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "leaderboard.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/leaderboard.css"),
+    ),
+    (
+        "goal.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/goal.js"),
+    ),
+    (
+        "goal.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/goal.css"),
     ),
 ];
 

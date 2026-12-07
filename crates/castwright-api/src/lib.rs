@@ -6,6 +6,7 @@
 
 pub mod accounts;
 mod auth;
+mod goals;
 pub mod obs;
 mod obs_edit;
 pub mod overlays;
@@ -334,6 +335,8 @@ pub(crate) struct AppState {
     /// The read-only token for overlays ([`auth`]).
     overlay_token: Option<Arc<str>>,
     stream_events: Option<stream_events::SharedStore>,
+    /// Goals over the stream events ([`goals`]).
+    goals: Option<goals::SharedGoals>,
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
     catalog: Arc<Catalog>,
     themes_dir: Option<Arc<std::path::Path>>,
@@ -437,6 +440,8 @@ pub struct Controls {
     pub overlay_token: Option<String>,
     /// Stream events (follows, subs, gifts, …), their totals and leaderboards.
     pub stream_events: Option<Arc<std::sync::Mutex<castwright_core::stream_events::Store>>>,
+    /// Goals over the stream events (#224); only with `stream_events`.
+    pub goals: Option<Arc<std::sync::Mutex<castwright_core::goals::Goals>>>,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -793,6 +798,7 @@ impl AppState {
             "audio": self.get_audio().ok(),
             "status": self.status(),
             "stream_events": self.stream_snapshot(auth::Role::Full),
+            "goals": self.goals_get().ok(),
         })
     }
 
@@ -801,6 +807,7 @@ impl AppState {
         serde_json::json!({
             "version": castwright_core::VERSION,
             "stream_events": self.stream_snapshot(role),
+            "goals": self.goals_get().ok(),
         })
     }
 
@@ -1098,6 +1105,7 @@ impl Api {
                 token: controls.token.map(Arc::from),
                 overlay_token: controls.overlay_token.map(Arc::from),
                 stream_events: controls.stream_events,
+                goals: controls.goals,
                 totals_throttle: Arc::default(),
                 catalog: Arc::new(controls.catalog),
                 active_theme: Arc::new(std::sync::Mutex::new(
@@ -1377,6 +1385,7 @@ fn native_router(state: AppState) -> Router {
         .route("/ws", get(ws::upgrade))
         .merge(accounts::routes())
         .merge(overlays::routes())
+        .merge(goals::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
