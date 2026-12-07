@@ -8,7 +8,7 @@ A live streaming and production app for streamers, DJs and VJs — built around 
 
 It started as "OBS crashed mid-set again" and turned into an actual project. A source dies, a browser overlay hangs, a plugin falls over — the program output keeps rolling and the dead piece shows as offline. Crash isolation beats features.
 
-> **Status: pre-1.0, in use.** The engine runs a real bench stream to Twitch and YouTube, driven by the Qt [desk](https://github.com/castwright/desk). Expect rough edges and frequent releases, and pin a version if you depend on one.
+> **Status: pre-1.0, in use.** The engine runs a real bench stream to Twitch and YouTube, driven by the Qt [booth](https://github.com/castwright/booth). Expect rough edges and frequent releases, and pin a version if you depend on one.
 
 ## What it's for
 
@@ -31,7 +31,7 @@ What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ
 | Media | GStreamer (`gstreamer-rs`) — capture, hardware encode/decode, SRT, RTMP |
 | Compositor | wgpu + WGSL — Vulkan on Linux, Metal on macOS |
 | Control API | tokio + axum over WebSocket |
-| Desk | Qt (PySide6), in [castwright/desk](https://github.com/castwright/desk) |
+| Booth | Qt (PySide6), in [castwright/booth](https://github.com/castwright/booth) |
 
 **Platforms:** Linux (KDE Plasma Wayland) first, then macOS (Apple Silicon and Intel). Windows comes later, as its own phase.
 
