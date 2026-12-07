@@ -9,6 +9,8 @@
 //!   it. Options the page doesn't know are ignored, so an old URL keeps working.
 //! - `GET /overlays/assets/<file>`: the pages' scripts and stylesheets. They're the same for
 //!   everyone and hold no secrets, so they're open, like the control page.
+//! - `GET /overlays/sounds/<kind>?token=…`: the alert sound `[alerts.kinds.<kind>]` names, a
+//!   local file read when asked ([`crate::alerts`]). It needs a token like the pages do.
 //!
 //! Every page is static: it reads its options and the token from its own URL, wears the
 //! active theme (`/themes/active.css`, fetched again on `themes.active`), and talks to the
@@ -22,7 +24,7 @@
 use std::collections::HashMap;
 
 use axum::Router;
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -32,7 +34,8 @@ use crate::{ApiError, AppState};
 
 /// The CSP every overlay page is served with.
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-                       connect-src 'self'; img-src 'self' data:; font-src 'none'; \
+                       connect-src 'self'; img-src 'self' data:; media-src 'self'; \
+                       font-src 'none'; \
                        base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// What an option's value may be.
@@ -122,6 +125,39 @@ pub const PAGES: &[Page] = &[
         html: include_str!("../ui/overlays/leaderboard.html"),
     },
     Page {
+        name: "alerts",
+        title: "Alert box",
+        description: "Follows, subs, gifts, cheers, Super Chats, members and raids, one at a \
+                  time from the engine's alert queue. Which kinds play, their wording, \
+                  minimums and sounds are set under [alerts] in the config.",
+        options: &[
+            PageOption {
+                name: "text",
+                kind: OptionKind::Flag,
+                default: "off",
+                label: "Viewer messages",
+                help: "Show the viewer's own message under the alert. Off by default.",
+            },
+            PageOption {
+                name: "sound",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Sounds",
+                help: "Play each kind's sound, when the config names one.",
+            },
+            PageOption {
+                name: "position",
+                kind: OptionKind::Choice {
+                    choices: &["top", "center", "bottom"],
+                },
+                default: "center",
+                label: "Position",
+                help: "Where the alert sits in the browser source.",
+            },
+        ],
+        html: include_str!("../ui/overlays/alerts.html"),
+    },
+    Page {
         name: "goal",
         title: "Goal bar",
         description: "One goal's progress bar: subs and members, support in dollars, \
@@ -177,6 +213,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "leaderboard.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/leaderboard.css"),
+    ),
+    (
+        "alerts.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/alerts.js"),
+    ),
+    (
+        "alerts.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/alerts.css"),
     ),
     (
         "goal.js",
@@ -312,6 +358,25 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/overlays/assets/{file}",
             get(|Path(file): Path<String>| async move { serve_asset(&file) }),
+        )
+        .route(
+            "/overlays/sounds/{kind}",
+            get(
+                |State(s): State<AppState>, Path(kind): Path<String>| async move {
+                    let (mime, bytes) = s.alert_sound(&kind)?;
+                    Ok::<_, ApiError>(
+                        (
+                            [
+                                (header::CONTENT_TYPE, mime),
+                                (header::CACHE_CONTROL, "no-cache"),
+                                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                            ],
+                            bytes,
+                        )
+                            .into_response(),
+                    )
+                },
+            ),
         )
 }
 

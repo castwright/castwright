@@ -5,6 +5,7 @@
 //! (castwright/castwright#45) lands here too.
 
 pub mod accounts;
+mod alerts;
 mod auth;
 mod goals;
 pub mod obs;
@@ -338,6 +339,8 @@ pub(crate) struct AppState {
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
+    /// The alert queue every alert box plays from ([`alerts`]).
+    alerts: Arc<alerts::Alerts>,
     catalog: Arc<Catalog>,
     themes_dir: Option<Arc<std::path::Path>>,
     /// The active theme's id: what overlays wear (`GET /themes/active.css`). Kept in the
@@ -440,6 +443,8 @@ pub struct Controls {
     pub overlay_token: Option<String>,
     /// Stream events (follows, subs, gifts, …), their totals and leaderboards.
     pub stream_events: Option<Arc<std::sync::Mutex<castwright_core::stream_events::Store>>>,
+    /// `[alerts]`: which kinds the alert box plays, and how ([`alerts`]).
+    pub alerts: castwright_core::alerts::AlertsConfig,
     /// Goals over the stream events (#224); only with `stream_events`.
     pub goals: Option<Arc<std::sync::Mutex<castwright_core::goals::Goals>>>,
     pub catalog: Catalog,
@@ -1107,6 +1112,7 @@ impl Api {
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 totals_throttle: Arc::default(),
+                alerts: Arc::new(alerts::Alerts::new(controls.alerts)),
                 catalog: Arc::new(controls.catalog),
                 active_theme: Arc::new(std::sync::Mutex::new(
                     controls
@@ -1292,6 +1298,27 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/stream-events/totals",
             get(|State(s): State<AppState>| async move { s.stream_totals().map(Json) }),
+        )
+        .route(
+            "/stream-events/alerts",
+            get(
+                |State(s): State<AppState>, ext: axum::http::Extensions| async move {
+                    Json(s.alerts_state(auth::Role::of(&ext)))
+                },
+            )
+            .post(
+                |State(s): State<AppState>, Json(p): Json<alerts::ControlParams>| async move {
+                    s.alerts_control(p).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/stream-events/replay",
+            post(
+                |State(s): State<AppState>, Json(p): Json<alerts::ReplayParams>| async move {
+                    s.alerts_replay(p).map(Json)
+                },
+            ),
         )
         .route(
             "/profiles",

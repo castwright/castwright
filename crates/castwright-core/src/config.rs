@@ -56,6 +56,9 @@ pub struct Config {
     /// keyword in the stream title.
     #[serde(default, rename = "stream_type", skip_serializing_if = "Vec::is_empty")]
     pub stream_types: Vec<crate::stream_types::StreamType>,
+    /// The alert box ([`crate::alerts`]): per-kind switches, templates and sounds.
+    #[serde(default, skip_serializing_if = "crate::alerts::AlertsConfig::is_empty")]
+    pub alerts: crate::alerts::AlertsConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -112,6 +115,8 @@ pub enum Problem {
     },
     /// Something wrong with a `[[stream_type]]`, said in full.
     StreamType(String),
+    /// Something wrong with `[alerts]`, said in full.
+    Alerts(String),
     ZeroSize {
         what: String,
     },
@@ -212,6 +217,7 @@ impl fmt::Display for Problem {
             }
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
             Problem::StreamType(why) => f.write_str(why),
+            Problem::Alerts(why) => f.write_str(why),
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -351,6 +357,7 @@ impl Config {
             active_profile: None,
             profiles: Vec::new(),
             stream_types: Vec::new(),
+            alerts: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -607,6 +614,7 @@ impl Config {
                 .into_iter()
                 .map(Problem::StreamType),
         );
+        problems.extend(self.alerts.problems().into_iter().map(Problem::Alerts));
         problems
     }
 

@@ -44,11 +44,14 @@
 
   /// Connects to /ws and calls `on[event](data)` for each event, `hello` included. Comes
   /// back after a drop, a second later at first and at most every ten seconds.
-  function connect(on) {
+  /// `opts.messages`: ask for viewers' message text (the overlay token leaves it out
+  /// otherwise).
+  function connect(on, opts) {
     let wait = 1000;
+    const extra = opts && opts.messages ? { messages: "1" } : null;
     const open = () => {
       const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${scheme}//${location.host}${withToken("/ws")}`);
+      const ws = new WebSocket(`${scheme}//${location.host}${withToken("/ws", extra)}`);
       ws.addEventListener("open", () => { wait = 1000; });
       ws.addEventListener("message", (m) => {
         let msg;
@@ -90,6 +93,6 @@
     };
   }
 
-  window.Castwright = { option, connect, flip };
+  window.Castwright = { option, connect, flip, url: (path) => withToken(path) };
   loadTheme();
 })();
