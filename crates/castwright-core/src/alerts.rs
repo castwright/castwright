@@ -169,11 +169,10 @@ pub fn kind_name(kind: Kind) -> String {
         .unwrap_or_default()
 }
 
-/// A sub or membership someone was gifted (`gifted: true`, #254): the gift's own event
-/// already made the alert, so a gift of 10 is one alert, not 11. Read through serde so this
-/// holds before and after the field exists (castwright/castwright#277).
+/// A sub or membership someone was gifted (#254): the gift's own event already made the
+/// alert, so a gift of 10 is one alert, not 11.
 fn is_gift_recipient(e: &StreamEvent) -> bool {
-    serde_json::to_value(e).is_ok_and(|v| v["gifted"] == true)
+    e.gifted
 }
 
 /// `e`'s amount as one number in its kind's unit (see [`KindConfig::min`]).
@@ -316,6 +315,9 @@ mod tests {
             ack: false,
             hidden: false,
             message_removed: false,
+            gifted: false,
+            gift_platform_id: None,
+            gift_of: None,
         }
     }
 
@@ -336,6 +338,16 @@ mod tests {
         let c = cfg("[alerts.kinds.follow]\nenabled = true\n");
         assert!(c.wants(&ev(Kind::Follow, None), false));
         assert!(!c.wants(&ev(Kind::Sub, None), false));
+    }
+
+    #[test]
+    fn a_gift_recipients_sub_makes_no_alert() {
+        let c = cfg("[alerts.kinds.sub]\nenabled = true\n[alerts.kinds.gift]\nenabled = true\n");
+        let mut got = ev(Kind::Sub, None);
+        assert!(c.wants(&got, false));
+        got.gifted = true;
+        assert!(!c.wants(&got, false), "the gift itself is the alert");
+        assert!(!c.wants(&got, true));
     }
 
     #[test]
