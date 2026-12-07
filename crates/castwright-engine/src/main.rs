@@ -639,6 +639,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             program_shm,
             token: Some(token),
             overlay_token: Some(overlay_token),
+            rotate_overlay_token: Some(Arc::new(move || {
+                castwright_engine::api_token::rotate_overlay(&overlay_path)
+            })),
             stream_events,
             alerts: config.alerts.clone(),
             goals,

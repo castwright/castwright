@@ -11,7 +11,9 @@
 //! (`GET /themes/active.css`, so overlay pages wear the streamer's look), loads the overlay
 //! pages themselves (`GET /overlays/<name>`, [`crate::overlays`]), and watches events,
 //! data and theme changes over `/ws`; anything else is refused
-//! with 403. So a leaked overlay URL can't switch scenes or go live. A viewer's message text
+//! with 403. So a leaked overlay URL can't switch scenes or go live, or fetch a token
+//! (`GET /overlay-token` is for the API token only, [`crate::overlay_token`]). Rotating it
+//! (`POST /overlay-token/rotate`) makes the old one fail here at once. A viewer's message text
 //! only reaches an overlay that asks for it with `messages=1`.
 
 use axum::extract::{Request, State};
@@ -108,8 +110,8 @@ pub(crate) async fn require_token(
     if is_open(req.uri().path()) || presented(&req).is_some_and(|t| same(t, want)) {
         return next.run(req).await;
     }
-    if let Some(overlay) = &s.overlay_token
-        && presented(&req).is_some_and(|t| same(t, overlay))
+    if let Some(overlay) = s.overlay_token.get()
+        && presented(&req).is_some_and(|t| same(t, &overlay))
     {
         if !overlay_may(&req) {
             return ApiError::new(

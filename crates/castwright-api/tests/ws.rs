@@ -158,6 +158,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         program_shm: None,
         token: token.map(Into::into),
         overlay_token: None,
+        rotate_overlay_token: None,
         stream_events: None,
         alerts: Default::default(),
         goals: None,
