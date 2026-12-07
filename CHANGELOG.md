@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.16](https://github.com/castwright/castwright/compare/v0.1.15...v0.1.16) (2026-12-07)
+
+
+### Features
+
+* **engine:** hide removed users' stream events and map hype train detail ([287a8ca](https://github.com/castwright/castwright/commit/287a8ca2c3c34f2aa97be3ff2375fef5708ae490))
+* **engine:** YouTube counts — concurrent viewers, subscribers and viewers.total ([e9a0397](https://github.com/castwright/castwright/commit/e9a039743d1a6af99b006cec908547cc70da0ca2))
+* **engine:** YouTube counts — concurrent viewers, subscribers and viewers.total ([10591fa](https://github.com/castwright/castwright/commit/10591fa9e88ae91e299d461bd8e66348a17ca6dc))
+
 ## [0.1.15](https://github.com/castwright/castwright/compare/v0.1.14...v0.1.15) (2026-12-07)
 
 
