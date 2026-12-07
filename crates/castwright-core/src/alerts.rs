@@ -91,7 +91,7 @@ impl AlertsConfig {
     /// Whether `e` makes an alert: its kind is on and it meets the minimum. Hidden events
     /// never do. `replay`: asked for by hand, so the minimum doesn't apply.
     pub fn wants(&self, e: &StreamEvent, replay: bool) -> bool {
-        if e.hidden {
+        if e.hidden || is_gift_recipient(e) {
             return false;
         }
         let Some(k) = self.enabled(e.kind) else {
@@ -167,6 +167,13 @@ pub fn kind_name(kind: Kind) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+/// A sub or membership someone was gifted (`gifted: true`, #254): the gift's own event
+/// already made the alert, so a gift of 10 is one alert, not 11. Read through serde so this
+/// holds before and after the field exists (castwright/castwright#277).
+fn is_gift_recipient(e: &StreamEvent) -> bool {
+    serde_json::to_value(e).is_ok_and(|v| v["gifted"] == true)
 }
 
 /// `e`'s amount as one number in its kind's unit (see [`KindConfig::min`]).
