@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The gifter leaderboard. A theme's own css may restyle any .cw-* class here. */
+.cw-leaderboard {
+  display: inline-block;
+  min-width: 16em;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0.6em 0.8em;
+  border-radius: 0.5em;
+  background: var(--cw-overlay-bg);
+}
+
+.cw-heading {
+  margin: 0 0 0.35em;
+  font-size: 0.8em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cw-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  padding: 0.18em 0;
+  transition: transform 450ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.cw-row.cw-enter { animation: cw-enter 350ms ease-out; }
+
+.cw-rank {
+  min-width: 1.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+
+.cw-badge {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  order: -1;
+}
+.cw-rank {
+  order: -2;
+}
+.cw-badge-twitch { fill: var(--cw-twitch); }
+.cw-badge-youtube { fill: var(--cw-youtube); }
+
+.cw-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.cw-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-footnote {
+  margin: 0.4em 0 0;
+  font-size: 0.6em;
+  opacity: 0.75;
+}
