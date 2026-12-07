@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.18](https://github.com/castwright/castwright/compare/v0.1.17...v0.1.18) (2026-12-07)
+
+
+### Features
+
+* **api:** start a Twitch device-code sign-in from the API ([34816a4](https://github.com/castwright/castwright/commit/34816a44a7a979985805903d825a6608afc1ae62))
+* **core:** link gifted subs and memberships to their recipients ([831fc24](https://github.com/castwright/castwright/commit/831fc249c6d3dba42ea77fd07f40805a23a16f4f))
+* **core:** link gifted subs and memberships to their recipients ([76e7d69](https://github.com/castwright/castwright/commit/76e7d6998e7f17af2a01c12618f4efaa99c55114))
+* **overlays:** goals across both platforms with a goal bar page ([e66a1ce](https://github.com/castwright/castwright/commit/e66a1ce475959dc6e9506f9563a9449344502abf))
+* **overlays:** goals across both platforms with a goal bar page ([e415331](https://github.com/castwright/castwright/commit/e4153318a830bc3fc4cd9ed0706b4b27e345ffeb))
+
 ## [0.1.17](https://github.com/castwright/castwright/compare/v0.1.16...v0.1.17) (2026-12-07)
 
 
