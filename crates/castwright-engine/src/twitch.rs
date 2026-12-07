@@ -227,7 +227,7 @@ impl Api {
     pub fn connect() -> Result<Self, String> {
         let creds = load()?;
         Self::connect_with(Endpoints::default(), creds, |c| {
-            crate::secrets::store(
+            crate::secrets::store_sign_in(
                 KEYRING_ACCOUNT,
                 &serde_json::to_string(c).map_err(|e| e.to_string())?,
             )
@@ -626,11 +626,9 @@ fn api_error(body: &Value, status: u16) -> String {
 }
 
 fn load() -> Result<Credentials, String> {
-    let raw = crate::secrets::resolve(&format!("keyring:castwright/{KEYRING_ACCOUNT}")).map_err(
-        |_| {
-            "not signed in to Twitch — run `castwright-engine twitch-login <client-id>`".to_string()
-        },
-    )?;
+    let raw = crate::secrets::load_sign_in(KEYRING_ACCOUNT)?.ok_or_else(|| {
+        "not signed in to Twitch — run `castwright-engine twitch-login <client-id>`".to_string()
+    })?;
     serde_json::from_str(&raw).map_err(|_| {
         "the stored Twitch sign-in is unreadable — run `castwright-engine twitch-login`".into()
     })
@@ -780,7 +778,7 @@ pub fn login(client_id: &str) -> Result<(), String> {
     );
     eprintln!("Waiting for it to be approved…");
     let creds = finish_login(&endpoints, client_id, &code)?;
-    crate::secrets::store(
+    crate::secrets::store_sign_in(
         KEYRING_ACCOUNT,
         &serde_json::to_string(&creds).map_err(|e| e.to_string())?,
     )

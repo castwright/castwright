@@ -41,7 +41,8 @@ castwright-engine youtube-device-client
 
 It asks for the client ID and the secret (the secret isn't echoed). From a pipe it reads
 them as two lines. It stores them as `castwright/youtube-device-client`, apart from the
-sign-in itself. The engine looks it up on every sign-in, so there's no restart.
+sign-in itself. Like the sign-ins, it follows `CASTWRIGHT_KEYRING_SERVICE`, so a test engine
+keeps its own. The engine looks it up on every sign-in, so there's no restart.
 
 **Config.** Put the ID in the config and point at the secret the same way a stream key is
 referenced:

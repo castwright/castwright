@@ -44,6 +44,8 @@ pub struct Platforms {
     youtube_sign_ins: tokio::sync::watch::Sender<u64>,
     /// How to sign in to YouTube. `None`: the keyring and Google. Tests point it elsewhere.
     youtube_source: Option<YouTubeSource>,
+    /// `CASTWRIGHT_PLATFORMS=off` (#276): no sign-in, no call to Twitch or YouTube.
+    off: bool,
 }
 
 /// Who YouTube says is signed in.
@@ -125,6 +127,17 @@ impl Platforms {
         self.youtube_output.lock().unwrap().clone()
     }
 
+    /// Leave Twitch and YouTube out: every call says they're off, and nothing signs in.
+    pub fn with_platforms_off(mut self, off: bool) -> Self {
+        self.off = off;
+        self
+    }
+
+    /// Whether Twitch and YouTube are off ([`Self::with_platforms_off`]).
+    pub fn off(&self) -> bool {
+        self.off
+    }
+
     /// Sign in to Twitch through `source` instead of the keyring.
     pub fn with_twitch(mut self, source: TwitchSource) -> Self {
         self.twitch_source = Some(source);
@@ -138,6 +151,9 @@ impl Platforms {
     }
 
     fn youtube_connect(&self) -> Result<youtube::Api, String> {
+        if self.off {
+            return Err(crate::secrets::PLATFORMS_OFF.into());
+        }
         match &self.youtube_source {
             Some(s) => (s.connect)(),
             None => youtube::Api::connect(),
@@ -145,6 +161,9 @@ impl Platforms {
     }
 
     fn youtube_stored(&self) -> bool {
+        if self.off {
+            return false;
+        }
         match &self.youtube_source {
             Some(s) => (s.stored)(),
             None => youtube::stored(),
@@ -154,7 +173,18 @@ impl Platforms {
     /// `status.platforms.youtube` (#272): whether signed in (`null` before the first look),
     /// the channel (`account` is its title, `channel` its id) and the granted scopes, short
     /// (`youtube`, `youtube.readonly`). Never touches the network or the keyring.
+    /// With platforms off: `{"disabled": true, "signed_in": false, …, "message"}`.
     pub fn youtube_status(&self) -> Value {
+        if self.off {
+            return json!({
+                "disabled": true,
+                "signed_in": false,
+                "account": null,
+                "channel": null,
+                "scopes": [],
+                "message": crate::secrets::PLATFORMS_OFF,
+            });
+        }
         match self.youtube_account.lock().unwrap().as_ref() {
             Some(a) => json!({
                 "signed_in": true,
@@ -217,6 +247,9 @@ impl Platforms {
     }
 
     fn twitch_stored(&self) -> bool {
+        if self.off {
+            return false;
+        }
         match &self.twitch_source {
             Some(s) => (s.stored)(),
             None => twitch::stored_client_id().is_some(),
@@ -239,6 +272,9 @@ impl Platforms {
     /// The platforms a preset goes to: Twitch once signed in, YouTube with a destination.
     fn preset_platforms(&self) -> Vec<&'static str> {
         let mut p = Vec::new();
+        if self.off {
+            return p;
+        }
         if crate::twitch::stored_client_id().is_some() {
             p.push("twitch");
         }
@@ -282,6 +318,9 @@ impl Platforms {
     }
 
     fn twitch<T>(&self, f: impl Fn(&twitch::Api) -> Result<T, String>) -> Result<T, String> {
+        if self.off {
+            return Err(crate::secrets::PLATFORMS_OFF.into());
+        }
         match &self.twitch_source {
             Some(s) => with(&self.twitch, || (s.connect)(), f),
             None => with(&self.twitch, twitch::Api::connect, f),
@@ -302,6 +341,15 @@ impl Platforms {
     /// the account name and granted scopes once connected, and what events can read. Never
     /// touches the network or the keyring.
     pub fn twitch_status(&self) -> Value {
+        if self.off {
+            return json!({
+                "disabled": true,
+                "signed_in": false,
+                "account": null,
+                "scopes": [],
+                "message": crate::secrets::PLATFORMS_OFF,
+            });
+        }
         let slot = self.twitch.lock().unwrap();
         let Some(api) = slot.as_ref() else {
             return json!({
@@ -381,6 +429,9 @@ impl Platforms {
         &self,
         f: impl Fn(&youtube::Api, Option<&str>) -> Result<T, String>,
     ) -> Result<T, String> {
+        if self.off {
+            return Err(crate::secrets::PLATFORMS_OFF.into());
+        }
         let (_, key_ref) = self
             .youtube_output()
             .ok_or("no destination has [output.youtube]")?;

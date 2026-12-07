@@ -37,7 +37,8 @@ const DEVICE_URL: &str = "https://oauth2.googleapis.com/device/code";
 /// Where the sign-in lives in the keyring.
 pub const KEYRING_ACCOUNT: &str = "youtube-oauth";
 /// Where the "TVs and Limited Input devices" client lives in the keyring, apart from the
-/// sign-in: `castwright/youtube-device-client`, `{client_id, client_secret}`.
+/// sign-in: `<sign-in service>/youtube-device-client` (`castwright` unless
+/// `CASTWRIGHT_KEYRING_SERVICE` says otherwise), `{client_id, client_secret}`.
 pub const DEVICE_CLIENT_ACCOUNT: &str = "youtube-device-client";
 
 /// The sign-in kept in the keyring.
@@ -727,18 +728,21 @@ pub fn stored() -> bool {
 }
 
 /// The stored sign-in's client, if `youtube-login` can reuse it: a desktop one, not the
-/// limited-input client a desk sign-in used.
-pub fn stored_login_client() -> Option<(String, String)> {
-    load()
+/// limited-input client a desk sign-in used. Errors when the keyring can't be read.
+pub fn stored_login_client() -> Result<Option<(String, String)>, String> {
+    let Some(raw) = crate::secrets::load_sign_in(KEYRING_ACCOUNT)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<Credentials>(&raw)
         .ok()
         .filter(|c| !c.device)
-        .map(|c| (c.client_id, c.client_secret))
+        .map(|c| (c.client_id, c.client_secret)))
 }
 
 fn load() -> Result<Credentials, String> {
-    let raw = crate::secrets::resolve(&format!("keyring:castwright/{KEYRING_ACCOUNT}")).map_err(
-        |_| "not signed in to YouTube — run `castwright-engine youtube-login`".to_string(),
-    )?;
+    let raw = crate::secrets::load_sign_in(KEYRING_ACCOUNT)?.ok_or_else(|| {
+        "not signed in to YouTube — run `castwright-engine youtube-login`".to_string()
+    })?;
     serde_json::from_str(&raw).map_err(|_| {
         "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
     })
@@ -1073,7 +1077,7 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
     use sha2::Digest as _;
     use std::io::{BufRead, Read, Write};
 
-    let (client_id, client_secret) = match client.or_else(stored_login_client) {
+    let (client_id, client_secret) = match client.or_else(|| stored_login_client().ok().flatten()) {
         Some(c) => c,
         None => return Err("no OAuth client given".into()),
     };
@@ -1174,7 +1178,7 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
         refresh_token: refresh_token.to_string(),
         device: false,
     };
-    crate::secrets::store(
+    crate::secrets::store_sign_in(
         KEYRING_ACCOUNT,
         &serde_json::to_string(&creds).map_err(|e| e.to_string())?,
     )?;
@@ -1219,8 +1223,9 @@ pub fn device_client(extra: &toml::Table) -> Result<Client, String> {
             "`[youtube] device_client_secret_ref` is set but `device_client_id` isn't".into(),
         ),
         (None, None) => {
-            let raw = crate::secrets::resolve(&format!("keyring:castwright/{DEVICE_CLIENT_ACCOUNT}"))
-                .map_err(|_| NO_DEVICE_CLIENT.to_string())?;
+            // Under the sign-in service, so CASTWRIGHT_KEYRING_SERVICE moves it too (#276).
+            let raw = crate::secrets::load_sign_in(DEVICE_CLIENT_ACCOUNT)?
+                .ok_or_else(|| NO_DEVICE_CLIENT.to_string())?;
             serde_json::from_str::<Client>(&raw)
                 .ok()
                 .filter(|c| !c.client_id.is_empty() && !c.client_secret.is_empty())
@@ -1233,7 +1238,7 @@ pub fn device_client(extra: &toml::Table) -> Result<Client, String> {
 
 /// Keep the limited-input client in the keyring (`castwright-engine youtube-device-client`).
 pub fn store_device_client(c: &Client) -> Result<(), String> {
-    crate::secrets::store(
+    crate::secrets::store_sign_in(
         DEVICE_CLIENT_ACCOUNT,
         &serde_json::to_string(c).map_err(|e| e.to_string())?,
     )

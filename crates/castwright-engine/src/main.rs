@@ -31,6 +31,8 @@ fn main() {
 }
 
 fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
+    // Where platform sign-ins live (#276), settled before anything reads one.
+    castwright_engine::secrets::use_sign_ins(castwright_engine::secrets::SignIns::from_env()?);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args
         .iter()
@@ -224,7 +226,7 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
 fn youtube_login() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, IsTerminal};
     // A desk sign-in's limited-input client can't run this flow: ask for a desktop one.
-    let stored = castwright_engine::youtube::stored_login_client().is_some();
+    let stored = castwright_engine::youtube::stored_login_client()?.is_some();
     let client = if stored {
         None
     } else if std::io::stdin().is_terminal() {
@@ -282,8 +284,8 @@ fn youtube_device_client() -> Result<(), Box<dyn std::error::Error>> {
     }
     castwright_engine::youtube::store_device_client(&client)?;
     eprintln!(
-        "stored as keyring:castwright/{} — the desk's YouTube Sign in uses it from now on",
-        castwright_engine::youtube::DEVICE_CLIENT_ACCOUNT
+        "stored as {} — the desk's YouTube Sign in uses it from now on",
+        castwright_engine::secrets::sign_in_ref(castwright_engine::youtube::DEVICE_CLIENT_ACCOUNT)
     );
     Ok(())
 }
@@ -361,6 +363,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+
+    let sign_ins = castwright_engine::secrets::sign_ins();
+    if sign_ins.platforms_off {
+        warn!(
+            "Twitch and YouTube are off (CASTWRIGHT_PLATFORMS=off): no sign-in is read or written"
+        );
+    } else if sign_ins.overridden() {
+        warn!(service = %sign_ins.service, "platform sign-ins use another keyring service (CASTWRIGHT_KEYRING_SERVICE); the Twitch client ID comes only from the config");
+    }
 
     // The config as written, for editing and saving back; the engine runs it with paths
     // resolved.
@@ -465,13 +476,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let platforms = Arc::new(
         castwright_engine::stream_info::Platforms::new(youtube_output(&config))
             .with_presets(config.presets.clone(), Some(data.clone()))
-            .with_youtube_pending(youtube_pending.clone()),
+            .with_youtube_pending(youtube_pending.clone())
+            .with_platforms_off(sign_ins.platforms_off),
     );
     // Sign-ins started from the desk (#270). The client ID is the config's or the stored one.
-    let accounts = Arc::new(castwright_engine::accounts::Accounts::new(
-        platforms.clone(),
-        &config.extra,
-    ));
+    // YouTube's limited-input client is the config's `[youtube]` one or the keyring's (#272).
+    let accounts = Arc::new(
+        castwright_engine::accounts::Accounts::new(platforms.clone(), &config.extra)
+            .with_platforms_off(sign_ins.platforms_off),
+    );
     // Every YouTube call counts against the day's quota, the live chat reader's too (#219).
     castwright_engine::youtube_chat::share_ledger(castwright_engine::youtube_chat::Ledger::open(
         stream_events_dir().map(|d| d.with_file_name("youtube-quota.json")),
@@ -529,7 +542,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Sign in to Twitch now (off the async workers), so `status` says early whether stream
     // events can be read.
-    {
+    if !sign_ins.platforms_off {
         let platforms = platforms.clone();
         tokio::task::spawn_blocking(move || {
             platforms.check_twitch_events();
@@ -588,12 +601,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(client) = eventsub.get() {
                     report["platforms"]["twitch"]["eventsub"] = client.status_json();
                 }
-                report["platforms"]["twitch"]["counts"] = twitch_counts.status_json();
                 // The YouTube sign-in (#272): the channel, its scopes, a waiting sign-in.
                 report["platforms"]["youtube"] = platforms.youtube_status();
-                report["platforms"]["youtube"]["sign_in"] = accounts
-                    .waiting_json("youtube")
-                    .unwrap_or(serde_json::Value::Null);
+                if !platforms.off() {
+                    report["platforms"]["twitch"]["counts"] = twitch_counts.status_json();
+                    report["platforms"]["youtube"]["sign_in"] = accounts
+                        .waiting_json("youtube")
+                        .unwrap_or(serde_json::Value::Null);
+                }
                 *status.lock().unwrap() = report;
             }
         });
@@ -678,7 +693,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Twitch events into the store: a task of its own that waits for a sign-in with the event
     // scopes, and whose drops and crashes never reach program output.
     let mut sessions = None;
-    if events_on {
+    if events_on && !sign_ins.platforms_off {
         let recorder = api.clone();
         let counts = twitch_counts.clone();
         let client = castwright_engine::eventsub::EventSub::new();
@@ -703,12 +718,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = eventsub.set(client);
     }
     // Counts don't need the events store; with EventSub they also follow its events.
-    twitch_counts.spawn(
-        castwright_engine::twitch_counts::Config::default(),
-        counts_platforms,
-        data,
-        sessions,
-    );
+    if !sign_ins.platforms_off {
+        twitch_counts.spawn(
+            castwright_engine::twitch_counts::Config::default(),
+            counts_platforms,
+            data,
+            sessions,
+        );
+    }
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }

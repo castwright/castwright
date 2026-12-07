@@ -90,6 +90,8 @@ pub struct Accounts {
     youtube: YouTubeSetup,
     flows: Flows,
     next: Mutex<u64>,
+    /// `CASTWRIGHT_PLATFORMS=off` (#276): every sign-in is refused.
+    off: bool,
 }
 
 impl Accounts {
@@ -101,9 +103,16 @@ impl Accounts {
         Self::with(
             platforms,
             twitch::Endpoints::default(),
-            Arc::new(move || config_client_id.clone().or_else(twitch::stored_client_id)),
+            Arc::new(move || {
+                // With CASTWRIGHT_KEYRING_SERVICE, only the config's (#276).
+                config_client_id.clone().or_else(|| {
+                    (!crate::secrets::sign_ins().overridden())
+                        .then(twitch::stored_client_id)
+                        .flatten()
+                })
+            }),
             Arc::new(|c| {
-                crate::secrets::store(
+                crate::secrets::store_sign_in(
                     twitch::KEYRING_ACCOUNT,
                     &serde_json::to_string(c).map_err(|e| e.to_string())?,
                 )
@@ -113,7 +122,7 @@ impl Accounts {
             endpoints: youtube::Endpoints::default(),
             client: Arc::new(move || youtube::device_client(&yt_extra)),
             keep: Arc::new(|c| {
-                crate::secrets::store(
+                crate::secrets::store_sign_in(
                     youtube::KEYRING_ACCOUNT,
                     &serde_json::to_string(c).map_err(|e| e.to_string())?,
                 )
@@ -137,12 +146,19 @@ impl Accounts {
             youtube: YouTubeSetup::none(),
             flows: Arc::default(),
             next: Mutex::new(0),
+            off: false,
         }
     }
 
     /// Sign in to YouTube with `setup`.
     pub fn with_youtube(mut self, setup: YouTubeSetup) -> Self {
         self.youtube = setup;
+        self
+    }
+
+    /// Refuse every sign-in: Twitch and YouTube are off on this engine.
+    pub fn with_platforms_off(mut self, off: bool) -> Self {
+        self.off = off;
         self
     }
 
@@ -345,6 +361,12 @@ fn platform(p: &str) -> Result<&'static str, AccountError> {
 
 impl castwright_api::accounts::Accounts for Accounts {
     fn sign_in(&self, p: &str, progress: Progress) -> Result<Value, AccountError> {
+        if self.off {
+            return Err(AccountError::Refused(format!(
+                "{}: sign-in isn't available. Start it without that to sign in",
+                crate::secrets::PLATFORMS_OFF
+            )));
+        }
         match platform(p)? {
             "twitch" => self.twitch_sign_in(progress),
             _ => self.youtube_sign_in(progress),
