@@ -64,8 +64,13 @@ Each token sets one `--cw-*` CSS variable:
   `warning`, `warning-soft`, `warning-border`, `ok`, `ok-soft`, `backdrop`, `shadow`, `track`,
   `live`, `live-deep`, `on-live`, `meter-ok`, `meter-warn`, `meter-hot`. Write them as `#hex`,
   `rgb()`, `rgba()`, `hsl()`, `hsla()` or `transparent`.
-- **`[fonts]`**: `ui` (`--cw-font`) and `mono` (`--cw-font-mono`). Each is a list of 1 to 10
-  families. Names are letters, digits, spaces, `-` and `_`. Fonts have to be installed on the
+- **Overlay colours**, also in `[colors]`: `overlay-bg` (behind an alert or a panel on stream;
+  usually a bit see-through), `overlay-fg` (text on it), `overlay-accent` (highlights), and the
+  platform badges `twitch` and `youtube`. The badges default to Twitch purple (`#9146ff`) and
+  YouTube red (`#ff0000`).
+- **`[fonts]`**: `ui` (`--cw-font`), `mono` (`--cw-font-mono`) and `overlay`
+  (`--cw-font-overlay`, the font on stream). A theme that sets `ui` but not `overlay` gets its
+  `ui` font on stream too. Each is a list of 1 to 10 families. Names are letters, digits, spaces, `-` and `_`. Fonts have to be installed on the
   machine showing the page; a theme can't download one.
 - **`[radii]`**: `panel` (`--cw-radius`) and `control` (`--cw-radius-control`).
 - **`[spacing]`**: `gap` (`--cw-gap`, between panels) and `pad` (`--cw-pad`, inside them).
@@ -73,6 +78,28 @@ Each token sets one `--cw-*` CSS variable:
 
 An unknown token is an error, not a silent no-op, so a typo doesn't look like a theme that
 "doesn't work".
+
+A theme written before a token existed still works: tokens it leaves out come from its `base`.
+So a theme made before the overlay tokens wears the built-in dark or light overlay colours.
+
+## On stream
+
+Overlay pages wear the engine's **active theme**. It's `dark` until you pick another, and the
+engine remembers the pick in a `.active` file in the themes folder. Pick it with
+`POST /themes/active` `{"id": "midnight"}` or `themes.use`.
+
+An overlay page loads the active theme's variables from `/themes/active.css`, then listens on
+`/ws` for `themes.active`. That event comes when someone picks another theme or reinstalls the
+active one. On it, the page fetches `/themes/active.css` again, so the look changes on stream
+with no reload. A hand edit to the file in the themes folder shows on the overlay's next fetch.
+If the active theme breaks after it was picked, `/themes/active.css` serves its base built-in,
+with a comment at the top saying why, so an overlay never goes unstyled.
+
+`active` is taken by that address, so no theme can be called `active`.
+
+**The overlay token may read `/themes/active.css`** and hears `themes.active`. Overlay pages and
+browser sources carry that token, and the stylesheet holds nothing secret: it's colours, fonts and
+CSS the engine has already checked. The overlay token can't list, read, pick or install themes.
 
 ## What the CSS can't do
 
@@ -110,12 +137,16 @@ the theme and follows the computer's light or dark setting.
 
 ## Over the API
 
-All of these need the API token, like every other control route.
+All of these need the API token, like every other control route, except that the overlay token
+may read `/themes/active.css`.
 
 | HTTP | WebSocket | |
 |---|---|---|
 | `GET /themes` | `themes.list` | every theme, with `problems` for the broken ones |
 | `GET /themes/<id>.css` | | a good theme as a stylesheet |
+| `GET /themes/active.css` | | the active theme as a stylesheet; the overlay token may read it too |
+| `GET /themes/active` | `themes.active` | the active theme's id |
+| `POST /themes/active` `{id}` | `themes.use` `{id}` | make a good theme the active one |
 | `GET /themes/<id>.cwtheme.toml` | | the file as written, to share |
 | | `themes.get` `{id}` | one theme in full: its file, every `--cw-*` value and the token list |
 | `POST /themes/check` | `themes.check` `{id, text}` | would it pass? `ok`, `problems`, and the `stylesheet` it makes |
@@ -123,7 +154,9 @@ All of these need the API token, like every other control route.
 
 `check` answers a bad theme with `ok: false` and the reasons, not an error. `install` refuses a
 bad theme (422), an id that's taken unless `replace` is set (409), and a built-in's id. A
-successful install sends a `themes.changed` event to every client.
+successful install sends a `themes.changed` event to every client. Picking the active theme, or
+reinstalling it, sends `themes.active` `{id}` to every client, overlays included. `GET /themes`
+also says which theme is `active`.
 
 ## Share one
 

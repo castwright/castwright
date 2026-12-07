@@ -279,3 +279,179 @@ async fn http_checks_installs_and_exports() {
     assert_eq!(code, 404);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+const TOKEN: &str = "t0k";
+const OVERLAY: &str = "0verlay";
+
+async fn serve_with_tokens(themes: PathBuf) -> std::net::SocketAddr {
+    let api = Api::new(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            themes_dir: Some(themes),
+            token: Some(TOKEN.into()),
+            overlay_token: Some(OVERLAY.into()),
+            ..Controls::default()
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let app = api.router();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+async fn connect_as(addr: std::net::SocketAddr, token: &str) -> Socket {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}"))
+        .await
+        .unwrap();
+    next(&mut ws, |v| v["event"] == "hello").await;
+    ws
+}
+
+/// The active theme (#221): what overlays wear, at `/themes/active.css`. The overlay token may
+/// read that stylesheet and hear when it changes, and nothing else about themes.
+#[tokio::test]
+async fn the_active_theme_is_served_to_overlays_and_follows_changes() {
+    let d = dir("active");
+    let addr = serve_with_tokens(d.clone()).await;
+    let get = |path: &str, token: &str| {
+        let url = format!("{path}?token={token}");
+        async move { http(addr, "GET", &url, None).await }
+    };
+
+    // Until one's picked it's `dark`, overlay tokens and all.
+    let (code, head, css) = get("/themes/active.css", OVERLAY).await;
+    assert_eq!(code, 200, "{css}");
+    assert!(head.contains("content-type: text/css"), "{head}");
+    assert!(css.contains("color-scheme: dark;"), "{css}");
+    for want in [
+        "--cw-overlay-bg: rgba(16, 16, 20, .78);",
+        "--cw-overlay-fg: #ffffff;",
+        "--cw-overlay-accent: #8fb0ff;",
+        "--cw-twitch: #9146ff;",
+        "--cw-youtube: #ff0000;",
+        "--cw-font-overlay: \"Inter\"",
+    ] {
+        assert!(css.contains(want), "{want} in {css}");
+    }
+
+    let mut full = connect_as(addr, TOKEN).await;
+    let mut overlay = connect_as(addr, OVERLAY).await;
+    let r = call(&mut full, 1, "themes.active", json!({})).await;
+    assert_eq!(r["result"]["id"], "dark");
+
+    // An old theme, written before the overlay tokens, installs and can be made active. It
+    // wears its base's overlay colours.
+    let r = call(
+        &mut full,
+        2,
+        "themes.install",
+        json!({"id": "midnight", "text": GOOD}),
+    )
+    .await;
+    assert_eq!(r["result"]["valid"], true, "{r}");
+    let r = call(&mut full, 3, "themes.use", json!({"id": "midnight"})).await;
+    assert_eq!(r["result"]["id"], "midnight", "{r}");
+    let ev = next(&mut overlay, |v| v["event"] == "themes.active").await;
+    assert_eq!(ev["data"]["id"], "midnight", "overlays hear it live");
+    let (_, _, css) = get("/themes/active.css", OVERLAY).await;
+    assert!(css.contains("--cw-bg: #0b1020;"), "{css}");
+    assert!(
+        css.contains("--cw-overlay-bg: rgba(16, 16, 20, .78);"),
+        "{css}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join(".active")).unwrap().trim(),
+        "midnight"
+    );
+    let (_, _, list) = get("/themes", TOKEN).await;
+    assert!(list.contains("\"active\":\"midnight\""), "{list}");
+
+    // Reinstalling the active theme tells overlays to fetch it again.
+    let changed = format!("{GOOD}overlay-fg = \"#ffee00\"\n");
+    let r = call(
+        &mut full,
+        4,
+        "themes.install",
+        json!({"id": "midnight", "text": changed, "replace": true}),
+    )
+    .await;
+    assert_eq!(r["result"]["vars"]["--cw-overlay-fg"], "#ffee00", "{r}");
+    let ev = next(&mut overlay, |v| v["event"] == "themes.active").await;
+    assert_eq!(ev["data"]["id"], "midnight");
+    let (_, _, css) = get("/themes/active.css", OVERLAY).await;
+    assert!(css.contains("--cw-overlay-fg: #ffee00;"), "{css}");
+
+    // Over HTTP too; a theme that isn't there or isn't valid can't be made active.
+    let (code, _, body) = http(
+        addr,
+        "POST",
+        &format!("/themes/active?token={TOKEN}"),
+        Some(json!({"id": "light"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let (code, _, body) = get("/themes/active", TOKEN).await;
+    assert_eq!((code, body.as_str()), (200, "{\"id\":\"light\"}"));
+    let r = call(&mut full, 5, "themes.use", json!({"id": "nope"})).await;
+    assert_eq!(r["error"]["code"], 404, "{r}");
+    std::fs::write(d.join("broken.cwtheme.toml"), REMOTE).unwrap();
+    let r = call(&mut full, 6, "themes.use", json!({"id": "broken"})).await;
+    assert_eq!(r["error"]["code"], 422, "{r}");
+
+    // The overlay token reads the active stylesheet and nothing else about themes.
+    for (method, path, body) in [
+        ("GET", "/themes", None),
+        ("GET", "/themes/active", None),
+        ("GET", "/themes/dark.css", None),
+        ("GET", "/themes/light.cwtheme.toml", None),
+        ("POST", "/themes/active", Some(json!({"id": "dark"}))),
+        (
+            "POST",
+            "/themes/install",
+            Some(json!({"id": "x", "text": GOOD})),
+        ),
+    ] {
+        let (code, _, reply) = http(addr, method, &format!("{path}?token={OVERLAY}"), body).await;
+        assert_eq!(code, 403, "{method} {path}: {reply}");
+    }
+    for (i, method) in ["themes.list", "themes.active", "themes.use"]
+        .into_iter()
+        .enumerate()
+    {
+        let r = call(&mut overlay, 10 + i as u64, method, json!({"id": "dark"})).await;
+        assert_eq!(r["error"]["code"], 403, "{method}: {r}");
+    }
+
+    // The choice outlives the engine.
+    let again = serve_with_tokens(d.clone()).await;
+    let (_, _, body) = http(again, "GET", &format!("/themes/active?token={TOKEN}"), None).await;
+    assert_eq!(body, "{\"id\":\"light\"}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// If the active theme's file breaks after it was picked, overlays get its base built-in
+/// rather than no look at all.
+#[tokio::test]
+async fn a_broken_active_theme_falls_back_to_its_base() {
+    let d = dir("active-broken");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("midnight.cwtheme.toml"), GOOD).unwrap();
+    std::fs::write(d.join(".active"), "midnight\n").unwrap();
+    let addr = serve(Some(d.clone())).await;
+    let (_, _, css) = http(addr, "GET", "/themes/active.css", None).await;
+    assert!(css.contains("--cw-bg: #0b1020;"), "{css}");
+    std::fs::write(
+        d.join("midnight.cwtheme.toml"),
+        GOOD.replace("#0b1020", "nope"),
+    )
+    .unwrap();
+    let (code, _, css) = http(addr, "GET", "/themes/active.css", None).await;
+    assert_eq!(code, 200);
+    assert!(
+        css.starts_with("/* the active theme `midnight` isn't valid: using `dark` */"),
+        "{css}"
+    );
+    assert!(css.contains("--cw-bg: #151517;"), "{css}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
