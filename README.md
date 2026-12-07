@@ -18,7 +18,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
-- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships feed a hit list, stream totals, goals, an alert box and a gifter leaderboard. The engine serves these as overlay pages, themed with the same tokens as the desk.
+- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships feed a hit list, stream totals, goals, an alert box, a gifter leaderboard and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the desk.
 - **Imports from OBS.** `castwright-engine import-obs` turns an OBS scene collection into a Castwright config, and the import notes tell you what didn't carry over.
 
 What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ booth, a venue stream over SRT — and the answer to everything else is no until it isn't.

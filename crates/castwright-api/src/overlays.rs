@@ -50,6 +50,8 @@ pub enum OptionKind {
     Flag,
     /// Free text, at most `max` characters. Pages show it as text, never as markup.
     Text { max: usize },
+    /// Some of `choices`, comma-separated, at least one, in the order the page should use.
+    Many { choices: &'static [&'static str] },
 }
 
 /// One query-string option of a page.
@@ -190,7 +192,72 @@ pub const PAGES: &[Page] = &[
         ],
         html: include_str!("../ui/overlays/goal.html"),
     },
+    Page {
+        name: "credits",
+        title: "End-of-stream credits",
+        description: "A roll for the outro: this stream's gifters, subs and members, cheerers, \
+                      Super Chatters, tippers and raiders, grouped by kind, both platforms, \
+                      names only. After the stream ends it shows that stream's, until the next \
+                      one starts (#226).",
+        options: &[
+            PageOption {
+                name: "speed",
+                kind: OptionKind::Int { min: 10, max: 600 },
+                default: "60",
+                label: "Speed",
+                help: "How fast the roll moves, in pixels a second.",
+            },
+            PageOption {
+                name: "kinds",
+                kind: OptionKind::Many {
+                    choices: CREDIT_GROUPS,
+                },
+                default: "gifts,subs,cheers,super_chats,tips,raids",
+                label: "Groups",
+                help: "Which groups to roll, in this order: gifts, subs (subs and members), \
+                       cheers, super_chats (Super Chats and Stickers), tips, raids.",
+            },
+            PageOption {
+                name: "end",
+                kind: OptionKind::Choice {
+                    choices: &["stop", "loop", "clear"],
+                },
+                default: "stop",
+                label: "At the end",
+                help: "Stop with the last names on screen, loop from the top, or roll off and \
+                       leave the screen clear.",
+            },
+            PageOption {
+                name: "start",
+                kind: OptionKind::Choice {
+                    choices: &["auto", "command"],
+                },
+                default: "auto",
+                label: "Start",
+                help: "Roll as soon as the page loads, or wait for the desk's Roll credits \
+                       (credits.roll).",
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "Thanks for watching",
+                label: "Heading",
+                help: "The heading at the top of the roll. Empty hides it.",
+            },
+            PageOption {
+                name: "badges",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Platform badges",
+                help: "A Twitch or YouTube badge beside each name.",
+            },
+        ],
+        html: include_str!("../ui/overlays/credits.html"),
+    },
 ];
+
+/// The credits page's groups, as `?kinds=` names them ([`castwright_core::credits::Group`]).
+const CREDIT_GROUPS: &[&str] = &["gifts", "subs", "cheers", "super_chats", "tips", "raids"];
 
 /// The pages' shared and per-page files.
 const ASSETS: &[(&str, &str, &str)] = &[
@@ -234,6 +301,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/goal.css"),
     ),
+    (
+        "credits.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/credits.js"),
+    ),
+    (
+        "credits.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/credits.css"),
+    ),
 ];
 
 /// Query keys every page takes that aren't options.
@@ -264,6 +341,17 @@ impl PageOption {
                     Ok(())
                 } else {
                     Err(format!("`{name}` is on or off"))
+                }
+            }
+            OptionKind::Many { choices } => {
+                let picked: Vec<&str> = value.split(',').map(str::trim).collect();
+                if picked.iter().all(|v| choices.contains(v)) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "`{name}` is one or more of {}, separated by commas",
+                        choices.join(", ")
+                    ))
                 }
             }
             OptionKind::Text { max } => {
@@ -439,5 +527,33 @@ mod tests {
         assert!(p.check(&q(&[("period", "week")])).is_err());
         assert!(p.check(&q(&[("badges", "maybe")])).is_err());
         assert!(p.check(&q(&[("title", &"x".repeat(61))])).is_err());
+    }
+
+    #[test]
+    fn credits_kinds_take_any_of_the_groups_and_only_those() {
+        let p = page("credits").unwrap();
+        assert!(p.check(&q(&[("kinds", "raids,gifts")])).is_ok());
+        assert!(p.check(&q(&[("kinds", "super_chats")])).is_ok());
+        assert!(
+            p.check(&q(&[("kinds", "gifts,follows")]))
+                .unwrap_err()
+                .contains("commas")
+        );
+        assert!(p.check(&q(&[("kinds", "")])).is_err());
+        assert!(p.check(&q(&[("speed", "5")])).is_err());
+        assert!(
+            p.check(&q(&[("end", "loop"), ("start", "command")]))
+                .is_ok()
+        );
+        assert!(p.check(&q(&[("end", "bounce")])).is_err());
+    }
+
+    #[test]
+    fn the_credit_groups_match_the_core() {
+        let core: Vec<&str> = castwright_core::credits::Group::ALL
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(CREDIT_GROUPS, core.as_slice());
     }
 }

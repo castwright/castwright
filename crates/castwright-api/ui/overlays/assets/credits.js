@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// End-of-stream credits (#226): this stream's gifters, subs and members, cheerers, Super
+// Chatters, tippers and raiders, grouped by kind, both platforms, names only, rolling up the
+// screen for the outro. Options (checked by the engine, listed at GET /overlays): speed,
+// kinds, end (stop | loop | clear), start (auto | command), title, badges.
+//
+// The engine works the credits out from the stream's events on disk and sends them in
+// `hello` and every `stream.totals`, so a restart keeps them and a removed user leaves with
+// the totals that follow. After the stream ends they're that stream's, until the next one.
+// Test events (`stream-events.test`) never reach the engine's credits; this page adds them
+// itself so the roll can be tried, until it's reloaded.
+//
+// The desk's cue, `credits.roll` (the `credits` event), starts the roll from the top or stops
+// it. With `start=command` the page waits for that cue; with `start=auto` it rolls as soon
+// as it has the credits.
+"use strict";
+
+(function () {
+  const { option, connect } = window.Castwright;
+  const GROUPS = ["gifts", "subs", "cheers", "super_chats", "tips", "raids"];
+  // Headings for groups that only test events have filled; the engine sends its own.
+  const HEADINGS = {
+    gifts: "Gifted subs & memberships",
+    subs: "Subs & members",
+    cheers: "Cheers",
+    super_chats: "Super Chats",
+    tips: "Tips",
+    raids: "Raiders",
+  };
+  const KIND_GROUP = {
+    gift: "gifts", member_gift: "gifts",
+    sub: "subs", resub: "subs", member: "subs", member_milestone: "subs",
+    cheer: "cheers",
+    super_chat: "super_chats", super_sticker: "super_chats",
+    donation: "tips", charity: "tips",
+    raid: "raids",
+  };
+
+  const speed = Math.min(Math.max(option("speed", 60, "int"), 10), 600);
+  const kinds = (() => {
+    const want = option("kinds", GROUPS.join(","), "text").split(",").map((s) => s.trim());
+    const ok = want.filter((k, i) => GROUPS.includes(k) && want.indexOf(k) === i);
+    return ok.length ? ok : GROUPS;
+  })();
+  const end = ["stop", "loop", "clear"].includes(option("end", "stop")) ? option("end", "stop") : "stop";
+  const start = option("start", "auto") === "command" ? "command" : "auto";
+  const title = option("title", "Thanks for watching", "text");
+  const badges = option("badges", true, "flag");
+
+  const root = document.querySelector(".cw-credits");
+  const roll = root.querySelector(".cw-credits-roll");
+  const heading = root.querySelector(".cw-credits-title");
+  const groupsEl = root.querySelector(".cw-credits-groups");
+  heading.textContent = title;
+  heading.hidden = !title;
+  root.classList.add(`cw-end-${end}`);
+
+  /// The engine's credits ({session, live, groups}) or null.
+  let credits = null;
+  /// Test names by event id: {group, platform, display}.
+  const tests = new Map();
+  let shown = null;
+
+  // The roll: `y` is the roll's top, in px from the frame's top. It starts at the frame's
+  // bottom and moves up at `speed` px a second.
+  let running = false;
+  let y = 0;
+  let last = 0;
+  // The session the page last rolled for on its own (`start=auto`); unset until the first.
+  let rolledFor;
+
+  function addTest(e) {
+    const group = KIND_GROUP[e.kind];
+    if (!e.test || !group || tests.has(e.id)) return false;
+    const u = e.user || {};
+    tests.set(e.id, {
+      group,
+      platform: e.platform,
+      display: u.anonymous ? "Anonymous" : u.display || u.login || "Anonymous",
+      anonymous: !!u.anonymous || !(u.display || u.login),
+    });
+    return true;
+  }
+
+  /// The groups to show, in the order `kinds` names them, test names after the real ones.
+  function groups() {
+    const by = new Map();
+    for (const g of (credits && credits.groups) || []) {
+      by.set(g.group, { group: g.group, heading: g.heading, names: g.names.slice() });
+    }
+    for (const t of tests.values()) {
+      let g = by.get(t.group);
+      if (!g) {
+        g = { group: t.group, heading: HEADINGS[t.group], names: [] };
+        by.set(t.group, g);
+      }
+      const same = (n) => n.platform === t.platform && n.display.toLowerCase() === t.display.toLowerCase();
+      if (!g.names.some(same)) g.names.push({ platform: t.platform, display: t.display, anonymous: t.anonymous, test: true });
+    }
+    return kinds.map((k) => by.get(k)).filter((g) => g && g.names.length);
+  }
+
+  function badge(platform) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("cw-badge", `cw-badge-${platform}`);
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", platform === "youtube"
+      ? "M4 5h16a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3zm6 4v6l5-3z"
+      : "M4 2h17v12l-5 5h-4l-3 3H7v-3H2V5zm6 5v6h2V7zm5 0v6h2V7z");
+    path.setAttribute("fill-rule", "evenodd");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function render() {
+    const want = groups();
+    const sig = JSON.stringify(want.map((g) => [g.group, g.heading, g.names.map((n) => [n.platform, n.display])]));
+    if (sig === shown) return;
+    shown = sig;
+    const frag = document.createDocumentFragment();
+    for (const g of want) {
+      const sec = document.createElement("section");
+      sec.className = `cw-credits-group cw-group-${g.group}`;
+      const h = document.createElement("h2");
+      h.className = "cw-credits-heading";
+      h.textContent = g.heading || HEADINGS[g.group] || g.group;
+      sec.appendChild(h);
+      const ul = document.createElement("ul");
+      ul.className = "cw-credits-names";
+      for (const n of g.names) {
+        const li = document.createElement("li");
+        li.className = `cw-credits-name cw-${n.platform}`;
+        if (n.anonymous) li.classList.add("cw-anonymous");
+        if (n.test) li.classList.add("cw-test");
+        if (badges && (n.platform === "twitch" || n.platform === "youtube")) li.appendChild(badge(n.platform));
+        const s = document.createElement("span");
+        s.textContent = n.display;
+        li.appendChild(s);
+        ul.appendChild(li);
+      }
+      sec.appendChild(ul);
+      frag.appendChild(sec);
+    }
+    groupsEl.replaceChildren(frag);
+  }
+
+  const frameH = () => root.clientHeight || window.innerHeight;
+
+  /// Where the roll comes to rest for `end=stop`: centred when it fits, else with its last
+  /// line a little above the frame's bottom.
+  function restAt() {
+    const h = frameH();
+    const c = roll.offsetHeight;
+    return c <= h ? (h - c) / 2 : h - c - h * 0.1;
+  }
+
+  function place() {
+    roll.style.transform = `translateY(${Math.round(y)}px)`;
+  }
+
+  function tick(now) {
+    if (!running) return;
+    const dt = last ? Math.min((now - last) / 1000, 0.25) : 0;
+    last = now;
+    y -= speed * dt;
+    const c = roll.offsetHeight;
+    if (end === "stop" && y <= restAt()) {
+      y = restAt();
+      running = false;
+    } else if (y <= -c) {
+      if (end === "loop") {
+        y = frameH();
+      } else {
+        running = false;
+        root.hidden = true;
+      }
+    }
+    place();
+    if (running) requestAnimationFrame(tick);
+  }
+
+  /// From the top.
+  function rollNow() {
+    render();
+    root.hidden = false;
+    y = frameH();
+    place();
+    last = 0;
+    if (!running) {
+      running = true;
+      requestAnimationFrame(tick);
+    }
+  }
+
+  function stopNow() {
+    running = false;
+    root.hidden = true;
+  }
+
+  function take(d) {
+    credits = d.credits || null;
+    render();
+    // `start=auto`: roll once per stream as soon as the credits are here. A stream that
+    // ended and one that's still on both count; a new stream rolls again when shown.
+    const session = credits ? credits.session : null;
+    if (start === "auto" && !running && root.hidden && rolledFor !== session) {
+      rolledFor = session;
+      rollNow();
+    }
+  }
+
+  connect({
+    hello(d) {
+      const s = d.stream_events;
+      if (!s) return;
+      for (const e of s.events || []) addTest(e);
+      take(s);
+    },
+    "stream.totals"(d) {
+      take(d);
+    },
+    "stream.event"(e) {
+      if (addTest(e)) render();
+    },
+    "stream.removed"(d) {
+      let changed = false;
+      for (const id of d.hidden || []) changed = tests.delete(id) || changed;
+      if (changed) render();
+    },
+    credits(d) {
+      if (d.action === "stop") stopNow();
+      else rollNow();
+    },
+  });
+
+  // The roll is laid out against the frame: keep the resting place right on a resize.
+  window.addEventListener("resize", () => {
+    if (!running && !root.hidden && end === "stop") {
+      y = restAt();
+      place();
+    }
+  });
+})();

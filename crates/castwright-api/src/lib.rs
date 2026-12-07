@@ -7,6 +7,7 @@
 pub mod accounts;
 mod alerts;
 mod auth;
+mod credits;
 mod goals;
 pub mod import_obs;
 pub mod obs;
@@ -1457,6 +1458,7 @@ fn native_router(state: AppState) -> Router {
         .merge(overlays::routes())
         .merge(overlay_token::routes())
         .merge(goals::routes())
+        .merge(credits::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())
         .layer(axum::middleware::from_fn_with_state(
