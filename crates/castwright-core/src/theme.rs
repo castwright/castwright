@@ -65,9 +65,16 @@ pub const COLORS: &[&str] = &[
     "meter-ok",
     "meter-warn",
     "meter-hot",
+    // Overlays (#221): what goes on stream, and the platform badges.
+    "overlay-bg",
+    "overlay-fg",
+    "overlay-accent",
+    "twitch",
+    "youtube",
 ];
-/// Font stacks: `ui` → `--cw-font`, `mono` → `--cw-font-mono`.
-pub const FONTS: &[&str] = &["ui", "mono"];
+/// Font stacks: `ui` → `--cw-font`, `mono` → `--cw-font-mono`, `overlay` →
+/// `--cw-font-overlay` (a theme that sets `ui` but not `overlay` gets its `ui` there).
+pub const FONTS: &[&str] = &["ui", "mono", "overlay"];
 /// Corner radii: `panel` → `--cw-radius`, `control` → `--cw-radius-control`.
 pub const RADII: &[&str] = &["panel", "control"];
 /// Spacing: `gap` → `--cw-gap` (between panels), `pad` → `--cw-pad` (inside them).
@@ -81,6 +88,10 @@ pub const MAX_FILE: u64 = 64 * 1024;
 pub const MAX_USER_THEMES: usize = 200;
 /// What a theme file's name ends with.
 pub const EXTENSION: &str = ".cwtheme.toml";
+/// Ids no theme may take: `active` is `GET /themes/active.css`, the active theme.
+pub const RESERVED_IDS: &[&str] = &["active"];
+/// The file in the themes folder that names the active theme (the one overlays wear).
+pub const ACTIVE_FILE: &str = ".active";
 
 const BUILTIN: &[(&str, &str)] = &[
     ("dark", include_str!("../../../themes/dark.cwtheme.toml")),
@@ -494,6 +505,12 @@ impl Theme {
     pub fn all_vars(&self) -> BTreeMap<String, String> {
         let mut vars = builtin(self.meta.base).vars;
         vars.extend(self.vars.clone());
+        // The overlay font follows the theme's own `ui` font unless it sets one of its own.
+        if !self.vars.contains_key("--cw-font-overlay")
+            && let Some(ui) = self.vars.get("--cw-font")
+        {
+            vars.insert("--cw-font-overlay".into(), ui.clone());
+        }
         vars
     }
 
@@ -650,6 +667,14 @@ pub fn load(user_dir: Option<&Path>) -> Vec<Entry> {
             ));
             continue;
         }
+        if RESERVED_IDS.contains(&id.as_str()) {
+            out.push(Entry::broken(
+                &id,
+                path,
+                format!("`{id}` is a reserved name: rename the file"),
+            ));
+            continue;
+        }
         let entry = match std::fs::metadata(&path) {
             Ok(m) if !m.is_file() => continue,
             Ok(m) if m.len() > MAX_FILE => Entry::broken(
@@ -708,6 +733,8 @@ pub fn check_import(id: &str, text: &str) -> Result<Theme, Vec<String>> {
         problems.push(format!(
             "`{id}` is a built-in theme's name: pick another id"
         ));
+    } else if RESERVED_IDS.contains(&id) {
+        problems.push(format!("`{id}` is a reserved name: pick another id"));
     }
     match parse(id, text) {
         Ok(t) if problems.is_empty() => Ok(t),
@@ -717,6 +744,48 @@ pub fn check_import(id: &str, text: &str) -> Result<Theme, Vec<String>> {
             Err(problems)
         }
     }
+}
+
+/// The active theme named in `dir`'s [`ACTIVE_FILE`], if there is one and it's a usable id.
+/// Whether that theme exists and is valid is the caller's to check.
+pub fn read_active(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(ACTIVE_FILE)).ok()?;
+    let id = text.trim();
+    (valid_id(id) && !RESERVED_IDS.contains(&id)).then(|| id.to_string())
+}
+
+/// Save `id` as `dir`'s active theme, written whole like [`install`].
+pub fn write_active(dir: &Path, id: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{ACTIVE_FILE}.part"));
+    std::fs::write(&tmp, format!("{id}\n"))?;
+    std::fs::rename(&tmp, dir.join(ACTIVE_FILE)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The stylesheet for the active theme `id` out of `entries`: that theme's own when it's
+/// there and valid; otherwise its base built-in's (or `dark`'s), headed by a comment saying
+/// why, so an overlay never loses its look because a theme file broke.
+pub fn active_css(entries: &[Entry], id: &str) -> String {
+    let entry = entries.iter().find(|e| e.id == id);
+    if let Some(Ok(t)) = entry.map(|e| &e.theme) {
+        return t.to_css();
+    }
+    let base = match entry.and_then(|e| e.base.as_deref()) {
+        Some("light") => Base::Light,
+        _ => Base::Dark,
+    };
+    let why = if entry.is_some() {
+        "isn't valid"
+    } else {
+        "isn't there"
+    };
+    format!(
+        "/* the active theme `{id}` {why}: using `{}` */\n{}",
+        base.as_str(),
+        builtin(base).to_css()
+    )
 }
 
 /// Why [`install`] didn't.
@@ -1162,6 +1231,125 @@ base = "dark"
         );
         // Replacing one that's there doesn't add to the count.
         assert!(install(&dir, "t0", MINIMAL, true).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtins_set_the_overlay_tokens() {
+        for t in builtins() {
+            for var in [
+                "--cw-overlay-bg",
+                "--cw-overlay-fg",
+                "--cw-overlay-accent",
+                "--cw-font-overlay",
+            ] {
+                assert!(t.vars.contains_key(var), "{} sets {var}", t.id);
+            }
+            assert_eq!(t.vars["--cw-twitch"], "#9146ff", "Twitch purple");
+            assert_eq!(t.vars["--cw-youtube"], "#ff0000", "YouTube red");
+            assert_eq!(t.vars["--cw-font-overlay"], t.vars["--cw-font"]);
+        }
+    }
+
+    #[test]
+    fn a_theme_can_set_the_overlay_tokens() {
+        let t = parse(
+            "test",
+            &with(
+                "[colors]\noverlay-bg = \"rgba(0, 0, 0, .5)\"\ntwitch = \"#123456\"\n\
+                 [fonts]\noverlay = [\"Bebas Neue\", \"sans-serif\"]\n",
+            ),
+        )
+        .unwrap();
+        let css = t.to_css();
+        assert!(css.contains("--cw-overlay-bg: rgba(0, 0, 0, .5);"), "{css}");
+        assert!(css.contains("--cw-twitch: #123456;"));
+        assert!(css.contains("--cw-font-overlay: \"Bebas Neue\", sans-serif;"));
+        assert!(
+            css.contains("--cw-youtube: #ff0000;"),
+            "the rest from its base"
+        );
+        refused(&with("[colors]\ntwitch = \"purple\"\n"), "`colors.twitch`");
+        refused(&with("[fonts]\noverlay = [\"x;y\"]\n"), "`fonts.overlay`");
+    }
+
+    /// A theme written before the overlay tokens existed still validates, and wears its
+    /// base's overlay colours.
+    #[test]
+    fn an_old_theme_gets_the_overlay_tokens_from_its_base() {
+        let old = with("[colors]\nbg = \"#0b1020\"\naccent = \"#7aa2ff\"\n");
+        for base in ["dark", "light"] {
+            let t = parse("old", &old.replace("\"dark\"", &format!("\"{base}\""))).unwrap();
+            let builtin = builtins().into_iter().find(|b| b.id == base).unwrap();
+            let vars = t.all_vars();
+            for var in [
+                "--cw-overlay-bg",
+                "--cw-overlay-fg",
+                "--cw-overlay-accent",
+                "--cw-twitch",
+                "--cw-youtube",
+                "--cw-font-overlay",
+            ] {
+                assert_eq!(vars[var], builtin.vars[var], "{base}: {var}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_overlay_font_falls_back_to_the_themes_ui_font() {
+        let t = parse("test", &with("[fonts]\nui = [\"IBM Plex Sans\"]\n")).unwrap();
+        assert_eq!(t.all_vars()["--cw-font-overlay"], "\"IBM Plex Sans\"");
+        let t = parse(
+            "test",
+            &with("[fonts]\nui = [\"IBM Plex Sans\"]\noverlay = [\"Oswald\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(t.all_vars()["--cw-font-overlay"], "\"Oswald\"");
+    }
+
+    #[test]
+    fn active_is_a_reserved_id() {
+        let why = check_import("active", MINIMAL).unwrap_err();
+        assert!(why[0].contains("reserved"), "{why:?}");
+        let dir = temp_dir("reserved");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("active.cwtheme.toml"), MINIMAL).unwrap();
+        assert!(!load(Some(&dir))[2].listing().valid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_active_theme_is_kept_in_the_folder() {
+        let dir = temp_dir("active");
+        assert_eq!(read_active(&dir), None);
+        write_active(&dir, "mine").unwrap();
+        assert_eq!(read_active(&dir).as_deref(), Some("mine"));
+        std::fs::write(dir.join(ACTIVE_FILE), "../etc/passwd").unwrap();
+        assert_eq!(read_active(&dir), None, "a bad id is ignored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_css_falls_back_to_a_builtin() {
+        let dir = temp_dir("active-css");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mine.cwtheme.toml"),
+            with("[colors]\noverlay-fg = \"#abcdef\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("broke.cwtheme.toml"),
+            MINIMAL.replace("\"dark\"", "\"light\"") + "[colors]\nbg = \"nope\"\n",
+        )
+        .unwrap();
+        let entries = load(Some(&dir));
+        assert!(active_css(&entries, "mine").contains("--cw-overlay-fg: #abcdef;"));
+        let broke = active_css(&entries, "broke");
+        assert!(broke.starts_with("/* the active theme `broke` isn't valid: using `light` */"));
+        assert!(broke.contains("color-scheme: light;"));
+        let gone = active_css(&entries, "gone");
+        assert!(gone.starts_with("/* the active theme `gone` isn't there: using `dark` */"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

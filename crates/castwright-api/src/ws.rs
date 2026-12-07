@@ -22,6 +22,9 @@
 //! totals and the stream and all-time gifter leaderboards), `stream-events.ack` {id, ack}
 //! (tick one off the hit list) and `stream-events.test` {kind, platform?, user?, amount?,
 //! message?} (a fake event for trying overlays, never counted). See [`crate::stream_events`].
+//! `themes.list`, `themes.get` {id}, `themes.check` {id, text}, `themes.install` {id, text,
+//! replace?}, `themes.active` (the active theme's id) and `themes.use` {id} (make it active:
+//! the look overlays wear, served at `/themes/active.css`).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
@@ -31,11 +34,14 @@
 //! (units, destination health, stats), `audio.meters` ten times a second ({source: peak dBFS}),
 //! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
 //! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text)
-//! and `stream.totals` (the totals and leaderboards after a change, at most four a second).
+//! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
+//! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
+//! changed or was reinstalled).
 //!
 //! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
 //! `version` and `stream_events`, it may call `stream-events.get`, `data.get` and `data.watch`
-//! (on-air keys only), and it hears only `stream.*` events and on-air `data.changed`. Viewers'
+//! (on-air keys only), and it hears only `stream.*` events, on-air `data.changed` and
+//! `themes.active` (fetch `/themes/active.css` again). Viewers'
 //! message text is left out unless it connected with `messages=1`.
 
 use std::time::Duration;
@@ -86,8 +92,8 @@ struct StripParams {
 }
 
 #[derive(Deserialize)]
-struct IdParams {
-    id: String,
+pub(crate) struct IdParams {
+    pub(crate) id: String,
 }
 
 fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
@@ -160,6 +166,11 @@ impl AppState {
             }
             "themes.check" => self.theme_check(&params(p)?),
             "themes.install" => self.theme_install(&params(p)?),
+            "themes.active" => self.theme_active(),
+            "themes.use" => {
+                let IdParams { id } = params(p)?;
+                self.theme_use(&id)
+            }
             "program.shm" => self.shm_lease(local, params(p)?),
             "program.shm.release" => self.shm_release(local),
             "stream-events.get" => self.stream_events(params(p)?, role),
@@ -223,6 +234,8 @@ fn for_role(e: &crate::Event, role: Role) -> Option<serde_json::Value> {
             Some(crate::stream_events::event_json(&ev, role))
         }
         Role::Overlay { .. } if e.event.starts_with("stream.") => Some(e.data.clone()),
+        // Only the id: the overlay fetches `/themes/active.css` again.
+        Role::Overlay { .. } if e.event == "themes.active" => Some(e.data.clone()),
         Role::Overlay { .. } if e.event == "data.changed" => {
             (e.data["on_air"].as_bool() == Some(true)).then(|| e.data.clone())
         }

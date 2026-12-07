@@ -172,6 +172,28 @@ impl Platforms {
         self.twitch(|api| api.create_subscription(body))
     }
 
+    /// A Helix read for the counts (#218) with the Twitch sign-in. A refused token signs in
+    /// again once; a missing scope doesn't (signing in again with the same scopes won't fix
+    /// it). Blocks.
+    pub fn twitch_helix_get(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<twitch::Reply, twitch::HelixError> {
+        use twitch::HelixError;
+        let r = self.twitch(|api| match api.helix_get(path, query) {
+            Err(HelixError::Unauthorized(m)) if !m.to_lowercase().contains("scope") => {
+                Err(format!("HTTP 401: {m}"))
+            }
+            other => Ok(other),
+        });
+        match r {
+            Ok(inner) => inner,
+            Err(e) if expired(&e) || e.contains("twitch-login") => Err(HelixError::Unauthorized(e)),
+            Err(e) => Err(HelixError::Other(e)),
+        }
+    }
+
     /// The broadcast the next go-live uses on the YouTube destination (`None` if there isn't
     /// one yet), and `f` run on it.
     fn youtube<T>(

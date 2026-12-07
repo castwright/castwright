@@ -5,7 +5,9 @@
 //!
 //! **The overlay token** (#215) is a second, read-only token for overlay pages and browser
 //! sources. It reads stream events (`GET /stream-events`, `GET /stream-events/totals`), on-air
-//! data (`GET /data`, `GET /data/{key}`) and watches both over `/ws`; anything else is refused
+//! data (`GET /data`, `GET /data/{key}`) and the active theme's stylesheet
+//! (`GET /themes/active.css`, so overlay pages wear the streamer's look), and watches events,
+//! data and theme changes over `/ws`; anything else is refused
 //! with 403. So a leaked overlay URL can't switch scenes or go live. A viewer's message text
 //! only reaches an overlay that asks for it with `messages=1`.
 
@@ -75,6 +77,7 @@ fn overlay_may(req: &Request) -> bool {
             || path == "/stream-events/totals"
             || path == "/data"
             || path.starts_with("/data/")
+            || path == "/themes/active.css"
             || path == "/ws")
 }
 
