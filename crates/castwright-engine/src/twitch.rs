@@ -323,6 +323,18 @@ impl Api {
         )
     }
 
+    /// A Helix read with this sign-in's token, for the counts (#218).
+    pub fn helix_get(&self, path: &str, query: &[(&str, &str)]) -> Result<Reply, HelixError> {
+        helix_get(
+            &self.agent,
+            &self.endpoints.helix,
+            &self.client_id,
+            &self.token,
+            path,
+            query,
+        )
+    }
+
     /// The channel signed in as: its login name.
     pub fn login_name(&self) -> Result<String, String> {
         let me = self.get("users", &[("id", &self.broadcaster)])?;
@@ -456,6 +468,96 @@ pub fn create_subscription(
         "Twitch subscription: HTTP {status}: {}",
         api_error(&b, status)
     ))
+}
+
+/// A Helix answer, with what the rate-limit headers said.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub body: Value,
+    /// `Ratelimit-Remaining`: points left in the bucket.
+    pub remaining: Option<u64>,
+    /// How long until `Ratelimit-Reset` refills the bucket.
+    pub reset_in: Option<Duration>,
+}
+
+/// Why a Helix read failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelixError {
+    /// 401: the token was refused or lacks a scope. Twitch's own message, never the token.
+    Unauthorized(String),
+    /// 429: out of points until the bucket refills (`None` when Twitch didn't say when).
+    RateLimited(Option<Duration>),
+    /// Anything else: the network, Twitch's other errors.
+    Other(String),
+}
+
+impl std::fmt::Display for HelixError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HelixError::Unauthorized(m) => write!(f, "HTTP 401: {m}"),
+            HelixError::RateLimited(_) => write!(f, "HTTP 429: rate limited"),
+            HelixError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Seconds until the epoch second in `Ratelimit-Reset`.
+fn reset_in(epoch: u64) -> Duration {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Duration::from_secs(epoch.saturating_sub(now))
+}
+
+/// `GET {helix}/{path}?{query}` (#218), with a 401 and a 429 told apart from other errors and
+/// the rate-limit headers kept. Shared by the engine and the tests. The token is never in the
+/// error.
+pub fn helix_get(
+    agent: &ureq::Agent,
+    helix: &str,
+    client_id: &str,
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Reply, HelixError> {
+    let q: Vec<String> = query
+        .iter()
+        .map(|(k, v)| format!("{k}={}", enc(v)))
+        .collect();
+    let url = if q.is_empty() {
+        format!("{helix}/{path}")
+    } else {
+        format!("{helix}/{path}?{}", q.join("&"))
+    };
+    let mut resp = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Client-Id", client_id)
+        .call()
+        .map_err(|e| HelixError::Other(format!("Twitch {path}: {e}")))?;
+    let header = |name: &str| -> Option<u64> {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+    };
+    let remaining = header("ratelimit-remaining");
+    let reset = header("ratelimit-reset").map(reset_in);
+    let status = resp.status().as_u16();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    match status {
+        200..=299 => Ok(Reply {
+            body,
+            remaining,
+            reset_in: reset,
+        }),
+        401 => Err(HelixError::Unauthorized(api_error(&body, status))),
+        429 => Err(HelixError::RateLimited(reset)),
+        _ => Err(HelixError::Other(format!(
+            "Twitch {path}: HTTP {status}: {}",
+            api_error(&body, status)
+        ))),
+    }
 }
 
 /// An HTTP client for Twitch with the engine's timeouts.

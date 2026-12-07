@@ -17,5 +17,6 @@ pub mod supervisor;
 pub mod themes;
 pub mod tokens;
 pub mod twitch;
+pub mod twitch_counts;
 pub mod youtube;
 pub mod youtube_chat;
