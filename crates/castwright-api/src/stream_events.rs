@@ -3,8 +3,14 @@
 //! the engine's [`Store`] holds, for the desk's hit list and for overlays.
 //!
 //! - Events: `stream.event` (each new one), `stream.ack` (one ticked off or back on),
-//!   `stream.removed` (a moderator's removal, below) and `stream.totals` (after a change, at
-//!   most four a second).
+//!   `stream.removed` (a moderator's removal, below), `stream.linked` (below) and
+//!   `stream.totals` (after a change, at most four a second).
+//! - Gifts (#254): a gifted sub or membership is a `sub` or `member` event with
+//!   `gifted: true` and, once its gift is known, `gift_of: <the gift's id>`. Show it under that
+//!   gift, or as its own row when there's no such gift in the list. When recipients arrived
+//!   before their gift, the gift's `stream.event` is followed by `stream.linked`
+//!   {gift: id, recipients: [id…]}: set `gift_of` on those. Recipients never count toward the
+//!   totals or the leaderboards; the gift already does.
 //! - `stream.removed` {hidden: [id…], messages: [id…]}: drop the `hidden` events from the hit
 //!   list and every overlay, and drop the message text of the `messages` ones. It carries
 //!   engine ids only, never a name. Hidden events are never served again (`hello`,
@@ -267,6 +273,9 @@ impl AppState {
             usd_cents: None,
             message: p.message,
             gifter_total: None,
+            gifted: false,
+            gift_platform_id: None,
+            gift_of: None,
             test: true,
             ack: false,
             hidden: false,
@@ -300,16 +309,26 @@ impl AppState {
     /// Records `e` and tells everyone: `{"event": …}`, or `{"duplicate": true}` for a
     /// redelivery.
     pub(crate) fn record(&self, e: StreamEvent) -> Reply {
-        let recorded = self
-            .event_store()?
-            .lock()
-            .unwrap()
-            .record(e)
-            .map_err(store_error)?;
+        let (recorded, recipients) = {
+            let mut store = self.event_store()?.lock().unwrap();
+            let recorded = store.record(e).map_err(store_error)?;
+            // A new gift's recipients so far are the ones that came before it.
+            let recipients = match (&recorded, store.session()) {
+                (Recorded::New(e), Some(s)) if e.kind.is_gift() => s.recipients(e.id),
+                _ => Vec::new(),
+            };
+            (recorded, recipients)
+        };
         match recorded {
             Recorded::Duplicate => Ok(json!({ "duplicate": true })),
             Recorded::New(e) => {
                 self.emit("stream.event", event_json(&e, Role::Full));
+                if !recipients.is_empty() {
+                    self.emit(
+                        "stream.linked",
+                        json!({ "gift": e.id, "recipients": recipients }),
+                    );
+                }
                 if !e.test {
                     self.totals_changed();
                 }

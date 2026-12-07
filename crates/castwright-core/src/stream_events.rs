@@ -26,6 +26,19 @@
 //!   message is deleted, only text goes: the event with that id loses its message, or, when
 //!   no event has that id (Twitch's sub and bits events carry no chat id), every message of
 //!   that user's this stream does. Erring toward less text on air is the safe side.
+//! - **A gifted sub or membership names its gift** (#254). Each recipient is its own `sub`
+//!   (Twitch) or `member` (YouTube) event with `gifted: true`, and `gift_of` holds the engine
+//!   id of the `gift` or `member_gift` it came from. The link sits on the recipient, not as a
+//!   list on the gift, so every event stays as it was recorded except for that one field.
+//!   YouTube names the gift (`gift_platform_id`), so its link is exact. Twitch doesn't, so
+//!   the store links by tier and timing (see [`GIFT_WINDOW_SECS`] for the heuristic and its
+//!   limits). A recipient that comes before its gift is linked when the gift arrives, and
+//!   [`Session::recipients`] says which. A recipient with no gift found keeps `gift_of`
+//!   empty and shows as a row of its own. **Recipients never count**: not in the totals,
+//!   not per kind, not on either leaderboard, because the gift already counts them.
+//! - **A removal leaves links alone.** A hidden recipient is just one fewer row under its
+//!   gift. When the gifter is hidden their gift goes, but the recipients stay: they did
+//!   nothing, and a client shows a recipient whose gift it doesn't have as its own row.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -206,6 +219,18 @@ pub struct StreamEvent {
     /// `cumulative_total`; absent when anonymous or hidden).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gifter_total: Option<u64>,
+    /// A `sub` or `member` that someone else gifted to `user` (#254). It's never counted on
+    /// its own: the gift already is. See [`StreamEvent::gift_of`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gifted: bool,
+    /// On a gifted `sub` or `member`: the gift's own `platform_id`, when the platform names it
+    /// (YouTube's `associatedMembershipGiftingMessageId`). Twitch never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gift_platform_id: Option<String>,
+    /// On a gifted `sub` or `member`: the engine id of the `gift` or `member_gift` it came
+    /// from, once the store has found it. Set by the store only; see the module's rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gift_of: Option<u64>,
     /// A fake event from `stream-events.test`: shown, never counted.
     #[serde(default, skip_serializing_if = "is_false")]
     pub test: bool,
@@ -249,6 +274,11 @@ impl StreamEvent {
                 self.platform_id.as_deref().unwrap_or_default(),
                 MAX_PLATFORM_ID,
             ),
+            (
+                "gift_platform_id",
+                self.gift_platform_id.as_deref().unwrap_or_default(),
+                MAX_PLATFORM_ID,
+            ),
         ];
         if let Some(e) = names.iter().find_map(|(w, s, m)| too_long(w, s, *m)) {
             return Err(e);
@@ -258,6 +288,14 @@ impl StreamEvent {
                 "`at` must be an RFC 3339 time like 2026-12-06T20:00:00Z, not `{}`",
                 self.at
             ));
+        }
+        if (self.gifted || self.gift_platform_id.is_some())
+            && !matches!(self.kind, Kind::Sub | Kind::Member)
+        {
+            return Err("only a `sub` or a `member` can be `gifted`".into());
+        }
+        if self.gift_platform_id.is_some() && !self.gifted {
+            return Err("`gift_platform_id` needs `gifted: true`".into());
         }
         use Kind::*;
         let fits = match (&self.amount, self.kind) {
@@ -296,7 +334,48 @@ impl StreamEvent {
             _ => 1,
         }
     }
+
+    /// The tier or level name of a sub, membership or gift.
+    fn tier(&self) -> Option<&str> {
+        match &self.amount {
+            Some(Amount::Subs { tier, .. }) => tier.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether `recipient` (a gifted sub or member) could have come from this gift: the
+    /// platform's own link where it gives one, else Twitch's timing (see [`GIFT_WINDOW_SECS`]).
+    fn may_have_given(&self, recipient: &StreamEvent) -> bool {
+        if !self.kind.is_gift()
+            || self.platform != recipient.platform
+            || self.test != recipient.test
+        {
+            return false;
+        }
+        match &recipient.gift_platform_id {
+            Some(pid) => self.platform_id.as_deref() == Some(pid.as_str()),
+            None => {
+                recipient.platform == Platform::Twitch
+                    && self.tier() == recipient.tier()
+                    && match (parse_rfc3339(&self.at), parse_rfc3339(&recipient.at)) {
+                        (Some(g), Some(r)) => (r - g).abs() <= GIFT_WINDOW_SECS,
+                        _ => false,
+                    }
+            }
+        }
+    }
 }
+
+/// How far apart, in seconds, a Twitch gift and a gifted sub may be and still be linked.
+///
+/// Twitch sends a `channel.subscription.gift` (the gifter, a total and a tier) and then one
+/// `channel.subscribe` with `is_gift: true` per recipient, which names no gifter. So on Twitch a
+/// recipient is linked by timing: to the oldest gift with the same tier, within this many
+/// seconds either side (by the messages' timestamps), that still has room (fewer recipients
+/// linked than its total). The limits: two gifts of the same tier close together may swap
+/// recipients if Twitch interleaves them; a recipient more than this late stays unlinked; and a
+/// gift whose recipients never all arrive just has fewer under it.
+pub const GIFT_WINDOW_SECS: i64 = 30;
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -320,6 +399,45 @@ fn looks_like_rfc3339(s: &str) -> bool {
         && digits(14..16)
         && b[16] == b':'
         && digits(17..19)
+}
+
+/// An RFC 3339 time (as [`looks_like_rfc3339`] takes it) as seconds since the Unix epoch, with
+/// any offset applied and fractions dropped.
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    if !looks_like_rfc3339(s) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let secs = n(11..13)? * 3_600 + n(14..16)? * 60 + n(17..19)?;
+    let mut rest = &s[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        rest = frac.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let (h, mm) = rest[1..].split_once(':')?;
+            if h.len() != 2 || mm.len() != 2 {
+                return None;
+            }
+            sign * (h.parse::<i64>().ok()? * 3_600 + mm.parse::<i64>().ok()? * 60)
+        }
+    };
+    // Days since 1970-01-01 from a civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + secs - offset)
 }
 
 /// Seconds since the Unix epoch as RFC 3339 UTC, to the second.
@@ -497,10 +615,10 @@ impl Session {
         true
     }
 
-    /// Adds an event to the totals and the leaderboard: never a test, and a hidden one only to
-    /// the totals.
+    /// Adds an event to the totals and the leaderboard: never a test or a gifted sub (its gift
+    /// is counted), and a hidden one only to the totals.
     fn count(&mut self, e: &StreamEvent) {
-        if !e.test {
+        if !e.test && !e.gifted {
             self.totals.add(e);
             if e.kind.is_gift() && !e.hidden {
                 self.add_gift(e);
@@ -582,6 +700,70 @@ impl Session {
             // Keep the latest display name: people rename.
             g.display = e.user.shown().to_owned();
         }
+    }
+
+    /// How many recipients are linked to the gift with engine id `gift`.
+    fn linked(&self, gift: u64) -> u64 {
+        self.events
+            .iter()
+            .filter(|e| e.gift_of == Some(gift))
+            .count() as u64
+    }
+
+    /// The gift a new gifted sub or member came from, if it's here already: the oldest one that
+    /// may have given it and, when linked by timing, still has room.
+    fn gift_for(&self, recipient: &StreamEvent) -> Option<u64> {
+        if !recipient.gifted {
+            return None;
+        }
+        let exact = recipient.gift_platform_id.is_some();
+        self.events
+            .iter()
+            .find(|g| g.may_have_given(recipient) && (exact || self.linked(g.id) < g.gift_count()))
+            .map(|g| g.id)
+    }
+
+    /// The earlier gifted subs or members a new gift claims (they arrived first), oldest
+    /// first; up to its count when linked by timing.
+    fn recipients_for(&self, gift: &StreamEvent) -> Vec<u64> {
+        if !gift.kind.is_gift() {
+            return Vec::new();
+        }
+        let mut room = gift.gift_count();
+        let mut out = Vec::new();
+        for r in &self.events {
+            if !r.gifted || r.gift_of.is_some() || !gift.may_have_given(r) {
+                continue;
+            }
+            if r.gift_platform_id.is_none() {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
+            }
+            out.push(r.id);
+        }
+        out
+    }
+
+    /// Links earlier recipients to `gift`.
+    fn link(&mut self, gift: u64, recipients: &[u64]) {
+        for e in self
+            .events
+            .iter_mut()
+            .filter(|e| e.gifted && recipients.contains(&e.id))
+        {
+            e.gift_of = Some(gift);
+        }
+    }
+
+    /// The engine ids of the recipients linked to the gift with engine id `gift`, oldest first.
+    pub fn recipients(&self, gift: u64) -> Vec<u64> {
+        self.events
+            .iter()
+            .filter(|e| e.gift_of == Some(gift))
+            .map(|e| e.id)
+            .collect()
     }
 
     fn ack(&mut self, id: u64, ack: bool) -> bool {
@@ -715,11 +897,23 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> StreamEventError + '_ {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Line {
-    Open { at_ms: u64 },
+    Open {
+        at_ms: u64,
+    },
     Event(Box<StreamEvent>),
-    Ack { id: u64, ack: bool },
+    Ack {
+        id: u64,
+        ack: bool,
+    },
     Remove(Box<Removal>),
-    Close { at_ms: u64 },
+    /// Recipients that arrived before their gift, linked when it came.
+    Link {
+        gift: u64,
+        recipients: Vec<u64>,
+    },
+    Close {
+        at_ms: u64,
+    },
 }
 
 struct OpenSession {
@@ -810,6 +1004,9 @@ impl Store {
                 Ok(Line::Remove(r)) => {
                     session.remove(&r);
                 }
+                Ok(Line::Link { gift, recipients }) => {
+                    session.link(gift, &recipients);
+                }
                 Ok(Line::Close { .. }) => session.closed = true,
                 Err(_) => self.replay.skipped_lines += 1,
             }
@@ -869,6 +1066,7 @@ impl Store {
         e.ack = false;
         e.hidden = false;
         e.message_removed = false;
+        e.gift_of = None;
         let Some(open) = self.current.as_mut() else {
             if e.test {
                 e.id = self.next_id;
@@ -881,13 +1079,29 @@ impl Store {
             return Ok(Recorded::Duplicate);
         }
         e.id = self.next_id;
+        e.gift_of = open.session.gift_for(&e);
         append(
             &mut open.file,
             &open.path,
             &Line::Event(Box::new(e.clone())),
         )?;
         self.next_id += 1;
+        let earlier = open.session.recipients_for(&e);
         open.session.apply(e.clone());
+        // The gift is on disk already; a lost link line only leaves recipients unlinked.
+        if !earlier.is_empty()
+            && append(
+                &mut open.file,
+                &open.path,
+                &Line::Link {
+                    gift: e.id,
+                    recipients: earlier.clone(),
+                },
+            )
+            .is_ok()
+        {
+            open.session.link(e.id, &earlier);
+        }
         Ok(Recorded::New(Box::new(e)))
     }
 
@@ -987,6 +1201,9 @@ mod tests {
             usd_cents: None,
             message: None,
             gifter_total: None,
+            gifted: false,
+            gift_platform_id: None,
+            gift_of: None,
             test: false,
             ack: false,
             hidden: false,
@@ -1692,5 +1909,247 @@ mod tests {
                 viewers: 120
             }]
         );
+    }
+
+    // ---------- gift recipients (#254) ----------
+
+    fn at(secs: u64) -> String {
+        rfc3339(1_765_051_200 + secs)
+    }
+
+    fn tier1(e: StreamEvent, secs: u64) -> StreamEvent {
+        let count = match e.amount {
+            Some(Amount::Subs { count, .. }) => count,
+            _ => 1,
+        };
+        StreamEvent {
+            at: at(secs),
+            amount: Some(Amount::Subs {
+                count,
+                tier: Some("Tier 1".into()),
+            }),
+            ..e
+        }
+    }
+
+    /// A gifted sub (Twitch) or membership (YouTube) for `name`.
+    fn recipient(platform: Platform, pid: &str, name: &str, gift: Option<&str>) -> StreamEvent {
+        let kind = match platform {
+            Platform::Youtube => Kind::Member,
+            _ => Kind::Sub,
+        };
+        StreamEvent {
+            amount: Some(Amount::Subs {
+                count: 1,
+                tier: None,
+            }),
+            gifted: true,
+            gift_platform_id: gift.map(str::to_owned),
+            ..ev(platform, kind, pid, user(name))
+        }
+    }
+
+    fn rec(s: &mut Store, e: StreamEvent) -> StreamEvent {
+        match s.record(e).unwrap() {
+            Recorded::New(e) => *e,
+            Recorded::Duplicate => panic!("not a duplicate"),
+        }
+    }
+
+    #[test]
+    fn a_twitch_gift_takes_the_recipients_that_follow_up_to_its_total() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let g = rec(
+            &mut s,
+            tier1(gift(Platform::Twitch, "g", user("Gifter"), 3), 0),
+        );
+        let r: Vec<_> = (1..=4)
+            .map(|i| {
+                let e = recipient(Platform::Twitch, &format!("r{i}"), &format!("R{i}"), None);
+                rec(&mut s, tier1(e, i))
+            })
+            .collect();
+        let links: Vec<_> = r.iter().map(|e| e.gift_of).collect();
+        assert_eq!(
+            links,
+            [Some(g.id), Some(g.id), Some(g.id), None],
+            "three fit; the fourth finds the gift full"
+        );
+        let session = s.session().unwrap();
+        assert_eq!(session.recipients(g.id), [r[0].id, r[1].id, r[2].id]);
+        // Counted once, by the gift.
+        let t = &session.totals;
+        assert_eq!(t.gifts, 3);
+        assert_eq!(t.counts.get(&Kind::Sub), None, "recipients never count");
+        assert_eq!(t.counts[&Kind::Gift], 1);
+        assert_eq!(t.usd_cents, 0);
+        assert_eq!(session.leaderboard()[0].count, 3);
+        assert_eq!(session.leaderboard().len(), 1, "recipients aren't gifters");
+        assert_eq!(s.all_time()[0].count, 3);
+    }
+
+    #[test]
+    fn a_twitch_recipient_with_no_gift_in_the_window_stays_unlinked() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let g = rec(
+            &mut s,
+            tier1(gift(Platform::Twitch, "g", user("Gifter"), 5), 0),
+        );
+        let late = recipient(Platform::Twitch, "late", "Late", None);
+        let late = rec(&mut s, tier1(late, GIFT_WINDOW_SECS as u64 + 1));
+        assert_eq!(late.gift_of, None, "too late for the gift");
+        let mut tier3 = tier1(recipient(Platform::Twitch, "t3", "Tier3", None), 1);
+        tier3.amount = Some(Amount::Subs {
+            count: 1,
+            tier: Some("Tier 3".into()),
+        });
+        assert_eq!(rec(&mut s, tier3).gift_of, None, "another tier");
+        let yt = tier1(recipient(Platform::Youtube, "y", "Y", None), 1);
+        assert_eq!(rec(&mut s, yt).gift_of, None, "another platform");
+        let mut test = tier1(recipient(Platform::Twitch, "t", "T", None), 1);
+        test.test = true;
+        assert_eq!(rec(&mut s, test).gift_of, None, "tests only link to tests");
+        // Alone, with no gift at all, it's a row of its own and still not counted.
+        assert!(s.session().unwrap().recipients(g.id).is_empty());
+        assert_eq!(s.session().unwrap().totals.counts.get(&Kind::Sub), None);
+    }
+
+    #[test]
+    fn two_twitch_gifts_fill_in_order_and_early_recipients_join_their_gift() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        // Twitch sometimes sends a recipient before its gift.
+        let early = rec(
+            &mut s,
+            tier1(recipient(Platform::Twitch, "r0", "Early", None), 0),
+        );
+        assert_eq!(early.gift_of, None);
+        let a = rec(&mut s, tier1(gift(Platform::Twitch, "a", user("A"), 2), 1));
+        let b = rec(&mut s, tier1(gift(Platform::Twitch, "b", user("B"), 2), 2));
+        let r: Vec<_> = (3..=5)
+            .map(|i| {
+                let e = recipient(Platform::Twitch, &format!("r{i}"), &format!("R{i}"), None);
+                rec(&mut s, tier1(e, i))
+            })
+            .collect();
+        assert_eq!(
+            r.iter().map(|e| e.gift_of).collect::<Vec<_>>(),
+            [Some(a.id), Some(b.id), Some(b.id)],
+            "the oldest gift with room first"
+        );
+        let session = s.session().unwrap();
+        assert_eq!(session.recipients(a.id), [early.id, r[0].id]);
+        assert_eq!(session.recipients(b.id), [r[1].id, r[2].id]);
+        assert_eq!(session.totals.gifts, 4);
+        // The late link was written down: a restart keeps it.
+        drop(s);
+        let s = Store::open(&d.0).unwrap();
+        let session = s.session().unwrap();
+        assert_eq!(session.recipients(a.id), [early.id, r[0].id]);
+        assert_eq!(session.recipients(b.id), [r[1].id, r[2].id]);
+        assert_eq!(session.totals.gifts, 4);
+        assert_eq!(session.totals.counts.get(&Kind::Sub), None);
+    }
+
+    #[test]
+    fn a_youtube_recipient_links_to_its_named_gift_exactly() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let g = rec(&mut s, gift(Platform::Youtube, "M6", user("Gifter"), 2));
+        let other = rec(&mut s, gift(Platform::Youtube, "M7", user("Other"), 2));
+        // Far outside Twitch's window, and more than the count: exact links don't care.
+        let r: Vec<_> = (1..=3)
+            .map(|i| {
+                let mut e = recipient(Platform::Youtube, &format!("r{i}"), "R", Some("M6"));
+                e.at = at(600 * i);
+                rec(&mut s, e)
+            })
+            .collect();
+        assert!(r.iter().all(|e| e.gift_of == Some(g.id)));
+        assert!(s.session().unwrap().recipients(other.id).is_empty());
+        // Named but not here yet: linked when the gift comes, never to another gift.
+        let early = rec(
+            &mut s,
+            recipient(Platform::Youtube, "r9", "Early", Some("M9")),
+        );
+        assert_eq!(early.gift_of, None);
+        let unnamed = rec(&mut s, recipient(Platform::Youtube, "rx", "X", None));
+        assert_eq!(unnamed.gift_of, None, "no timing guesses on YouTube");
+        let late = rec(&mut s, gift(Platform::Youtube, "M9", user("Late"), 1));
+        assert_eq!(s.session().unwrap().recipients(late.id), [early.id]);
+        let t = &s.session().unwrap().totals;
+        assert_eq!(t.gifts, 5);
+        assert_eq!(t.counts.get(&Kind::Member), None);
+        assert_eq!(t.session_counts()[2], (keys::SESSION_MEMBERS, 0));
+    }
+
+    #[test]
+    fn removals_leave_links_alone() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let g = rec(
+            &mut s,
+            tier1(gift(Platform::Twitch, "g", user("Gifter"), 2), 0),
+        );
+        let r1 = rec(
+            &mut s,
+            tier1(recipient(Platform::Twitch, "r1", "R1", None), 1),
+        );
+        let r2 = rec(
+            &mut s,
+            tier1(recipient(Platform::Twitch, "r2", "R2", None), 2),
+        );
+        let gone = s.remove(&clear(Platform::Twitch, user("R1"))).unwrap();
+        assert_eq!(gone.hidden, [r1.id], "only the recipient's own row");
+        let gone = s.remove(&clear(Platform::Twitch, user("Gifter"))).unwrap();
+        assert_eq!(gone.hidden, [g.id], "the gift goes; its recipients stay");
+        let session = s.session().unwrap();
+        let r2 = session.events.iter().find(|e| e.id == r2.id).unwrap();
+        assert!(!r2.hidden);
+        assert_eq!(r2.gift_of, Some(g.id), "a client shows it as its own row");
+        assert_eq!(session.recipients(g.id), [r1.id, r2.id]);
+        assert_eq!(session.totals.gifts, 2, "the money was real");
+        assert!(session.leaderboard().is_empty());
+    }
+
+    #[test]
+    fn only_subs_and_members_are_gifted_and_the_store_sets_the_link() {
+        let mut e = recipient(Platform::External, "x", "X", Some("g1"));
+        assert_eq!(e.validate(), Ok(()));
+        e.kind = Kind::Cheer;
+        assert!(e.validate().is_err());
+        let mut e = recipient(Platform::External, "x", "X", Some("g1"));
+        e.gifted = false;
+        assert!(e.validate().is_err(), "a gift id needs gifted");
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let mut forged = recipient(Platform::Twitch, "f", "F", None);
+        forged.gift_of = Some(99);
+        assert_eq!(rec(&mut s, forged).gift_of, None);
+        let json =
+            serde_json::to_value(recipient(Platform::Youtube, "r", "R", Some("M6"))).unwrap();
+        assert_eq!(json["gifted"], true);
+        assert_eq!(json["gift_platform_id"], "M6");
+        let plain = serde_json::to_value(cheer("c", 1)).unwrap();
+        assert!(plain.get("gifted").is_none() && plain.get("gift_of").is_none());
+    }
+
+    #[test]
+    fn times_parse_with_offsets_and_fractions() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339(&rfc3339(1_765_051_200)), Some(1_765_051_200));
+        assert_eq!(
+            parse_rfc3339("2026-12-06T09:00:01.123456789+00:00"),
+            parse_rfc3339("2026-12-06T09:00:01Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-06T01:00:01-08:00"),
+            parse_rfc3339("2026-12-06T09:00:01Z")
+        );
+        assert_eq!(parse_rfc3339("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(parse_rfc3339("not a time"), None);
+        assert_eq!(parse_rfc3339("2026-12-06T09:00:01+0800"), None);
     }
 }
