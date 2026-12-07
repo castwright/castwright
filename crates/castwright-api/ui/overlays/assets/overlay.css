@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Shared by every overlay page. Values come from the active theme (/themes/active.css);
+   these fallbacks only show if it can't be read. */
+:root {
+  --cw-overlay-bg: rgba(16, 18, 24, 0.72);
+  --cw-overlay-fg: #f4f5f7;
+  --cw-overlay-accent: #7c9cff;
+  --cw-twitch: #9146ff;
+  --cw-youtube: #ff0000;
+  --cw-font-overlay: system-ui, sans-serif;
+}
+
+html, body {
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+body.cw-overlay {
+  color: var(--cw-overlay-fg);
+  font-family: var(--cw-font-overlay);
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+[hidden] { display: none !important; }
+
+@keyframes cw-enter {
+  from { opacity: 0; transform: translateX(-12px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

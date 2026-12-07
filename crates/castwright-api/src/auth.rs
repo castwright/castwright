@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The API token. Clients send it as `Authorization: Bearer <token>`, or as `?token=<token>`
 //! where they can't set headers (a browser's WebSocket). `/health` and the control page itself
-//! are open; the page reads the token from its URL fragment, which browsers never send.
+//! are open; the page reads the token from its URL fragment, which browsers never send. So
+//! are the overlay pages' scripts and stylesheets (`/overlays/assets/`): built in, the same
+//! for everyone, no secrets.
 //!
 //! **The overlay token** (#215) is a second, read-only token for overlay pages and browser
 //! sources. It reads stream events (`GET /stream-events`, `GET /stream-events/totals`), on-air
 //! data (`GET /data`, `GET /data/{key}`) and the active theme's stylesheet
-//! (`GET /themes/active.css`, so overlay pages wear the streamer's look), and watches events,
+//! (`GET /themes/active.css`, so overlay pages wear the streamer's look), loads the overlay
+//! pages themselves (`GET /overlays/<name>`, [`crate::overlays`]), and watches events,
 //! data and theme changes over `/ws`; anything else is refused
 //! with 403. So a leaked overlay URL can't switch scenes or go live. A viewer's message text
 //! only reaches an overlay that asks for it with `messages=1`.
@@ -19,7 +22,10 @@ use axum::response::{IntoResponse, Response};
 use crate::{ApiError, AppState};
 
 fn is_open(path: &str) -> bool {
-    path == "/health" || path == "/" || path.starts_with("/ui/")
+    path == "/health"
+        || path == "/"
+        || path.starts_with("/ui/")
+        || path.starts_with("/overlays/assets/")
 }
 
 /// The token a request carries, if any.
@@ -78,6 +84,8 @@ fn overlay_may(req: &Request) -> bool {
             || path == "/data"
             || path.starts_with("/data/")
             || path == "/themes/active.css"
+            || path == "/overlays"
+            || path.starts_with("/overlays/")
             || path == "/ws")
 }
 

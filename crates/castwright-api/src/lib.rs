@@ -7,6 +7,7 @@
 mod auth;
 pub mod obs;
 mod obs_edit;
+pub mod overlays;
 mod preview;
 pub mod shm;
 pub mod stats;
@@ -1368,6 +1369,7 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route("/ws", get(ws::upgrade))
+        .merge(overlays::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
