@@ -332,6 +332,9 @@ pub(crate) struct AppState {
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
     catalog: Arc<Catalog>,
     themes_dir: Option<Arc<std::path::Path>>,
+    /// The active theme's id: what overlays wear (`GET /themes/active.css`). Kept in the
+    /// themes folder's `.active` file when there is a folder.
+    active_theme: Arc<std::sync::Mutex<String>>,
 }
 
 /// A theme to check or install: the id it would be saved under and the file's text.
@@ -841,7 +844,42 @@ impl AppState {
     /// `GET /themes`: every theme, with why it isn't usable when it isn't.
     fn themes(&self) -> serde_json::Value {
         let themes: Vec<_> = self.theme_entries().iter().map(|e| e.listing()).collect();
-        serde_json::json!({ "themes": themes })
+        serde_json::json!({ "themes": themes, "active": self.active_id() })
+    }
+
+    fn active_id(&self) -> String {
+        self.active_theme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `GET /themes/active` and `themes.active`: the active theme's id.
+    fn theme_active(&self) -> Reply {
+        Ok(serde_json::json!({ "id": self.active_id() }))
+    }
+
+    /// `POST /themes/active` and `themes.use`: make a valid theme the active one, the look
+    /// overlays wear. Every client, overlays included, hears `themes.active`.
+    fn theme_use(&self, id: &str) -> Reply {
+        let entry = self.theme_entry(id)?;
+        if let Err(why) = &entry.theme {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("theme `{id}` isn't valid: {}", why.join("; ")),
+            ));
+        }
+        if let Some(dir) = self.themes_dir.as_deref() {
+            castwright_core::theme::write_active(dir, id).map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("couldn't save the active theme: {e}"),
+                )
+            })?;
+        }
+        *self.active_theme.lock().unwrap_or_else(|e| e.into_inner()) = id.to_string();
+        self.emit("themes.active", serde_json::json!({ "id": id }));
+        self.theme_active()
     }
 
     /// A theme by id: the first with it, so a user file that takes a built-in's name (listed
@@ -903,11 +941,16 @@ impl AppState {
             ApiError::new(code, upper_first(&e.to_string()))
         })?;
         self.emit("themes.changed", serde_json::json!({ "id": t.id }));
+        if t.id == self.active_id() {
+            // Overlays don't hear `themes.changed`; this tells them to fetch the new look.
+            self.emit("themes.active", serde_json::json!({ "id": t.id }));
+        }
         self.theme_get(&t.id)
     }
 
     /// `GET /themes/<id>.css`: a valid theme as a stylesheet of `--cw-*` variables, or
-    /// `GET /themes/<id>.cwtheme.toml`: the file as written, to share.
+    /// `GET /themes/<id>.cwtheme.toml`: the file as written, to share. `GET /themes/active.css`
+    /// is the active theme, or its base built-in if that theme has broken since.
     fn theme_file(&self, file: &str) -> Result<axum::response::Response, ApiError> {
         use axum::response::IntoResponse;
         if let Some(id) = file.strip_suffix(castwright_core::theme::EXTENSION) {
@@ -944,6 +987,23 @@ impl AppState {
             )
         })?;
         let entries = self.theme_entries();
+        let css = |css: String| {
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                    (axum::http::header::CACHE_CONTROL, "no-cache"),
+                    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                css,
+            )
+                .into_response()
+        };
+        if id == "active" {
+            return Ok(css(castwright_core::theme::active_css(
+                &entries,
+                &self.active_id(),
+            )));
+        }
         // The first with this id: built-ins come first, so a user file that takes a
         // built-in's name (listed as invalid) never replaces it.
         let entry = entries
@@ -956,15 +1016,7 @@ impl AppState {
                 format!("theme `{id}` isn't valid: {}", why.join("; ")),
             )
         })?;
-        Ok((
-            [
-                (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
-                (axum::http::header::CACHE_CONTROL, "no-cache"),
-                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            theme.to_css(),
-        )
-            .into_response())
+        Ok(css(theme.to_css()))
     }
 
     /// Peaks only, for meters.
@@ -1037,6 +1089,13 @@ impl Api {
                 stream_events: controls.stream_events,
                 totals_throttle: Arc::default(),
                 catalog: Arc::new(controls.catalog),
+                active_theme: Arc::new(std::sync::Mutex::new(
+                    controls
+                        .themes_dir
+                        .as_deref()
+                        .and_then(castwright_core::theme::read_active)
+                        .unwrap_or_else(|| "dark".into()),
+                )),
                 themes_dir: controls.themes_dir.map(Arc::from),
             },
         }
@@ -1248,6 +1307,14 @@ fn native_router(state: AppState) -> Router {
             post(
                 |State(s): State<AppState>, Json(req): Json<ThemeText>| async move {
                     s.theme_install(&req).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/themes/active",
+            get(|State(s): State<AppState>| async move { s.theme_active().map(Json) }).post(
+                |State(s): State<AppState>, Json(req): Json<ws::IdParams>| async move {
+                    s.theme_use(&req.id).map(Json)
                 },
             ),
         )

@@ -34,10 +34,16 @@ on-live = "#ffffff"
 meter-ok = "#2fb46c"
 meter-warn = "#f0a020"
 meter-hot = "#e5484d"
+overlay-bg = "rgba(16, 16, 20, .78)"
+overlay-fg = "#ffffff"
+overlay-accent = "#8fb0ff"
+twitch = "#9146ff"
+youtube = "#ff0000"
 
 [fonts]
 ui = ["Inter", "Avenir", "Helvetica", "Arial", "sans-serif"]
 mono = ["ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"]
+overlay = ["Inter", "Avenir", "Helvetica", "Arial", "sans-serif"]
 
 [radii]
 panel = "8px"
