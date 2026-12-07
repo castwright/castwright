@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.19](https://github.com/castwright/castwright/compare/v0.1.18...v0.1.19) (2026-12-07)
+
+
+### Features
+
+* **overlays:** alert box with an engine-side queue, pause, skip and replay ([07f043a](https://github.com/castwright/castwright/commit/07f043ab0492a74ac99d72d0ef506459a2d8fd17))
+
 ## [0.1.18](https://github.com/castwright/castwright/compare/v0.1.17...v0.1.18) (2026-12-07)
 
 
