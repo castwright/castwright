@@ -153,6 +153,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         editor: Some(Arc::new(editing())),
         layouts: None,
         stream_info: None,
+        accounts: None,
         data: Some(Arc::new(castwright_core::data::DataStore::default())),
         program_shm: None,
         token: token.map(Into::into),

@@ -2,6 +2,7 @@
 //! The Castwright engine's internals: the supervisor that keeps units running and the stats
 //! sampler. The binary in `main.rs` wires them to the config, the media layer and the API.
 
+pub mod accounts;
 pub mod api_token;
 pub mod data_feed;
 pub mod eventsub;

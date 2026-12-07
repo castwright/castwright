@@ -433,6 +433,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .with_presets(config.presets.clone(), Some(data.clone()))
             .with_youtube_pending(youtube_pending.clone()),
     );
+    // Sign-ins started from the desk (#270). The client ID is the config's or the stored one.
+    let accounts = Arc::new(castwright_engine::accounts::Accounts::new(
+        platforms.clone(),
+        castwright_engine::accounts::Accounts::config_client_id(&config.extra),
+    ));
     // Every YouTube call counts against the day's quota, the live chat reader's too (#219).
     castwright_engine::youtube_chat::share_ledger(castwright_engine::youtube_chat::Ledger::open(
         stream_events_dir().map(|d| d.with_file_name("youtube-quota.json")),
@@ -504,6 +509,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let platforms = platforms.clone();
         let eventsub = eventsub.clone();
         let twitch_counts = twitch_counts.clone();
+        let accounts = accounts.clone();
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -535,10 +541,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut report =
                     serde_json::json!({ "units": units, "stats": sampler.sample(now) });
-                // What the Twitch sign-in can do, once it has connected (never waits on it).
-                if let Some(access) = platforms.twitch_events() {
-                    report["platforms"] = serde_json::json!({ "twitch": access.to_json() });
-                }
+                // The Twitch sign-in: who, its scopes, what events can read (never waits on
+                // Twitch), and a sign-in waiting for approval.
+                report["platforms"] = serde_json::json!({ "twitch": platforms.twitch_status() });
+                report["platforms"]["twitch"]["sign_in"] = accounts
+                    .waiting_json("twitch")
+                    .unwrap_or(serde_json::Value::Null);
                 if let Some(client) = eventsub.get() {
                     report["platforms"]["twitch"]["eventsub"] = client.status_json();
                 }
@@ -597,6 +605,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ),
             ))),
             stream_info: Some(platforms),
+            accounts: Some(accounts),
             data: Some(data.clone()),
             program_shm,
             token: Some(token),

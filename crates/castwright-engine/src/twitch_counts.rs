@@ -46,6 +46,10 @@ pub trait Helix: Send + Sync + 'static {
     fn broadcaster(&self) -> Result<String, HelixError>;
     /// One Helix read. Blocks.
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Reply, HelixError>;
+    /// Bumps on each new sign-in (#270): everything is read again for whoever signed in.
+    fn sign_ins(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
 }
 
 impl Helix for crate::stream_info::Platforms {
@@ -68,6 +72,10 @@ impl Helix for crate::stream_info::Platforms {
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Reply, HelixError> {
         self.twitch_helix_get(path, query)
+    }
+
+    fn sign_ins(&self) -> Option<watch::Receiver<u64>> {
+        Some(crate::stream_info::Platforms::sign_ins(self))
     }
 }
 
@@ -323,6 +331,10 @@ async fn run(ctx: Arc<Ctx>) {
     if let Some(s) = sessions.as_mut() {
         s.borrow_and_update();
     }
+    let mut sign_ins = ctx.helix.sign_ins();
+    if let Some(r) = sign_ins.as_mut() {
+        r.borrow_and_update();
+    }
     let mut broadcaster: Option<String> = None;
     let mut due = Due::all(Instant::now());
     let mut backoff = cfg.backoff;
@@ -337,6 +349,11 @@ async fn run(ctx: Arc<Ctx>) {
                     }
                     _ => {}
                 }
+            }
+            _ = crate::eventsub::signed_in(&mut sign_ins) => {
+                debug!("new Twitch sign-in; reading the Twitch counts again");
+                broadcaster = None;
+                due = Due::all(Instant::now());
             }
             _ = session_tick(&mut sessions) => {
                 debug!("EventSub has a new socket; reading the Twitch counts again");

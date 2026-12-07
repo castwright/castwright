@@ -431,3 +431,65 @@ async fn a_rate_limit_backs_off_until_the_bucket_refills() {
     assert_eq!(s.message, None);
     assert!(s.errors >= 2);
 }
+
+/// Helix that isn't signed in until the test says so on its watch (#270).
+struct LateHelix {
+    inner: FakeHelix,
+    signed_in: std::sync::atomic::AtomicBool,
+    sign_ins: tokio::sync::watch::Sender<u64>,
+}
+
+impl Helix for LateHelix {
+    fn ready(&self) -> Result<(), String> {
+        if self.signed_in.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("not signed in to Twitch".into())
+        }
+    }
+    fn broadcaster(&self) -> Result<String, HelixError> {
+        self.inner.broadcaster()
+    }
+    fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Reply, HelixError> {
+        self.inner.get(path, query)
+    }
+    fn sign_ins(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.sign_ins.subscribe())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_sign_in_is_read_at_once() {
+    let world: Shared = Arc::default();
+    let base = fake(world.clone());
+    let data = Arc::new(DataStore::default());
+    let counts = TwitchCounts::new();
+    let helix = Arc::new(LateHelix {
+        inner: FakeHelix {
+            base,
+            agent: http_agent(),
+        },
+        signed_in: false.into(),
+        sign_ins: tokio::sync::watch::channel(0).0,
+    });
+    let _task = counts.spawn(
+        Config {
+            // Far longer than the test: only the sign-in signal can wake it.
+            wait_ready: Duration::from_secs(600),
+            ..quick()
+        },
+        helix.clone(),
+        data.clone(),
+        None,
+    );
+    wait_for(&counts, "waiting for a sign-in", |s| s.state == "waiting").await;
+    assert_eq!(reads(&world, "/helix/streams"), 0);
+    helix
+        .signed_in
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    helix.sign_ins.send_modify(|n| *n += 1);
+    wait_for(&counts, "the first read", |_| {
+        value(&data, keys::VIEWERS_TWITCH).is_some()
+    })
+    .await;
+}

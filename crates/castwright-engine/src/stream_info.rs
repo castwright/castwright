@@ -28,6 +28,21 @@ pub struct Platforms {
     /// A YouTube change made while no broadcast was waiting: going live applies it to the
     /// broadcast it finds or creates.
     youtube_pending: PendingYouTube,
+    /// Whether a Twitch sign-in is stored, as last looked (`None` before the first look), so
+    /// `status` can say without asking the keyring every second.
+    twitch_stored: Mutex<Option<bool>>,
+    /// Bumps on each new Twitch sign-in, so EventSub and the counts pick it up at once.
+    sign_ins: tokio::sync::watch::Sender<u64>,
+    /// How to sign in to Twitch and whether a sign-in is stored. `None`: the keyring and
+    /// Twitch itself. Tests point it elsewhere ([`Self::with_twitch`]).
+    twitch_source: Option<TwitchSource>,
+}
+
+/// Signs in to Twitch, and says whether there's a sign-in stored.
+#[derive(Clone)]
+pub struct TwitchSource {
+    pub connect: Arc<dyn Fn() -> Result<twitch::Api, String> + Send + Sync>,
+    pub stored: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A YouTube change kept for the next go-live's broadcast, shared with whatever goes live.
@@ -79,6 +94,19 @@ impl Platforms {
 
     fn youtube_output(&self) -> Option<(String, String)> {
         self.youtube_output.lock().unwrap().clone()
+    }
+
+    /// Sign in to Twitch through `source` instead of the keyring.
+    pub fn with_twitch(mut self, source: TwitchSource) -> Self {
+        self.twitch_source = Some(source);
+        self
+    }
+
+    fn twitch_stored(&self) -> bool {
+        match &self.twitch_source {
+            Some(s) => (s.stored)(),
+            None => twitch::stored_client_id().is_some(),
+        }
     }
 
     /// Keep YouTube changes made before there's a broadcast in `pending`, for going live.
@@ -140,7 +168,10 @@ impl Platforms {
     }
 
     fn twitch<T>(&self, f: impl Fn(&twitch::Api) -> Result<T, String>) -> Result<T, String> {
-        with(&self.twitch, twitch::Api::connect, f)
+        match &self.twitch_source {
+            Some(s) => with(&self.twitch, || (s.connect)(), f),
+            None => with(&self.twitch, twitch::Api::connect, f),
+        }
     }
 
     /// Whether the Twitch sign-in can read stream events, as last checked: `None` when not
@@ -153,11 +184,47 @@ impl Platforms {
             .map(|api| api.event_access().clone())
     }
 
+    /// `status.platforms.twitch` (#270): whether signed in (`null` before the first look),
+    /// the account name and granted scopes once connected, and what events can read. Never
+    /// touches the network or the keyring.
+    pub fn twitch_status(&self) -> Value {
+        let slot = self.twitch.lock().unwrap();
+        let Some(api) = slot.as_ref() else {
+            return json!({
+                "signed_in": *self.twitch_stored.lock().unwrap(),
+                "account": null,
+                "scopes": [],
+            });
+        };
+        let mut v = api.event_access().to_json();
+        v["signed_in"] = json!(true);
+        v["account"] = json!(api.account());
+        v["scopes"] = json!(api.scopes());
+        v
+    }
+
+    /// A new Twitch sign-in was stored: the next call signs in with it, and EventSub and the
+    /// counts are told.
+    pub fn twitch_signed_in(&self) {
+        *self.twitch.lock().unwrap() = None;
+        *self.twitch_stored.lock().unwrap() = Some(true);
+        self.sign_ins.send_modify(|n| *n += 1);
+    }
+
+    /// Bumps each time [`Self::twitch_signed_in`] runs.
+    pub fn sign_ins(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.sign_ins.subscribe()
+    }
+
     /// Connect to Twitch if signed in and not connected yet, so [`Self::twitch_events`] has
     /// an answer. Blocks. `None` when not signed in or Twitch can't be reached (stream info
     /// says why).
     pub fn check_twitch_events(&self) -> Option<twitch::EventAccess> {
-        twitch::stored_client_id()?;
+        let stored = self.twitch_stored();
+        *self.twitch_stored.lock().unwrap() = Some(stored);
+        if !stored {
+            return None;
+        }
         self.twitch(|api| Ok(api.event_access().clone())).ok()
     }
 
