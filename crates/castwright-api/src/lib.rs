@@ -7,6 +7,7 @@
 pub mod accounts;
 mod alerts;
 mod auth;
+mod goals;
 pub mod obs;
 mod obs_edit;
 pub mod overlays;
@@ -335,6 +336,8 @@ pub(crate) struct AppState {
     /// The read-only token for overlays ([`auth`]).
     overlay_token: Option<Arc<str>>,
     stream_events: Option<stream_events::SharedStore>,
+    /// Goals over the stream events ([`goals`]).
+    goals: Option<goals::SharedGoals>,
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
     /// The alert queue every alert box plays from ([`alerts`]).
     alerts: Arc<alerts::Alerts>,
@@ -442,6 +445,8 @@ pub struct Controls {
     pub stream_events: Option<Arc<std::sync::Mutex<castwright_core::stream_events::Store>>>,
     /// `[alerts]`: which kinds the alert box plays, and how ([`alerts`]).
     pub alerts: castwright_core::alerts::AlertsConfig,
+    /// Goals over the stream events (#224); only with `stream_events`.
+    pub goals: Option<Arc<std::sync::Mutex<castwright_core::goals::Goals>>>,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -798,6 +803,7 @@ impl AppState {
             "audio": self.get_audio().ok(),
             "status": self.status(),
             "stream_events": self.stream_snapshot(auth::Role::Full),
+            "goals": self.goals_get().ok(),
         })
     }
 
@@ -806,6 +812,7 @@ impl AppState {
         serde_json::json!({
             "version": castwright_core::VERSION,
             "stream_events": self.stream_snapshot(role),
+            "goals": self.goals_get().ok(),
         })
     }
 
@@ -1103,6 +1110,7 @@ impl Api {
                 token: controls.token.map(Arc::from),
                 overlay_token: controls.overlay_token.map(Arc::from),
                 stream_events: controls.stream_events,
+                goals: controls.goals,
                 totals_throttle: Arc::default(),
                 alerts: Arc::new(alerts::Alerts::new(controls.alerts)),
                 catalog: Arc::new(controls.catalog),
@@ -1404,6 +1412,7 @@ fn native_router(state: AppState) -> Router {
         .route("/ws", get(ws::upgrade))
         .merge(accounts::routes())
         .merge(overlays::routes())
+        .merge(goals::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

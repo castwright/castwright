@@ -580,6 +580,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let events_on = stream_events.is_some();
+    // Goals (#224) live beside the stream events they count, in `goals.json`.
+    let goals = stream_events_dir().filter(|_| events_on).map(|dir| {
+        let (rates, problems) = castwright_core::goals::Rates::from_config(&config.extra);
+        for p in problems {
+            warn!("goals: {p}");
+        }
+        let (goals, warning) = castwright_core::goals::Goals::open(dir.join("goals.json"), rates);
+        if let Some(w) = warning {
+            warn!("goals: {w}");
+        }
+        Arc::new(std::sync::Mutex::new(goals))
+    });
     let events_platforms = platforms.clone();
     let counts_platforms = platforms.clone();
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -612,6 +624,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             overlay_token: Some(overlay_token),
             stream_events,
             alerts: config.alerts.clone(),
+            goals,
             catalog,
             themes_dir,
         },

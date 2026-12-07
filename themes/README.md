@@ -115,6 +115,10 @@ The alert box (`/overlays/alerts`) uses `.cw-alert`, `.cw-alert-kind`, `.cw-aler
 (`.cw-twitch`, `.cw-youtube`, `.cw-external`) and kind (`.cw-kind-gift`, `.cw-kind-raid`, …), so
 a theme can give one kind its own look. Its accent is `--cw-alert-accent`.
 
+The goal bar (`/overlays/goal?id=…`) uses `.cw-goal`, `.cw-goal-label`, `.cw-goal-numbers`,
+`.cw-goal-track` and `.cw-goal-fill`. The bar fills in `--cw-overlay-accent`. When it reaches
+its target, `.cw-goal` gains `.cw-goal-done`, so a theme can style a finished goal.
+
 ## What the CSS can't do
 
 The CSS block is for small touches the tokens don't cover. It's checked so that a theme

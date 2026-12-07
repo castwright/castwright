@@ -31,7 +31,8 @@
 //! A session opens when the stream goes live and closes when it ends with the broadcast. An
 //! end that keeps the broadcast (`end_broadcast: false`) keeps the session too, so the next
 //! go-live carries on its totals. After every change the `session.*` data keys follow the
-//! totals.
+//! totals. Goals ([`crate::goals`]) follow the same events: a `goals` event goes with each
+//! `stream.totals`, and a test event sends `goals.test` instead.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -329,7 +330,9 @@ impl AppState {
                         json!({ "gift": e.id, "recipients": recipients }),
                     );
                 }
-                if !e.test {
+                if e.test {
+                    self.goals_test(&e);
+                } else {
                     self.totals_changed();
                 }
                 self.alert_event(&e);
@@ -368,6 +371,8 @@ impl AppState {
             if live {
                 store.open_session(now_ms()).map(|_| ())
             } else if end_broadcast {
+                // Goals take this stream's progress while its events are still open.
+                self.goals_end_of_stream(&store);
                 store.close_session(now_ms()).map(|_| ())
             } else {
                 return;
@@ -443,5 +448,6 @@ impl AppState {
             }
         }
         self.emit("stream.totals", v);
+        self.goals_changed(false);
     }
 }

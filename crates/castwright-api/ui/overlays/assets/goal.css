@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The goal bar. A theme's own css may restyle any .cw-goal* class here. */
+.cw-goal {
+  display: block;
+  width: 100%;
+  max-width: 32em;
+  box-sizing: border-box;
+  padding: 0.6em 0.8em 0.7em;
+  border-radius: 0.5em;
+  background: var(--cw-overlay-bg);
+}
+
+.cw-goal-head {
+  display: flex;
+  align-items: baseline;
+  gap: 1em;
+  margin-bottom: 0.4em;
+}
+
+.cw-goal-label {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-goal-numbers {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.cw-goal-track {
+  position: relative;
+  height: 0.9em;
+  overflow: hidden;
+  border-radius: 0.45em;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.cw-goal-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  transform: scaleX(0);
+  border-radius: inherit;
+  background: var(--cw-overlay-accent);
+  transition: transform 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Reached: the bar stays full and glows once. */
+.cw-goal-done .cw-goal-fill {
+  animation: cw-goal-done 1200ms ease-out;
+}
+
+@keyframes cw-goal-done {
+  0% { filter: brightness(1); }
+  30% { filter: brightness(1.6); }
+  100% { filter: brightness(1); }
+}

@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Goal bar</title>
+<link rel="stylesheet" href="assets/overlay.css">
+<link rel="stylesheet" href="assets/goal.css">
+<script src="assets/overlay.js" defer></script>
+<script src="assets/goal.js" defer></script>
+</head>
+<body class="cw-overlay">
+<section class="cw-goal" hidden>
+  <div class="cw-goal-head">
+    <h1 class="cw-goal-label"></h1>
+    <span class="cw-goal-numbers"></span>
+  </div>
+  <div class="cw-goal-track" role="progressbar" aria-valuemin="0">
+    <div class="cw-goal-fill"></div>
+  </div>
+</section>
+</body>
+</html>

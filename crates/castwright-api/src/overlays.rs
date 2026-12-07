@@ -157,6 +157,39 @@ pub const PAGES: &[Page] = &[
         ],
         html: include_str!("../ui/overlays/alerts.html"),
     },
+    Page {
+        name: "goal",
+        title: "Goal bar",
+        description: "One goal's progress bar: subs and members, support in dollars, \
+                      followers, gifts or a custom mix, across both platforms (#224).",
+        options: &[
+            PageOption {
+                name: "id",
+                kind: OptionKind::Text { max: 32 },
+                default: "",
+                label: "Goal",
+                help: "Which goal to show, by id (goals.get lists them). Empty shows the \
+                       first goal.",
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "",
+                label: "Heading",
+                help: "Text over the bar. Empty uses the goal's label.",
+            },
+            PageOption {
+                name: "numbers",
+                kind: OptionKind::Choice {
+                    choices: &["count", "percent", "both", "none"],
+                },
+                default: "count",
+                label: "Numbers",
+                help: "Progress and target (\"$40 / $100\"), a percentage, both, or none.",
+            },
+        ],
+        html: include_str!("../ui/overlays/goal.html"),
+    },
 ];
 
 /// The pages' shared and per-page files.
@@ -190,6 +223,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "alerts.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/alerts.css"),
+    ),
+    (
+        "goal.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/goal.js"),
+    ),
+    (
+        "goal.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/goal.css"),
     ),
 ];
 

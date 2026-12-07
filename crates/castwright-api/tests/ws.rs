@@ -160,6 +160,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         overlay_token: None,
         stream_events: None,
         alerts: Default::default(),
+        goals: None,
         themes_dir: None,
         catalog: castwright_api::Catalog {
             scenes: vec![castwright_api::Named {
