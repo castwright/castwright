@@ -394,6 +394,11 @@ pub trait Helix: Send + Sync + 'static {
     fn broadcaster(&self) -> Result<String, String>;
     /// Creates one subscription. Blocks.
     fn subscribe(&self, body: &Value) -> Result<(), String>;
+    /// Bumps on each new sign-in (#270): a waiting client looks again at once, and a running
+    /// socket is replaced with one on the new sign-in. `None`: no such signal.
+    fn sign_ins(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
 }
 
 impl Helix for crate::stream_info::Platforms {
@@ -419,6 +424,23 @@ impl Helix for crate::stream_info::Platforms {
 
     fn subscribe(&self, body: &Value) -> Result<(), String> {
         self.twitch_subscribe(body)
+    }
+
+    fn sign_ins(&self) -> Option<watch::Receiver<u64>> {
+        Some(crate::stream_info::Platforms::sign_ins(self))
+    }
+}
+
+/// Resolves when `rx` bumps; never without one (or once its sender is gone).
+pub(crate) async fn signed_in(rx: &mut Option<watch::Receiver<u64>>) {
+    match rx {
+        Some(r) => {
+            if r.changed().await.is_err() {
+                *rx = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -549,6 +571,10 @@ async fn blocking<T: Send + 'static>(
 /// a drop or a crash starts another after a backoff.
 async fn supervise(ctx: Arc<Ctx>) {
     let mut backoff = ctx.cfg.backoff;
+    let mut sign_ins = ctx.helix.sign_ins();
+    if let Some(r) = sign_ins.as_mut() {
+        r.borrow_and_update();
+    }
     loop {
         let helix = ctx.helix.clone();
         if let Err(why) = blocking(move || helix.ready()).await {
@@ -560,7 +586,10 @@ async fn supervise(ctx: Arc<Ctx>) {
                 s.subscribed.clear();
                 s.retry_in_ms = Some(wait.as_millis() as u64);
             });
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = signed_in(&mut sign_ins) => debug!("new Twitch sign-in; looking again"),
+            }
             continue;
         }
         ctx.set(|s| {
@@ -569,7 +598,24 @@ async fn supervise(ctx: Arc<Ctx>) {
         });
         let started = Instant::now();
         // Its own task, so a panic ends up here as an error instead of taking the loop down.
-        let why = match tokio::spawn(session(ctx.clone())).await {
+        let mut running = tokio::spawn(session(ctx.clone()));
+        let joined = tokio::select! {
+            r = &mut running => Some(r),
+            _ = signed_in(&mut sign_ins) => None,
+        };
+        let Some(joined) = joined else {
+            // A new sign-in: start over on it straight away.
+            running.abort();
+            info!("new Twitch sign-in; reconnecting EventSub with it");
+            ctx.set(|s| {
+                s.state = "connecting";
+                s.message = Some("signed in to Twitch again".into());
+                s.subscribed.clear();
+            });
+            backoff = ctx.cfg.backoff;
+            continue;
+        };
+        let why = match joined {
             Ok(Ok(())) => "the socket ended".to_string(),
             Ok(Err(e)) => e,
             Err(e) if e.is_panic() => "the EventSub client crashed".to_string(),

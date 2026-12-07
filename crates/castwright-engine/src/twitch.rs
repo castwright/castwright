@@ -14,6 +14,8 @@
 //! twitch.tv/activate and approves. The client id and refresh token are kept together in the
 //! keyring as `castwright/twitch-oauth`; nothing is written to the config. A public client's
 //! refresh token works once, so each refresh stores the new one.
+//! The desk can start the same sign-in over the API (`accounts.sign-in`, #270; see
+//! [`crate::accounts`]).
 //!
 //! Everything here blocks: callers run it off the async workers.
 
@@ -213,6 +215,10 @@ pub struct Api {
     client_id: String,
     token: String,
     broadcaster: String,
+    /// The channel's login name, from the same `users` read.
+    login: String,
+    /// What the token was granted, from `/oauth2/validate` (empty when that failed).
+    scopes: Vec<String>,
     events: EventAccess,
 }
 
@@ -260,6 +266,8 @@ impl Api {
             client_id: creds.client_id,
             token,
             broadcaster: String::new(),
+            login: String::new(),
+            scopes: Vec::new(),
             events: EventAccess::Unknown("not checked yet".into()),
         };
         let me = api.get("users", &[])?;
@@ -267,8 +275,16 @@ impl Api {
             .as_str()
             .ok_or("Twitch: the sign-in names no user")?
             .to_string();
+        api.login = me["data"][0]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         api.events = match api.granted_scopes() {
-            Ok(granted) => EventAccess::from_granted(&granted),
+            Ok(granted) => {
+                let access = EventAccess::from_granted(&granted);
+                api.scopes = granted;
+                access
+            }
             Err(e) => EventAccess::Unknown(e),
         };
         match &api.events {
@@ -305,6 +321,16 @@ impl Api {
     /// Whether this sign-in can read stream events, as checked when it connected.
     pub fn event_access(&self) -> &EventAccess {
         &self.events
+    }
+
+    /// The channel signed in as (its login name), as read when connecting.
+    pub fn account(&self) -> &str {
+        &self.login
+    }
+
+    /// The scopes the token was granted, as checked when connecting.
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
     }
 
     /// The signed-in channel's user id.
@@ -627,6 +653,39 @@ pub struct DeviceCode {
     expires: Instant,
 }
 
+impl DeviceCode {
+    /// How long the code has left.
+    pub fn expires_in(&self) -> Duration {
+        self.expires.saturating_duration_since(Instant::now())
+    }
+}
+
+/// How a device-code sign-in ended without a sign-in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginEnd {
+    /// Nobody approved the code in time.
+    Expired,
+    /// Whoever opened the code declined it.
+    Denied,
+    /// [`poll_login`]'s `cancel` was set.
+    Cancelled,
+    /// Twitch or the network said something else. Never holds a token.
+    Failed(String),
+}
+
+impl std::fmt::Display for LoginEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginEnd::Expired => {
+                f.write_str("the code expired before it was approved — run the sign-in again")
+            }
+            LoginEnd::Denied => f.write_str("the sign-in was declined on Twitch"),
+            LoginEnd::Cancelled => f.write_str("the sign-in was cancelled"),
+            LoginEnd::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Start a device-code sign-in for `client_id`.
 pub fn start_login(endpoints: &Endpoints, client_id: &str) -> Result<DeviceCode, String> {
     let r = agent()
@@ -653,13 +712,35 @@ pub fn finish_login(
     client_id: &str,
     code: &DeviceCode,
 ) -> Result<Credentials, String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    poll_login(endpoints, client_id, code, &never).map_err(|e| e.to_string())
+}
+
+/// [`finish_login`] that stops soon after `cancel` is set, and says how it ended.
+pub fn poll_login(
+    endpoints: &Endpoints,
+    client_id: &str,
+    code: &DeviceCode,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Credentials, LoginEnd> {
+    use std::sync::atomic::Ordering;
     let agent = agent();
     let mut wait = code.interval;
     loop {
-        if Instant::now() >= code.expires {
-            return Err("the code expired before it was approved — run the sign-in again".into());
+        // Sleep in short steps, so a cancel doesn't wait out the interval.
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(LoginEnd::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
         }
-        std::thread::sleep(wait);
+        if cancel.load(Ordering::SeqCst) {
+            return Err(LoginEnd::Cancelled);
+        }
+        if Instant::now() >= code.expires {
+            return Err(LoginEnd::Expired);
+        }
         let scopes = scope_param();
         let r = agent.post(format!("{}/token", endpoints.id)).send_form([
             ("client_id", client_id),
@@ -669,9 +750,9 @@ pub fn finish_login(
         ]);
         match read(r, "sign-in") {
             Ok(b) => {
-                let refresh_token = b["refresh_token"]
-                    .as_str()
-                    .ok_or("Twitch sign-in: no refresh token in the answer")?;
+                let refresh_token = b["refresh_token"].as_str().ok_or_else(|| {
+                    LoginEnd::Failed("Twitch sign-in: no refresh token in the answer".into())
+                })?;
                 return Ok(Credentials {
                     client_id: client_id.to_string(),
                     refresh_token: refresh_token.to_string(),
@@ -679,10 +760,12 @@ pub fn finish_login(
             }
             Err(e) if e.contains("authorization_pending") => {}
             Err(e) if e.contains("slow_down") => wait += Duration::from_secs(5),
-            Err(e) if e.contains("access_denied") => {
-                return Err("the sign-in was declined on Twitch".into());
+            Err(e) if e.contains("access_denied") => return Err(LoginEnd::Denied),
+            // Twitch's answer for a code that has run out.
+            Err(e) if e.contains("expired_token") || e.contains("invalid device code") => {
+                return Err(LoginEnd::Expired);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(LoginEnd::Failed(e)),
         }
     }
 }

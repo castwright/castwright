@@ -26,6 +26,8 @@
 //! `themes.list`, `themes.get` {id}, `themes.check` {id, text}, `themes.install` {id, text,
 //! replace?}, `themes.active` (the active theme's id) and `themes.use` {id} (make it active:
 //! the look overlays wear, served at `/themes/active.css`).
+//! `accounts.sign-in` {platform} and `accounts.cancel` {platform} (a device-code sign-in run
+//! by the engine; see [`crate::accounts`]).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
@@ -38,7 +40,7 @@
 //! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text)
 //! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
 //! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
-//! changed or was reinstalled).
+//! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress).
 //!
 //! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
 //! `version` and `stream_events`, it may call `stream-events.get`, `data.get` and `data.watch`
@@ -135,6 +137,14 @@ impl AppState {
             "live.preflight" => self.preflight().await,
             "stream-info.get" => self.get_stream_info().await,
             "stream-info.set" => self.set_stream_info(params(p)?).await,
+            "accounts.sign-in" => {
+                let crate::accounts::PlatformParams { platform } = params(p)?;
+                self.account_sign_in(platform).await
+            }
+            "accounts.cancel" => {
+                let crate::accounts::PlatformParams { platform } = params(p)?;
+                self.account_cancel(platform).await
+            }
             "edit.get" => self.get_edit(),
             "edit.config" => self.get_edit_config(),
             "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,

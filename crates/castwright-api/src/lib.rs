@@ -4,6 +4,7 @@
 //! change and a status heartbeat. See [`ws`] for the protocol. The obs-websocket subset
 //! (castwright/castwright#45) lands here too.
 
+pub mod accounts;
 mod auth;
 pub mod obs;
 mod obs_edit;
@@ -321,6 +322,8 @@ pub(crate) struct AppState {
     editor: Option<Arc<dyn Editor>>,
     layouts: Option<Arc<dyn Layouts>>,
     stream_info: Option<Arc<dyn StreamInfo>>,
+    /// Platform sign-ins ([`accounts`]).
+    accounts: Option<Arc<dyn accounts::Accounts>>,
     /// The active `[[stream_type]]`'s id ([`stream_type`]). Starts empty.
     stream_type: Arc<std::sync::Mutex<Option<String>>>,
     data: Option<Arc<DataStore>>,
@@ -419,6 +422,8 @@ pub struct Controls {
     pub layouts: Option<Arc<dyn Layouts>>,
     /// The stream's title, category and tags on the platforms.
     pub stream_info: Option<Arc<dyn StreamInfo>>,
+    /// Platform sign-ins from the desk ([`accounts`]).
+    pub accounts: Option<Arc<dyn accounts::Accounts>>,
     /// The data channel: live values from benchhud and API clients.
     pub data: Option<Arc<DataStore>>,
     /// The program in shared memory, for desks on this machine ([`shm`]).
@@ -1084,6 +1089,7 @@ impl Api {
                 editor: controls.editor,
                 layouts: controls.layouts,
                 stream_info: controls.stream_info,
+                accounts: controls.accounts,
                 stream_type: Arc::default(),
                 data: controls.data,
                 program_shm: controls.program_shm,
@@ -1368,6 +1374,7 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route("/ws", get(ws::upgrade))
+        .merge(accounts::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

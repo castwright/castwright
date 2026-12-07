@@ -480,3 +480,72 @@ async fn a_removal_revocation_and_a_missed_keepalive() {
     assert!(sessions[..per].iter().all(|s| s == "s1"));
     assert!(sessions[per..].iter().all(|s| s == "s2"));
 }
+
+/// A sign-in that isn't there until the test signs in, and says so on its watch (#270).
+struct LateSignIn {
+    signed_in: std::sync::atomic::AtomicBool,
+    sign_ins: tokio::sync::watch::Sender<u64>,
+    sessions: std::sync::Mutex<Vec<String>>,
+}
+
+impl Helix for LateSignIn {
+    fn ready(&self) -> Result<(), String> {
+        if self.signed_in.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("not signed in to Twitch".into())
+        }
+    }
+    fn broadcaster(&self) -> Result<String, String> {
+        Ok("1234".into())
+    }
+    fn subscribe(&self, body: &Value) -> Result<(), String> {
+        let s = body["transport"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        self.sessions.lock().unwrap().push(s);
+        Ok(())
+    }
+    fn sign_ins(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.sign_ins.subscribe())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_sign_in_is_picked_up_without_a_restart() {
+    let addr = fake_twitch(|n| vec![keepalive(n)]).await;
+    let helix = Arc::new(LateSignIn {
+        signed_in: false.into(),
+        sign_ins: tokio::sync::watch::channel(0).0,
+        sessions: Default::default(),
+    });
+    let client = EventSub::new();
+    client.spawn(
+        Config {
+            ws_url: format!("ws://{addr}/ws"),
+            // Far longer than the test: only the sign-in signal can wake it.
+            wait_ready: Duration::from_secs(600),
+            ..Config::default()
+        },
+        helix.clone(),
+        Arc::new(|_| {}),
+    );
+    wait_for(&client, "waiting for a sign-in", |s| s.state == "waiting");
+
+    // Signing in wakes the waiting client at once.
+    helix
+        .signed_in
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    helix.sign_ins.send_modify(|n| *n += 1);
+    wait_for(&client, "the first socket", |s| {
+        s.state == "live" && !s.subscribed.is_empty()
+    });
+    assert!(helix.sessions.lock().unwrap().iter().all(|s| s == "s1"));
+
+    // Signing in again replaces the running socket with one on the new sign-in.
+    helix.sign_ins.send_modify(|n| *n += 1);
+    wait_for(&client, "a socket on the new sign-in", |_| {
+        helix.sessions.lock().unwrap().iter().any(|s| s == "s2")
+    });
+}
