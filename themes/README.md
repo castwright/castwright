@@ -101,6 +101,15 @@ with a comment at the top saying why, so an overlay never goes unstyled.
 browser sources carry that token, and the stylesheet holds nothing secret: it's colours, fonts and
 CSS the engine has already checked. The overlay token can't list, read, pick or install themes.
 
+### Overlay pages
+
+The engine serves its own overlay pages at `/overlays/<name>` (`GET /overlays` lists them and
+their options). Each loads the active theme last, so a theme's CSS block can restyle any
+`.cw-*` class on them. The gifter leaderboard uses `.cw-leaderboard`, `.cw-heading`, `.cw-row`
+(plus `.cw-twitch` or `.cw-youtube`), `.cw-rank`, `.cw-badge`, `.cw-name`, `.cw-count` and
+`.cw-footnote`, the all-time note that YouTube counts start when Castwright did. Hide that
+note with `.cw-footnote { display: none }`.
+
 ## What the CSS can't do
 
 The CSS block is for small touches the tokens don't cover. It's checked so that a theme

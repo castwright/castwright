@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Overlay pages (#222): small pages built into the engine, for browser sources.
+//!
+//! - `GET /overlays`: the index, each page's name, title, path and options, so the desk's
+//!   Overlay picker (castwright/desk#42) can list them and build the URL.
+//! - `GET /overlays/<name>?token=<overlay token>&<options>`: the page. It needs a token (the
+//!   API token or the overlay token, [`crate::auth`]), and its options are checked against
+//!   the index: a bad value is a 400 that says which and why, not a page that quietly ignores
+//!   it. Options the page doesn't know are ignored, so an old URL keeps working.
+//! - `GET /overlays/assets/<file>`: the pages' scripts and stylesheets. They're the same for
+//!   everyone and hold no secrets, so they're open, like the control page.
+//!
+//! Every page is static: it reads its options and the token from its own URL, wears the
+//! active theme (`/themes/active.css`, fetched again on `themes.active`), and talks to the
+//! engine's `/ws` and nothing else. The CSP says so: scripts and styles from the engine only,
+//! connections to the engine only, no inline script, no fonts or images from anywhere. The
+//! token is in the URL, so the page sends no referrer.
+//!
+//! To add a page: its HTML in `ui/overlays/<name>.html`, its script and style in
+//! `ui/overlays/assets/`, and an entry in [`PAGES`] with its options.
+
+use std::collections::HashMap;
+
+use axum::Router;
+use axum::extract::{Path, Query};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::Serialize;
+
+use crate::{ApiError, AppState};
+
+/// The CSP every overlay page is served with.
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+                       connect-src 'self'; img-src 'self' data:; font-src 'none'; \
+                       base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// What an option's value may be.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OptionKind {
+    /// A whole number in `min..=max`.
+    Int { min: i64, max: i64 },
+    /// One of `choices`.
+    Choice { choices: &'static [&'static str] },
+    /// `on` or `off` (`1`/`0` and `true`/`false` too).
+    Flag,
+    /// Free text, at most `max` characters. Pages show it as text, never as markup.
+    Text { max: usize },
+}
+
+/// One query-string option of a page.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PageOption {
+    pub name: &'static str,
+    #[serde(flatten)]
+    pub kind: OptionKind,
+    /// What the page does with no value, as it would be written in the URL.
+    pub default: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+}
+
+/// One overlay page.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Page {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub options: &'static [PageOption],
+    #[serde(skip)]
+    html: &'static str,
+}
+
+/// Every overlay page, in the order the picker lists them.
+pub const PAGES: &[Page] = &[Page {
+    name: "leaderboard",
+    title: "Gifter leaderboard",
+    description: "Top gifters across Twitch gifted subs and YouTube gifted memberships, \
+                  this stream or all time.",
+    options: &[
+        PageOption {
+            name: "limit",
+            kind: OptionKind::Int { min: 1, max: 20 },
+            default: "5",
+            label: "Rows",
+            help: "How many gifters to show.",
+        },
+        PageOption {
+            name: "period",
+            kind: OptionKind::Choice {
+                choices: &["session", "all"],
+            },
+            default: "session",
+            label: "Period",
+            help: "This stream, or all time. All time starts from Twitch's own count for \
+                   Twitch gifters, and from when Castwright started counting for YouTube.",
+        },
+        PageOption {
+            name: "title",
+            kind: OptionKind::Text { max: 60 },
+            default: "Top gifters",
+            label: "Heading",
+            help: "The heading over the rows. Empty hides it.",
+        },
+        PageOption {
+            name: "badges",
+            kind: OptionKind::Flag,
+            default: "on",
+            label: "Platform badges",
+            help: "A Twitch or YouTube badge on each row.",
+        },
+        PageOption {
+            name: "footnote",
+            kind: OptionKind::Flag,
+            default: "on",
+            label: "YouTube footnote",
+            help: "All time only: a note that YouTube counts start when Castwright did.",
+        },
+    ],
+    html: include_str!("../ui/overlays/leaderboard.html"),
+}];
+
+/// The pages' shared and per-page files.
+const ASSETS: &[(&str, &str, &str)] = &[
+    (
+        "overlay.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/overlay.js"),
+    ),
+    (
+        "overlay.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/overlay.css"),
+    ),
+    (
+        "leaderboard.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/leaderboard.js"),
+    ),
+    (
+        "leaderboard.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/leaderboard.css"),
+    ),
+];
+
+/// Query keys every page takes that aren't options.
+const RESERVED: &[&str] = &["token", "messages"];
+
+fn page(name: &str) -> Option<&'static Page> {
+    PAGES.iter().find(|p| p.name == name)
+}
+
+impl PageOption {
+    /// Why `value` won't do, in plain words.
+    fn check(&self, value: &str) -> Result<(), String> {
+        let name = self.name;
+        match self.kind {
+            OptionKind::Int { min, max } => match value.parse::<i64>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(()),
+                _ => Err(format!("`{name}` is a whole number from {min} to {max}")),
+            },
+            OptionKind::Choice { choices } => {
+                if choices.contains(&value) {
+                    Ok(())
+                } else {
+                    Err(format!("`{name}` is one of: {}", choices.join(", ")))
+                }
+            }
+            OptionKind::Flag => {
+                if matches!(value, "on" | "off" | "1" | "0" | "true" | "false") {
+                    Ok(())
+                } else {
+                    Err(format!("`{name}` is on or off"))
+                }
+            }
+            OptionKind::Text { max } => {
+                if value.chars().count() > max {
+                    Err(format!("`{name}` is at most {max} characters"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+impl Page {
+    /// Checks the options in a query string. Unknown keys are left alone.
+    pub fn check(&self, query: &HashMap<String, String>) -> Result<(), String> {
+        for (k, v) in query {
+            if RESERVED.contains(&k.as_str()) {
+                continue;
+            }
+            if let Some(o) = self.options.iter().find(|o| o.name == k) {
+                o.check(v)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `GET /overlays`.
+fn index() -> serde_json::Value {
+    let pages: Vec<_> = PAGES
+        .iter()
+        .map(|p| {
+            let mut v = serde_json::to_value(p).unwrap_or_default();
+            v["path"] = format!("/overlays/{}", p.name).into();
+            v
+        })
+        .collect();
+    serde_json::json!({ "overlays": pages })
+}
+
+fn serve_page(name: &str, query: &HashMap<String, String>) -> Result<Response, ApiError> {
+    let p = page(name).ok_or_else(|| {
+        ApiError::not_found(format!(
+            "no overlay `{name}`; there's {}",
+            PAGES.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
+        ))
+    })?;
+    p.check(query)
+        .map_err(|why| ApiError::new(StatusCode::BAD_REQUEST, why))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        p.html,
+    )
+        .into_response())
+}
+
+fn serve_asset(file: &str) -> Result<Response, ApiError> {
+    let (_, kind, body) = ASSETS
+        .iter()
+        .find(|(name, _, _)| *name == file)
+        .ok_or_else(|| ApiError::not_found(format!("no overlay file `{file}`")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, *kind),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        *body,
+    )
+        .into_response())
+}
+
+/// The overlay routes, merged into the native router (inside its token check).
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/overlays", get(|| async { axum::Json(index()) }))
+        .route(
+            "/overlays/{name}",
+            get(
+                |Path(name): Path<String>, Query(q): Query<HashMap<String, String>>| async move {
+                    serve_page(&name, &q)
+                },
+            ),
+        )
+        .route(
+            "/overlays/assets/{file}",
+            get(|Path(file): Path<String>| async move { serve_asset(&file) }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn every_page_and_asset_it_names_is_built_in() {
+        for p in PAGES {
+            for line in p.html.lines() {
+                for (attr, close) in [("src=\"assets/", '"'), ("href=\"assets/", '"')] {
+                    if let Some(rest) = line.split(attr).nth(1) {
+                        let file = rest.split(close).next().unwrap();
+                        assert!(
+                            ASSETS.iter().any(|(n, _, _)| *n == file),
+                            "{} names {file}",
+                            p.name
+                        );
+                    }
+                }
+            }
+            assert!(!p.html.contains("<script>"), "{}: no inline script", p.name);
+            assert!(!p.html.contains("<style"), "{}: no inline style", p.name);
+            assert!(
+                !p.html.contains("style=\""),
+                "{}: no style attributes",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_pass_their_own_checks() {
+        for p in PAGES {
+            for o in p.options {
+                o.check(o.default)
+                    .unwrap_or_else(|e| panic!("{}.{}: {e}", p.name, o.name));
+            }
+        }
+    }
+
+    #[test]
+    fn options_are_checked_and_unknown_ones_ignored() {
+        let p = page("leaderboard").unwrap();
+        assert!(p.check(&q(&[("limit", "10"), ("period", "all")])).is_ok());
+        assert!(p.check(&q(&[("future", "x"), ("token", "t")])).is_ok());
+        assert!(
+            p.check(&q(&[("limit", "0")]))
+                .unwrap_err()
+                .contains("1 to 20")
+        );
+        assert!(p.check(&q(&[("period", "week")])).is_err());
+        assert!(p.check(&q(&[("badges", "maybe")])).is_err());
+        assert!(p.check(&q(&[("title", &"x".repeat(61))])).is_err());
+    }
+}
