@@ -20,6 +20,8 @@
 //! - `stream-events.get` / `GET /stream-events` {since?, kinds?, limit?}: the open session's
 //!   events, oldest first, with its totals and both leaderboards.
 //! - `GET /stream-events/totals`: the totals and leaderboards alone.
+//! - Both, `hello` and `stream.totals` also carry `credits`, this stream's (or the last
+//!   ended one's) end-of-stream credits ([`crate::credits`]).
 //! - `stream-events.ack` {id, ack}: tick one off the hit list.
 //! - `stream-events.test` {kind, platform?, user?, amount?, message?}: a fake event for
 //!   trying overlays, flagged `test`, never in the totals; works off air too.
@@ -193,7 +195,7 @@ impl AppState {
             .ok_or_else(|| ApiError::not_found("no stream events"))
     }
 
-    /// The totals and both leaderboards (`null` totals off air).
+    /// The totals, both leaderboards and the credits (`null` totals off air).
     fn totals_json(store: &Store) -> Value {
         let session = store.session();
         json!({
@@ -201,6 +203,7 @@ impl AppState {
             "totals": session.map(|s| s.totals.clone()),
             "leaderboard": session.map(|s| s.leaderboard()).unwrap_or_default(),
             "all_time": store.all_time(),
+            "credits": store.credits(),
         })
     }
 

@@ -47,6 +47,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::credits::Credits;
+
 /// What the leaderboard shows for an anonymous gifter.
 pub const ANONYMOUS: &str = "Anonymous";
 
@@ -141,7 +143,7 @@ impl User {
     }
 
     /// The key that makes two events the same person, if there is one.
-    fn key(&self) -> Option<String> {
+    pub(crate) fn key(&self) -> Option<String> {
         if self.anonymous {
             return None;
         }
@@ -929,6 +931,8 @@ pub struct Store {
     last_session: u64,
     current: Option<OpenSession>,
     all_time: AllTime,
+    /// The credits of the last session that ended, for an outro played after the end.
+    last_credits: Option<Credits>,
     replay: Replay,
 }
 
@@ -953,6 +957,7 @@ impl Store {
             last_session: 0,
             current: None,
             all_time: AllTime::default(),
+            last_credits: None,
             replay: Replay::default(),
         };
         let last = ids.last().copied();
@@ -977,6 +982,7 @@ impl Store {
                 });
             } else {
                 store.all_time.add_session(&session);
+                store.last_credits = Some(Credits::of(&session));
             }
         }
         Ok(store)
@@ -1063,6 +1069,7 @@ impl Store {
         }
         open.session.closed = true;
         self.all_time.add_session(&open.session);
+        self.last_credits = Some(Credits::of(&open.session));
         Ok(Some(open.session.id))
     }
 
@@ -1150,6 +1157,15 @@ impl Store {
     /// Anonymous gifts aren't on it: they're nobody's.
     pub fn all_time(&self) -> Vec<Gifter> {
         self.all_time.board(self.session())
+    }
+
+    /// The credits (#226): the open session's, else the last ended one's, else none. Worked
+    /// out from the events on disk, so a restart keeps them. See [`crate::credits`].
+    pub fn credits(&self) -> Option<Credits> {
+        match self.session() {
+            Some(s) => Some(Credits::of(s)),
+            None => self.last_credits.clone(),
+        }
     }
 }
 

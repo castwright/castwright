@@ -82,6 +82,7 @@ fn overlay_may(req: &Request) -> bool {
         && (path == "/stream-events"
             || path == "/stream-events/totals"
             || path == "/goals"
+            || path == "/credits"
             || path == "/data"
             || path.starts_with("/data/")
             || path == "/themes/active.css"

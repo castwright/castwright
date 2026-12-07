@@ -119,6 +119,14 @@ The goal bar (`/overlays/goal?id=…`) uses `.cw-goal`, `.cw-goal-label`, `.cw-g
 `.cw-goal-track` and `.cw-goal-fill`. The bar fills in `--cw-overlay-accent`. When it reaches
 its target, `.cw-goal` gains `.cw-goal-done`, so a theme can style a finished goal.
 
+The end-of-stream credits (`/overlays/credits`) use `.cw-credits` (the frame),
+`.cw-credits-roll` (what moves), `.cw-credits-title`, `.cw-credits-group` (plus
+`.cw-group-gifts`, `.cw-group-subs`, `.cw-group-cheers`, `.cw-group-super_chats`,
+`.cw-group-tips` or `.cw-group-raids`), `.cw-credits-heading`, `.cw-credits-names` and
+`.cw-credits-name` (plus `.cw-twitch`, `.cw-youtube` or `.cw-external`, and `.cw-anonymous`).
+Headings are in `--cw-overlay-accent`. The roll moves by a transform the page sets, so a theme
+shouldn't set `transform` on `.cw-credits-roll`.
+
 ## What the CSS can't do
 
 The CSS block is for small touches the tokens don't cover. It's checked so that a theme

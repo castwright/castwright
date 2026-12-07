@@ -6,6 +6,7 @@
 
 pub mod alerts;
 pub mod config;
+pub mod credits;
 pub mod data;
 pub mod edit;
 pub mod frame_shm;

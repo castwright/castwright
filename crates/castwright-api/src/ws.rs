@@ -34,6 +34,9 @@
 //! `goals.get`, `goals.set` {id?, preset, target, window?, label?, weights?, tier_points?},
 //! `goals.reset` {id} and `goals.delete` {id} (progress bars over the stream events; see
 //! [`crate::goals`]).
+//! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
+//! {action?: roll | stop} (the cue that starts or stops every credits page; see
+//! [`crate::credits`]).
 //! `import.obs.collections` (OBS's scene collections on the engine's machine),
 //! `import.obs.preview` {collection | path} (what an import would make, both modes) and
 //! `import.obs.apply` {collection | path, mode: replace | merge} (one undoable edit; see
@@ -54,13 +57,14 @@
 //! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
-//! would have added), `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
+//! would have added), `credits` ({action: roll | stop, at_ms}: the credits cue),
+//! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
 //! an OBS import went in, beside its `scene.edited`).
 //!
 //! **With the overlay token** ([`crate::auth`]) a connection is read-only: its `hello` has only
 //! `version`, `stream_events` and `goals`, it may call `stream-events.get`, `goals.get`,
-//! `data.get` and `data.watch` (on-air keys only), and it hears only `stream.*` and `goals*`
-//! events, on-air `data.changed` and
+//! `credits.get`, `data.get` and `data.watch` (on-air keys only), and it hears only
+//! `stream.*`, `goals*` and `credits` events, on-air `data.changed` and
 //! `themes.active` (fetch `/themes/active.css` again). Viewers'
 //! message text is left out unless it connected with `messages=1`.
 
@@ -126,7 +130,13 @@ fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, Api
 }
 
 /// What an overlay connection may call.
-const OVERLAY_METHODS: &[&str] = &["stream-events.get", "data.get", "data.watch", "goals.get"];
+const OVERLAY_METHODS: &[&str] = &[
+    "stream-events.get",
+    "data.get",
+    "data.watch",
+    "goals.get",
+    "credits.get",
+];
 
 impl AppState {
     /// `local`: the client is on loopback (see [`crate::shm`]).
@@ -215,6 +225,8 @@ impl AppState {
             "goals.set" => self.goals_set(params(p)?),
             "goals.reset" => self.goals_reset(&params::<crate::goals::GoalId>(p)?.id),
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
+            "credits.get" => self.credits_get(),
+            "credits.roll" => self.credits_roll(params(p)?),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
@@ -276,7 +288,9 @@ fn for_role(e: &crate::Event, role: Role) -> Option<serde_json::Value> {
             Some(crate::alerts::state_for(&e.data, role))
         }
         Role::Overlay { .. } if e.event.starts_with("stream.") => Some(e.data.clone()),
-        Role::Overlay { .. } if e.event == "goals" || e.event == "goals.test" => {
+        Role::Overlay { .. }
+            if e.event == "goals" || e.event == "goals.test" || e.event == "credits" =>
+        {
             Some(e.data.clone())
         }
         // Only the id: the overlay fetches `/themes/active.css` again.

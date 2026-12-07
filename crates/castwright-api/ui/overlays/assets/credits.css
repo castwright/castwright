@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* End-of-stream credits. A theme's own css may restyle any .cw-credits* class here. */
+html, body.cw-credits-page {
+  height: 100%;
+}
+
+.cw-credits {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+
+/* The roll moves up by a transform the script sets; it starts below the frame. */
+.cw-credits-roll {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  padding: 0 1em;
+  text-align: center;
+  will-change: transform;
+  transform: translateY(100vh);
+}
+
+.cw-credits-title {
+  margin: 0 0 1.2em;
+  font-size: 2.2em;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: var(--cw-overlay-fg);
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+}
+
+.cw-credits-group {
+  margin: 0 auto 1.6em;
+  max-width: 30em;
+}
+
+.cw-credits-heading {
+  margin: 0 0 0.5em;
+  font-size: 0.9em;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--cw-overlay-accent);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+}
+
+.cw-credits-names {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cw-credits-name {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em;
+  padding: 0.12em 0;
+  font-size: 1.3em;
+  font-weight: 600;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+}
+
+.cw-credits-name.cw-anonymous { font-style: italic; opacity: 0.8; }
+
+.cw-credits-name .cw-badge {
+  width: 0.8em;
+  height: 0.8em;
+  flex: none;
+}
+.cw-badge-twitch { fill: var(--cw-twitch); }
+.cw-badge-youtube { fill: var(--cw-youtube); }
