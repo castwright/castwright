@@ -32,6 +32,8 @@
 //!   overlays, but their bits, money and gifts were real, and a bar going backwards on air
 //!   looks broken. So a removed user's events keep counting, as they do in the totals.
 //! - Redeliveries are already dropped by the store.
+//! - **Gift recipients never count** (#254): a gifted `sub` or `member` (`gifted: true`) is
+//!   already in its `gift` or `member_gift`, so it adds nothing, in any preset.
 //!
 //! **Windows.** A goal counts the events after a point, an engine event id (ids only grow,
 //! across sessions and restarts). A `stream` goal starts again at each stream's end; an
@@ -315,6 +317,10 @@ impl Rates {
 
 /// What one event adds to a goal, and a currency it couldn't price.
 fn worth(spec: &GoalSpec, e: &StreamEvent, rates: &Rates) -> (u64, Option<String>) {
+    // A gifted sub or membership's recipient: the gift already counted it.
+    if e.gifted {
+        return (0, None);
+    }
     let Some((weight, tiers)) = spec.weight(e.kind) else {
         return (0, None);
     };
@@ -677,11 +683,20 @@ mod tests {
             usd_cents: None,
             message: None,
             gifter_total: None,
+            gifted: false,
+            gift_platform_id: None,
+            gift_of: None,
             test: false,
             ack: false,
             hidden: false,
             message_removed: false,
         }
+    }
+
+    /// A recipient of a gift: never counted on its own.
+    fn gifted(mut e: StreamEvent) -> StreamEvent {
+        e.gifted = true;
+        e
     }
 
     fn subs(count: u32, tier: Option<&str>) -> Option<Amount> {
@@ -728,6 +743,8 @@ mod tests {
             ev(Twitch, Sub, "b", subs(1, Some("Tier 3"))),
             ev(Twitch, Resub, "c", subs(1, Some("Tier 2"))),
             ev(Twitch, Gift, "d", subs(5, Some("Tier 2"))),
+            gifted(ev(Twitch, Sub, "d1", subs(1, Some("Tier 2")))),
+            gifted(ev(Youtube, Member, "f1", subs(1, None))),
             ev(Youtube, Member, "e", subs(1, Some("Gold"))),
             ev(Youtube, MemberGift, "f", subs(3, None)),
             ev(Youtube, MemberMilestone, "g", subs(1, None)),

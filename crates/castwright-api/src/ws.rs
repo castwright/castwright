@@ -40,7 +40,8 @@
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
 //! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),
 //! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
-//! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text)
+//! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text),
+//! `stream.linked` ({gift, recipients: [id…]}: gifted subs that came before their gift)
 //! and `stream.totals` (the totals and leaderboards after a change, at most four a second),
 //! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its

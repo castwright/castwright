@@ -262,6 +262,18 @@ async fn a_weighted_goal_counts_both_platforms_and_resets() {
         "y5",
         json!({"micros": 500_000_000, "currency": "JPY"}),
     );
+    // A recipient of that gift: already counted in it.
+    let r: StreamEvent = serde_json::from_value(json!({
+        "platform_id": "t2r",
+        "at": "2026-12-06T20:00:01Z",
+        "platform": "twitch",
+        "kind": "sub",
+        "user": {"id": "z", "display": "z"},
+        "amount": {"count": 1, "tier": "Tier 3"},
+        "gifted": true,
+    }))
+    .unwrap();
+    s.api.record_stream_event(r).unwrap();
     // A redelivery counts once.
     record(
         &s,

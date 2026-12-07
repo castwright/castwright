@@ -397,6 +397,9 @@ async fn the_engines_own_clients_keep_their_platform() {
             usd_cents: None,
             message: None,
             gifter_total: None,
+            gifted: false,
+            gift_platform_id: None,
+            gift_of: None,
             test: false,
             ack: false,
             hidden: false,
@@ -605,4 +608,50 @@ async fn the_overlay_token_only_reads_stream_events_and_on_air_data() {
 
     let ev = next(&mut with_messages, |v| v["event"] == "stream.event").await;
     assert_eq!(ev["data"]["message"], "thanks for the stream");
+}
+
+#[tokio::test]
+async fn recipients_that_come_before_their_gift_are_linked_when_it_arrives() {
+    let s = serve("linked").await;
+    go_live(&s, true, true).await;
+    let (mut overlay, _) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    let post = |body: Value| async move {
+        let (code, body) = http(s.addr, "POST", "/stream-events", Some(body), TOKEN).await;
+        assert_eq!(code, 200, "{body}");
+        body
+    };
+    // External producers link exactly, like YouTube: by the gift's own platform id.
+    let early = post(
+        json!({"platform_id": "r1", "kind": "member", "gifted": true,
+                            "gift_platform_id": "g1", "user": {"display": "Early"},
+                            "amount": {"count": 1}}),
+    )
+    .await;
+    assert!(early["event"].get("gift_of").is_none());
+    let mut g = gift(3, "Gifter");
+    g["platform_id"] = "g1".into();
+    let g = post(g).await["event"]["id"].clone();
+    let frame = next(&mut overlay, |v| v["event"] == "stream.linked").await;
+    assert_eq!(
+        frame["data"],
+        json!({"gift": g, "recipients": [early["event"]["id"]]})
+    );
+    let late = post(
+        json!({"platform_id": "r2", "kind": "member", "gifted": true,
+                           "gift_platform_id": "g1", "user": {"display": "Late"},
+                           "amount": {"count": 1}}),
+    )
+    .await;
+    assert_eq!(
+        late["event"]["gift_of"], g,
+        "a later one carries its link itself"
+    );
+
+    let (code, body) = http(s.addr, "GET", "/stream-events", None, TOKEN).await;
+    assert_eq!(code, 200);
+    let events = body["events"].as_array().unwrap();
+    let linked: Vec<_> = events.iter().map(|e| e["gift_of"].clone()).collect();
+    assert_eq!(linked, [g.clone(), Value::Null, g.clone()]);
+    assert_eq!(body["totals"]["gifts"], 3, "recipients never count");
+    assert!(body["totals"]["counts"].get("member").is_none());
 }
