@@ -29,7 +29,7 @@ use castwright_core::stream_events::keys;
 use serde_json::{Value, json};
 
 use crate::youtube::LiveViewers;
-use crate::youtube_chat::{Connect, Ledger, OpenError, sleep};
+use crate::youtube_chat::{Connect, Ledger, Nap, OpenError, SignIns, nap, signed_in, sleep};
 
 /// Who the data channel says set the YouTube counts.
 pub const BY: &str = "youtube";
@@ -89,6 +89,8 @@ struct Shared {
     /// Held for every write to the data channel, so nothing is written after [`Reader::stop`].
     writes: Mutex<()>,
     data: Arc<DataStore>,
+    /// Bumps on each new YouTube sign-in (#272): sign in again and read everything at once.
+    sign_ins: Option<SignIns>,
 }
 
 impl Shared {
@@ -142,6 +144,18 @@ impl Reader {
         data: Arc<DataStore>,
         cfg: Config,
     ) -> Self {
+        Self::spawn_with_sign_ins(broadcast, connect, ledger, data, cfg, None)
+    }
+
+    /// [`Self::spawn`], signing in again and reading everything as soon as `sign_ins` bumps.
+    pub fn spawn_with_sign_ins(
+        broadcast: String,
+        connect: Connect,
+        ledger: Arc<Ledger>,
+        data: Arc<DataStore>,
+        cfg: Config,
+        sign_ins: Option<SignIns>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
                 state: "connecting",
@@ -150,6 +164,7 @@ impl Reader {
             stop: AtomicBool::new(false),
             writes: Mutex::new(()),
             data,
+            sign_ins,
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -235,10 +250,21 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
     let mut warned = false;
     let start = Instant::now();
     let (mut next_viewers, mut next_subs) = (Some(start), start);
+    let mut sign_ins = shared.sign_ins.clone();
+    let mut renew = false;
 
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
+        }
+        // A new sign-in: sign in with it and read everything now.
+        if std::mem::take(&mut renew) || signed_in(&mut sign_ins) {
+            tracing::info!("new YouTube sign-in; reading the YouTube counts again");
+            api = None;
+            failures = 0;
+            let now = Instant::now();
+            next_viewers = next_viewers.map(|_| now);
+            next_subs = now;
         }
         // Sign in (again).
         let a = match &api {
@@ -248,8 +274,10 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                 Err(e) => {
                     failures += 1;
                     shared.error(e);
-                    if !sleep(backoff(failures), stop) {
-                        return;
+                    match nap(backoff(failures), stop, &mut sign_ins) {
+                        Nap::Stopped => return,
+                        Nap::SignedIn => renew = true,
+                        Nap::Slept => {}
                     }
                     continue;
                 }
@@ -266,8 +294,10 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
         };
         let Some(read) = due else {
             let until = next_viewers.map_or(next_subs, |v| v.min(next_subs));
-            if !sleep(until.saturating_duration_since(now), stop) {
-                return;
+            match nap(until.saturating_duration_since(now), stop, &mut sign_ins) {
+                Nap::Stopped => return,
+                Nap::SignedIn => renew = true,
+                Nap::Slept => {}
             }
             continue;
         };
@@ -278,8 +308,10 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                 shared,
                 "90 % of today's YouTube quota is used; counts wait for tomorrow",
             );
-            if !sleep(cfg.quota_wait, stop) {
-                return;
+            match nap(cfg.quota_wait, stop, &mut sign_ins) {
+                Nap::Stopped => return,
+                Nap::SignedIn => renew = true,
+                Nap::Slept => {}
             }
             continue;
         }
@@ -319,15 +351,21 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                 api = None;
                 failures += 1;
                 shared.error("YouTube refused the sign-in; signing in again".into());
-                if failures > 1 && !sleep(backoff(failures), stop) {
-                    return;
+                if failures > 1 {
+                    match nap(backoff(failures), stop, &mut sign_ins) {
+                        Nap::Stopped => return,
+                        Nap::SignedIn => renew = true,
+                        Nap::Slept => {}
+                    }
                 }
                 continue;
             }
             Err(OpenError::Quota) => {
                 pause(shared, "YouTube says the quota is used up");
-                if !sleep(cfg.quota_wait, stop) {
-                    return;
+                match nap(cfg.quota_wait, stop, &mut sign_ins) {
+                    Nap::Stopped => return,
+                    Nap::SignedIn => renew = true,
+                    Nap::Slept => {}
                 }
                 continue;
             }

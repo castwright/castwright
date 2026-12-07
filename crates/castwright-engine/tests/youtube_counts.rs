@@ -352,3 +352,81 @@ fn going_off_air_nulls_viewers_and_stops_reading() {
     assert!(rig.all_reads() <= n + 1);
     assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
 }
+
+/// #272: a reader that started before anyone signed in waits on its backoff, which is far
+/// longer than the test; only the sign-in signal can make it read in time. Then a second
+/// sign-in while it reads makes it sign in again at once, though nothing is due.
+#[test]
+fn a_new_sign_in_reaches_the_reader_without_a_restart() {
+    let world: Shared = Arc::new(Mutex::new(World::default()));
+    let base = fake(world.clone());
+    let data = Arc::new(DataStore::default());
+    let ledger = Ledger::open(None, 10_000);
+    let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connects = Arc::new(AtomicU32::new(0));
+    let (l, s, n) = (ledger.clone(), signed_in.clone(), connects.clone());
+    let connect: Connect = Arc::new(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+        if !s.load(Ordering::SeqCst) {
+            return Err("not signed in to YouTube — run `castwright-engine youtube-login`".into());
+        }
+        Ok(Api::at(&base, "fake-token", Some(l.clone())))
+    });
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let reader = Reader::spawn_with_sign_ins(
+        BROADCAST.into(),
+        connect,
+        ledger,
+        data.clone(),
+        Config {
+            viewers_every: Duration::from_secs(600),
+            subs_every: Duration::from_secs(600),
+            quota_wait: Duration::from_secs(600),
+            retry: Duration::from_secs(600),
+            retry_max: Duration::from_secs(600),
+        },
+        Some(rx),
+    );
+    let wait_for = |what: &str, ok: &dyn Fn(&Status) -> bool| {
+        let t = Instant::now();
+        loop {
+            let st = reader.status();
+            if ok(&st) {
+                return st;
+            }
+            assert!(t.elapsed() < WAIT, "waited for {what}; status: {st:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for("the failed sign-in", &|s| s.state == "error");
+    assert!(world.lock().unwrap().seen.is_empty());
+
+    // Signed in from the desk.
+    signed_in.store(true, Ordering::SeqCst);
+    tx.send_modify(|n| *n += 1);
+    let st = wait_for("the counts", &|s| {
+        s.viewers == Some(123) && s.subs == Some(1230)
+    });
+    assert_eq!(st.state, "live");
+    assert_eq!(
+        data.get(keys::VIEWERS_YOUTUBE).map(|e| e.value),
+        Some(json!(123))
+    );
+    let before = connects.load(Ordering::SeqCst);
+    let reads = world.lock().unwrap().seen.len();
+
+    // Signed in again (another account, say): sign in and read everything now.
+    world.lock().unwrap().subs = 4560;
+    tx.send_modify(|n| *n += 1);
+    wait_for("the new sign-in's counts", &|s| s.subs == Some(4560));
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        before + 1,
+        "signed in once more"
+    );
+    assert!(
+        world.lock().unwrap().seen.len() >= reads + 2,
+        "read both again"
+    );
+    reader.stop();
+}

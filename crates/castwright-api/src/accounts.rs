@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Platform sign-in from the API (castwright/castwright#270), so a desk's **Sign in** button
+//! Platform sign-in from the API (castwright/castwright#270; YouTube #272), so a desk's **Sign in** button
 //! works without the engine's command line.
 //!
 //! ```text
@@ -17,6 +17,10 @@
 //! engine's keyring and never into a reply or an event. Starting again while a sign-in waits
 //! answers with the same code, so two desks show the same screen. Where the account stands
 //! (signed in, the account name, the granted scopes) is in `status.platforms.<platform>`.
+//!
+//! `{platform}` is `twitch` or `youtube`. YouTube uses Google's flow for "TVs and Limited
+//! Input devices", which needs that type of OAuth client on the engine; without one the call
+//! is a 400 that says what to set up (`docs/youtube-sign-in.md`).
 //!
 //! Only the full API token reaches these: the overlay token gets 403 ([`crate::auth`]).
 
