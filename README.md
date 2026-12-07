@@ -47,6 +47,17 @@ cargo build --release -p castwright-engine
 
 Hardware encode wants your GPU's VA-API (Linux) or VideoToolbox (macOS) plugins. The compositor needs a Vulkan or Metal driver. If a config has scenes to draw and there is no driver, the engine refuses to start and tells you which one to install.
 
+### A second engine for testing
+
+Twitch and YouTube sign-ins live in the system keyring, under the service `castwright`. Twitch rotates its refresh token on every sign-in, and the engine writes the new one back. So a test engine on the same machine as your show engine would rewrite the show's sign-in. Two variables keep it out:
+
+- `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch and YouTube sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
+- `CASTWRIGHT_PLATFORMS=off` leaves Twitch and YouTube out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
+
+```bash
+CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off castwright-engine
+```
+
 ## License
 
 Castwright is [AGPL-3.0-or-later](LICENSE), with an [additional permission](LICENSE-NDI-EXCEPTION.md) for use with the NDI® runtime. The plugin SDK will be MIT OR Apache-2.0 once it exists.

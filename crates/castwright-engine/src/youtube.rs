@@ -621,9 +621,9 @@ fn refresh(agent: &ureq::Agent, c: &Credentials) -> Result<String, String> {
 }
 
 fn load() -> Result<Credentials, String> {
-    let raw = crate::secrets::resolve(&format!("keyring:castwright/{KEYRING_ACCOUNT}")).map_err(
-        |_| "not signed in to YouTube — run `castwright-engine youtube-login`".to_string(),
-    )?;
+    let raw = crate::secrets::load_sign_in(KEYRING_ACCOUNT)?.ok_or_else(|| {
+        "not signed in to YouTube — run `castwright-engine youtube-login`".to_string()
+    })?;
     serde_json::from_str(&raw).map_err(|_| {
         "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
     })
@@ -1059,7 +1059,7 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
         client_secret,
         refresh_token: refresh_token.to_string(),
     };
-    crate::secrets::store(
+    crate::secrets::store_sign_in(
         KEYRING_ACCOUNT,
         &serde_json::to_string(&creds).map_err(|e| e.to_string())?,
     )?;
