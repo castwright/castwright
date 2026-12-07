@@ -329,8 +329,9 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// A live chat message as a stream event, if it's one of the paid or membership kinds.
-/// Plain chat, removals and the per-recipient `giftMembershipReceivedEvent` give `None`: a
-/// gift is counted once, from the gifter's `membershipGiftingEvent`.
+/// Plain chat and removals give `None`. A gift is counted once, from the gifter's
+/// `membershipGiftingEvent`; each recipient's `giftMembershipReceivedEvent` is a `gifted`
+/// `member` naming that gift's message id, so the store links it exactly (#254).
 pub fn to_event(item: &Value) -> Option<StreamEvent> {
     let s = &item["snippet"];
     let money = |d: &Value| {
@@ -378,8 +379,19 @@ pub fn to_event(item: &Value) -> Option<StreamEvent> {
             let tier = level(d, "giftMembershipsLevelName");
             (Kind::MemberGift, Some(Amount::Subs { count, tier }), None)
         }
+        "giftMembershipReceivedEvent" => {
+            let d = &s["giftMembershipReceivedDetails"];
+            let tier = level(d, "memberLevelName");
+            (Kind::Member, Some(Amount::Subs { count: 1, tier }), None)
+        }
         _ => return None,
     };
+    let gifted = s["type"] == "giftMembershipReceivedEvent";
+    let gift_platform_id =
+        s["giftMembershipReceivedDetails"]["associatedMembershipGiftingMessageId"]
+            .as_str()
+            .filter(|g| gifted && !g.is_empty() && g.chars().count() <= MAX_PLATFORM_ID)
+            .map(str::to_owned);
     let usd_cents = match &amount {
         Some(Amount::Money { micros, currency }) if currency == "USD" => Some(micros / 10_000),
         _ => None,
@@ -408,6 +420,9 @@ pub fn to_event(item: &Value) -> Option<StreamEvent> {
         usd_cents,
         message,
         gifter_total: None,
+        gifted,
+        gift_platform_id,
+        gift_of: None,
         test: false,
         ack: false,
         hidden: false,
@@ -939,8 +954,31 @@ mod tests {
                 ("M4", Kind::Member),
                 ("M5", Kind::MemberMilestone),
                 ("M6", Kind::MemberGift),
+                ("M7", Kind::Member),
             ],
-            "chat, gift receipts, bans and tombstones aren't events"
+            "chat, bans and tombstones aren't events"
+        );
+        assert!(
+            got[..5]
+                .iter()
+                .all(|e| !e.gifted && e.gift_platform_id.is_none())
+        );
+        let received = &got[5];
+        assert!(
+            received.gifted,
+            "a gift receipt is a gifted member, never counted"
+        );
+        assert_eq!(received.gift_platform_id.as_deref(), Some("M6"));
+        assert_eq!(
+            received.user.display, "Viewer One",
+            "the recipient, not the gifter"
+        );
+        assert_eq!(
+            received.amount,
+            Some(Amount::Subs {
+                count: 1,
+                tier: Some("Bench Crew".into())
+            })
         );
         let sc = &got[0];
         assert_eq!(sc.platform, Platform::Youtube);
@@ -1179,7 +1217,7 @@ mod tests {
             .iter()
             .map(|e| e.platform_id.clone().unwrap())
             .collect();
-        assert_eq!(ids, ["M2", "M3", "M4", "M5", "M6"], "each kind once");
+        assert_eq!(ids, ["M2", "M3", "M4", "M5", "M6", "M7"], "each kind once");
         let f = fake_state.lock().unwrap();
         assert_eq!(
             &f.opens[..4],
@@ -1196,7 +1234,7 @@ mod tests {
         );
         let st = r.status();
         assert!(st["opens"].as_u64().unwrap() >= 4);
-        assert_eq!(st["events"], 5);
+        assert_eq!(st["events"], 6);
         // One broadcast lookup (1 unit) and 5 units per open.
         let opens = st["opens"].as_u64().unwrap();
         assert!(
