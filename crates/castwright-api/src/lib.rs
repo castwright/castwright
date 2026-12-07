@@ -14,6 +14,7 @@ mod obs_edit;
 pub mod overlay_token;
 pub mod overlays;
 mod preview;
+pub mod scene_still;
 pub mod shm;
 pub mod stats;
 mod stream_events;
@@ -110,6 +111,25 @@ pub trait Screenshots: Send + Sync {
     fn size(&self, _source: &str) -> Option<(u32, u32)> {
         None
     }
+    /// A still of `scene`, on program or not, `shot.width` wide (castwright/castwright#284; see
+    /// [`scene_still`]). Drawn apart from the program, from the frames running sources already
+    /// have: it never starts a source. Blocks while it draws. [`ScreenshotError::NoSuchSource`]:
+    /// no such scene.
+    fn scene_still(&self, _scene: &str, _shot: Shot) -> Result<SceneStill, ScreenshotError> {
+        Err(ScreenshotError::Failed(
+            "scene stills aren't available".into(),
+        ))
+    }
+}
+
+/// A scene's still: the encoded image, its size, and what each source in it showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneStill {
+    pub image: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// (source id, `live` | `placeholder` | `blank`), in the order the scene's layers use them.
+    pub sources: Vec<(String, &'static str)>,
 }
 
 /// What [`Screenshots::screenshot`] calls the program output.
@@ -353,6 +373,8 @@ pub(crate) struct AppState {
     /// The Stats counters at their last reset ([`stats`]), and when the API started.
     stats_base: Arc<std::sync::Mutex<stats::Baseline>>,
     started: std::time::Instant,
+    /// One scene still at a time ([`scene_still`]).
+    stills: Arc<tokio::sync::Semaphore>,
 }
 
 /// A theme to check or install: the id it would be saved under and the file's text.
@@ -1144,6 +1166,7 @@ impl Api {
                 ),
                 stats_base: Arc::default(),
                 started: std::time::Instant::now(),
+                stills: Arc::new(tokio::sync::Semaphore::new(1)),
             },
         }
     }
@@ -1435,6 +1458,7 @@ fn native_router(state: AppState) -> Router {
         .merge(overlay_token::routes())
         .merge(goals::routes())
         .merge(import_obs::routes())
+        .merge(scene_still::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

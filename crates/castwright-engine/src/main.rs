@@ -487,6 +487,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = Some(Arc::new(Stills {
         program: program_frames,
+        current: current.clone(),
+        control: program_control.clone(),
+        scenes: castwright_media::scene_still::StillRenderer::new(),
     }));
     #[cfg(not(target_os = "linux"))]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = None;
@@ -1138,10 +1141,13 @@ type ProgramParts = (
 );
 
 /// Stills for obs-websocket's `GetSourceScreenshot`: a source's latest frame from the frame
-/// registry, or the program's.
+/// registry, or the program's. And stills of any scene (#284), drawn apart from the program.
 #[cfg(target_os = "linux")]
 struct Stills {
     program: Option<castwright_media::frames::Mailbox>,
+    current: Current,
+    control: Option<Arc<castwright_media::compositor::ProgramControl>>,
+    scenes: castwright_media::scene_still::StillRenderer,
 }
 
 #[cfg(target_os = "linux")]
@@ -1176,6 +1182,79 @@ impl castwright_api::Screenshots for Stills {
     fn size(&self, source: &str) -> Option<(u32, u32)> {
         let src = media_context().frames.get(source)?;
         castwright_media::screenshot::frame_size(&src)
+    }
+
+    fn scene_still(
+        &self,
+        scene: &str,
+        shot: castwright_api::Shot,
+    ) -> Result<castwright_api::SceneStill, castwright_api::ScreenshotError> {
+        use castwright_api::{ScreenshotError, ShotFormat};
+        use castwright_media::screenshot::{ImageFormat, Shot, encode_rgba};
+
+        let config = self.current.read().unwrap().clone();
+        let id = config
+            .scenes
+            .iter()
+            .find(|s| s.id.as_str() == scene)
+            .map(|s| s.id.clone())
+            .ok_or(ScreenshotError::NoSuchSource)?;
+        let mut layers = scene_layers(&config, &id);
+        // Items shown or hidden on the running engine, as on program.
+        if let Some(control) = &self.control {
+            let mut items = layers.items.clone();
+            items.dedup();
+            let config_hidden = std::mem::take(&mut layers.hidden);
+            layers.hidden = items
+                .into_iter()
+                .filter(|&i| {
+                    !control
+                        .item_shown(scene, i)
+                        .unwrap_or(!config_hidden.contains(&i))
+                })
+                .collect();
+        }
+        let offline = self
+            .control
+            .as_ref()
+            .map(|c| (*c.offline()).clone())
+            .unwrap_or_default();
+        let canvas = (config.canvas.width, config.canvas.height);
+        let still = self
+            .scenes
+            .render(
+                canvas,
+                &layers,
+                shot.width.unwrap_or(320),
+                &*media_context().frames,
+                &offline,
+            )
+            .map_err(ScreenshotError::Failed)?;
+        let image = encode_rgba(
+            still.rgba,
+            still.width,
+            still.height,
+            Shot {
+                format: match shot.format {
+                    ShotFormat::Png => ImageFormat::Png,
+                    ShotFormat::Jpeg => ImageFormat::Jpeg,
+                },
+                width: None,
+                height: None,
+                quality: shot.quality,
+            },
+        )
+        .map_err(ScreenshotError::Failed)?;
+        Ok(castwright_api::SceneStill {
+            image,
+            width: still.width,
+            height: still.height,
+            sources: still
+                .sources
+                .into_iter()
+                .map(|(id, shown)| (id, shown.as_str()))
+                .collect(),
+        })
     }
 }
 

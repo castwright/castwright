@@ -38,6 +38,8 @@
 //! `import.obs.preview` {collection | path} (what an import would make, both modes) and
 //! `import.obs.apply` {collection | path, mode: replace | merge} (one undoable edit; see
 //! [`crate::import_obs`]).
+//! `scene.still` {scene, width?, format?, quality?} (a small still of any scene, on program or
+//! not, base64; see [`crate::scene_still`]).
 //! Errors carry the HTTP status the same call would get over HTTP.
 //!
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
@@ -214,6 +216,7 @@ impl AppState {
             "import.obs.collections" => self.import_obs_collections().await,
             "import.obs.preview" => self.import_obs_preview(params(p)?).await,
             "import.obs.apply" => self.import_obs_apply(params(p)?).await,
+            "scene.still" => self.scene_still_json(params(p)?).await,
             "goals.set" => self.goals_set(params(p)?),
             "goals.reset" => self.goals_reset(&params::<crate::goals::GoalId>(p)?.id),
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
