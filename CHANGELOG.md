@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.20](https://github.com/castwright/castwright/compare/v0.1.19...v0.1.20) (2026-12-07)
+
+
+### Features
+
+* **api:** import an OBS scene collection over the API (preview + apply) ([0a515c4](https://github.com/castwright/castwright/commit/0a515c492238ebe4ec5075c4a07eb1b76eabc66a))
+* **api:** import an OBS scene collection over the API (preview + apply) ([5dea6f5](https://github.com/castwright/castwright/commit/5dea6f54c6fa37cf801a765fdd89490039d530d2))
+* **engine:** keep test engines out of the show's keyring sign-ins ([61ebb36](https://github.com/castwright/castwright/commit/61ebb363bd3bac59338c7cfcbb0299b5c6a7ec1c))
+* **engine:** keep test engines out of the show's keyring sign-ins ([b2019a5](https://github.com/castwright/castwright/commit/b2019a5706f2cea63b5c0e43549aefffac056a2b))
+
 ## [0.1.19](https://github.com/castwright/castwright/compare/v0.1.18...v0.1.19) (2026-12-07)
 
 
