@@ -24,7 +24,9 @@
 //!
 //! R19 (#213) decided the set: `channel.bits.use` instead of `channel.cheer` (never both, or
 //! bits count twice); new subs only where `!is_gift`, since each gifted sub also arrives as
-//! `channel.subscribe`; anonymity from `is_anonymous`; hype train v2.
+//! `channel.subscribe`; anonymity from `is_anonymous`; hype train v2. Since #254 a gifted
+//! sub's `channel.subscribe` is kept as a `gifted` sub, so the hit list can show who got the
+//! gift; the store links it to its gift and never counts it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -190,8 +192,8 @@ fn money(a: &Value) -> Option<Amount> {
         .then_some(Amount::Money { micros, currency })
 }
 
-/// One EventSub notification as a [`StreamEvent`], or `None` when it isn't one: a gifted sub's
-/// own `channel.subscribe` (the gift already counts it), or a type the engine doesn't map.
+/// One EventSub notification as a [`StreamEvent`], or `None` for a type the engine doesn't
+/// map. A gifted sub's own `channel.subscribe` is a `sub` with `gifted` set.
 /// `message_id` is Twitch's, kept as `platform_id` so a redelivery is dropped by the store;
 /// `at` is the message's timestamp.
 pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option<StreamEvent> {
@@ -206,6 +208,9 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
         usd_cents: None,
         message: None,
         gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
         test: false,
         ack: false,
         hidden: false,
@@ -216,16 +221,19 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
             ev.user = user(e, "user", false);
         }
         "channel.subscribe" => {
-            if e["is_gift"].as_bool() == Some(true) {
-                return None;
-            }
             ev.kind = Kind::Sub;
             ev.user = user(e, "user", false);
             ev.amount = Some(Amount::Subs {
                 count: 1,
                 tier: tier(e),
             });
-            ev.usd_cents = Some(tier_cents(e));
+            // A gifted sub names its recipient but not its gifter; the store links it to its
+            // gift by timing (#254) and never counts it: the gift already does.
+            if e["is_gift"].as_bool() == Some(true) {
+                ev.gifted = true;
+            } else {
+                ev.usd_cents = Some(tier_cents(e));
+            }
         }
         "channel.subscription.message" => {
             ev.kind = Kind::Resub;
@@ -875,10 +883,18 @@ mod tests {
     }
 
     #[test]
-    fn a_gifted_subs_own_subscribe_is_not_a_new_sub() {
+    fn a_gifted_subs_own_subscribe_is_a_gifted_sub_not_a_new_one() {
         let ev = json!({"user_id": "5678", "user_login": "a", "user_name": "A", "tier": "1000",
                         "is_gift": true});
-        assert_eq!(map("channel.subscribe", ev), None);
+        let e = map("channel.subscribe", ev).unwrap();
+        assert_eq!(e.kind, Kind::Sub);
+        assert!(
+            e.gifted,
+            "the store links it to its gift and never counts it"
+        );
+        assert_eq!((e.user.display.as_str(), e.usd_cents), ("A", None));
+        assert_eq!(e.gift_platform_id, None, "Twitch never names the gift");
+        assert_eq!(e.validate(), Ok(()));
         let ev = json!({"user_id": "5678", "user_login": "a", "user_name": "A", "tier": "2000",
                         "is_gift": false});
         let e = map("channel.subscribe", ev).unwrap();
@@ -891,6 +907,52 @@ mod tests {
             })
         );
         assert_eq!(e.usd_cents, Some(999));
+        assert!(!e.gifted);
+    }
+
+    #[test]
+    fn a_gift_and_its_recipients_land_linked_in_the_store() {
+        use castwright_core::stream_events::{Recorded, Store};
+        let dir = std::env::temp_dir().join(format!("cw-eventsub-gift-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(&dir).unwrap();
+        store.open_session(1).unwrap();
+        let mut record = |ty: &str, id: &str, at: &str, e: Value| match store
+            .record(to_event(ty, id, at, &e).unwrap())
+            .unwrap()
+        {
+            Recorded::New(e) => *e,
+            Recorded::Duplicate => panic!("{id} twice"),
+        };
+        let gift = record(
+            "channel.subscription.gift",
+            "m-gift",
+            "2026-12-06T08:51:07.1Z",
+            json!({"user_id": "9", "user_login": "gifter", "user_name": "Gifter",
+                   "tier": "1000", "total": 3, "is_anonymous": false}),
+        );
+        let sub = |n: u32| {
+            json!({"user_id": format!("{n}"), "user_login": format!("r{n}"),
+                   "user_name": format!("R{n}"), "tier": "1000", "is_gift": true})
+        };
+        let linked: Vec<_> = (1..=3)
+            .map(|n| {
+                let at = format!("2026-12-06T08:51:{:02}.5Z", 7 + n);
+                record("channel.subscribe", &format!("m-{n}"), &at, sub(n)).gift_of
+            })
+            .collect();
+        assert_eq!(linked, [Some(gift.id); 3]);
+        // A gifted sub a minute later belongs to no gift here: its own row.
+        let stray = record(
+            "channel.subscribe",
+            "m-stray",
+            "2026-12-06T08:52:30Z",
+            sub(4),
+        );
+        assert_eq!(stray.gift_of, None);
+        let t = &store.session().unwrap().totals;
+        assert_eq!((t.gifts, t.counts.get(&Kind::Sub)), (3, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
