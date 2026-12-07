@@ -25,4 +25,9 @@ pub trait Unit: Send {
     fn metrics(&self) -> Vec<(&'static str, f64)> {
         Vec::new()
     }
+    /// Words worth showing beside the state, like an encoder's element (`encoder`). Read with
+    /// `metrics`; nothing by default.
+    fn labels(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }

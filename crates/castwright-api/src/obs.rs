@@ -408,13 +408,22 @@ impl AppState {
             .and_then(|t| t.elapsed().ok());
         let ms = since.map_or(0, |d| d.as_millis() as u64);
         let units = self.status();
-        let bytes: f64 = self
-            .catalog
-            .units
-            .iter()
-            .filter(|u| u.role == "output")
-            .filter_map(|u| units["units"][&u.id]["kbps"].as_f64())
-            .sum();
+        // The busiest destination stands for the stream, as OBS has one.
+        let stats = self.stats_whole_run();
+        let streams: Vec<&Value> = stats["outputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["kind"] == "stream")
+            .collect();
+        let most = |k: &str| {
+            streams
+                .iter()
+                .filter_map(|o| o[k].as_f64())
+                .fold(0.0, f64::max)
+        };
+        let congestion = (most("backlog_ms") / 2000.0).clamp(0.0, 1.0);
+        let dropped = most("frames_dropped") as u64;
         json!({
             "outputActive": since.is_some(),
             "outputReconnecting": self.catalog.units.iter().filter(|u| u.role == "output").any(|u| {
@@ -422,10 +431,10 @@ impl AppState {
             }),
             "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
             "outputDuration": ms,
-            "outputCongestion": 0.0,
-            "outputBytes": (bytes * 125.0 * ms as f64 / 1000.0) as u64,
-            "outputSkippedFrames": 0,
-            "outputTotalFrames": 0,
+            "outputCongestion": congestion,
+            "outputBytes": most("bytes") as u64,
+            "outputSkippedFrames": dropped,
+            "outputTotalFrames": most("frames_sent") as u64 + dropped,
         })
     }
 
@@ -485,7 +494,13 @@ impl AppState {
             "outputPaused": false,
             "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
             "outputDuration": ms,
-            "outputBytes": 0,
+            "outputBytes": self.stats_whole_run()["outputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|o| o["kind"] == "recording")
+                .filter_map(|o| o["bytes"].as_f64())
+                .sum::<f64>() as u64,
         })
     }
 
@@ -683,17 +698,21 @@ impl AppState {
                 "platformDescription": format!("Castwright {}", castwright_core::VERSION),
             }))),
             "GetStats" => {
-                let st = self.status();
+                let st = self.stats_whole_run();
+                let f = |v: &Value| v.as_f64().unwrap_or(0.0);
+                let n = |v: &Value| v.as_f64().unwrap_or(0.0) as u64;
+                let encoders = st["encoders"].as_array().cloned().unwrap_or_default();
+                let sum = |k: &str| encoders.iter().map(|e| n(&e[k])).sum::<u64>();
                 Ok(Some(json!({
-                    "cpuUsage": st["stats"]["cpu_percent"].as_f64().unwrap_or(0.0),
-                    "memoryUsage": 0.0,
-                    "availableDiskSpace": 0.0,
-                    "activeFps": st["units"]["program"]["fps"].as_f64().unwrap_or(0.0),
-                    "averageFrameRenderTime": 0.0,
-                    "renderSkippedFrames": 0,
-                    "renderTotalFrames": 0,
-                    "outputSkippedFrames": 0,
-                    "outputTotalFrames": 0,
+                    "cpuUsage": f(&st["engine"]["cpu_percent"]),
+                    "memoryUsage": f(&st["engine"]["memory_mib"]),
+                    "availableDiskSpace": f(&st["engine"]["disk_free_mib"]),
+                    "activeFps": f(&st["engine"]["fps"]),
+                    "averageFrameRenderTime": f(&st["render"]["render_ms"]),
+                    "renderSkippedFrames": n(&st["render"]["frames_missed"]),
+                    "renderTotalFrames": n(&st["render"]["frames_rendered"]) + n(&st["render"]["frames_missed"]),
+                    "outputSkippedFrames": sum("frames_skipped"),
+                    "outputTotalFrames": sum("frames_in"),
                     "webSocketSessionIncomingMessages": 0,
                     "webSocketSessionOutgoingMessages": 0,
                 })))

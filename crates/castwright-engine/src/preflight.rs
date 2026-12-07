@@ -139,6 +139,7 @@ mod tests {
             restarts: 0,
             down_for_ms: None,
             metrics: BTreeMap::new(),
+            labels: BTreeMap::new(),
         };
         let facts = EngineFacts {
             units: [

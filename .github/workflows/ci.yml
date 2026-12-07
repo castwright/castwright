@@ -28,6 +28,12 @@ jobs:
             pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             mesa-vulkan-drivers
+      # x264, AAC and an ffmpeg RTMP listener on loopback, for the stats test against a local
+      # RTMP server (#266). Never a real platform.
+      - name: RTMP test tools
+        run: |
+          sudo apt-get install -y -q --no-install-recommends \
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav ffmpeg
       # The Twitch CLI's mock EventSub server, for the EventSub client's tests (#217). Pinned
       # and checked; the tests talk only to the mock on loopback, never to twitch.tv.
       - name: Twitch CLI
@@ -51,6 +57,7 @@ jobs:
         env:
           CW_REQUIRE_GPU: "1"
           CW_REQUIRE_TWITCH_CLI: "1"
+          CW_REQUIRE_RTMP: "1"
 
       - name: Engine smoke test
         run: |

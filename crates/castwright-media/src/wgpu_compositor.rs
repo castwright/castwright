@@ -56,6 +56,13 @@ pub struct WgpuCompositorUnit {
     rendered: Arc<AtomicU64>,
     window: Option<(Instant, u64)>,
     measured: Option<f32>,
+    /// Time spent rendering, summed, and how far the loop has fallen behind the canvas's
+    /// frame grid, summed (each frame period of it is a frame never rendered). Nanoseconds.
+    render_ns: Arc<AtomicU64>,
+    behind_ns: Arc<AtomicU64>,
+    /// (rendered, render_ns) at the start of the render-time window, and its last average.
+    render_window: Option<(u64, u64)>,
+    render_ms: Option<f32>,
     /// Local clients' program in shared memory (castwright/castwright#201).
     shm: Option<Arc<castwright_core::program_shm::ProgramShm>>,
 }
@@ -100,6 +107,10 @@ impl WgpuCompositorUnit {
             rendered: Arc::default(),
             window: None,
             measured: None,
+            render_ns: Arc::default(),
+            behind_ns: Arc::default(),
+            render_window: None,
+            render_ms: None,
             shm: None,
         })
     }
@@ -566,6 +577,8 @@ struct Render {
     tap: gst_app::AppSrc,
     feeds: Arc<ProgramFeeds>,
     rendered: Arc<AtomicU64>,
+    render_ns: Arc<AtomicU64>,
+    behind_ns: Arc<AtomicU64>,
     shm: Option<Arc<castwright_core::program_shm::ProgramShm>>,
 }
 
@@ -1060,6 +1073,8 @@ fn render_loop(r: &Render) -> Result<(), String> {
             .collect();
         drop(draws);
         r.rendered.fetch_add(1, Ordering::Relaxed);
+        r.render_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         // Pick each VA output's next free frame: one the encoders have let go of.
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -1204,7 +1219,11 @@ fn render_loop(r: &Render) -> Result<(), String> {
         if next > now {
             std::thread::sleep(next - now);
         } else {
-            next = now; // running behind: don't try to catch up with a burst
+            // Running behind: don't try to catch up with a burst. The time lost is frames
+            // never rendered.
+            r.behind_ns
+                .fetch_add((now - next).as_nanos() as u64, Ordering::Relaxed);
+            next = now;
         }
     }
     Ok(())
@@ -1231,6 +1250,8 @@ impl Unit for WgpuCompositorUnit {
             tap,
             feeds: self.feeds.clone(),
             rendered: self.rendered.clone(),
+            render_ns: self.render_ns.clone(),
+            behind_ns: self.behind_ns.clone(),
             shm: self.shm.clone(),
         };
         let thread = std::thread::Builder::new()
@@ -1275,8 +1296,40 @@ impl Unit for WgpuCompositorUnit {
             Some(_) => {}
             None => self.window = Some((now, n)),
         }
+        // Average render time per frame over the frames since the last poll.
+        let ns = self.render_ns.load(Ordering::Relaxed);
+        if let Some((n0, ns0)) = self.render_window
+            && n > n0
+        {
+            self.render_ms = Some((ns - ns0) as f32 / (n - n0) as f32 / 1e6);
+        }
+        self.render_window = Some((n, ns));
         UnitHealth::Live { fps: self.measured }
     }
+
+    /// `frames_rendered` and `frames_missed` (frame periods the render loop fell behind by)
+    /// count from the unit's creation; `render_ms` is the average since the last poll.
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        let mut m = vec![
+            (
+                "frames_rendered",
+                self.rendered.load(Ordering::Relaxed) as f64,
+            ),
+            (
+                "frames_missed",
+                missed_frames(self.behind_ns.load(Ordering::Relaxed), self.canvas.fps) as f64,
+            ),
+        ];
+        if let Some(ms) = self.render_ms {
+            m.push(("render_ms", (f64::from(ms) * 100.0).round() / 100.0));
+        }
+        m
+    }
+}
+
+/// Frames never rendered because the loop fell `behind_ns` behind a `fps` grid.
+fn missed_frames(behind_ns: u64, fps: u32) -> u64 {
+    behind_ns * u64::from(fps.max(1)) / 1_000_000_000
 }
 
 impl Drop for WgpuCompositorUnit {
@@ -1288,6 +1341,14 @@ impl Drop for WgpuCompositorUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_behind_counts_as_whole_missed_frames() {
+        assert_eq!(missed_frames(0, 30), 0);
+        assert_eq!(missed_frames(33_000_000, 30), 0, "under a frame period");
+        assert_eq!(missed_frames(34_000_000, 30), 1);
+        assert_eq!(missed_frames(1_000_000_000, 60), 60);
+    }
 
     fn placement() -> Placement {
         Placement {

@@ -71,6 +71,9 @@ pub struct UnitStatus {
     /// it runs.
     #[serde(flatten)]
     pub metrics: BTreeMap<&'static str, f64>,
+    /// What the unit names beside its state (an encoder's `encoder` element), while it runs.
+    #[serde(flatten)]
+    pub labels: BTreeMap<&'static str, String>,
 }
 
 struct Slot {
@@ -84,6 +87,7 @@ struct Slot {
     down_since: Option<Instant>,
     /// The unit's metrics from its last poll.
     metrics: Vec<(&'static str, f64)>,
+    labels: Vec<(&'static str, String)>,
 }
 
 /// How long the supervisor waits for a start or stop before leaving it to finish on its own.
@@ -192,6 +196,7 @@ impl Supervisor {
             backoff: self.policy.initial,
             down_since: None,
             metrics: Vec::new(),
+            labels: Vec::new(),
         };
         begin(
             &mut slot,
@@ -277,6 +282,7 @@ impl Supervisor {
                     };
                     let health = unit.health();
                     slot.metrics = unit.metrics();
+                    slot.labels = unit.labels();
                     let Phase::Running {
                         live_since,
                         stalled_since,
@@ -355,6 +361,11 @@ impl Supervisor {
                         down_for_ms,
                         metrics: if matches!(slot.phase, Phase::Running { .. }) {
                             slot.metrics.iter().copied().collect()
+                        } else {
+                            BTreeMap::new()
+                        },
+                        labels: if matches!(slot.phase, Phase::Running { .. }) {
+                            slot.labels.iter().cloned().collect()
                         } else {
                             BTreeMap::new()
                         },
@@ -762,6 +773,21 @@ mod tests {
     }
 
     #[test]
+    fn metrics_and_labels_flatten_into_the_unit() {
+        let s = UnitStatus {
+            state: UnitState::Live { fps: None },
+            restarts: 0,
+            down_for_ms: None,
+            metrics: BTreeMap::from([("frames_in", 300.0)]),
+            labels: BTreeMap::from([("encoder", "vah264enc".to_string())]),
+        };
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::json!({"state": "live", "restarts": 0, "frames_in": 300.0, "encoder": "vah264enc"})
+        );
+    }
+
+    #[test]
     fn snapshot_serializes_for_the_api() {
         let s = UnitStatus {
             state: UnitState::Offline {
@@ -771,6 +797,7 @@ mod tests {
             restarts: 3,
             down_for_ms: Some(65000),
             metrics: BTreeMap::new(),
+            labels: BTreeMap::new(),
         };
         assert_eq!(
             serde_json::to_value(&s).unwrap(),

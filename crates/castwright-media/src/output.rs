@@ -13,6 +13,7 @@
 //!   records that stream's FLV from the hub instead, so the program is encoded once.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -48,10 +49,85 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 
 /// The program at the encoder's size, from the compositor's feed (see `spawn_program_feeder`):
 /// scaled on the GPU, and with VA the DMA-BUFs go into the VA encoder as they are. Caps come
-/// with the first frame.
+/// with the first frame. When the encoder falls behind, the `appsrc` and the queue drop
+/// frames; [`EncodeLag`] counts them.
 fn program_video() -> &'static str {
     "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
-     leaky-type=downstream block=false ! queue max-size-buffers=2 leaky=downstream"
+     leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=2 leaky=downstream"
+}
+
+/// Frames skipped because an encoder fell behind, as OBS counts "encoding lag": the frames
+/// pushed toward the encoder that never reached it. Kept across restarts of the unit.
+#[derive(Default)]
+pub struct EncodeLag {
+    /// Frames pushed into the current pipeline's `appsrc`.
+    pushed: AtomicU64,
+    /// Frames that left its queue for the encoder.
+    passed: AtomicU64,
+    /// Frames pushed into, and skipped by, earlier pipelines.
+    pushed_before: AtomicU64,
+    skipped_before: AtomicU64,
+}
+
+impl EncodeLag {
+    fn push(&self) {
+        self.pushed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count the frames leaving `cw-video-q` for the encoder.
+    fn watch(self: &Arc<Self>, inner: &PipelineUnit) {
+        let Some(pad) = inner
+            .element("cw-video-q")
+            .and_then(|q| q.static_pad("src"))
+        else {
+            return;
+        };
+        let lag = self.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            lag.passed.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    /// Frames waiting in front of the encoder right now.
+    fn queued(inner: Option<&PipelineUnit>) -> u64 {
+        let element = |name: &str| inner.and_then(|i| i.element(name));
+        // appsrc's level is a guint64, the queue's a guint.
+        let src = element("cw-video").map_or(0, |e| e.property::<u64>("current-level-buffers"));
+        let queue = element("cw-video-q")
+            .map_or(0, |e| u64::from(e.property::<u32>("current-level-buffers")));
+        src + queue
+    }
+
+    /// (frames pushed, frames skipped) so far, with `queued` frames still on their way.
+    pub fn counts(&self, queued: u64) -> (u64, u64) {
+        let pushed = self.pushed.load(Ordering::Relaxed);
+        let passed = self.passed.load(Ordering::Relaxed);
+        let skipped = pushed.saturating_sub(passed).saturating_sub(queued);
+        (
+            self.pushed_before.load(Ordering::Relaxed) + pushed,
+            self.skipped_before.load(Ordering::Relaxed) + skipped,
+        )
+    }
+
+    /// The pipeline is gone: what it never passed on was skipped, and the next starts empty.
+    fn restart(&self) {
+        let pushed = self.pushed.swap(0, Ordering::Relaxed);
+        let passed = self.passed.swap(0, Ordering::Relaxed);
+        self.pushed_before.fetch_add(pushed, Ordering::Relaxed);
+        self.skipped_before
+            .fetch_add(pushed.saturating_sub(passed), Ordering::Relaxed);
+    }
+}
+
+/// The encoder element an encode uses, and whether it runs on the GPU's encode block.
+pub fn encoder_element(codec: Codec, caps: MediaCaps) -> &'static str {
+    match (codec, caps.va) {
+        (Codec::H264, true) => "vah264enc",
+        (Codec::H264, false) => "x264enc",
+        (Codec::Hevc, true) => "vah265enc",
+        (Codec::Hevc, false) => "x265enc",
+    }
 }
 
 fn program_audio() -> String {
@@ -92,9 +168,27 @@ fn video_encoder(spec: &EncoderSpec, caps: MediaCaps) -> String {
 pub struct FlvHub {
     caps: Mutex<Option<gst::Caps>>,
     subscribers: Mutex<Vec<SyncSender<gst::Buffer>>>,
+    /// The next video tag's number (see [`Self::publish_flv`]).
+    video_seq: AtomicU64,
+}
+
+/// Whether an FLV buffer is a video tag (not the file header, an audio or a script tag).
+fn is_flv_video(buf: &gst::BufferRef) -> bool {
+    !buf.flags().contains(gst::BufferFlags::HEADER)
+        && buf.map_readable().is_ok_and(|m| m.first() == Some(&9))
 }
 
 impl FlvHub {
+    /// Publish a muxed FLV tag. Video tags are numbered in their `offset`, so a destination
+    /// can count the ones it never sent (dropped here or in its backlog) from the gaps.
+    fn publish_flv(&self, caps: Option<gst::Caps>, mut buffer: gst::Buffer) {
+        if is_flv_video(&buffer) {
+            let n = self.video_seq.fetch_add(1, Ordering::Relaxed);
+            buffer.make_mut().set_offset(n);
+        }
+        self.publish(caps, buffer);
+    }
+
     fn publish(&self, caps: Option<gst::Caps>, buffer: gst::Buffer) {
         if let Some(c) = caps {
             let mut cur = self.caps.lock().unwrap();
@@ -169,6 +263,7 @@ fn spawn_program_feeder(
     feed: Arc<crate::frames::ProgramFeed>,
     src: gst_app::AppSrc,
     fps: u32,
+    lag: Arc<EncodeLag>,
 ) -> Result<Feeder, String> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
@@ -233,6 +328,7 @@ fn spawn_program_feeder(
                 if src.push_buffer(buf).is_err() {
                     break; // the pipeline is stopping
                 }
+                lag.push();
             }
         })
         .map_err(|e| format!("encoder feed thread: {e}"))?;
@@ -345,6 +441,9 @@ pub struct StreamEncoderUnit {
     feed: Arc<crate::frames::ProgramFeed>,
     feeder: Option<Feeder>,
     inner: Option<PipelineUnit>,
+    lag: Arc<EncodeLag>,
+    /// Frames on their way to the encoder at the last poll.
+    queued: u64,
 }
 
 impl StreamEncoderUnit {
@@ -364,6 +463,8 @@ impl StreamEncoderUnit {
             es: Default::default(),
             feeder: None,
             inner: None,
+            lag: Arc::default(),
+            queued: 0,
         }
     }
 
@@ -439,7 +540,7 @@ impl Unit for StreamEncoderUnit {
                     if let Ok(sample) = s.pull_sample()
                         && let Some(buf) = sample.buffer_owned()
                     {
-                        hub.publish(sample.caps_owned(), buf);
+                        hub.publish_flv(sample.caps_owned(), buf);
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -449,7 +550,13 @@ impl Unit for StreamEncoderUnit {
             .element("cw-video")
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
             .ok_or("encoder has no program appsrc")?;
-        self.feeder = Some(spawn_program_feeder(self.feed.clone(), src, self.spec.fps)?);
+        self.lag.watch(&inner);
+        self.feeder = Some(spawn_program_feeder(
+            self.feed.clone(),
+            src,
+            self.spec.fps,
+            self.lag.clone(),
+        )?);
         self.inner = Some(inner);
         Ok(())
     }
@@ -458,13 +565,33 @@ impl Unit for StreamEncoderUnit {
         stop_feeder(&mut self.feeder);
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
+            self.lag.restart();
         }
+        self.queued = 0;
     }
 
     fn health(&mut self) -> UnitHealth {
+        self.queued = EncodeLag::queued(self.inner.as_ref());
         self.inner
             .as_mut()
             .map_or(UnitHealth::Failed("not running".into()), |i| i.health())
+    }
+
+    /// `frames_in`: frames pushed toward the encoder; `frames_skipped`: those it fell too far
+    /// behind to take. Both count from the unit's creation.
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        let (pushed, skipped) = self.lag.counts(self.queued);
+        vec![
+            ("frames_in", pushed as f64),
+            ("frames_skipped", skipped as f64),
+        ]
+    }
+
+    fn labels(&self) -> Vec<(&'static str, String)> {
+        vec![(
+            "encoder",
+            encoder_element(self.spec.codec, self.caps).to_string(),
+        )]
     }
 }
 
@@ -498,6 +625,34 @@ pub struct DestinationUnit {
     window: Option<(u64, Instant)>,
     kbps: Option<f64>,
     backlog_ms: f64,
+    /// Bytes the server took over earlier connections, and over this one so far.
+    bytes_before: u64,
+    bytes_now: u64,
+    /// Video frames sent and dropped, from the hub's numbering. Kept across reconnects, so
+    /// frames missed while reconnecting count as dropped.
+    frames: Arc<Mutex<FrameCount>>,
+}
+
+/// Video frames that reached a destination's sink, and the ones that never did: the hub
+/// numbers each video tag, so a gap is frames dropped on the way (a full channel at the hub,
+/// or the backlog queue leaking while the network was slow).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct FrameCount {
+    last: Option<u64>,
+    pub sent: u64,
+    pub dropped: u64,
+}
+
+impl FrameCount {
+    pub fn saw(&mut self, n: u64) {
+        match self.last {
+            Some(l) if n <= l => return, // never happens: the hub only counts up
+            Some(l) => self.dropped += n - l - 1,
+            None => {}
+        }
+        self.last = Some(n);
+        self.sent += 1;
+    }
 }
 
 /// How often a destination's bitrate is worked out.
@@ -515,6 +670,9 @@ impl DestinationUnit {
             window: None,
             kbps: None,
             backlog_ms: 0.0,
+            bytes_before: 0,
+            bytes_now: 0,
+            frames: Arc::default(),
         }
     }
 
@@ -554,11 +712,24 @@ impl Unit for DestinationUnit {
             .element("src")
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
             .ok_or("destination has no appsrc")?;
+        // Video tags as they reach the sink: what went out, and the gaps.
+        if let Some(pad) = inner.element("sink").and_then(|s| s.static_pad("sink")) {
+            let frames = self.frames.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buf) = info.buffer()
+                    && is_flv_video(buf)
+                {
+                    frames.lock().unwrap().saw(buf.offset());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         self.feeder = Some(spawn_feeder(self.hub.clone(), src, "cw-destination")?);
         self.inner = Some(inner);
         self.progress = None;
         self.window = None;
         self.kbps = None;
+        self.bytes_before += std::mem::take(&mut self.bytes_now);
         Ok(())
     }
 
@@ -572,11 +743,17 @@ impl Unit for DestinationUnit {
         }
     }
 
+    /// `kbps` over the last second and `backlog_ms`; `bytes_sent`, `frames_sent` and
+    /// `frames_dropped` count from the unit's creation, across reconnects.
     fn metrics(&self) -> Vec<(&'static str, f64)> {
         let mut m = vec![("backlog_ms", self.backlog_ms.round())];
         if let Some(k) = self.kbps {
             m.push(("kbps", k.round()));
         }
+        let f = *self.frames.lock().unwrap();
+        m.push(("bytes_sent", (self.bytes_before + self.bytes_now) as f64));
+        m.push(("frames_sent", f.sent as f64));
+        m.push(("frames_dropped", f.dropped as f64));
         m
     }
 
@@ -608,6 +785,7 @@ impl Unit for DestinationUnit {
             .as_ref()
             .and_then(|st| st.get::<u32>("in-window-ack-size").ok())
             .map_or(0, u64::from);
+        self.bytes_now = self.bytes_now.max(sent);
         if unacknowledged(sent, acked, window) {
             return UnitHealth::Stalled;
         }
@@ -643,6 +821,17 @@ pub struct RecordingUnit {
     dir: PathBuf,
     inner: Option<PipelineUnit>,
     feeder: Option<Feeder>,
+    lag: Arc<EncodeLag>,
+    queued: u64,
+    /// The current recording's file name prefix, `castwright-<started>-`.
+    prefix: Option<String>,
+    /// Bytes in earlier recordings' files, and in the current one's.
+    bytes_before: u64,
+    bytes_now: u64,
+    /// (bytes, when) at the start of the current rate window.
+    window: Option<(u64, Instant)>,
+    kbps: Option<f64>,
+    disk_free: Option<u64>,
 }
 
 /// A stream encoder's encoded video and audio, for recordings of it. The same hubs survive
@@ -680,16 +869,14 @@ impl RecordingUnit {
         dir: impl Into<PathBuf>,
     ) -> Self {
         let spec = at_most_canvas(spec, canvas);
-        Self {
-            from: RecordFrom::Encode {
+        Self::with(
+            RecordFrom::Encode {
                 feed: feeds.get(spec.width, spec.height),
                 spec,
                 caps,
             },
-            dir: dir.into(),
-            inner: None,
-            feeder: None,
-        }
+            dir.into(),
+        )
     }
 
     /// Record a stream encoder's output as it is. Encoding the program twice at the same
@@ -700,16 +887,45 @@ impl RecordingUnit {
 
     /// [`Self::from_stream`], from the encoder's [`StreamTap`].
     pub fn from_tap(tap: &StreamTap, dir: impl Into<PathBuf>) -> Self {
-        Self {
-            from: RecordFrom::Stream {
+        Self::with(
+            RecordFrom::Stream {
                 video: tap.video.clone(),
                 audio: tap.audio.clone(),
                 codec: tap.codec,
             },
-            dir: dir.into(),
+            dir.into(),
+        )
+    }
+
+    fn with(from: RecordFrom, dir: PathBuf) -> Self {
+        Self {
+            from,
+            dir,
             inner: None,
             feeder: None,
+            lag: Arc::default(),
+            queued: 0,
+            prefix: None,
+            bytes_before: 0,
+            bytes_now: 0,
+            window: None,
+            kbps: None,
+            disk_free: None,
         }
+    }
+
+    /// Bytes in the current recording's files so far.
+    fn written(&self) -> u64 {
+        let Some(prefix) = &self.prefix else { return 0 };
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix.as_str()))
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum()
     }
 
     /// Hour-long Matroska segments named by start time (still playable if a crash cuts one off).
@@ -750,6 +966,10 @@ impl Unit for RecordingUnit {
         let started = time_stamp();
         let mut inner = PipelineUnit::new(self.description(&started), Duration::from_secs(5));
         inner.start()?;
+        self.bytes_before += std::mem::take(&mut self.bytes_now);
+        self.prefix = Some(format!("castwright-{started}-"));
+        self.window = None;
+        self.kbps = None;
         if let RecordFrom::Stream { video, audio, .. } = &self.from {
             let src = |n: &str| {
                 inner
@@ -769,7 +989,13 @@ impl Unit for RecordingUnit {
                 .element("cw-video")
                 .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
                 .ok_or("recording has no program appsrc")?;
-            self.feeder = Some(spawn_program_feeder(feed.clone(), src, spec.fps)?);
+            self.lag.watch(&inner);
+            self.feeder = Some(spawn_program_feeder(
+                feed.clone(),
+                src,
+                spec.fps,
+                self.lag.clone(),
+            )?);
         }
         self.inner = Some(inner);
         Ok(())
@@ -791,14 +1017,68 @@ impl Unit for RecordingUnit {
         }
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
+            self.lag.restart();
         }
+        self.queued = 0;
     }
 
     fn health(&mut self) -> UnitHealth {
+        self.queued = EncodeLag::queued(self.inner.as_ref());
+        let now = Instant::now();
+        self.bytes_now = self.bytes_now.max(self.written());
+        match self.window {
+            Some((bytes, at)) if now.duration_since(at) >= RATE_WINDOW => {
+                let secs = now.duration_since(at).as_secs_f64();
+                self.kbps = Some(self.bytes_now.saturating_sub(bytes) as f64 * 8.0 / 1000.0 / secs);
+                self.window = Some((self.bytes_now, now));
+            }
+            Some(_) => {}
+            None => self.window = Some((self.bytes_now, now)),
+        }
+        self.disk_free = disk_free_bytes(&self.dir);
         self.inner
             .as_mut()
             .map_or(UnitHealth::Failed("not running".into()), |i| i.health())
     }
+
+    /// `bytes_written` (from the unit's creation), `kbps` over the last second, the free
+    /// space where it records, and, with its own encode, `frames_in` and `frames_skipped`.
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        let mut m = vec![("bytes_written", (self.bytes_before + self.bytes_now) as f64)];
+        if let Some(k) = self.kbps {
+            m.push(("kbps", k.round()));
+        }
+        if let Some(free) = self.disk_free {
+            m.push(("disk_free_mib", (free >> 20) as f64));
+        }
+        if matches!(self.from, RecordFrom::Encode { .. }) {
+            let (pushed, skipped) = self.lag.counts(self.queued);
+            m.push(("frames_in", pushed as f64));
+            m.push(("frames_skipped", skipped as f64));
+        }
+        m
+    }
+
+    fn labels(&self) -> Vec<(&'static str, String)> {
+        match &self.from {
+            RecordFrom::Encode { spec, caps, .. } => {
+                vec![("encoder", encoder_element(spec.codec, *caps).to_string())]
+            }
+            RecordFrom::Stream { .. } => Vec::new(),
+        }
+    }
+}
+
+/// Free space for an unprivileged writer on the file system holding `dir`.
+#[cfg(unix)]
+fn disk_free_bytes(dir: &std::path::Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(dir).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn disk_free_bytes(_dir: &std::path::Path) -> Option<u64> {
+    None
 }
 
 impl Drop for RecordingUnit {
@@ -828,12 +1108,88 @@ fn time_stamp() -> String {
 mod tests {
     use super::*;
 
+    fn tag(kind: u8) -> gst::Buffer {
+        gst::Buffer::from_slice(vec![kind, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x17])
+    }
+
+    #[test]
+    fn the_hub_numbers_video_tags_and_a_full_channel_shows_as_a_gap() {
+        gst::init().unwrap();
+        let hub = FlvHub::default();
+        let rx = hub.subscribe();
+        let mut header = gst::Buffer::from_slice(b"FLV\x01\x05".to_vec());
+        header
+            .get_mut()
+            .unwrap()
+            .set_flags(gst::BufferFlags::HEADER);
+        hub.publish_flv(None, header);
+        // More video than the channel holds, with an audio tag between each.
+        for _ in 0..700 {
+            hub.publish_flv(None, tag(9));
+            hub.publish_flv(None, tag(8));
+        }
+        let mut count = FrameCount::default();
+        let mut audio = 0;
+        while let Ok(b) = rx.try_recv() {
+            if is_flv_video(&b) {
+                count.saw(b.offset());
+            } else if b.map_readable().unwrap()[0] == 8 {
+                audio += 1;
+            }
+        }
+        // The channel took the first 600 tags: the header, then video and audio by turns.
+        assert_eq!((count.sent, audio), (300, 299));
+        // The other 400 video tags never reached it: the next one that does shows the gap.
+        hub.publish_flv(None, tag(9));
+        count.saw(rx.try_recv().unwrap().offset());
+        assert_eq!((count.sent, count.dropped), (301, 400));
+    }
+
+    #[test]
+    fn frame_counts_find_gaps_and_ignore_repeats() {
+        let mut c = FrameCount::default();
+        for n in [5, 6, 7, 10, 10, 11] {
+            c.saw(n);
+        }
+        assert_eq!((c.sent, c.dropped), (5, 2));
+    }
+
+    #[test]
+    fn encode_lag_counts_what_never_reached_the_encoder() {
+        let lag = EncodeLag::default();
+        for _ in 0..100 {
+            lag.push();
+        }
+        lag.passed.store(90, Ordering::Relaxed);
+        assert_eq!(lag.counts(3), (100, 7), "3 still queued, 7 dropped");
+        // A restart: everything not passed on is lost.
+        lag.restart();
+        assert_eq!(lag.counts(0), (100, 10));
+        lag.push();
+        lag.passed.store(1, Ordering::Relaxed);
+        assert_eq!(lag.counts(0), (101, 10));
+        assert_eq!(lag.counts(5), (101, 10), "never negative");
+    }
+
+    #[test]
+    fn encoders_are_named_for_the_stats() {
+        let va = MediaCaps {
+            va: true,
+            ..Default::default()
+        };
+        assert_eq!(encoder_element(Codec::H264, va), "vah264enc");
+        assert_eq!(
+            encoder_element(Codec::Hevc, MediaCaps::default()),
+            "x265enc"
+        );
+    }
+
     #[test]
     fn destination_bitrate_is_measured_over_a_window() {
         let mut d = DestinationUnit::new("rtmp://x/app/key", Arc::new(FlvHub::default()));
         assert_eq!(
-            d.metrics(),
-            vec![("backlog_ms", 0.0)],
+            d.metrics()[..1],
+            [("backlog_ms", 0.0)],
             "no rate before a window"
         );
         let t0 = Instant::now();

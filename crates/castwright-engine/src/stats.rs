@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Process and GPU stats for the health panel: this process's VRAM and CPU, and the card's
-//! total VRAM use. Linux reads DRM fdinfo and sysfs (the method measured in Phase 0 R14);
+//! Process and GPU stats for the health panel: this process's VRAM, CPU and memory, and the
+//! card's total VRAM use. Linux reads DRM fdinfo and sysfs (the method measured in Phase 0 R14);
 //! elsewhere the fields are `None` until the macOS path lands.
 
 use std::collections::BTreeSet;
@@ -22,6 +22,9 @@ pub struct Stats {
     /// This process's CPU since the last sample, in percent of one core.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_percent: Option<f32>,
+    /// This process's resident memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
 }
 
 /// Samples [`Stats`]; keeps the previous CPU reading to compute a rate.
@@ -51,6 +54,10 @@ impl Sampler {
                 }
                 self.last_cpu = Some((now, cpu));
             }
+            s.memory_mib = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|t| parse_rss_kib(&t))
+                .map(|kib| kib / 1024);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = now;
@@ -133,9 +140,28 @@ pub fn parse_cpu_seconds(stat: &str) -> Option<f64> {
     Some(ticks as f64 / 100.0)
 }
 
+/// `VmRSS` from `/proc/<pid>/status`, in KiB.
+pub fn parse_rss_kib(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rss_reads_from_proc_status() {
+        let status =
+            "Name:\tcastwright-engi\nVmPeak:\t 2000000 kB\nVmRSS:\t  412340 kB\nThreads:\t40\n";
+        assert_eq!(parse_rss_kib(status), Some(412340));
+        assert_eq!(parse_rss_kib("Name:\tx\n"), None);
+    }
 
     fn fdinfo(client: u32, vram_kib: u64) -> String {
         format!(

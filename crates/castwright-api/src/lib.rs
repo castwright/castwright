@@ -9,6 +9,7 @@ pub mod obs;
 mod obs_edit;
 mod preview;
 pub mod shm;
+pub mod stats;
 mod stream_events;
 mod stream_type;
 pub mod ws;
@@ -335,6 +336,9 @@ pub(crate) struct AppState {
     /// The active theme's id: what overlays wear (`GET /themes/active.css`). Kept in the
     /// themes folder's `.active` file when there is a folder.
     active_theme: Arc<std::sync::Mutex<String>>,
+    /// The Stats counters at their last reset ([`stats`]), and when the API started.
+    stats_base: Arc<std::sync::Mutex<stats::Baseline>>,
+    started: std::time::Instant,
 }
 
 /// A theme to check or install: the id it would be saved under and the file's text.
@@ -1097,6 +1101,8 @@ impl Api {
                         .unwrap_or_else(|| "dark".into()),
                 )),
                 themes_dir: controls.themes_dir.map(Arc::from),
+                stats_base: Arc::default(),
+                started: std::time::Instant::now(),
             },
         }
     }
@@ -1141,6 +1147,14 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/status",
             get(|State(s): State<AppState>| async move { Json(s.status()) }),
+        )
+        .route(
+            "/stats",
+            get(|State(s): State<AppState>| async move { Json(s.stats()) }),
+        )
+        .route(
+            "/stats/reset",
+            post(|State(s): State<AppState>| async move { Json(s.stats_reset()) }),
         )
         .route(
             "/program",
