@@ -36,8 +36,31 @@ pub struct Platforms {
     /// How to sign in to Twitch and whether a sign-in is stored. `None`: the keyring and
     /// Twitch itself. Tests point it elsewhere ([`Self::with_twitch`]).
     twitch_source: Option<TwitchSource>,
+    /// Whether a YouTube sign-in is stored, as last looked (`None` before the first look).
+    youtube_stored: Mutex<Option<bool>>,
+    /// The signed-in YouTube channel (id, title) and granted scopes, once connected.
+    youtube_account: Mutex<Option<YouTubeAccount>>,
+    /// Bumps on each new YouTube sign-in (#272), so the chat and counts readers pick it up.
+    youtube_sign_ins: tokio::sync::watch::Sender<u64>,
+    /// How to sign in to YouTube. `None`: the keyring and Google. Tests point it elsewhere.
+    youtube_source: Option<YouTubeSource>,
     /// `CASTWRIGHT_PLATFORMS=off` (#276): no sign-in, no call to Twitch or YouTube.
     off: bool,
+}
+
+/// Who YouTube says is signed in.
+#[derive(Debug, Clone)]
+struct YouTubeAccount {
+    channel_id: String,
+    title: String,
+    scopes: Vec<String>,
+}
+
+/// Signs in to YouTube, and says whether there's a sign-in stored.
+#[derive(Clone)]
+pub struct YouTubeSource {
+    pub connect: Arc<dyn Fn() -> Result<youtube::Api, String> + Send + Sync>,
+    pub stored: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Signs in to Twitch, and says whether there's a sign-in stored.
@@ -49,6 +72,12 @@ pub struct TwitchSource {
 
 /// A YouTube change kept for the next go-live's broadcast, shared with whatever goes live.
 pub type PendingYouTube = Arc<Mutex<Option<youtube::InfoUpdate>>>;
+
+/// `https://www.googleapis.com/auth/youtube.readonly` → `youtube.readonly`.
+fn short_scope(s: &str) -> &str {
+    s.strip_prefix("https://www.googleapis.com/auth/")
+        .unwrap_or(s)
+}
 
 /// A session the platform no longer takes: sign in again and retry once.
 fn expired(e: &str) -> bool {
@@ -109,20 +138,112 @@ impl Platforms {
         self.off
     }
 
-    /// `status.platforms.youtube` when platforms are off: `{"disabled": true, "message"}`.
-    /// `null` otherwise; YouTube's sign-in shows in stream info.
-    pub fn youtube_status(&self) -> Value {
-        if self.off {
-            json!({ "disabled": true, "message": crate::secrets::PLATFORMS_OFF })
-        } else {
-            Value::Null
-        }
-    }
-
     /// Sign in to Twitch through `source` instead of the keyring.
     pub fn with_twitch(mut self, source: TwitchSource) -> Self {
         self.twitch_source = Some(source);
         self
+    }
+
+    /// Sign in to YouTube through `source` instead of the keyring.
+    pub fn with_youtube(mut self, source: YouTubeSource) -> Self {
+        self.youtube_source = Some(source);
+        self
+    }
+
+    fn youtube_connect(&self) -> Result<youtube::Api, String> {
+        if self.off {
+            return Err(crate::secrets::PLATFORMS_OFF.into());
+        }
+        match &self.youtube_source {
+            Some(s) => (s.connect)(),
+            None => youtube::Api::connect(),
+        }
+    }
+
+    fn youtube_stored(&self) -> bool {
+        if self.off {
+            return false;
+        }
+        match &self.youtube_source {
+            Some(s) => (s.stored)(),
+            None => youtube::stored(),
+        }
+    }
+
+    /// `status.platforms.youtube` (#272): whether signed in (`null` before the first look),
+    /// the channel (`account` is its title, `channel` its id) and the granted scopes, short
+    /// (`youtube`, `youtube.readonly`). Never touches the network or the keyring.
+    /// With platforms off: `{"disabled": true, "signed_in": false, …, "message"}`.
+    pub fn youtube_status(&self) -> Value {
+        if self.off {
+            return json!({
+                "disabled": true,
+                "signed_in": false,
+                "account": null,
+                "channel": null,
+                "scopes": [],
+                "message": crate::secrets::PLATFORMS_OFF,
+            });
+        }
+        match self.youtube_account.lock().unwrap().as_ref() {
+            Some(a) => json!({
+                "signed_in": true,
+                "account": a.title,
+                "channel": a.channel_id,
+                "scopes": a.scopes.iter().map(|s| short_scope(s)).collect::<Vec<_>>(),
+            }),
+            None => json!({
+                "signed_in": *self.youtube_stored.lock().unwrap(),
+                "account": null,
+                "channel": null,
+                "scopes": [],
+            }),
+        }
+    }
+
+    /// Look up the YouTube sign-in, if one is stored: who it is and what it was granted, for
+    /// [`Self::youtube_status`]. Blocks; one quota unit. `None` when not signed in or YouTube
+    /// can't be reached. The answer is the channel's title.
+    pub fn check_youtube(&self) -> Option<String> {
+        let stored = self.youtube_stored();
+        *self.youtube_stored.lock().unwrap() = Some(stored);
+        if !stored {
+            *self.youtube_account.lock().unwrap() = None;
+            return None;
+        }
+        let r = with(
+            &self.youtube,
+            || self.youtube_connect(),
+            |api| Ok((api.channel_info()?, api.scopes().to_vec())),
+        );
+        match r {
+            Ok(((channel_id, title), scopes)) => {
+                *self.youtube_account.lock().unwrap() = Some(YouTubeAccount {
+                    channel_id,
+                    title: title.clone(),
+                    scopes,
+                });
+                Some(title)
+            }
+            Err(e) => {
+                tracing::warn!("YouTube sign-in: {e}");
+                None
+            }
+        }
+    }
+
+    /// A new YouTube sign-in was stored: the next call signs in with it, and the chat and
+    /// counts readers are told.
+    pub fn youtube_signed_in(&self) {
+        *self.youtube.lock().unwrap() = None;
+        *self.youtube_account.lock().unwrap() = None;
+        *self.youtube_stored.lock().unwrap() = Some(true);
+        self.youtube_sign_ins.send_modify(|n| *n += 1);
+    }
+
+    /// Bumps each time [`Self::youtube_signed_in`] runs.
+    pub fn youtube_sign_ins(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.youtube_sign_ins.subscribe()
     }
 
     fn twitch_stored(&self) -> bool {
@@ -315,10 +436,14 @@ impl Platforms {
             .youtube_output()
             .ok_or("no destination has [output.youtube]")?;
         let key = crate::secrets::resolve(&key_ref)?;
-        with(&self.youtube, youtube::Api::connect, |api| {
-            let b = api.inspect(&key)?;
-            f(api, b.as_ref().map(|b| b.id.as_str()))
-        })
+        with(
+            &self.youtube,
+            || self.youtube_connect(),
+            |api| {
+                let b = api.inspect(&key)?;
+                f(api, b.as_ref().map(|b| b.id.as_str()))
+            },
+        )
     }
 
     /// What's kept for the next go-live's broadcast, shown like a broadcast's info.

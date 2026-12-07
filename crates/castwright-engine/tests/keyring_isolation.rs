@@ -67,7 +67,7 @@ fn another_service_keeps_every_sign_in_off_the_default_one() {
     assert_eq!(platforms.twitch_status()["signed_in"], false);
 
     // `accounts.sign-in` without `[twitch] client_id` doesn't borrow the show's client ID.
-    let accounts = Accounts::new(platforms.clone(), None);
+    let accounts = Accounts::new(platforms.clone(), &toml::Table::new());
     match accounts.sign_in("twitch", no_progress()) {
         Err(AccountError::Refused(m)) => assert!(m.contains("no Twitch client ID"), "{m}"),
         other => panic!("expected a refusal, got {other:?}"),
@@ -139,12 +139,17 @@ fn platforms_off_reads_and_writes_no_sign_in() {
     assert_eq!(info["twitch"]["error"], PLATFORMS_OFF);
     assert_eq!(info["youtube"]["error"], PLATFORMS_OFF);
 
-    let accounts = Accounts::new(platforms, Some("config-client".into())).with_platforms_off(true);
-    match accounts.sign_in("twitch", no_progress()) {
-        Err(AccountError::Refused(m)) => {
-            assert!(m.contains("CASTWRIGHT_PLATFORMS=off"), "{m}")
+    let config: toml::Table = "[twitch]\nclient_id = \"config-client\"\n[youtube]\ndevice_client_id = \"tv\"\ndevice_client_secret_ref = \"env:CW_UNSET_TV_SECRET\""
+        .parse()
+        .unwrap();
+    let accounts = Accounts::new(platforms, &config).with_platforms_off(true);
+    for platform in ["twitch", "youtube"] {
+        match accounts.sign_in(platform, no_progress()) {
+            Err(AccountError::Refused(m)) => {
+                assert!(m.contains("CASTWRIGHT_PLATFORMS=off"), "{platform}: {m}")
+            }
+            other => panic!("{platform}: expected a refusal, got {other:?}"),
         }
-        other => panic!("expected a refusal, got {other:?}"),
     }
 
     // Not even the YouTube destination's stream key was looked up.

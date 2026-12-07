@@ -44,6 +44,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["set-stream-key", account] => return set_stream_key(account),
         ["youtube-login"] => return youtube_login(),
         ["youtube-status"] => return youtube_status(),
+        ["youtube-device-client"] => return youtube_device_client(),
         ["twitch-login"] => return twitch_login(None),
         ["twitch-login", client_id] => return twitch_login(Some(client_id)),
         ["twitch-status"] => return twitch_status(),
@@ -55,7 +56,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-status | twitch-login [<client-id>] | twitch-status | control-url | overlay-token | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | control-url | overlay-token | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -224,9 +225,8 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// lines.
 fn youtube_login() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, IsTerminal};
-    let stored =
-        castwright_engine::secrets::load_sign_in(castwright_engine::youtube::KEYRING_ACCOUNT)?
-            .is_some();
+    // A desk sign-in's limited-input client can't run this flow: ask for a desktop one.
+    let stored = castwright_engine::youtube::stored_login_client()?.is_some();
     let client = if stored {
         None
     } else if std::io::stdin().is_terminal() {
@@ -251,6 +251,42 @@ fn youtube_login() -> Result<(), Box<dyn std::error::Error>> {
     }
     castwright_engine::youtube::login(client)?;
     eprintln!("signed in — add `[output.youtube]` to the YouTube destination in the config");
+    Ok(())
+}
+
+/// `castwright-engine youtube-device-client`: store the "TVs and Limited Input devices" OAuth
+/// client that signing in to YouTube from the desk uses (#272), as
+/// `castwright/youtube-device-client` in the keyring. Asks for the id and secret; from a pipe,
+/// reads them as two lines. Prints neither.
+fn youtube_device_client() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let (id, secret) = if std::io::stdin().is_terminal() {
+        eprintln!(
+            "OAuth client ID (a Google Cloud \"TVs and Limited Input devices\" client, in the project with the YouTube Data API enabled):"
+        );
+        let mut id = String::new();
+        std::io::stdin().lock().read_line(&mut id)?;
+        eprintln!("Client secret (it won't be shown):");
+        (id, rpassword_line()?)
+    } else {
+        let mut lines = std::io::stdin().lock().lines();
+        (
+            lines.next().transpose()?.unwrap_or_default(),
+            lines.next().transpose()?.unwrap_or_default(),
+        )
+    };
+    let client = castwright_engine::youtube::Client {
+        client_id: id.trim().to_string(),
+        client_secret: secret.trim().to_string(),
+    };
+    if client.client_id.is_empty() || client.client_secret.is_empty() {
+        return Err("both the client ID and the client secret are needed".into());
+    }
+    castwright_engine::youtube::store_device_client(&client)?;
+    eprintln!(
+        "stored as {} — the desk's YouTube Sign in uses it from now on",
+        castwright_engine::secrets::sign_in_ref(castwright_engine::youtube::DEVICE_CLIENT_ACCOUNT)
+    );
     Ok(())
 }
 
@@ -444,12 +480,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .with_platforms_off(sign_ins.platforms_off),
     );
     // Sign-ins started from the desk (#270). The client ID is the config's or the stored one.
+    // YouTube's limited-input client is the config's `[youtube]` one or the keyring's (#272).
     let accounts = Arc::new(
-        castwright_engine::accounts::Accounts::new(
-            platforms.clone(),
-            castwright_engine::accounts::Accounts::config_client_id(&config.extra),
-        )
-        .with_platforms_off(sign_ins.platforms_off),
+        castwright_engine::accounts::Accounts::new(platforms.clone(), &config.extra)
+            .with_platforms_off(sign_ins.platforms_off),
     );
     // Every YouTube call counts against the day's quota, the live chat reader's too (#219).
     castwright_engine::youtube_chat::share_ledger(castwright_engine::youtube_chat::Ledger::open(
@@ -513,7 +547,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // events can be read.
     if !sign_ins.platforms_off {
         let platforms = platforms.clone();
-        tokio::task::spawn_blocking(move || platforms.check_twitch_events());
+        tokio::task::spawn_blocking(move || {
+            platforms.check_twitch_events();
+            // And who YouTube is signed in as, with what scopes (#272): one quota unit.
+            platforms.check_youtube();
+        });
     }
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     // The Twitch EventSub client, once started (with the stream events store, below).
@@ -566,10 +604,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(client) = eventsub.get() {
                     report["platforms"]["twitch"]["eventsub"] = client.status_json();
                 }
+                // The YouTube sign-in (#272): the channel, its scopes, a waiting sign-in.
+                report["platforms"]["youtube"] = platforms.youtube_status();
                 if !platforms.off() {
                     report["platforms"]["twitch"]["counts"] = twitch_counts.status_json();
-                } else {
-                    report["platforms"]["youtube"] = platforms.youtube_status();
+                    report["platforms"]["youtube"]["sign_in"] = accounts
+                        .waiting_json("youtube")
+                        .unwrap_or(serde_json::Value::Null);
                 }
                 *status.lock().unwrap() = report;
             }
@@ -1769,6 +1810,7 @@ fn start_youtube_chat(
     broadcast: &str,
     events_api: &std::sync::OnceLock<castwright_api::Api>,
     chat: &Mutex<Option<castwright_engine::youtube_chat::Reader>>,
+    sign_ins: castwright_engine::youtube_chat::SignIns,
 ) {
     use castwright_engine::youtube_chat::{Cadence, Ledger, Reader};
     let Some(api) = events_api.get().cloned() else {
@@ -1781,7 +1823,7 @@ fn start_youtube_chat(
         .and_then(|s| s.parse().ok())
         .map(|s| Cadence::with_min(Duration::from_secs(s)))
         .unwrap_or_default();
-    let reader = Reader::spawn(
+    let reader = Reader::spawn_with_sign_ins(
         broadcast.to_string(),
         Arc::new(castwright_engine::youtube::Api::connect),
         ledger,
@@ -1791,6 +1833,7 @@ fn start_youtube_chat(
                 .map_err(|e| e.message)
         }),
         cadence,
+        Some(sign_ins),
     );
     info!(broadcast, "youtube live chat events");
     *chat.lock().unwrap() = Some(reader);
@@ -1803,6 +1846,7 @@ fn start_youtube_counts(
     broadcast: &str,
     data: &Arc<castwright_core::data::DataStore>,
     counts: &Mutex<Option<castwright_engine::youtube_counts::Reader>>,
+    sign_ins: castwright_engine::youtube_chat::SignIns,
 ) {
     use castwright_engine::youtube_chat::Ledger;
     use castwright_engine::youtube_counts::{Config, Reader};
@@ -1810,12 +1854,13 @@ fn start_youtube_counts(
         .unwrap_or_else(|| Ledger::open(None, castwright_engine::youtube_chat::DAILY_QUOTA));
     // The earlier reader stops (and nulls its viewers) before the new one starts writing.
     counts.lock().unwrap().take();
-    let reader = Reader::spawn(
+    let reader = Reader::spawn_with_sign_ins(
         broadcast.to_string(),
         Arc::new(castwright_engine::youtube::Api::connect),
         ledger,
         data.clone(),
         Config::default(),
+        Some(sign_ins),
     );
     info!(broadcast, "youtube counts");
     *counts.lock().unwrap() = Some(reader);
@@ -1870,6 +1915,8 @@ impl LiveControl {
         let generation = self.generation.clone();
         let (events_api, chat) = (self.events_api.clone(), self.youtube_chat.clone());
         let (data, counts) = (self.data.clone(), self.youtube_counts.clone());
+        // A desk sign-in while live reaches the chat and counts readers (#272).
+        let sign_ins = self.platforms.youtube_sign_ins();
         let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             use castwright_engine::youtube::{Api, Template};
@@ -1925,8 +1972,8 @@ impl LiveControl {
                             e.state = "waiting";
                         });
                         if Some(id) == first.as_ref() && current() {
-                            start_youtube_chat(&b.id, &events_api, &chat);
-                            start_youtube_counts(&b.id, &data, &counts);
+                            start_youtube_chat(&b.id, &events_api, &chat, sign_ins.clone());
+                            start_youtube_counts(&b.id, &data, &counts, sign_ins.clone());
                         }
                         b
                     }

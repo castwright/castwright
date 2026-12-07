@@ -6,9 +6,14 @@
 //! the next scheduled one — or creates and binds a new one, and once the video arrives it puts
 //! the broadcast on air itself if auto-start didn't.
 //!
-//! Signing in: `castwright-engine youtube-login` (an installed-app OAuth flow with PKCE on a
-//! loopback port). The client id, secret and refresh token are kept together in the keyring as
-//! `castwright/youtube-oauth`; nothing is written to the config.
+//! Signing in, two ways. Both keep the client id, secret and refresh token together in the
+//! keyring as `castwright/youtube-oauth`; the token is never written to the config.
+//!
+//! - `castwright-engine youtube-login`: an installed-app OAuth flow with PKCE on a loopback
+//!   port, with a Google Cloud "Desktop app" client. It only works on the engine's machine.
+//! - `accounts.sign-in {platform: "youtube"}` from the desk (#272): Google's device flow for
+//!   "TVs and Limited Input devices" ([`start_device_login`], [`poll_device_login`]). It needs
+//!   its own client of that type, kept apart from the desktop one ([`device_client`]).
 //!
 //! Everything here blocks; it runs on the go-live path, which is already off the async workers.
 
@@ -22,15 +27,78 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 /// Manage broadcasts and streams. (`youtube.force-ssl` would do too; there's nothing narrower.)
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
+/// What the device flow asks for: managing broadcasts, and reading the channel. Both are on
+/// Google's list for limited-input clients.
+pub const DEVICE_SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/youtube",
+    "https://www.googleapis.com/auth/youtube.readonly",
+];
+const DEVICE_URL: &str = "https://oauth2.googleapis.com/device/code";
 /// Where the sign-in lives in the keyring.
 pub const KEYRING_ACCOUNT: &str = "youtube-oauth";
+/// Where the "TVs and Limited Input devices" client lives in the keyring, apart from the
+/// sign-in: `<sign-in service>/youtube-device-client` (`castwright` unless
+/// `CASTWRIGHT_KEYRING_SERVICE` says otherwise), `{client_id, client_secret}`.
+pub const DEVICE_CLIENT_ACCOUNT: &str = "youtube-device-client";
 
 /// The sign-in kept in the keyring.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
     pub client_id: String,
     pub client_secret: String,
     pub refresh_token: String,
+    /// Made with the limited-input client (the device flow), whose client `youtube-login`
+    /// can't reuse.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("client_id", &self.client_id)
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An OAuth client: the limited-input one, for the device flow.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Client {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where Google answers. Tests point these at a local stand-in.
+#[derive(Debug, Clone)]
+pub struct Endpoints {
+    /// The device flow's code endpoint.
+    pub device: String,
+    /// The token endpoint: the device flow's polls and every refresh.
+    pub token: String,
+    /// The Data API.
+    pub api: String,
+    /// Where `streamList` answers.
+    pub stream: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            device: DEVICE_URL.into(),
+            token: TOKEN_URL.into(),
+            api: API.into(),
+            stream: STREAM_API.into(),
+        }
+    }
 }
 
 /// The broadcast a go-live uses.
@@ -59,6 +127,8 @@ pub struct Template {
 pub struct Api {
     agent: ureq::Agent,
     token: String,
+    /// What the token was granted, from the refresh's answer (empty when it didn't say).
+    scopes: Vec<String>,
     /// Where the Data API answers; tests point it at a local server.
     base: String,
     /// Where `streamList` answers.
@@ -70,16 +140,26 @@ pub struct Api {
 impl Api {
     /// Sign in with the stored credentials.
     pub fn connect() -> Result<Self, String> {
-        let creds = load()?;
+        Self::connect_with(&Endpoints::default(), &load()?)
+    }
+
+    /// Sign in with `creds` against `endpoints`.
+    pub fn connect_with(endpoints: &Endpoints, creds: &Credentials) -> Result<Self, String> {
         let agent = agent();
-        let token = refresh(&agent, &creds)?;
+        let (token, scopes) = refresh(&agent, &endpoints.token, creds)?;
         Ok(Self {
             agent,
             token,
-            base: API.into(),
-            stream_base: STREAM_API.into(),
+            scopes,
+            base: endpoints.api.clone(),
+            stream_base: endpoints.stream.clone(),
             ledger: crate::youtube_chat::shared_ledger(),
         })
+    }
+
+    /// The scopes the token was granted, as Google said when signing in.
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
     }
 
     /// An API at `base` (both hosts) with an access token already in hand, counting into
@@ -92,6 +172,7 @@ impl Api {
         Self {
             agent: agent(),
             token: token.into(),
+            scopes: Vec::new(),
             base: base.into(),
             stream_base: base.into(),
             ledger,
@@ -420,11 +501,20 @@ impl Api {
 
     /// The signed-in channel's title.
     pub fn channel(&self) -> Result<String, String> {
+        Ok(self.channel_info()?.1)
+    }
+
+    /// The signed-in channel's id and title.
+    pub fn channel_info(&self) -> Result<(String, String), String> {
         let l = self.get("channels", &[("part", "snippet"), ("mine", "true")])?;
-        Ok(l["items"][0]["snippet"]["title"]
-            .as_str()
-            .unwrap_or("(no channel)")
-            .to_string())
+        let item = &l["items"][0];
+        Ok((
+            item["id"].as_str().unwrap_or_default().to_string(),
+            item["snippet"]["title"]
+                .as_str()
+                .unwrap_or("(no channel)")
+                .to_string(),
+        ))
     }
 
     /// What a go-live would use for `key`, without changing anything: the bound broadcast, or
@@ -605,8 +695,13 @@ fn api_error(body: &Value, status: u16) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
-fn refresh(agent: &ureq::Agent, c: &Credentials) -> Result<String, String> {
-    let r = agent.post(TOKEN_URL).send_form([
+/// A fresh access token for `c`, and the scopes Google says it carries.
+fn refresh(
+    agent: &ureq::Agent,
+    token_url: &str,
+    c: &Credentials,
+) -> Result<(String, Vec<String>), String> {
+    let r = agent.post(token_url).send_form([
         ("client_id", c.client_id.as_str()),
         ("client_secret", c.client_secret.as_str()),
         ("refresh_token", c.refresh_token.as_str()),
@@ -614,10 +709,34 @@ fn refresh(agent: &ureq::Agent, c: &Credentials) -> Result<String, String> {
     ]);
     let body = read(r, "sign-in")
         .map_err(|e| format!("{e} — sign in again with `castwright-engine youtube-login`"))?;
-    body["access_token"]
+    let token = body["access_token"]
         .as_str()
         .map(str::to_string)
-        .ok_or_else(|| "YouTube sign-in: no access token in the answer".into())
+        .ok_or("YouTube sign-in: no access token in the answer")?;
+    let scopes = body["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    Ok((token, scopes))
+}
+
+/// Whether a YouTube sign-in is stored (reads the keyring).
+pub fn stored() -> bool {
+    load().is_ok()
+}
+
+/// The stored sign-in's client, if `youtube-login` can reuse it: a desktop one, not the
+/// limited-input client a desk sign-in used. Errors when the keyring can't be read.
+pub fn stored_login_client() -> Result<Option<(String, String)>, String> {
+    let Some(raw) = crate::secrets::load_sign_in(KEYRING_ACCOUNT)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<Credentials>(&raw)
+        .ok()
+        .filter(|c| !c.device)
+        .map(|c| (c.client_id, c.client_secret)))
 }
 
 fn load() -> Result<Credentials, String> {
@@ -958,11 +1077,10 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
     use sha2::Digest as _;
     use std::io::{BufRead, Read, Write};
 
-    let (client_id, client_secret) =
-        match client.or_else(|| load().ok().map(|c| (c.client_id, c.client_secret))) {
-            Some(c) => c,
-            None => return Err("no OAuth client given".into()),
-        };
+    let (client_id, client_secret) = match client.or_else(|| stored_login_client().ok().flatten()) {
+        Some(c) => c,
+        None => return Err("no OAuth client given".into()),
+    };
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let verifier = b64.encode(random(32)?);
     let state = b64.encode(random(16)?);
@@ -1058,6 +1176,7 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
         client_id,
         client_secret,
         refresh_token: refresh_token.to_string(),
+        device: false,
     };
     crate::secrets::store_sign_in(
         KEYRING_ACCOUNT,
@@ -1068,6 +1187,243 @@ pub fn login(client: Option<(String, String)>) -> Result<(), String> {
         "Castwright is signed in to YouTube. You can close this tab.",
     );
     Ok(())
+}
+
+// ---------- sign-in from the desk: Google's device flow (#272) ----------
+
+/// What to tell someone who has no limited-input client yet.
+pub const NO_DEVICE_CLIENT: &str = "no YouTube client for signing in from the desk: create an OAuth client of type \"TVs and Limited Input devices\" in Google Cloud Console (same project, YouTube Data API v3 enabled), then store it on the engine's machine with `castwright-engine youtube-device-client`, or set `[youtube] device_client_id` and `device_client_secret_ref` in the config. Until then, `castwright-engine youtube-login` still signs in on the engine's machine";
+
+/// The limited-input client for the device flow: the config's `[youtube] device_client_id`
+/// with `device_client_secret_ref` (`keyring:…` or `env:…`, like a stream key), else the
+/// keyring's `castwright/youtube-device-client`. Looked up on each sign-in, so storing it
+/// needs no restart. Errors say what to set up, never what a secret is.
+pub fn device_client(extra: &toml::Table) -> Result<Client, String> {
+    let yt = extra.get("youtube");
+    let field = |k: &str| {
+        yt.and_then(|t| t.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    match (field("device_client_id"), field("device_client_secret_ref")) {
+        (Some(client_id), Some(r)) => {
+            let client_secret = crate::secrets::resolve(&r)
+                .map_err(|e| format!("the YouTube device client's secret ({r}): {e}"))?;
+            Ok(Client {
+                client_id,
+                client_secret: client_secret.trim().to_string(),
+            })
+        }
+        (Some(_), None) => Err(
+            "`[youtube] device_client_id` is set but `device_client_secret_ref` isn't: point it at the secret, e.g. \"keyring:castwright/youtube-device-secret\" or \"env:YOUTUBE_DEVICE_SECRET\"".into(),
+        ),
+        (None, Some(_)) => Err(
+            "`[youtube] device_client_secret_ref` is set but `device_client_id` isn't".into(),
+        ),
+        (None, None) => {
+            // Under the sign-in service, so CASTWRIGHT_KEYRING_SERVICE moves it too (#276).
+            let raw = crate::secrets::load_sign_in(DEVICE_CLIENT_ACCOUNT)?
+                .ok_or_else(|| NO_DEVICE_CLIENT.to_string())?;
+            serde_json::from_str::<Client>(&raw)
+                .ok()
+                .filter(|c| !c.client_id.is_empty() && !c.client_secret.is_empty())
+                .ok_or_else(|| {
+                    "the stored YouTube device client is unreadable — store it again with `castwright-engine youtube-device-client`".into()
+                })
+        }
+    }
+}
+
+/// Keep the limited-input client in the keyring (`castwright-engine youtube-device-client`).
+pub fn store_device_client(c: &Client) -> Result<(), String> {
+    crate::secrets::store_sign_in(
+        DEVICE_CLIENT_ACCOUNT,
+        &serde_json::to_string(c).map_err(|e| e.to_string())?,
+    )
+}
+
+/// A device-flow code: what the person types, where, and for how long. The device code
+/// itself is a secret and stays in here.
+#[derive(Clone)]
+pub struct DeviceCode {
+    device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    interval: Duration,
+    expires: std::time::Instant,
+}
+
+impl std::fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceCode {
+    /// How long the code has left.
+    pub fn expires_in(&self) -> Duration {
+        self.expires
+            .saturating_duration_since(std::time::Instant::now())
+    }
+}
+
+/// Why a device-flow sign-in couldn't start.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeviceStartError {
+    /// Google won't run the device flow for this client: the wrong type, or a bad id or
+    /// secret. Something to set up, not to retry.
+    Client(String),
+    /// The network, or Google's own error.
+    Other(String),
+}
+
+/// An OAuth error answer: its `error` code and description, whatever the HTTP status.
+fn oauth_answer(
+    r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<Result<Value, (String, String)>, String> {
+    let mut resp = r.map_err(|e| format!("Google: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    if status.is_success() {
+        return Ok(Ok(body));
+    }
+    let code = body["error"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+    let why = body["error_description"]
+        .as_str()
+        .or_else(|| body["error"]["message"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok(Err((code, why)))
+}
+
+/// Start a device-flow sign-in with the limited-input `client`.
+pub fn start_device_login(
+    endpoints: &Endpoints,
+    client: &Client,
+) -> Result<DeviceCode, DeviceStartError> {
+    let scope = DEVICE_SCOPES.join(" ");
+    let r = agent().post(&endpoints.device).send_form([
+        ("client_id", client.client_id.as_str()),
+        ("scope", scope.as_str()),
+    ]);
+    let body = match oauth_answer(r).map_err(DeviceStartError::Other)? {
+        Ok(b) => b,
+        Err((code, why)) if matches!(code.as_str(), "invalid_client" | "unauthorized_client") => {
+            return Err(DeviceStartError::Client(format!(
+                "Google refused the YouTube device client ({code}{}): it must be an OAuth client of type \"TVs and Limited Input devices\", stored with `castwright-engine youtube-device-client`",
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {why}")
+                }
+            )));
+        }
+        Err((code, why)) => {
+            return Err(DeviceStartError::Other(format!(
+                "Google sign-in: {code}{}",
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {why}")
+                }
+            )));
+        }
+    };
+    let s = |k: &str| body[k].as_str().map(str::to_string);
+    let device_code = s("device_code").ok_or_else(|| {
+        DeviceStartError::Other("Google sign-in: no device code in the answer".into())
+    })?;
+    let user_code = s("user_code").ok_or_else(|| {
+        DeviceStartError::Other("Google sign-in: no user code in the answer".into())
+    })?;
+    // Google says `verification_url`; the RFC says `verification_uri`.
+    let verification_uri = s("verification_url")
+        .or_else(|| s("verification_uri"))
+        .unwrap_or_else(|| "https://www.google.com/device".into());
+    Ok(DeviceCode {
+        device_code,
+        user_code,
+        verification_uri,
+        interval: Duration::from_secs(body["interval"].as_u64().unwrap_or(5).max(1)),
+        expires: std::time::Instant::now()
+            + Duration::from_secs(body["expires_in"].as_u64().unwrap_or(1800)),
+    })
+}
+
+/// Poll until the code is approved, declined or runs out, or `cancel` is set. Returns the
+/// sign-in to keep, made with `client` (so refreshes use the same client).
+pub fn poll_device_login(
+    endpoints: &Endpoints,
+    client: &Client,
+    code: &DeviceCode,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Credentials, crate::twitch::LoginEnd> {
+    use crate::twitch::LoginEnd;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    let agent = agent();
+    let mut wait = code.interval;
+    loop {
+        // Sleep in short steps, so a cancel doesn't wait out the interval.
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(LoginEnd::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(LoginEnd::Cancelled);
+        }
+        if Instant::now() >= code.expires {
+            return Err(LoginEnd::Expired);
+        }
+        let r = agent.post(&endpoints.token).send_form([
+            ("client_id", client.client_id.as_str()),
+            ("client_secret", client.client_secret.as_str()),
+            ("device_code", code.device_code.as_str()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ]);
+        match oauth_answer(r) {
+            Ok(Ok(b)) => {
+                let refresh_token = b["refresh_token"].as_str().ok_or_else(|| {
+                    LoginEnd::Failed("YouTube sign-in: no refresh token in the answer".into())
+                })?;
+                return Ok(Credentials {
+                    client_id: client.client_id.clone(),
+                    client_secret: client.client_secret.clone(),
+                    refresh_token: refresh_token.to_string(),
+                    device: true,
+                });
+            }
+            Ok(Err((code, why))) => match code.as_str() {
+                "authorization_pending" => {}
+                "slow_down" => wait += Duration::from_secs(5),
+                "access_denied" => return Err(LoginEnd::Denied),
+                "expired_token" => return Err(LoginEnd::Expired),
+                _ => {
+                    return Err(LoginEnd::Failed(format!(
+                        "Google sign-in: {code}{}",
+                        if why.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {why}")
+                        }
+                    )));
+                }
+            },
+            // The network: try again on the next poll, until the code runs out.
+            Err(e) => tracing::debug!("youtube sign-in poll: {e}"),
+        }
+    }
 }
 
 fn random(n: usize) -> Result<Vec<u8>, String> {
@@ -1288,5 +1644,69 @@ mod tests {
         let s = "http://127.0.0.1:5555/a b&c";
         assert_eq!(dec(&enc(s)), s);
         assert_eq!(dec("4%2F0Ab-x"), "4/0Ab-x");
+    }
+    #[test]
+    fn a_sign_in_stored_before_the_device_flow_still_reads_and_youtube_login_reuses_it() {
+        let old: Credentials =
+            serde_json::from_str(r#"{"client_id":"desk","client_secret":"s","refresh_token":"r"}"#)
+                .unwrap();
+        assert!(!old.device);
+        // Written back unchanged: no `device` key for a desktop sign-in.
+        assert!(!serde_json::to_string(&old).unwrap().contains("device"));
+        let dev = Credentials {
+            device: true,
+            ..old.clone()
+        };
+        let back: Credentials =
+            serde_json::from_str(&serde_json::to_string(&dev).unwrap()).unwrap();
+        assert!(back.device);
+        // Debug never shows a secret.
+        let shown = format!(
+            "{dev:?} {:?}",
+            Client {
+                client_id: "id".into(),
+                client_secret: "CLIENT-SECRET".into(),
+            }
+        );
+        assert!(
+            !shown.contains("CLIENT-SECRET")
+                && !shown.contains("\"s\"")
+                && !shown.contains("\"r\""),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_device_client_comes_from_the_config_with_its_secret_by_reference() {
+        let table = |t: &str| t.parse::<toml::Table>().unwrap();
+        // SAFETY: test setup of a variable no other test reads.
+        unsafe { std::env::set_var("CW_TEST_YT_DEVICE_SECRET", "tv-secret\n") };
+        let c = device_client(&table(
+            "[youtube]\ndevice_client_id = \"tv-id\"\ndevice_client_secret_ref = \"env:CW_TEST_YT_DEVICE_SECRET\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            c,
+            Client {
+                client_id: "tv-id".into(),
+                client_secret: "tv-secret".into(),
+            }
+        );
+        let e = device_client(&table("[youtube]\ndevice_client_id = \"tv-id\"")).unwrap_err();
+        assert!(e.contains("device_client_secret_ref"), "{e}");
+        let e = device_client(&table(
+            "[youtube]\ndevice_client_secret_ref = \"env:CW_TEST_YT_DEVICE_SECRET\"",
+        ))
+        .unwrap_err();
+        assert!(e.contains("device_client_id"), "{e}");
+        let e = device_client(&table(
+            "[youtube]\ndevice_client_id = \"tv-id\"\ndevice_client_secret_ref = \"env:CW_TEST_YT_UNSET_9\"",
+        ))
+        .unwrap_err();
+        assert!(
+            e.contains("CW_TEST_YT_UNSET_9") && !e.contains("tv-secret"),
+            "{e}"
+        );
     }
 }

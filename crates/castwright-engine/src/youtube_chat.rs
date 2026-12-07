@@ -498,6 +498,49 @@ struct Shared {
     stop: AtomicBool,
     /// The last page token: kept across restarts so nothing is counted twice.
     page: Mutex<Option<String>>,
+    /// Bumps on each new YouTube sign-in (#272): sign in again at once.
+    sign_ins: Option<SignIns>,
+}
+
+/// Bumps on each new YouTube sign-in ([`crate::stream_info::Platforms::youtube_sign_ins`]).
+pub type SignIns = tokio::sync::watch::Receiver<u64>;
+
+/// How a [`nap`] ended.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Nap {
+    Slept,
+    Stopped,
+    /// A new sign-in came in: sign in again now.
+    SignedIn,
+}
+
+/// Whether `sign_ins` has bumped since last asked.
+pub(crate) fn signed_in(sign_ins: &mut Option<SignIns>) -> bool {
+    match sign_ins {
+        Some(r) if r.has_changed().unwrap_or(false) => {
+            r.borrow_and_update();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// [`sleep`] that also wakes on a new sign-in.
+pub(crate) fn nap(d: Duration, stop: &AtomicBool, sign_ins: &mut Option<SignIns>) -> Nap {
+    let until = Instant::now() + d;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Nap::Stopped;
+        }
+        if signed_in(sign_ins) {
+            return Nap::SignedIn;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return Nap::Slept;
+        }
+        std::thread::sleep((until - now).min(Duration::from_millis(50)));
+    }
 }
 
 /// A running reader. Stops when dropped or [`Reader::stop`]ped.
@@ -515,6 +558,18 @@ impl Reader {
         sink: Sink,
         cadence: Cadence,
     ) -> Self {
+        Self::spawn_with_sign_ins(broadcast, connect, ledger, sink, cadence, None)
+    }
+
+    /// [`Self::spawn`], signing in again as soon as `sign_ins` bumps.
+    pub fn spawn_with_sign_ins(
+        broadcast: String,
+        connect: Connect,
+        ledger: Arc<Ledger>,
+        sink: Sink,
+        cadence: Cadence,
+        sign_ins: Option<SignIns>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
                 state: "connecting",
@@ -522,6 +577,7 @@ impl Reader {
             }),
             stop: AtomicBool::new(false),
             page: Mutex::new(None),
+            sign_ins,
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -629,6 +685,7 @@ fn run(
     let backoff = |failures: u32| {
         (cadence.retry * 2u32.saturating_pow(failures.saturating_sub(1).min(16))).min(cadence.max)
     };
+    let mut sign_ins = shared.sign_ins.clone();
 
     // Sign in and find the chat.
     let (mut api, chat) = loop {
@@ -646,17 +703,38 @@ fn run(
                 failures += 1;
                 tracing::warn!("youtube live chat: {e}");
                 set("error", Some(e));
-                if !sleep(backoff(failures), stop) {
-                    return Exit::Stopped;
+                match nap(backoff(failures), stop, &mut sign_ins) {
+                    Nap::Stopped => return Exit::Stopped,
+                    Nap::SignedIn => {
+                        tracing::info!("new YouTube sign-in; looking for the live chat again");
+                        failures = 0;
+                    }
+                    Nap::Slept => {}
                 }
             }
         }
     };
     failures = 0;
+    let mut renew = false;
 
     loop {
         if stop.load(Ordering::SeqCst) {
             return Exit::Stopped;
+        }
+        // A new sign-in: read on with it.
+        if std::mem::take(&mut renew) || signed_in(&mut sign_ins) {
+            match connect() {
+                Ok(a) => {
+                    tracing::info!("new YouTube sign-in; reading the live chat with it");
+                    api = a;
+                    failures = 0;
+                }
+                Err(e) => {
+                    failures += 1;
+                    tracing::warn!("youtube live chat: {e}");
+                    set("error", Some(e));
+                }
+            }
         }
         if !ledger.events_allowed() {
             set(
@@ -718,8 +796,10 @@ fn run(
             },
             Err(OpenError::Quota) => {
                 set("paused", Some("YouTube says the quota is used up".into()));
-                if !sleep(cadence.max * 5, stop) {
-                    return Exit::Stopped;
+                match nap(cadence.max * 5, stop, &mut sign_ins) {
+                    Nap::Stopped => return Exit::Stopped,
+                    Nap::SignedIn => renew = true,
+                    Nap::Slept => {}
                 }
                 continue;
             }
@@ -745,8 +825,10 @@ fn run(
             ledger.gap(left, cadence.min, cadence.max)
         };
         shared.status.lock().unwrap().gap_s = gap.as_secs();
-        if !sleep(gap.saturating_sub(opened.elapsed()), stop) {
-            return Exit::Stopped;
+        match nap(gap.saturating_sub(opened.elapsed()), stop, &mut sign_ins) {
+            Nap::Stopped => return Exit::Stopped,
+            Nap::SignedIn => renew = true,
+            Nap::Slept => {}
         }
     }
 }
@@ -1351,5 +1433,64 @@ mod tests {
         // The first open crashed before its page token was kept, so the restart re-read it.
         assert_eq!(fake_state.lock().unwrap().opens[1], None);
         assert_eq!(r.status()["events"], 1);
+    }
+    /// #272: a reader that started before anyone signed in waits on a backoff far longer
+    /// than the test; only the sign-in signal can make it find the chat in time. A second
+    /// sign-in while reading makes it sign in again at once.
+    #[test]
+    fn a_new_sign_in_reaches_the_reader_without_a_restart() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            let all = every_kind();
+            (
+                200,
+                vec![
+                    json!({"items": [all[1]], "nextPageToken": format!("P{}", f.opens.len())})
+                        .to_string(),
+                ],
+            )
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let signed_in = Arc::new(AtomicBool::new(false));
+        let connects = Arc::new(Mutex::new(0u32));
+        let (s, b, l, n) = (
+            signed_in.clone(),
+            base.clone(),
+            ledger.clone(),
+            connects.clone(),
+        );
+        let connect: Connect = Arc::new(move || {
+            *n.lock().unwrap() += 1;
+            if !s.load(Ordering::SeqCst) {
+                return Err("not signed in to YouTube".into());
+            }
+            Ok(crate::youtube::Api::at(&b, "t", Some(l.clone())))
+        });
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let (sink, got) = store();
+        let slow = Cadence {
+            min: Duration::from_millis(30),
+            max: Duration::from_secs(600),
+            planned: Duration::from_secs(6 * 3600),
+            retry: Duration::from_secs(600),
+        };
+        let r = Reader::spawn_with_sign_ins("B1".into(), connect, ledger, sink, slow, Some(rx));
+        wait_for("the failed sign-in", || r.status()["state"] == "error");
+        assert!(fake_state.lock().unwrap().requests.is_empty());
+
+        signed_in.store(true, Ordering::SeqCst);
+        tx.send_modify(|n| *n += 1);
+        wait_for("the chat's events", || got.lock().unwrap().len() == 1);
+        wait_for("reading", || r.status()["state"] == "reading");
+        let before = *connects.lock().unwrap();
+
+        tx.send_modify(|n| *n += 1);
+        wait_for("signing in again", || {
+            *connects.lock().unwrap() == before + 1
+        });
+        r.stop();
     }
 }
