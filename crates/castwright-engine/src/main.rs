@@ -438,6 +438,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         stream_events_dir().map(|d| d.with_file_name("youtube-quota.json")),
         castwright_engine::youtube_chat::DAILY_QUOTA,
     ));
+    // `viewers.total` follows the platforms' viewer counts, whoever sets them (#220).
+    castwright_engine::youtube_counts::keep_viewers_total(&data);
     // Where the engine's own platform clients record stream events, once the API is up.
     let events_api: Arc<std::sync::OnceLock<castwright_api::Api>> = Arc::default();
     #[cfg(target_os = "linux")]
@@ -454,6 +456,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             generation: Arc::default(),
             events_api: events_api.clone(),
             youtube_chat: Arc::default(),
+            youtube_counts: Arc::default(),
+            data: data.clone(),
         })
     });
     #[cfg(target_os = "linux")]
@@ -1569,6 +1573,10 @@ struct LiveControl {
     events_api: Arc<std::sync::OnceLock<castwright_api::Api>>,
     /// The first `[output.youtube]` destination's live chat reader, while live.
     youtube_chat: Arc<Mutex<Option<castwright_engine::youtube_chat::Reader>>>,
+    /// The same broadcast's viewer and subscriber counts reader, while live (#220).
+    youtube_counts: Arc<Mutex<Option<castwright_engine::youtube_counts::Reader>>>,
+    /// The data channel, where the counts go.
+    data: Arc<castwright_core::data::DataStore>,
 }
 
 /// What going live and recording each started: their output units, and the encoders they use.
@@ -1662,6 +1670,31 @@ fn start_youtube_chat(
     *chat.lock().unwrap() = Some(reader);
 }
 
+/// Start reading YouTube viewers and subscribers for `broadcast` (#220) into the data channel,
+/// replacing any reader from an earlier go-live. Its own thread, like the chat reader.
+#[cfg(target_os = "linux")]
+fn start_youtube_counts(
+    broadcast: &str,
+    data: &Arc<castwright_core::data::DataStore>,
+    counts: &Mutex<Option<castwright_engine::youtube_counts::Reader>>,
+) {
+    use castwright_engine::youtube_chat::Ledger;
+    use castwright_engine::youtube_counts::{Config, Reader};
+    let ledger = castwright_engine::youtube_chat::shared_ledger()
+        .unwrap_or_else(|| Ledger::open(None, castwright_engine::youtube_chat::DAILY_QUOTA));
+    // The earlier reader stops (and nulls its viewers) before the new one starts writing.
+    counts.lock().unwrap().take();
+    let reader = Reader::spawn(
+        broadcast.to_string(),
+        Arc::new(castwright_engine::youtube::Api::connect),
+        ledger,
+        data.clone(),
+        Config::default(),
+    );
+    info!(broadcast, "youtube counts");
+    *counts.lock().unwrap() = Some(reader);
+}
+
 /// How long after going live the broadcast may take to go on air.
 #[cfg(target_os = "linux")]
 const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
@@ -1710,6 +1743,7 @@ impl LiveControl {
         let pending = self.youtube_pending.clone();
         let generation = self.generation.clone();
         let (events_api, chat) = (self.events_api.clone(), self.youtube_chat.clone());
+        let (data, counts) = (self.data.clone(), self.youtube_counts.clone());
         let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             use castwright_engine::youtube::{Api, Template};
@@ -1766,6 +1800,7 @@ impl LiveControl {
                         });
                         if Some(id) == first.as_ref() && current() {
                             start_youtube_chat(&b.id, &events_api, &chat);
+                            start_youtube_counts(&b.id, &data, &counts);
                         }
                         b
                     }
@@ -2086,6 +2121,7 @@ impl castwright_api::Live for LiveControl {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // Dropping the reader stops it.
                 self.youtube_chat.lock().unwrap().take();
+                self.youtube_counts.lock().unwrap().take();
                 self.finish_youtube(end_broadcast);
             }
             _ => {}
@@ -2148,6 +2184,9 @@ impl castwright_api::Live for LiveControl {
         let mut d = serde_json::json!({ "youtube": *yt });
         if let Some(r) = &*self.youtube_chat.lock().unwrap() {
             d["youtube_events"] = r.status();
+        }
+        if let Some(r) = &*self.youtube_counts.lock().unwrap() {
+            d["youtube_counts"] = r.status_json();
         }
         d
     }

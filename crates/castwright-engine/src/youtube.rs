@@ -173,6 +173,68 @@ impl Api {
         }
     }
 
+    /// Video `id`'s live viewers (`videos.list?part=liveStreamingDetails`, 1 unit).
+    pub fn live_viewers(&self, id: &str) -> Result<LiveViewers, crate::youtube_chat::OpenError> {
+        let l = self.get_checked("videos", &[("part", "liveStreamingDetails"), ("id", id)])?;
+        Ok(LiveViewers::from_videos(&l))
+    }
+
+    /// The signed-in channel's subscriber count (`channels.list?part=statistics&mine=true`,
+    /// 1 unit). YouTube rounds it to 3 significant figures; `None` when the channel hides it.
+    pub fn subscribers(&self) -> Result<Option<u64>, crate::youtube_chat::OpenError> {
+        let l = self.get_checked("channels", &[("part", "statistics"), ("mine", "true")])?;
+        let s = &l["items"][0]["statistics"];
+        if s.is_null() {
+            return Err(crate::youtube_chat::OpenError::Other(
+                "YouTube channels: no channel for this sign-in".into(),
+            ));
+        }
+        if s["hiddenSubscriberCount"] == true {
+            return Ok(None);
+        }
+        s["subscriberCount"]
+            .as_str()
+            .and_then(|n| n.parse().ok())
+            .or_else(|| s["subscriberCount"].as_u64())
+            .map(Some)
+            .ok_or_else(|| {
+                crate::youtube_chat::OpenError::Other(
+                    "YouTube channels: the answer had no subscriber count".into(),
+                )
+            })
+    }
+
+    /// A read whose failure says whether to sign in again or wait for the quota.
+    fn get_checked(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value, crate::youtube_chat::OpenError> {
+        use crate::youtube_chat::OpenError;
+        self.charge("GET", path);
+        let mut req = self
+            .agent
+            .get(&format!("{}/{path}", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token));
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| OpenError::Other(format!("YouTube {path}: {e}")))?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        Err(match OpenError::from_status(status, &body) {
+            OpenError::Other(_) | OpenError::Ended => {
+                OpenError::Other(format!("YouTube {path}: {}", api_error(&body, status)))
+            }
+            e => e,
+        })
+    }
+
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         self.charge("GET", path);
         let mut req = self
@@ -565,6 +627,45 @@ fn load() -> Result<Credentials, String> {
     serde_json::from_str(&raw).map_err(|_| {
         "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
     })
+}
+
+/// Where a broadcast's video stands, from `videos.list?part=liveStreamingDetails`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LiveViewers {
+    /// On air with this many watching.
+    Live(u64),
+    /// On air, but YouTube gives no count (the channel hides it).
+    Hidden,
+    /// Not on air yet.
+    NotStarted,
+    /// Over, or the video is gone.
+    Ended,
+}
+
+impl LiveViewers {
+    pub fn from_videos(list: &Value) -> Self {
+        let item = &list["items"][0];
+        if item.is_null() {
+            return Self::Ended;
+        }
+        let d = &item["liveStreamingDetails"];
+        let has = |k: &str| d[k].as_str().is_some_and(|s| !s.is_empty());
+        if has("actualEndTime") {
+            return Self::Ended;
+        }
+        if !has("actualStartTime") {
+            return Self::NotStarted;
+        }
+        // A string in the API; a number is taken too.
+        match d["concurrentViewers"]
+            .as_str()
+            .and_then(|n| n.parse().ok())
+            .or_else(|| d["concurrentViewers"].as_u64())
+        {
+            Some(n) => Self::Live(n),
+            None => Self::Hidden,
+        }
+    }
 }
 
 /// A broadcast's title, description, privacy, tags and category.
