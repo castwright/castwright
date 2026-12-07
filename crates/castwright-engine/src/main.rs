@@ -603,6 +603,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if events_on {
         let recorder = api.clone();
         let client = castwright_engine::eventsub::EventSub::new();
+        let remover = api.clone();
+        client.on_removal(Arc::new(move |r| {
+            if let Err(err) = remover.remove_stream_events(&r) {
+                tracing::debug!("Twitch removal not applied: {}", err.message);
+            }
+        }));
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,

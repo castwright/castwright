@@ -405,6 +405,8 @@ pub fn to_event(item: &Value) -> Option<StreamEvent> {
         gifter_total: None,
         test: false,
         ack: false,
+        hidden: false,
+        message_removed: false,
     };
     e.validate().ok()?;
     Some(e)

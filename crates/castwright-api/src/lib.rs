@@ -1062,6 +1062,16 @@ impl Api {
     ) -> Result<serde_json::Value, ApiError> {
         self.state.record(e)
     }
+
+    /// Applies a moderator's removal from one of the engine's own platform clients: that
+    /// user's events leave the hit list and overlays (`stream.removed`). Returns
+    /// `{"hidden": [id…], "messages": [id…]}`.
+    pub fn remove_stream_events(
+        &self,
+        r: &castwright_core::stream_events::Removal,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.state.remove(r)
+    }
 }
 
 fn native_router(state: AppState) -> Router {

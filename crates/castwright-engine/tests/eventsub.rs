@@ -221,8 +221,15 @@ async fn eventsub_against_the_twitch_cli_mock() {
 
     // Subscribed inside the 10 s window (-S closes an unused socket with 4003).
     let s = wait_for(&client, "live", |s| s.state == "live");
-    // The CLI can't mock these two (R19); everything else must be accepted.
-    let unmockable = ["channel.bits.use", "channel.hype_train.begin"];
+    // The CLI can't mock these (R19; chat removals and hype train v2 are newer than it, #259);
+    // everything else must be accepted. The removals run against the fake socket below.
+    let unmockable = [
+        "channel.bits.use",
+        "channel.hype_train.begin",
+        "channel.hype_train.end",
+        "channel.chat.clear_user_messages",
+        "channel.chat.message_delete",
+    ];
     for t in s.failed.keys() {
         assert!(unmockable.contains(t), "the mock refused {t}: {s:#?}");
     }
@@ -376,6 +383,19 @@ fn keepalive(n: u32) -> Value {
                                     "message_timestamp": "2026-12-06T20:00:01Z"}, "payload": {}})
 }
 
+/// A `channel.chat.clear_user_messages` notification: a moderator banned or timed out `user`.
+fn cleared(user: &str) -> Value {
+    serde_json::json!({
+        "metadata": {"message_id": format!("c-{user}"), "message_type": "notification",
+                     "message_timestamp": "2026-12-06T20:00:02Z",
+                     "subscription_type": "channel.chat.clear_user_messages",
+                     "subscription_version": "1"},
+        "payload": {"subscription": {"id": "sub-2", "type": "channel.chat.clear_user_messages"},
+                    "event": {"broadcaster_user_id": "1234", "target_user_id": user,
+                              "target_user_login": user, "target_user_name": user}}
+    })
+}
+
 fn revocation(ty: &str, status: &str) -> Value {
     serde_json::json!({
         "metadata": {"message_id": format!("r-{ty}"), "message_type": "revocation",
@@ -388,11 +408,13 @@ fn revocation(ty: &str, status: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revocation_and_a_missed_keepalive() {
-    // The first socket revokes one type, then goes quiet; the second stays fine.
+async fn a_removal_revocation_and_a_missed_keepalive() {
+    // The first socket clears a user's chat, revokes one type, then goes quiet; the second
+    // stays fine.
     let addr = fake_twitch(|n| match n {
         1 => vec![
             keepalive(1),
+            cleared("7734"),
             revocation("channel.follow", "authorization_revoked"),
         ],
         _ => vec![keepalive(n)],
@@ -400,6 +422,13 @@ async fn revocation_and_a_missed_keepalive() {
     .await;
     let helix = Arc::new(Recorder::default());
     let client = EventSub::new();
+    let (rtx, removals) = channel();
+    let rtx = std::sync::Mutex::new(rtx);
+    client.on_removal(Arc::new(move |r| {
+        let _ = rtx.lock().unwrap().send(r);
+    }));
+    let (etx, events) = channel::<StreamEvent>();
+    let etx = std::sync::Mutex::new(etx);
     client.spawn(
         Config {
             ws_url: format!("ws://{addr}/ws"),
@@ -408,8 +437,16 @@ async fn revocation_and_a_missed_keepalive() {
             ..Config::default()
         },
         helix.clone(),
-        Arc::new(|_| {}),
+        Arc::new(move |e| {
+            let _ = etx.lock().unwrap().send(e);
+        }),
     );
+
+    // A moderator's clear reaches the removal sink, not the events.
+    let r = removals.recv_timeout(WAIT).expect("the removal");
+    assert_eq!(r.user.id.as_deref(), Some("7734"));
+    assert_eq!(r.message_id, None);
+    assert!(events.try_recv().is_err(), "a removal isn't an event");
 
     // Revocation: in status with the reason, the rest still live.
     let s = wait_for(&client, "the revocation", |s| {

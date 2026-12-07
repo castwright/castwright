@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Twitch EventSub over WebSocket (Phase 2d, #217): follows, subs, gifts, bits, raids,
-//! redemptions, hype trains and charity donations, as [`StreamEvent`]s.
+//! redemptions, hype trains and charity donations, as [`StreamEvent`]s; and moderators'
+//! chat removals, as [`Removal`]s (#259).
 //!
 //! The engine connects out to Twitch (no public URL), and within the 10 seconds Twitch allows
 //! it subscribes to [`TOPICS`] with the broadcaster's own sign-in (each costs 0).
@@ -30,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use castwright_core::stream_events::{
-    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User,
+    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, StreamEvent, User,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -51,6 +52,8 @@ enum Cond {
     BroadcasterAsModerator,
     /// Raids *to* the channel.
     ToBroadcaster,
+    /// Chat types read the channel's chat as a user: the broadcaster.
+    BroadcasterAsUser,
 }
 
 /// One EventSub subscription type.
@@ -69,8 +72,10 @@ const fn topic(name: &'static str, version: &'static str, cond: Cond) -> Topic {
     }
 }
 
-/// What the engine subscribes to: only types that become a [`StreamEvent`]. Goals, removals
-/// and go-live have no place in the model yet (#259).
+/// What the engine subscribes to: types that become a [`StreamEvent`] or a [`Removal`]. Not
+/// subscribed (#259): `channel.hype_train.progress` (one per contribution would flood the hit
+/// list; begin and end carry the level and total), `channel.goal.*` (goal state, not events:
+/// #224's) and `stream.online`/`offline` (sessions follow the engine's own go-live).
 pub const TOPICS: &[Topic] = &[
     topic("channel.bits.use", "1", Cond::Broadcaster),
     topic("channel.subscribe", "1", Cond::Broadcaster),
@@ -84,7 +89,14 @@ pub const TOPICS: &[Topic] = &[
         Cond::Broadcaster,
     ),
     topic("channel.hype_train.begin", "2", Cond::Broadcaster),
+    topic("channel.hype_train.end", "2", Cond::Broadcaster),
     topic("channel.charity_campaign.donate", "1", Cond::Broadcaster),
+    topic(
+        "channel.chat.clear_user_messages",
+        "1",
+        Cond::BroadcasterAsUser,
+    ),
+    topic("channel.chat.message_delete", "1", Cond::BroadcasterAsUser),
 ];
 
 impl Topic {
@@ -96,6 +108,9 @@ impl Topic {
                 json!({ "broadcaster_user_id": broadcaster, "moderator_user_id": broadcaster })
             }
             Cond::ToBroadcaster => json!({ "to_broadcaster_user_id": broadcaster }),
+            Cond::BroadcasterAsUser => {
+                json!({ "broadcaster_user_id": broadcaster, "user_id": broadcaster })
+            }
         };
         json!({
             "type": self.name,
@@ -193,6 +208,8 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
         gifter_total: None,
         test: false,
         ack: false,
+        hidden: false,
+        message_removed: false,
     };
     match sub_type {
         "channel.follow" => {
@@ -258,8 +275,18 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
             ev.user = user(e, "user", false);
             ev.message = message(&e["user_input"]);
         }
-        "channel.hype_train.begin" => {
+        "channel.hype_train.begin" | "channel.hype_train.end" => {
             ev.kind = Kind::HypeTrain;
+            let ended = sub_type.ends_with(".end");
+            ev.amount = match (e["level"].as_u64(), e["total"].as_u64()) {
+                (Some(level), Some(total)) => Some(Amount::HypeTrain {
+                    level: level.min(u64::from(u32::MAX)) as u32,
+                    total,
+                    goal: (!ended).then(|| e["goal"].as_u64()).flatten(),
+                    ended,
+                }),
+                _ => None,
+            };
         }
         "channel.charity_campaign.donate" => {
             let amount = money(&e["amount"])?;
@@ -275,6 +302,24 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
         _ => return None,
     }
     Some(ev)
+}
+
+/// A moderator's chat removal as a [`Removal`]: `clear_user_messages` (a ban, a timeout, or
+/// "clear chat" for one user) takes all of the user's events this stream off the overlays;
+/// `message_delete` takes one message's text. `None` for other types, or without a user id.
+pub fn to_removal(sub_type: &str, e: &Value) -> Option<Removal> {
+    let message_id = match sub_type {
+        "channel.chat.clear_user_messages" => None,
+        "channel.chat.message_delete" => Some(clip(&text(&e["message_id"])?, MAX_PLATFORM_ID)),
+        _ => return None,
+    };
+    let user = user(e, "target_user", false);
+    user.id.as_ref()?;
+    Some(Removal {
+        platform: Platform::Twitch,
+        user,
+        message_id,
+    })
 }
 
 // ---------- status ----------
@@ -379,6 +424,8 @@ impl Helix for crate::stream_info::Platforms {
 
 /// Where the stream events go: the engine records them through the API.
 pub type Sink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
+/// Where moderators' removals go: the engine applies them through the API.
+pub type RemovalSink = Arc<dyn Fn(Removal) + Send + Sync>;
 
 /// Timings. The defaults are Twitch's; tests shorten them.
 #[derive(Debug, Clone)]
@@ -416,6 +463,7 @@ impl Default for Config {
 pub struct EventSub {
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
+    removals: Arc<Mutex<Option<RemovalSink>>>,
 }
 
 impl Default for EventSub {
@@ -432,7 +480,13 @@ impl EventSub {
                 ..Status::default()
             })),
             sessions: Arc::new(watch::channel(0).0),
+            removals: Arc::default(),
         }
+    }
+
+    /// Where removals go, set before [`EventSub::spawn`]. Without one they're dropped.
+    pub fn on_removal(&self, sink: RemovalSink) {
+        *self.removals.lock().unwrap() = Some(sink);
     }
 
     pub fn status(&self) -> Status {
@@ -460,6 +514,7 @@ impl EventSub {
             cfg,
             helix,
             sink,
+            removals: self.removals.lock().unwrap().clone(),
             status: self.status.clone(),
             sessions: self.sessions.clone(),
         });
@@ -471,6 +526,7 @@ struct Ctx {
     cfg: Config,
     helix: Arc<dyn Helix>,
     sink: Sink,
+    removals: Option<RemovalSink>,
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
 }
@@ -621,6 +677,13 @@ fn handle(ctx: &Ctx, v: &Value) -> Then {
         "notification" => {
             let ty = meta["subscription_type"].as_str().unwrap_or_default();
             ctx.set(|s| s.events += 1);
+            if let Some(r) = to_removal(ty, &v["payload"]["event"]) {
+                debug!(r#type = ty, "Twitch removal");
+                if let Some(sink) = &ctx.removals {
+                    sink(r);
+                }
+                return Then::Carry;
+            }
             match to_event(
                 ty,
                 meta["message_id"].as_str().unwrap_or_default(),
@@ -902,6 +965,35 @@ mod tests {
         .unwrap();
         assert_eq!(e.kind, Kind::HypeTrain);
         assert_eq!(e.user, User::default());
+        assert_eq!(
+            e.amount,
+            Some(Amount::HypeTrain {
+                level: 2,
+                total: 137,
+                goal: Some(500),
+                ended: false
+            })
+        );
+        e.validate().unwrap();
+        let e = map(
+            "channel.hype_train.end",
+            json!({"id": "1b0AsbInCHZW2SQFQkCzqN07Ib2", "broadcaster_user_id": "1337",
+                   "level": 4, "total": 2137, "type": "regular",
+                   "ended_at": AT, "cooldown_ends_at": AT}),
+        )
+        .unwrap();
+        assert_eq!(
+            e.amount,
+            Some(Amount::HypeTrain {
+                level: 4,
+                total: 2137,
+                goal: None,
+                ended: true
+            })
+        );
+        // No level or total (an older payload): still a hype train, without the detail.
+        let e = map("channel.hype_train.begin", json!({"id": "x"})).unwrap();
+        assert_eq!(e.amount, None);
 
         let e = map(
             "channel.charity_campaign.donate",
@@ -964,8 +1056,13 @@ mod tests {
     fn every_topic_maps_and_raids_and_follows_have_their_own_conditions() {
         let sample = json!({"user_id": "1", "user_name": "A", "bits": 1, "viewers": 1,
                             "amount": {"value": 1, "decimal_places": 2, "currency": "USD"}});
+        let removal = json!({"target_user_id": "1", "message_id": "m"});
         for t in TOPICS {
-            assert!(map(t.name, sample.clone()).is_some(), "{}", t.name);
+            assert!(
+                map(t.name, sample.clone()).is_some() || to_removal(t.name, &removal).is_some(),
+                "{}",
+                t.name
+            );
         }
         assert!(
             !TOPICS.iter().any(|t| t.name == "channel.cheer"),
@@ -987,6 +1084,49 @@ mod tests {
             json!({"method": "websocket", "session_id": "s1"})
         );
         assert_eq!(b["version"], "2");
+    }
+
+    #[test]
+    fn chat_removals_name_the_target_and_nothing_else() {
+        let target = json!({"broadcaster_user_id": "1", "broadcaster_user_login": "me",
+                            "target_user_id": "7734", "target_user_login": "troll",
+                            "target_user_name": "Troll"});
+        let r = to_removal("channel.chat.clear_user_messages", &target).unwrap();
+        assert_eq!(r.platform, Platform::Twitch);
+        assert_eq!(r.user.id.as_deref(), Some("7734"));
+        assert_eq!(r.user.login.as_deref(), Some("troll"));
+        assert_eq!(r.message_id, None);
+
+        let mut one = target.clone();
+        one["message_id"] = "ab24e0b0-2260-4bac-94e4-05eedd4ecd0e".into();
+        let r = to_removal("channel.chat.message_delete", &one).unwrap();
+        assert_eq!(
+            r.message_id.as_deref(),
+            Some("ab24e0b0-2260-4bac-94e4-05eedd4ecd0e")
+        );
+        // A delete without its message id, or a removal without a user id, is nobody's.
+        assert_eq!(to_removal("channel.chat.message_delete", &target), None);
+        assert_eq!(
+            to_removal(
+                "channel.chat.clear_user_messages",
+                &json!({"target_user_name": "Troll"})
+            ),
+            None
+        );
+        // Removals aren't events, and events aren't removals.
+        assert_eq!(
+            map("channel.chat.clear_user_messages", target.clone()),
+            None
+        );
+        assert_eq!(to_removal("channel.follow", &target), None);
+        let chat = TOPICS
+            .iter()
+            .find(|t| t.name == "channel.chat.message_delete")
+            .unwrap();
+        assert_eq!(
+            chat.body("42", "s1")["condition"],
+            json!({"broadcaster_user_id": "42", "user_id": "42"})
+        );
     }
 
     #[test]
