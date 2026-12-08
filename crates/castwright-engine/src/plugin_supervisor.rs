@@ -1020,9 +1020,85 @@ pub fn spawn(cfg: Config, registry: SharedPlugins, api: Api) -> Arc<Mutex<Plugin
     sup
 }
 
+/// The supervisor as the API sees it ([`castwright_api::plugins::PluginControl`]):
+/// `plugins.restart` and `plugins.log`.
+pub struct Control {
+    sup: Arc<Mutex<PluginSupervisor>>,
+    log_dir: PathBuf,
+}
+
+impl Control {
+    pub fn new(sup: Arc<Mutex<PluginSupervisor>>, log_dir: PathBuf) -> Self {
+        Self { sup, log_dir }
+    }
+}
+
+/// The last `n` lines of `<dir>/<id>.log`, reaching into the rotated `<id>.log.1` when the
+/// current one is short. Redacted again on the way out.
+pub fn read_log(dir: &Path, id: &str, n: usize) -> std::io::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for name in [format!("{id}.log"), format!("{id}.log.1")] {
+        if out.len() >= n {
+            break;
+        }
+        let text = match std::fs::read(dir.join(&name)) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let mut older: Vec<String> = text.lines().map(|l| redact(l, None)).collect();
+        let keep = n - out.len();
+        if older.len() > keep {
+            older.drain(..older.len() - keep);
+        }
+        older.append(&mut out);
+        out = older;
+    }
+    Ok(out)
+}
+
+impl castwright_api::plugins::PluginControl for Control {
+    fn restart(&self, id: &str) -> Result<(), String> {
+        let ok = self
+            .sup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restart(id);
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "`{id}` isn't started here yet, or it's mid start or stop; try again"
+            ))
+        }
+    }
+
+    fn log(&self, id: &str, lines: usize) -> Result<Vec<String>, String> {
+        read_log(&self.log_dir, id, lines).map_err(|e| format!("can't read `{id}`'s log: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_read_back_from_the_tail() {
+        let dir = std::env::temp_dir().join(format!("cw-plugin-readlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_log(&dir, "echo", 5).unwrap().is_empty());
+        let t = format!("cwt_{}", "ab".repeat(32));
+        std::fs::write(dir.join("echo.log.1"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("echo.log"), format!("d\ntoken {t}\n")).unwrap();
+        assert_eq!(read_log(&dir, "echo", 1).unwrap(), ["token [token]"]);
+        assert_eq!(
+            read_log(&dir, "echo", 4).unwrap(),
+            ["b", "c", "d", "token [token]"]
+        );
+        assert_eq!(read_log(&dir, "echo", 100).unwrap().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tokens_never_reach_the_log() {

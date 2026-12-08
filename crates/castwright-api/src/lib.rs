@@ -5,6 +5,7 @@
 //! (castwright/castwright#45) lands here too.
 
 pub mod accounts;
+mod actions;
 mod alerts;
 mod auth;
 mod chat;
@@ -16,7 +17,7 @@ mod obs_edit;
 pub mod overlay_token;
 pub mod overlays;
 pub mod plugin_links;
-mod plugins;
+pub mod plugins;
 mod preview;
 mod providers;
 pub mod scene_still;
@@ -399,6 +400,10 @@ pub(crate) struct AppState {
     /// The provider slots ([`providers`]), and the file `providers.set` keeps them in.
     slots: providers::Slots,
     providers_file: Option<Arc<std::path::Path>>,
+    /// Where `plugins.enable`/`disable`/`grant` keep their changes ([`plugins`]).
+    plugins_file: Option<Arc<std::path::Path>>,
+    /// The engine's plugin supervisor, once it's running: `plugins.restart`, `plugins.log`.
+    plugin_control: Arc<std::sync::OnceLock<Arc<dyn plugins::PluginControl>>>,
     /// Publishes dropped per plugin, mirrored in `plugin.<id>.dropped`.
     dropped: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
 }
@@ -1354,6 +1359,8 @@ impl Api {
                 stills: Arc::new(tokio::sync::Semaphore::new(1)),
                 slots,
                 providers_file: None,
+                plugins_file: None,
+                plugin_control: Arc::default(),
                 plugins: controls.plugins,
                 links: plugin_links::PluginLinks::default(),
                 chat: Arc::default(),
@@ -1399,6 +1406,21 @@ impl Api {
         let problems = self.state.load_providers(&path);
         self.state.providers_file = Some(Arc::from(path));
         (self, problems)
+    }
+
+    /// Keeps `plugins.enable`/`disable`/`grant`'s changes ([`plugins`]) in `path`, and reads
+    /// the ones already there over the config's `[plugins.*]` now. Returns the problems
+    /// reading it, for the log. Without it, a change lasts until the engine stops.
+    pub fn with_plugins_file(mut self, path: std::path::PathBuf) -> (Self, Vec<String>) {
+        let problems = self.state.load_plugins(&path);
+        self.state.plugins_file = Some(Arc::from(path));
+        (self, problems)
+    }
+
+    /// Hands the API the plugin supervisor, for `plugins.restart` and `plugins.log`. Only the
+    /// first call counts.
+    pub fn set_plugin_control(&self, control: Arc<dyn plugins::PluginControl>) {
+        let _ = self.state.plugin_control.set(control);
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.
@@ -1737,6 +1759,7 @@ fn native_router(state: AppState) -> Router {
         .merge(scene_still::routes())
         .merge(tokens::routes())
         .merge(plugins::routes())
+        .merge(actions::routes())
         .merge(chat::routes())
         .merge(providers::routes())
         .layer(axum::middleware::from_fn_with_state(

@@ -11,7 +11,7 @@
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, credits; overlay pages and the active theme's stylesheet |
-//! | `actions:provide` / `actions:invoke` | offer actions / call other plugins' actions (#236; no routes yet) |
+//! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
 //! | `scenes:edit` | the scene editor: `edit.*` |
@@ -54,6 +54,8 @@ const RECORD: &str = "record:control";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const THEMES_WRITE: &str = "themes:write";
+const ACTIONS_PROVIDE: &str = "actions:provide";
+const ACTIONS_INVOKE: &str = "actions:invoke";
 
 /// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
 pub const SCOPES: &[&str] = &[
@@ -63,8 +65,8 @@ pub const SCOPES: &[&str] = &[
     CHAT_PUBLISH,
     CHAT_READ,
     EVENTS_READ,
-    "actions:provide",
-    "actions:invoke",
+    ACTIONS_PROVIDE,
+    ACTIONS_INVOKE,
     "sources:provide",
     "docks:provide",
     SCENES_SWITCH,
@@ -163,6 +165,13 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("DELETE", "/tokens/{id}", ADMIN),
     ("GET", "/plugins", ADMIN),
     ("POST", "/plugins/rescan", ADMIN),
+    ("POST", "/plugins/{id}/enable", ADMIN),
+    ("POST", "/plugins/{id}/disable", ADMIN),
+    ("POST", "/plugins/{id}/restart", ADMIN),
+    ("POST", "/plugins/{id}/grant", ADMIN),
+    ("GET", "/plugins/{id}/log", ADMIN),
+    ("GET", "/actions", ACTIONS_INVOKE),
+    ("POST", "/plugins/{id}/actions/{action}", ACTIONS_INVOKE),
     ("GET", "/chat", CHAT_READ),
     ("GET", "/providers", ADMIN),
     ("POST", "/providers", ADMIN),
@@ -228,6 +237,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ("tokens.revoke", ADMIN),
     ("plugins.list", ADMIN),
     ("plugins.rescan", ADMIN),
+    ("plugins.enable", ADMIN),
+    ("plugins.disable", ADMIN),
+    ("plugins.restart", ADMIN),
+    ("plugins.grant", ADMIN),
+    ("plugins.log", ADMIN),
+    ("plugins.invoke", ACTIONS_INVOKE),
+    ("plugins.actions", ACTIONS_INVOKE),
+    ("plugin.action.result", ACTIONS_PROVIDE),
     ("chat.publish", CHAT_PUBLISH),
     ("chat.get", CHAT_READ),
     ("stream-events.publish", PER_PLATFORM),
@@ -310,6 +327,7 @@ mod tests {
             include_str!("scene_still.rs"),
             include_str!("tokens.rs"),
             include_str!("plugins.rs"),
+            include_str!("actions.rs"),
             include_str!("chat.rs"),
             include_str!("providers.rs"),
         ];
