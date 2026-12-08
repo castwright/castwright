@@ -9,6 +9,10 @@
 //! `CASTWRIGHT_OVERLAY_TOKEN` or `overlay-token` beside the API token, printed by
 //! `castwright-engine overlay-token`. `POST /overlay-token/rotate` replaces it with
 //! [`rotate_overlay`], unless it comes from the environment.
+//!
+//! Extra tokens with their own scopes (#233) are kept in `tokens.json` beside them
+//! (`CASTWRIGHT_TOKENS_FILE` to move it): ids, scopes and SHA-256 hashes, never a secret.
+//! They're made and revoked over the API (`POST /tokens`, `DELETE /tokens/{id}`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -276,10 +276,11 @@ fn later(wait: Duration, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// The alert state as `role` may see it: an overlay gets the message only if it asked.
-pub(crate) fn state_for(state: &Value, role: Role) -> Value {
+/// The alert state as `role` may see it: any token but the API token gets the message only
+/// if it asked.
+pub(crate) fn state_for(state: &Value, role: &Role) -> Value {
     let mut v = state.clone();
-    if matches!(role, Role::Overlay { messages: false })
+    if role.hides_messages()
         && let Some(c) = v.get_mut("current").and_then(Value::as_object_mut)
     {
         c.remove("message");
@@ -334,7 +335,7 @@ impl AppState {
     }
 
     /// The alert state, for `hello` and `stream-events.alerts` with no params.
-    pub(crate) fn alerts_state(&self, role: Role) -> Value {
+    pub(crate) fn alerts_state(&self, role: &Role) -> Value {
         state_for(&self.alerts.queue.lock().unwrap().state(), role)
     }
 
@@ -574,14 +575,14 @@ mod tests {
         q.push(alert(1));
         let s = q.state();
         assert!(
-            state_for(&s, Role::Overlay { messages: false })["current"]
+            state_for(&s, &Role::overlay(false))["current"]
                 .get("message")
                 .is_none()
         );
         assert_eq!(
-            state_for(&s, Role::Overlay { messages: true })["current"]["message"],
+            state_for(&s, &Role::overlay(true))["current"]["message"],
             "hi"
         );
-        assert_eq!(state_for(&s, Role::Full)["current"]["message"], "hi");
+        assert_eq!(state_for(&s, &Role::admin())["current"]["message"], "hi");
     }
 }

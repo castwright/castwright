@@ -177,10 +177,11 @@ fn test_amount(kind: Kind) -> Option<Amount> {
     })
 }
 
-/// An event as a client sees it: an overlay gets the message only if it asked.
-pub(crate) fn event_json(e: &StreamEvent, role: Role) -> Value {
+/// An event as a client sees it: any token but the API token gets the message only if it
+/// asked.
+pub(crate) fn event_json(e: &StreamEvent, role: &Role) -> Value {
     let mut v = serde_json::to_value(e).unwrap_or_default();
-    if matches!(role, Role::Overlay { messages: false })
+    if role.hides_messages()
         && let Some(o) = v.as_object_mut()
     {
         o.remove("message");
@@ -214,7 +215,7 @@ impl AppState {
     }
 
     /// `stream-events.get` / `GET /stream-events`.
-    pub(crate) fn stream_events(&self, p: GetParams, role: Role) -> Reply {
+    pub(crate) fn stream_events(&self, p: GetParams, role: &Role) -> Reply {
         let store = self.event_store()?.lock().unwrap();
         let limit = p.limit.unwrap_or(RECENT).min(MAX_LIMIT);
         let events: Vec<&StreamEvent> = store
@@ -236,7 +237,7 @@ impl AppState {
 
     /// What `hello` carries: the totals, the last [`RECENT`] events, and the alert queue's
     /// state (`alerts`, [`crate::alerts`]).
-    pub(crate) fn stream_snapshot(&self, role: Role) -> Option<Value> {
+    pub(crate) fn stream_snapshot(&self, role: &Role) -> Option<Value> {
         let mut v = self.stream_events(GetParams::default(), role).ok()?;
         v["alerts"] = self.alerts_state(role);
         Some(v)
@@ -326,7 +327,7 @@ impl AppState {
         match recorded {
             Recorded::Duplicate => Ok(json!({ "duplicate": true })),
             Recorded::New(e) => {
-                self.emit("stream.event", event_json(&e, Role::Full));
+                self.emit("stream.event", event_json(&e, &Role::admin()));
                 if !recipients.is_empty() {
                     self.emit(
                         "stream.linked",
@@ -339,7 +340,7 @@ impl AppState {
                     self.totals_changed();
                 }
                 self.alert_event(&e);
-                Ok(json!({ "event": event_json(&e, Role::Full) }))
+                Ok(json!({ "event": event_json(&e, &Role::admin()) }))
             }
         }
     }
