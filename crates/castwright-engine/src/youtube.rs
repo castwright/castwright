@@ -260,6 +260,16 @@ impl Api {
         Ok(LiveViewers::from_videos(&l))
     }
 
+    /// The newest Super Chats and Super Stickers sent to the signed-in channel, across its
+    /// streams of the last five days (`superChatEvents.list?part=snippet`, 1 unit, one page of
+    /// 50). For the live chat reader's backfill on start (#257).
+    pub fn super_chat_events(&self) -> Result<Value, crate::youtube_chat::OpenError> {
+        self.get_checked(
+            "superChatEvents",
+            &[("part", "snippet"), ("maxResults", "50")],
+        )
+    }
+
     /// The signed-in channel's subscriber count (`channels.list?part=statistics&mine=true`,
     /// 1 unit). YouTube rounds it to 3 significant figures; `None` when the channel hides it.
     pub fn subscribers(&self) -> Result<Option<u64>, crate::youtube_chat::OpenError> {

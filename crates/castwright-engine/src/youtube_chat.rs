@@ -13,12 +13,17 @@
 //! YouTube resets the quota). At 70 % it warns; at 90 % the reader stops reopening, so going
 //! live and ending a broadcast always have quota left.
 //!
+//! When it starts, after the first open, it reads `superChatEvents.list` once (1 unit) for
+//! Super Chats sent while the engine was down (#257). Those ids differ from the live chat's,
+//! so the store matches the two copies by channel, amount and time and counts each once.
+//!
 //! The reader runs on a thread of its own and restarts itself after a panic. Nothing in it
 //! touches program output: a failure costs the events, not the stream. Only the event fields
 //! of the model are kept, and nothing from a payload or a token is logged.
 
 use castwright_core::stream_events::{
-    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, StreamEvent, User,
+    Amount, BACKFILL_PREFIX, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal,
+    StreamEvent, User, parse_rfc3339,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -475,6 +480,61 @@ pub fn to_removal(item: &Value) -> Option<Removal> {
     }
 }
 
+/// A `superChatEvents.list` item as a stream event (#257): a Super Chat or Super Sticker read
+/// back after the engine was down. Its `platform_id` is the item's id under
+/// [`BACKFILL_PREFIX`], since it differs from the live chat item's; the store matches the two
+/// by channel, amount and time. Shaped like [`to_event`]'s: no avatars or channel URLs, and a
+/// sticker carries no text.
+pub fn to_backfill_event(item: &Value) -> Option<StreamEvent> {
+    let s = &item["snippet"];
+    let sticker = s["isSuperStickerEvent"].as_bool().unwrap_or(false);
+    let micros: u64 = match &s["amountMicros"] {
+        Value::String(m) => m.parse().ok()?,
+        m => m.as_u64()?,
+    };
+    let currency = s["currency"].as_str()?.to_ascii_uppercase();
+    let usd_cents = (currency == "USD").then_some(micros / 10_000);
+    let id = item["id"].as_str().filter(|i| !i.is_empty())?;
+    let platform_id = format!("{BACKFILL_PREFIX}{id}");
+    if platform_id.chars().count() > MAX_PLATFORM_ID {
+        return None;
+    }
+    let who = &s["supporterDetails"];
+    let e = StreamEvent {
+        id: 0,
+        platform_id: Some(platform_id),
+        at: s["createdAt"].as_str()?.to_string(),
+        platform: Platform::Youtube,
+        kind: if sticker {
+            Kind::SuperSticker
+        } else {
+            Kind::SuperChat
+        },
+        user: User {
+            id: who["channelId"].as_str().map(|c| clip(c, MAX_NAME)),
+            login: None,
+            display: clip(who["displayName"].as_str().unwrap_or_default(), MAX_NAME),
+            anonymous: false,
+        },
+        amount: Some(Amount::Money { micros, currency }),
+        usd_cents,
+        message: s["commentText"]
+            .as_str()
+            .filter(|c| !sticker && !c.is_empty())
+            .map(|c| clip(c, MAX_MESSAGE)),
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        test: false,
+        ack: false,
+        hidden: false,
+        message_removed: false,
+    };
+    e.validate().ok()?;
+    Some(e)
+}
+
 /// What kind of message an item is, for the log: no names, no text.
 fn item_type(item: &Value) -> &str {
     item["snippet"]["type"].as_str().unwrap_or("?")
@@ -537,6 +597,8 @@ pub struct Status {
     pub events: u64,
     /// Bans and deleted messages passed on as removals (#256).
     pub removals: u64,
+    /// Super Chats the backfill on start added (#257): ones the live chat didn't have.
+    pub backfilled: u64,
     pub gap_s: u64,
     pub restarts: u32,
 }
@@ -549,6 +611,10 @@ struct Shared {
     /// Bumps on each new YouTube sign-in (#272): sign in again at once.
     sign_ins: Option<SignIns>,
     removals: Option<RemovalSink>,
+    /// Read `superChatEvents.list` once, after the first open (#257).
+    backfill: bool,
+    /// Whether it was tried: once per reader, a restart after a panic included.
+    backfill_tried: AtomicBool,
 }
 
 /// What a [`Reader`] takes besides its events sink.
@@ -558,6 +624,10 @@ pub struct Options {
     pub sign_ins: Option<SignIns>,
     /// Bans and deleted messages (#256); without one they're skipped.
     pub removals: Option<RemovalSink>,
+    /// After the first open, read `superChatEvents.list` once (1 unit) for Super Chats sent
+    /// while the engine was down (#257). The events sink must be the store, which matches
+    /// them to the live chat's copies.
+    pub backfill: bool,
 }
 
 /// Bumps on each new YouTube sign-in ([`crate::stream_info::Platforms::youtube_sign_ins`]).
@@ -653,6 +723,8 @@ impl Reader {
             page: Mutex::new(None),
             sign_ins: options.sign_ins,
             removals: options.removals,
+            backfill: options.backfill,
+            backfill_tried: AtomicBool::new(false),
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -872,6 +944,10 @@ fn run(
             Ok(()) => {
                 failures = 0;
                 set("reading", None);
+                // After the first open's backlog, so Super Chats it had keep their chat ids.
+                if shared.backfill && !shared.backfill_tried.swap(true, Ordering::SeqCst) {
+                    backfill(&api, ledger, sink, shared);
+                }
             }
             Err(OpenError::Ended) => return Exit::Ended,
             Err(OpenError::Unauthorized) => match connect() {
@@ -921,6 +997,48 @@ fn run(
             Nap::Slept => {}
         }
     }
+}
+
+/// One `superChatEvents.list` (1 unit) for Super Chats sent while the engine was down
+/// (#257). Oldest first, so equal ones pair with their live twins in order. Never retried:
+/// a failure costs the backfill, not the reader.
+fn backfill(api: &crate::youtube::Api, ledger: &Ledger, sink: &Sink, shared: &Shared) {
+    if !ledger.allows(1) {
+        tracing::info!("youtube: no Super Chat backfill, the quota is nearly used");
+        return;
+    }
+    let list = match api.super_chat_events() {
+        Ok(l) => l,
+        Err(e) => {
+            let e = match e {
+                OpenError::Other(e) => e,
+                OpenError::Unauthorized => "the sign-in expired".into(),
+                OpenError::Quota => "YouTube says the quota is used up".into(),
+                OpenError::Ended => "the channel's Super Chats aren't available".into(),
+            };
+            tracing::warn!("youtube: Super Chat backfill skipped: {e}");
+            return;
+        }
+    };
+    let mut events: Vec<_> = list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(to_backfill_event)
+        .collect();
+    events.sort_by_key(|e| parse_rfc3339(&e.at));
+    let (seen, mut new) = (events.len(), 0u64);
+    for e in events {
+        match sink(e) {
+            Ok(true) => new += 1,
+            Ok(false) => {}
+            Err(err) => tracing::warn!("youtube: backfilled Super Chat not recorded: {err}"),
+        }
+    }
+    tracing::info!(new, seen, "youtube Super Chat backfill");
+    let mut st = shared.status.lock().unwrap();
+    st.backfilled += new;
+    st.events += new;
 }
 
 #[cfg(test)]
@@ -1457,6 +1575,233 @@ mod tests {
             ledger.used() > OPEN_COST * opens,
             "5 per open, and the lookup"
         );
+    }
+
+    /// A `superChatEvents.list` item (#257).
+    fn sce(id: &str, who: &str, micros: &str, currency: &str, at: &str) -> Value {
+        json!({"kind": "youtube#superChatEvent", "id": id, "etag": "e",
+               "snippet": {"channelId": "UCme",
+                           "supporterDetails": {"channelId": who, "displayName": format!("{who} name"),
+                                                "channelUrl": "https://example.invalid/x",
+                                                "profileImageUrl": "https://example.invalid/y.png"},
+                           "commentText": format!("{id} says hi"), "createdAt": at,
+                           "amountMicros": micros, "currency": currency,
+                           "displayString": "$5.00", "messageType": 1,
+                           "isSuperStickerEvent": false}})
+    }
+
+    #[test]
+    fn a_super_chat_event_maps_to_a_backfilled_event() {
+        let e = to_backfill_event(&sce(
+            "E1",
+            "UCviewer",
+            "5000000",
+            "usd",
+            "2026-12-07T20:00:00Z",
+        ))
+        .unwrap();
+        assert_eq!(e.platform_id.as_deref(), Some("superChatEvents:E1"));
+        assert!(e.is_backfilled());
+        assert_eq!(e.kind, Kind::SuperChat);
+        assert_eq!(e.platform, Platform::Youtube);
+        assert_eq!(
+            e.amount,
+            Some(Amount::Money {
+                micros: 5_000_000,
+                currency: "USD".into()
+            })
+        );
+        assert_eq!(e.usd_cents, Some(500));
+        assert_eq!(e.user.id.as_deref(), Some("UCviewer"));
+        assert_eq!(e.user.display, "UCviewer name");
+        assert_eq!(e.message.as_deref(), Some("E1 says hi"));
+        assert_eq!(e.at, "2026-12-07T20:00:00Z");
+        assert!(!e.test);
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(!json.contains("example.invalid"), "no avatars or URLs");
+
+        let mut sticker = sce("E2", "UCv", "200000000", "JPY", "2026-12-07T20:00:00Z");
+        sticker["snippet"]["isSuperStickerEvent"] = json!(true);
+        let s = to_backfill_event(&sticker).unwrap();
+        assert_eq!(s.kind, Kind::SuperSticker);
+        assert_eq!(s.message, None, "a sticker carries no text");
+        assert_eq!(s.usd_cents, None, "no conversion between currencies");
+
+        for broken in [
+            sce("", "UCv", "1", "USD", "2026-12-07T20:00:00Z"),
+            sce("E3", "UCv", "lots", "USD", "2026-12-07T20:00:00Z"),
+            sce("E4", "UCv", "1", "USD", "yesterday"),
+            sce(
+                &"x".repeat(MAX_PLATFORM_ID),
+                "UCv",
+                "1",
+                "USD",
+                "2026-12-07T20:00:00Z",
+            ),
+            json!({"id": "E5", "snippet": {"createdAt": "2026-12-07T20:00:00Z"}}),
+        ] {
+            assert_eq!(to_backfill_event(&broken), None, "{broken}");
+        }
+    }
+
+    /// #257: with `backfill`, one `superChatEvents.list` right after the first open's backlog,
+    /// never again; oldest first, under the backfill prefix, 1 unit.
+    #[test]
+    fn the_backfill_is_read_once_after_the_first_open() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            if path.starts_with("/superChatEvents") {
+                assert!(path.contains("part=snippet") && path.contains("maxResults=50"));
+                return (
+                    200,
+                    vec![
+                        json!({"items": [
+                            sce("E2", "UCb", "10000000", "USD", "2026-12-07T20:05:00Z"),
+                            sce("E1", "UCa", "5000000", "USD", "2026-12-07T20:00:00Z"),
+                        ]})
+                        .to_string(),
+                    ],
+                );
+            }
+            f.opens.push(page_token(path));
+            let items = if f.opens.len() == 1 {
+                vec![msg(
+                    "L1",
+                    "superChatEvent",
+                    (
+                        "superChatDetails",
+                        json!({"amountMicros": "5000000", "currency": "USD"}),
+                    ),
+                    ("UCa", "A"),
+                )]
+            } else {
+                vec![]
+            };
+            (
+                200,
+                vec![json!({"items": items, "nextPageToken": "P1"}).to_string()],
+            )
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let (sink, got) = store();
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger.clone(),
+            sink,
+            quick(),
+            Options {
+                backfill: true,
+                ..Options::default()
+            },
+        );
+        wait_for("three opens", || r.status()["opens"].as_u64() >= Some(3));
+        r.stop();
+        let ids: Vec<_> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.platform_id.clone().unwrap())
+            .collect();
+        // The stand-in sink only de-dups by id; the store matches E1 to L1 (see its tests).
+        assert_eq!(
+            ids,
+            ["L1", "superChatEvents:E1", "superChatEvents:E2"],
+            "the backlog first, then the backfill oldest first"
+        );
+        let f = fake_state.lock().unwrap();
+        let at = |p: &str| f.requests.iter().position(|r| r.starts_with(p));
+        let backfills = f
+            .requests
+            .iter()
+            .filter(|r| r.starts_with("/superChatEvents"))
+            .count();
+        assert_eq!(backfills, 1, "once: {:?}", f.requests);
+        assert!(at("/liveChat/messages/stream") < at("/superChatEvents"));
+        let st = r.status();
+        assert_eq!(st["backfilled"], 2);
+        assert_eq!(st["events"], 3);
+        // The lookup and the backfill (1 each), and 5 per open.
+        let opens = st["opens"].as_u64().unwrap();
+        let used = ledger.used();
+        assert!(
+            used == 2 + OPEN_COST * opens || used == 2 + OPEN_COST * (opens + 1),
+            "used {used} after {opens} opens"
+        );
+    }
+
+    #[test]
+    fn the_backfill_is_skipped_near_the_cut_and_a_failed_one_isnt_retried() {
+        let answer = |status: u16| -> Answer {
+            Box::new(move |path, f| {
+                if let Some(a) = broadcast_answer(path) {
+                    return a;
+                }
+                if path.starts_with("/superChatEvents") {
+                    let e = json!({"error": {"code": status, "message": "no",
+                                             "errors": [{"reason": "insufficientPermissions"}]}});
+                    return (status, vec![e.to_string()]);
+                }
+                f.opens.push(page_token(path));
+                (
+                    200,
+                    vec![json!({"items": [], "nextPageToken": "P1"}).to_string()],
+                )
+            })
+        };
+        // Refused: the reader reads on and never asks again.
+        let (base, fake_state) = fake(answer(403));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let (sink, got) = store();
+        let options = Options {
+            backfill: true,
+            ..Options::default()
+        };
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger.clone(),
+            sink,
+            quick(),
+            options.clone(),
+        );
+        wait_for("three opens", || r.status()["opens"].as_u64() >= Some(3));
+        r.stop();
+        let f = fake_state.lock().unwrap();
+        let tries = f
+            .requests
+            .iter()
+            .filter(|p| p.starts_with("/superChatEvents"));
+        assert_eq!(tries.count(), 1);
+        assert_eq!(r.status()["state"], "reading");
+        assert!(got.lock().unwrap().is_empty());
+        drop(f);
+
+        // Near the 90 % cut, the one open left is the reader's, not the backfill's.
+        let (base, fake_state) = fake(answer(200));
+        let ledger = Ledger::open(None, 100);
+        ledger.charge(84);
+        let (sink, _) = store();
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger.clone(),
+            sink,
+            quick(),
+            options,
+        );
+        wait_for("the cut", || r.status()["state"] == "paused");
+        r.stop();
+        let f = fake_state.lock().unwrap();
+        assert_eq!(f.opens.len(), 1);
+        assert!(
+            !f.requests.iter().any(|p| p.starts_with("/superChatEvents")),
+            "{:?}",
+            f.requests
+        );
+        assert_eq!(ledger.used(), 90);
     }
 
     /// #256: a ban and a tombstone in the stream reach the removal sink in order, after the
