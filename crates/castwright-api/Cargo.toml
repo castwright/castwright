@@ -19,6 +19,8 @@ serde_json.workspace = true
 toml.workspace = true
 sha2 = "0.10"
 getrandom = "0.3"
+# Action params schemas (#236): `plugins.invoke` checks params before the plugin sees them.
+boon = "0.6"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing.workspace = true

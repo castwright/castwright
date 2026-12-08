@@ -67,9 +67,17 @@
 //! `tokens.list` and `tokens.revoke` {id} (extra tokens; making one is HTTP only, see
 //! [`crate::tokens`]). Event `tokens` (the list, after a change).
 //!
-//! `plugins.list` and `plugins.rescan` (the plugins found and their states; a rescan reads
-//! the plugins folder again first, see [`crate::plugins`]). Event `plugin.state` ({id,
+//! `plugins.list` and `plugins.rescan` (the plugins found, their states and what a running
+//! one offers; a rescan reads the plugins folder again first), `plugins.enable` {id,
+//! scopes?}, `plugins.disable` {id}, `plugins.grant` {id, scopes}, `plugins.restart` {id}
+//! and `plugins.log` {id, lines?}; see [`crate::plugins`]. Event `plugin.state` ({id,
 //! state, reason?, since}: a plugin's state changed).
+//!
+//! `plugins.invoke` {plugin, action, params?} and `plugins.actions` (`actions:invoke`):
+//! call a running plugin's action and wait up to 5 s for its answer; the plugin's socket
+//! hears `plugin.action` {call_id, action, params, timeout_ms} and answers with
+//! `plugin.action.result` {call_id, result | error}. See [`crate::actions`]. A caller's
+//! socket waits for the answer before it reads its next call.
 //!
 //! `plugin.hello` {id, version, api, base_url?, provides?}: a plugin's first call
 //! ([`crate::plugin_links`]). A plugin token gets no `hello` snapshot, and a 403 for anything
@@ -265,6 +273,20 @@ impl AppState {
             }
             "plugins.list" => self.plugins_list(),
             "plugins.rescan" => self.plugins_rescan().await,
+            "plugins.enable" => self.plugins_enable(params(p)?).await,
+            "plugins.disable" => {
+                let IdParams { id } = params(p)?;
+                self.plugins_disable(&id).await
+            }
+            "plugins.restart" => {
+                let IdParams { id } = params(p)?;
+                self.plugins_restart(&id).await
+            }
+            "plugins.grant" => self.plugins_grant(params(p)?).await,
+            "plugins.log" => self.plugins_log(params(p)?).await,
+            "plugins.invoke" => self.plugins_invoke(params(p)?).await,
+            "plugins.actions" => self.plugins_actions(),
+            "plugin.action.result" => self.plugin_action_result(p, role),
             "chat.publish" => self.chat_publish(p, role),
             "chat.get" => self.chat_get(params(p)?),
             "stream-events.publish" => self.stream_publish(p, role),
@@ -315,6 +337,13 @@ fn error_json(id: serde_json::Value, e: ApiError) -> serde_json::Value {
 fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value)> {
     let call: Call = serde_json::from_str(text).ok()?;
     (call.method == "plugin.hello").then_some((call.id, call.params))
+}
+
+/// Whether `text` is a call that waits on someone else (a plugin's action), and so runs
+/// beside the socket instead of holding it: the connection keeps hearing events and
+/// answering pings, and its other calls answer meanwhile.
+fn slow_call(text: &str) -> bool {
+    serde_json::from_str::<Call>(text).is_ok_and(|c| c.method == "plugins.invoke")
 }
 
 /// A call's id, for refusing it without reading the rest.
@@ -397,6 +426,8 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
     // A plugin's token (#235): no snapshot; it says `plugin.hello` first.
     let plugin = s.plugin_of(&role);
     let mut link: Option<Link> = None;
+    // Answers to slow calls, from their own tasks.
+    let (slow_tx, mut slow_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
     if plugin.is_none() && socket.send(hello(&s, &role)).await.is_err() {
         return;
     }
@@ -450,6 +481,13 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                             Err(e) => error_json(id, e),
                         }.to_string())
                     }
+                    None if slow_call(&t) => {
+                        let (s, role, tx) = (s.clone(), role.clone(), slow_tx.clone());
+                        tokio::spawn(async move {
+                            let _ = tx.send(s.handle(&t, local, &role).await);
+                        });
+                        continue;
+                    }
                     None => Message::text(s.handle(&t, local, &role).await.to_string()),
                 },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
@@ -486,10 +524,20 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                 }
                 continue;
             }
+            Some(reply) = slow_rx.recv() => Message::text(reply.to_string()),
             cmd = next_cmd(&mut link), if link.is_some() => match cmd {
                 Some(crate::plugin_links::LinkCmd::Shutdown { reason, grace }) => event(
                     "plugin.shutdown",
                     serde_json::json!({ "reason": reason.as_str(), "grace_ms": grace.as_millis() as u64 }),
+                ),
+                Some(crate::plugin_links::LinkCmd::Action { call_id, action, params, timeout }) => event(
+                    "plugin.action",
+                    serde_json::json!({
+                        "call_id": call_id,
+                        "action": action,
+                        "params": params,
+                        "timeout_ms": timeout.as_millis() as u64,
+                    }),
                 ),
                 Some(crate::plugin_links::LinkCmd::Close) | None => {
                     let _ = socket.send(Message::Close(None)).await;

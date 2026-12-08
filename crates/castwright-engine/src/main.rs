@@ -833,17 +833,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     for p in problems {
         warn!("providers: {p}");
     }
+    let (api, problems) = api.with_plugins_file(tokens_path().with_file_name("plugins.json"));
+    for p in problems {
+        warn!("plugins: {p}");
+    }
     let _ = events_api.set(api.clone());
     let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
-    let plugin_supervisor = castwright_engine::plugin_supervisor::spawn(
-        castwright_engine::plugin_supervisor::Config::new(
-            castwright_engine::plugin_supervisor::api_url(bind),
-        ),
-        plugins,
-        api.clone(),
+    let plugin_cfg = castwright_engine::plugin_supervisor::Config::new(
+        castwright_engine::plugin_supervisor::api_url(bind),
     );
+    let plugin_logs = plugin_cfg.log_dir.clone();
+    let plugin_supervisor =
+        castwright_engine::plugin_supervisor::spawn(plugin_cfg, plugins, api.clone());
+    api.set_plugin_control(Arc::new(
+        castwright_engine::plugin_supervisor::Control::new(plugin_supervisor.clone(), plugin_logs),
+    ));
     // Twitch events into the store: a task of its own that waits for a sign-in with the event
     // scopes, and whose drops and crashes never reach program output.
     let mut sessions = None;

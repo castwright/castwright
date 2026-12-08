@@ -1051,6 +1051,18 @@ impl Registry {
         self.configs.get(id)
     }
 
+    /// Every `[plugins.<id>]` entry, as the config and `plugins.*` changes left them.
+    pub fn configs(&self) -> &BTreeMap<String, PluginConfig> {
+        &self.configs
+    }
+
+    /// Replaces one plugin's config (`plugins.enable`, `disable`, `grant`, #236) and reads
+    /// the folder again, so its state follows. Returns what changed, like [`Self::rescan`].
+    pub fn configure(&mut self, id: &str, config: PluginConfig) -> Vec<Change> {
+        self.configs.insert(id.to_string(), config);
+        self.rescan()
+    }
+
     /// Reads the folder again. A plugin whose state and reason come out the same keeps its
     /// `since`. One the supervisor has moved on (running, backoff, …) keeps that state as
     /// long as it's still enabled with the same manifest and grant. Returns what changed,

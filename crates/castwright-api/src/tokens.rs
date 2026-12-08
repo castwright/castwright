@@ -151,6 +151,11 @@ impl TokenStore {
         found(&self.lock()).or_else(|| found(&self.minted()))
     }
 
+    /// Whether an extra token (not a managed plugin's per-start one) is called `id`.
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.lock().iter().any(|r| r.id == id)
+    }
+
     /// Whether the token `id` with hash `hash` still works.
     pub(crate) fn current(&self, id: &str, hash: &str) -> bool {
         let is = |r: &Record| r.id == id && r.hash == hash;

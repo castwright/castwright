@@ -49,8 +49,33 @@ pub(crate) struct HelloParams {
     provides: HelloProvides,
 }
 
+/// An action a connected plugin offers: its manifest entry, with its params schema read
+/// from the plugin's folder at hello (#236).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfferedAction {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// The params schema, inlined. `None`: it takes no params schema, anything goes.
+    pub params: Option<serde_json::Value>,
+}
+
+impl OfferedAction {
+    /// One entry of `plugins.list`'s and `plugins.actions`' `actions`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({ "id": self.id, "name": self.name });
+        if let Some(d) = &self.description {
+            v["description"] = d.as_str().into();
+        }
+        if let Some(p) = &self.params {
+            v["params"] = p.clone();
+        }
+        v
+    }
+}
+
 /// A plugin that said hello and is still connected.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Connected {
     /// This connection's number; a reconnect gets a new one.
     pub conn: u64,
@@ -58,6 +83,8 @@ pub struct Connected {
     pub api: String,
     pub base_url: Option<String>,
     pub provides: HelloProvides,
+    /// The actions in `provides.actions`, in that order, with their schemas.
+    pub actions: Vec<OfferedAction>,
 }
 
 /// Why a plugin is being stopped: `plugin.shutdown`'s `reason`.
@@ -90,6 +117,23 @@ pub(crate) enum LinkCmd {
         grace: Duration,
     },
     Close,
+    /// Sends `plugin.action {call_id, action, params, timeout_ms}` (#236).
+    Action {
+        call_id: String,
+        action: String,
+        params: serde_json::Value,
+        timeout: Duration,
+    },
+}
+
+/// What a plugin answered an action call with: its `result`, or its own error.
+pub(crate) type CallAnswer = Result<serde_json::Value, ApiError>;
+
+/// An action call waiting for `plugin.action.result`.
+struct Pending {
+    plugin: String,
+    conn: u64,
+    tx: tokio::sync::oneshot::Sender<CallAnswer>,
 }
 
 struct Link {
@@ -104,6 +148,9 @@ struct Inner {
     /// Hellos accepted per plugin, ever: a supervisor that saw `n` and now sees more, with
     /// nobody connected, knows a socket came and went between two looks.
     hellos: HashMap<String, u64>,
+    /// Action calls waiting for an answer, by `call_id`.
+    calls: HashMap<String, Pending>,
+    next_call: u64,
 }
 
 /// Every plugin's hello'd connection. Cheap to clone; clones share.
@@ -162,12 +209,69 @@ impl PluginLinks {
         Ok((conn, rx))
     }
 
-    /// The hello'd socket `conn` closed.
+    /// The hello'd socket `conn` closed. Its calls still waiting get nothing: their callers
+    /// see the sender gone and answer 504.
     pub(crate) fn detach(&self, id: &str, conn: u64) {
         let mut inner = self.lock();
         if inner.live.get(id).is_some_and(|l| l.info.conn == conn) {
             inner.live.remove(id);
         }
+        inner
+            .calls
+            .retain(|_, c| !(c.plugin == id && c.conn == conn));
+    }
+
+    /// Sends `action` down the plugin's socket as a new call and hands back where its answer
+    /// will arrive, with the call's id. `None`: the plugin isn't connected.
+    pub(crate) fn call(
+        &self,
+        id: &str,
+        action: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Option<(String, tokio::sync::oneshot::Receiver<CallAnswer>)> {
+        let mut inner = self.lock();
+        inner.next_call += 1;
+        let call_id = format!("c-{:x}", inner.next_call);
+        let link = inner.live.get(id)?;
+        let conn = link.info.conn;
+        link.tx
+            .send(LinkCmd::Action {
+                call_id: call_id.clone(),
+                action: action.to_string(),
+                params,
+                timeout,
+            })
+            .ok()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        inner.calls.insert(
+            call_id.clone(),
+            Pending {
+                plugin: id.to_string(),
+                conn,
+                tx,
+            },
+        );
+        Some((call_id, rx))
+    }
+
+    /// Forgets a call nobody waits for any more (it timed out).
+    pub(crate) fn forget(&self, call_id: &str) {
+        self.lock().calls.remove(call_id);
+    }
+
+    /// `plugin.action.result` from plugin `id`: hands the answer to the waiting caller.
+    /// `false`: no such call of this plugin's is waiting (it was answered, timed out, or
+    /// isn't this plugin's).
+    pub(crate) fn answer(&self, id: &str, call_id: &str, answer: CallAnswer) -> bool {
+        let mut inner = self.lock();
+        if !inner.calls.get(call_id).is_some_and(|c| c.plugin == id) {
+            return false;
+        }
+        let Some(c) = inner.calls.remove(call_id) else {
+            return false;
+        };
+        c.tx.send(answer).is_ok()
     }
 }
 
@@ -395,6 +499,7 @@ impl AppState {
                     )));
                 }
             }
+            let actions = crate::actions::offered(&plugin.dir, m, &p.provides.actions)?;
             let answer = serde_json::json!({
                 "api": p.api,
                 "api_versions": API_MAJORS,
@@ -408,6 +513,7 @@ impl AppState {
                 api: p.api.clone(),
                 base_url: p.base_url.clone(),
                 provides: p.provides.clone(),
+                actions,
             };
             (answer, info)
         };
@@ -460,6 +566,7 @@ mod tests {
             api: "1".into(),
             base_url: None,
             provides: HelloProvides::default(),
+            actions: Vec::new(),
         };
         let (a, mut rx) = links.attach("echo", info.clone()).unwrap();
         assert_eq!(links.attach("echo", info.clone()).unwrap_err().code, 409);
