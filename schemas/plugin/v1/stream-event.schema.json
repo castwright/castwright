@@ -75,7 +75,8 @@
     "test": { "type": "boolean" },
     "ack": { "description": "Set by the engine.", "type": "boolean" },
     "hidden": { "description": "Set by the engine.", "type": "boolean" },
-    "message_removed": { "description": "Set by the engine.", "type": "boolean" }
+    "message_removed": { "description": "Set by the engine.", "type": "boolean" },
+    "refund": { "description": "A refund or a cancelled membership: a note on the hit list, never counted.", "type": "boolean" }
   },
   "allOf": [
     {

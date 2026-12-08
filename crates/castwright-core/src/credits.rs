@@ -179,7 +179,7 @@ impl Credits {
 
 /// Whether an event earns a name in the credits (see the module's rules).
 fn credited(e: &StreamEvent) -> bool {
-    !e.test && !e.hidden && !e.gifted
+    !e.test && !e.hidden && !e.gifted && !e.refund
 }
 
 #[cfg(test)]
@@ -258,6 +258,7 @@ mod tests {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
         }
     }
 

@@ -202,6 +202,7 @@ async fn backfilled_super_chats_count_once_and_test_events_never() {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
         })
         .unwrap();
 

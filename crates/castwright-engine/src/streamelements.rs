@@ -240,6 +240,7 @@ pub fn to_event(name: &str, p: &Value, fallback_currency: &str, now: &str) -> Se
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
     }))
 }
 

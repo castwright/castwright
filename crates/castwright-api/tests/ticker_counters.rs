@@ -142,6 +142,7 @@ fn event(platform: Platform, kind: Kind, who: &str, amount: Value) -> StreamEven
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
     }
 }
 
