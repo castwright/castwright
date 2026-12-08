@@ -760,8 +760,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let counts_platforms = platforms.clone();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
-    // Plugins (#234): found and checked, never started here. A bad manifest or a bad
-    // `[plugins.*]`/`[providers]` entry is a warning, never a failed start.
+    // Plugins (#234): found and checked here, started by the plugin supervisor (#235) once
+    // the API is up. A bad manifest or a bad `[plugins.*]`/`[providers]` entry is a
+    // warning, never a failed start.
     let plugins = {
         let dir = castwright_engine::plugins::dir();
         let (registry, problems) =
@@ -823,7 +824,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
             obs_dirs: None,
-            plugins: Some(plugins),
+            plugins: Some(plugins.clone()),
         },
     )
     .with_tokens_file(tokens_path())
@@ -832,6 +833,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("providers: {p}");
     }
     let _ = events_api.set(api.clone());
+    // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
+    // never touches program output.
+    let plugin_supervisor = castwright_engine::plugin_supervisor::spawn(
+        castwright_engine::plugin_supervisor::Config::new(
+            castwright_engine::plugin_supervisor::api_url(bind),
+        ),
+        plugins,
+        api.clone(),
+    );
     // Twitch events into the store: a task of its own that waits for a sign-in with the event
     // scopes, and whose drops and crashes never reach program output.
     let mut sessions = None;
@@ -935,6 +945,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         } => warn!("connections still open after {:?}; stopping anyway", castwright_engine::shutdown::GRACE),
     }
+    // Plugins first: `plugin.shutdown` goes out over their sockets, which this runtime
+    // still serves while they get their grace period.
+    tokio::task::block_in_place(|| {
+        plugin_supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_all()
+    });
     supervisor.lock().unwrap().stop_all();
     Ok(())
 }

@@ -82,6 +82,10 @@ process group (a kill-on-close Job Object on Windows), with these in its environ
 | `CASTWRIGHT_PLUGIN_TOKEN_FILE` | The path of a file holding its token, mode 0600, under the engine's runtime dir. A fresh token every start. The file is deleted, and the token revoked, when the plugin stops. |
 | `CASTWRIGHT_PLUGIN_API` | The plugin API majors the engine supports, comma-separated, e.g. `1`. |
 
+Nothing else of the engine's own environment that starts with `CASTWRIGHT_` reaches a
+plugin. The rest (`PATH`, `HOME`, …) does. stdin is closed. On Linux a plugin gets SIGKILL
+if the engine dies; elsewhere, exit when your socket closes and doesn't come back.
+
 **A token never goes on a command line, in an environment variable or in a log.** Read the
 file, then forget the path if you like. Send the token as `Authorization: Bearer <token>`.
 The API also accepts `?token=` for browsers, but a plugin can set headers, so use the

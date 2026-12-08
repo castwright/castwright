@@ -26,7 +26,9 @@ impl Facts for EngineFacts {
             UnitState::Live { .. } => SourceState::Live,
             UnitState::Starting => SourceState::Starting,
             UnitState::Stalled => SourceState::Down("no new frames".into()),
-            UnitState::Offline { reason, .. } => SourceState::Down(reason.clone()),
+            UnitState::Offline { reason, .. } | UnitState::Failed { reason } => {
+                SourceState::Down(reason.clone())
+            }
             UnitState::Stopped => SourceState::Down("stopped".into()),
         })
     }

@@ -71,6 +71,11 @@
 //! the plugins folder again first, see [`crate::plugins`]). Event `plugin.state` ({id,
 //! state, reason?, since}: a plugin's state changed).
 //!
+//! `plugin.hello` {id, version, api, base_url?, provides?}: a plugin's first call
+//! ([`crate::plugin_links`]). A plugin token gets no `hello` snapshot, and a 403 for anything
+//! else until one of its connections has said hello. A refused hello closes the socket. The
+//! hello'd connection hears `plugin.shutdown` {reason, grace_ms} before the engine stops it.
+//!
 //! `chat.publish` {event, data} (a provider plugin publishes a `chat.*` event) and
 //! `chat.get` {limit?} (the last messages, oldest first). Events `chat.message`,
 //! `chat.delete`, `chat.delete-user`, `chat.clear`. See [`crate::chat`].
@@ -299,7 +304,41 @@ fn watch_call(text: &str) -> Option<(serde_json::Value, Vec<String>)> {
 }
 
 fn error_json(id: serde_json::Value, e: ApiError) -> serde_json::Value {
-    serde_json::json!({ "id": id, "error": { "code": e.code.as_u16(), "message": e.message } })
+    let mut error = serde_json::json!({ "code": e.code.as_u16(), "message": e.message });
+    if let Some(data) = e.data {
+        error["data"] = data;
+    }
+    serde_json::json!({ "id": id, "error": error })
+}
+
+/// A `plugin.hello` call's id and params, if that's what `text` is.
+fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value)> {
+    let call: Call = serde_json::from_str(text).ok()?;
+    (call.method == "plugin.hello").then_some((call.id, call.params))
+}
+
+/// A call's id, for refusing it without reading the rest.
+fn call_id(text: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or_default()
+}
+
+/// The hello'd plugin socket's link to the supervisor: its plugin, its number, and what the
+/// supervisor asks of it.
+type Link = (
+    String,
+    u64,
+    tokio::sync::mpsc::UnboundedReceiver<crate::plugin_links::LinkCmd>,
+);
+
+/// The supervisor's next request for this socket; never, when it isn't a plugin's.
+async fn next_cmd(link: &mut Option<Link>) -> Option<crate::plugin_links::LinkCmd> {
+    match link {
+        Some((_, _, rx)) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn event(name: &str, data: serde_json::Value) -> Message {
@@ -355,7 +394,10 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
     let state = role.allow(crate::scopes::STATE_READ);
     let mut rotated = s.overlay_token.watch();
     let mut tokens_changed = s.tokens.watch();
-    if socket.send(hello(&s, &role)).await.is_err() {
+    // A plugin's token (#235): no snapshot; it says `plugin.hello` first.
+    let plugin = s.plugin_of(&role);
+    let mut link: Option<Link> = None;
+    if plugin.is_none() && socket.send(hello(&s, &role)).await.is_err() {
         return;
     }
     let mut status = tokio::time::interval(STATUS_EVERY);
@@ -367,6 +409,33 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
     loop {
         let out = tokio::select! {
             msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) if plugin_hello_call(&t).is_some() => {
+                    let (id, p) = plugin_hello_call(&t).unwrap_or_default();
+                    if link.is_some() {
+                        let e = ApiError::new(StatusCode::CONFLICT, "this connection already said hello");
+                        Message::text(error_json(id, e).to_string())
+                    } else {
+                        match s.plugin_hello(&role, p) {
+                            Ok(a) => {
+                                link = Some((a.id, a.conn, a.rx));
+                                Message::text(serde_json::json!({ "id": id, "result": a.answer }).to_string())
+                            }
+                            // A refused hello hangs up.
+                            Err(e) => {
+                                let _ = socket.send(Message::text(error_json(id, e).to_string())).await;
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Message::Text(t)))
+                    if link.is_none()
+                        && plugin.as_deref().is_some_and(|p| s.links.connected(p).is_none()) =>
+                {
+                    let e = ApiError::new(StatusCode::FORBIDDEN, "send `plugin.hello` first");
+                    Message::text(error_json(call_id(&t), e).to_string())
+                }
                 Some(Ok(Message::Text(t))) => match watch_call(&t) {
                     // Which data keys this connection hears about is its own business.
                     Some((id, _)) if !role.allow(crate::scopes::DATA_READ) => {
@@ -397,7 +466,9 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                     }
                     event(e.event, data)
                 }
-                // Too slow to keep up: start it over from a fresh snapshot.
+                // Too slow to keep up: start it over from a fresh snapshot. A plugin reads
+                // what it needs again itself.
+                Err(RecvError::Lagged(_)) if plugin.is_some() => continue,
                 Err(RecvError::Lagged(_)) => hello(&s, &role),
                 Err(RecvError::Closed) => break,
             },
@@ -415,6 +486,16 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                 }
                 continue;
             }
+            cmd = next_cmd(&mut link), if link.is_some() => match cmd {
+                Some(crate::plugin_links::LinkCmd::Shutdown { reason, grace }) => event(
+                    "plugin.shutdown",
+                    serde_json::json!({ "reason": reason.as_str(), "grace_ms": grace.as_millis() as u64 }),
+                ),
+                Some(crate::plugin_links::LinkCmd::Close) | None => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            },
             _ = status.tick(), if state => event("status", s.status()),
             _ = stats.tick(), if state => event("stats", s.stats()),
             _ = meters.tick(), if state && s.audio.is_some() => match s.meters() {
@@ -425,5 +506,9 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
         if socket.send(out).await.is_err() {
             break;
         }
+    }
+    if let Some((id, conn, _)) = link {
+        s.links.detach(&id, conn);
+        tracing::info!(plugin = %id, conn, "plugin connection closed");
     }
 }
