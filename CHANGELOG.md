@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.24](https://github.com/castwright/castwright/compare/v0.1.23...v0.1.24) (2026-12-08)
+
+
+### Features
+
+* **api:** scoped tokens with a required scope for every route and method ([6b89eb4](https://github.com/castwright/castwright/commit/6b89eb4cc810c70591d833da647986353b5d4b0e))
+* **api:** scoped tokens with a required scope for every route and method ([7348718](https://github.com/castwright/castwright/commit/7348718f45c7c565cae7b53eb2ac8cdda60a23e1))
+* **relay:** multi-arch container image published to GHCR ([e866922](https://github.com/castwright/castwright/commit/e866922f70bfc083615ae42560e5afea3f298ca0))
+
 ## [0.1.23](https://github.com/castwright/castwright/compare/v0.1.22...v0.1.23) (2026-12-08)
 
 
