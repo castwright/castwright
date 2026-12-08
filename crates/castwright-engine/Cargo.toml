@@ -33,6 +33,10 @@ rpassword = "7"
 getrandom = "0.3"
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native", "windows-native"] }
 
+[dev-dependencies]
+# The relay in-process, for the engine ↔ relay test (#243).
+castwright-relay = { path = "../castwright-relay" }
+
 [target.'cfg(unix)'.dependencies]
 # statvfs, for the free space preflight checks.
 rustix = { version = "1", features = ["fs"] }

@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `castwright-relay` (#243): a small public service that takes tip webhooks and holds them for
+//! the engine.
+//!
+//! The engine never listens on the internet. Ko-fi (and, with #244, Buy Me a Coffee) only talk
+//! webhooks, so they post here instead, and the engine connects out to the relay.
+//!
+//! - **In:** `POST /hooks/kofi`, checked against Ko-fi's verification token ([`kofi`]).
+//!   A refused post gets `401` and the log says only "refused".
+//! - **Held:** each event is written to a small queue on disk (`queue.json` in the data
+//!   folder, replaced atomically) and kept until the engine acks it, or for 24 h.
+//!   A redelivered post (same source and transaction id) is taken once, also for 24 h after
+//!   the engine acked it.
+//! - **Out:** `GET /engine` is a WebSocket for the engine, with `Authorization: Bearer
+//!   <engine token>`. The relay sends every held event in order as
+//!   `{"type":"event","seq":…,"source":"kofi","id":…,"received_at":…,"data":{…}}`, and the
+//!   engine answers `{"type":"ack","seq":…}` once it has it. An event isn't dropped before its
+//!   ack, so one that was in flight when the socket dropped comes again on the next one; the
+//!   engine de-dups by the source's id. One engine at a time: a new connection replaces the
+//!   old, which is closed with code 4000.
+//! - `GET /healthz` says `ok`.
+//!
+//! No token, payload or viewer message is ever logged.
+
+pub mod kofi;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Form, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, watch};
+use tracing::{info, warn};
+
+/// How long an event is held for the engine, and a delivered id remembered.
+pub const HOLD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most events held at once; past it the oldest goes.
+pub const MAX_HELD: usize = 10_000;
+
+/// The close code a replaced engine connection gets.
+pub const CLOSE_REPLACED: u16 = 4000;
+
+/// Compares two secrets without giving away where they differ, or their lengths.
+pub fn same_secret(a: &str, b: &str) -> bool {
+    let (a, b) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+/// Seconds since the Unix epoch.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The relay's settings. The tokens are never printed: `Debug` hides them.
+#[derive(Clone)]
+pub struct Config {
+    /// Where `queue.json` lives.
+    pub data_dir: PathBuf,
+    /// What the engine sends as `Authorization: Bearer …`.
+    pub engine_token: String,
+    /// Ko-fi's verification token. Without one, `/hooks/kofi` is `404`.
+    pub kofi_token: Option<String>,
+    /// How long events are held (24 h).
+    pub hold: Duration,
+    /// How often the engine socket is pinged, to keep proxies from closing it.
+    pub ping: Duration,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("data_dir", &self.data_dir)
+            .field("engine_token", &"…")
+            .field("kofi_token", &self.kofi_token.as_ref().map(|_| "…"))
+            .field("hold", &self.hold)
+            .field("ping", &self.ping)
+            .finish()
+    }
+}
+
+impl Config {
+    pub fn new(data_dir: impl Into<PathBuf>, engine_token: impl Into<String>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            engine_token: engine_token.into(),
+            kofi_token: None,
+            hold: HOLD,
+            ping: Duration::from_secs(30),
+        }
+    }
+}
+
+// ---------- the queue ----------
+
+/// One event waiting for the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Held {
+    pub seq: u64,
+    /// `kofi` (later `bmac`).
+    pub source: String,
+    /// The source's own id for it (Ko-fi's `kofi_transaction_id`).
+    pub id: String,
+    /// When the relay took it, in seconds since the Unix epoch.
+    pub received_at: u64,
+    /// The source's fields the engine needs.
+    pub data: Value,
+}
+
+/// What `add` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    New(u64),
+    Duplicate,
+}
+
+/// The held events, and the ids delivered in the last 24 h, as kept on disk.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Queue {
+    next_seq: u64,
+    held: VecDeque<Held>,
+    /// `source:id` → when it was acked.
+    delivered: HashMap<String, u64>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
+    #[serde(skip)]
+    hold_secs: u64,
+}
+
+fn key(source: &str, id: &str) -> String {
+    format!("{source}:{id}")
+}
+
+impl Queue {
+    /// The queue in `dir`, or a new one. A damaged file is set aside as `queue.json.bad`.
+    pub fn open(dir: &Path, hold: Duration) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("queue.json");
+        let mut q = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Queue>(&bytes) {
+                Ok(q) => q,
+                Err(e) => {
+                    warn!("the queue file is damaged ({e}); starting a new one");
+                    std::fs::rename(&path, dir.join("queue.json.bad"))?;
+                    Queue::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Queue::default(),
+            Err(e) => return Err(e),
+        };
+        q.path = Some(path);
+        q.hold_secs = hold.as_secs();
+        q.next_seq = q
+            .next_seq
+            .max(q.held.back().map_or(0, |h| h.seq + 1))
+            .max(1);
+        Ok(q)
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Drops what's older than the hold. True if anything went.
+    pub fn prune(&mut self, now: u64) -> bool {
+        let cutoff = now.saturating_sub(self.hold_secs);
+        let before = (self.held.len(), self.delivered.len());
+        let expired = self.held.iter().filter(|h| h.received_at < cutoff).count();
+        if expired > 0 {
+            warn!(
+                expired,
+                "events the engine never picked up were dropped after the hold"
+            );
+        }
+        self.held.retain(|h| h.received_at >= cutoff);
+        self.delivered.retain(|_, at| *at >= cutoff);
+        before != (self.held.len(), self.delivered.len())
+    }
+
+    /// Holds an event, unless it's held already or was delivered in the last 24 h.
+    pub fn add(&mut self, source: &str, id: &str, data: Value, now: u64) -> std::io::Result<Added> {
+        self.prune(now);
+        let k = key(source, id);
+        if self.delivered.contains_key(&k)
+            || self.held.iter().any(|h| h.source == source && h.id == id)
+        {
+            return Ok(Added::Duplicate);
+        }
+        if self.held.len() >= MAX_HELD {
+            warn!("the queue is full; the oldest event was dropped");
+            self.held.pop_front();
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.held.push_back(Held {
+            seq,
+            source: source.into(),
+            id: id.into(),
+            received_at: now,
+            data,
+        });
+        self.save()?;
+        Ok(Added::New(seq))
+    }
+
+    /// The held events after `seq`, oldest first.
+    pub fn after(&self, seq: u64) -> Vec<Held> {
+        self.held.iter().filter(|h| h.seq > seq).cloned().collect()
+    }
+
+    /// The engine has event `seq`. False if it wasn't held.
+    pub fn ack(&mut self, seq: u64, now: u64) -> std::io::Result<bool> {
+        let Some(i) = self.held.iter().position(|h| h.seq == seq) else {
+            return Ok(false);
+        };
+        let h = self.held.remove(i).expect("position is in range");
+        self.delivered.insert(key(&h.source, &h.id), now);
+        self.prune(now);
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+}
+
+// ---------- the service ----------
+
+struct Shared {
+    cfg: Config,
+    queue: Mutex<Queue>,
+    /// Woken when an event is added.
+    added: Notify,
+    /// Bumped for each engine connection; the older one sees it and closes.
+    engine: watch::Sender<u64>,
+}
+
+/// A running relay's state. Clone it freely.
+#[derive(Clone)]
+pub struct Relay {
+    shared: Arc<Shared>,
+}
+
+impl Relay {
+    /// Opens the queue in `cfg.data_dir`.
+    pub fn open(cfg: Config) -> std::io::Result<Self> {
+        let mut queue = Queue::open(&cfg.data_dir, cfg.hold)?;
+        if queue.prune(now()) {
+            queue.save()?;
+        }
+        Ok(Self {
+            shared: Arc::new(Shared {
+                cfg,
+                queue: Mutex::new(queue),
+                added: Notify::new(),
+                engine: watch::channel(0).0,
+            }),
+        })
+    }
+
+    /// How many events are waiting for the engine.
+    pub fn held(&self) -> usize {
+        self.shared.queue.lock().unwrap().len()
+    }
+
+    /// Holds an event for the engine, as a hook does.
+    pub fn add(&self, source: &str, id: &str, data: Value) -> std::io::Result<Added> {
+        let added = self
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .add(source, id, data, now())?;
+        if matches!(added, Added::New(_)) {
+            self.shared.added.notify_waiters();
+        }
+        Ok(added)
+    }
+
+    /// The HTTP service: the hooks, the engine's socket and `/healthz`.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/hooks/kofi", post(kofi_hook))
+            .route("/engine", get(engine_socket))
+            .with_state(self.clone())
+    }
+}
+
+async fn kofi_hook(
+    State(relay): State<Relay>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(token) = relay.shared.cfg.kofi_token.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match kofi::check(form.get("data").map(String::as_str), token) {
+        kofi::Checked::Refused => {
+            info!("kofi: refused");
+            (StatusCode::UNAUTHORIZED, "refused").into_response()
+        }
+        kofi::Checked::Bad(why) => {
+            info!("kofi: not taken: {why}");
+            (StatusCode::BAD_REQUEST, why).into_response()
+        }
+        kofi::Checked::Kept { id, data } => match relay.add("kofi", &id, data) {
+            Ok(Added::New(seq)) => {
+                info!(seq, "kofi: held");
+                StatusCode::OK.into_response()
+            }
+            Ok(Added::Duplicate) => {
+                info!("kofi: a repeat, already taken");
+                StatusCode::OK.into_response()
+            }
+            Err(e) => {
+                warn!("kofi: couldn't write the queue: {e}");
+                // Ko-fi tries again later.
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        },
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+async fn engine_socket(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let ok = bearer(&headers).is_some_and(|t| same_secret(t, &relay.shared.cfg.engine_token));
+    if !ok {
+        info!("engine: refused");
+        return (StatusCode::UNAUTHORIZED, "refused").into_response();
+    }
+    ws.on_upgrade(move |socket| serve_engine(relay, socket))
+}
+
+#[derive(Deserialize)]
+struct Ack {
+    #[serde(rename = "type")]
+    ty: String,
+    seq: u64,
+}
+
+async fn serve_engine(relay: Relay, mut socket: WebSocket) {
+    let s = &relay.shared;
+    s.engine.send_modify(|g| *g += 1);
+    let mine = *s.engine.borrow();
+    let mut replaced = s.engine.subscribe();
+    info!(held = relay.held(), "engine connected");
+    let mut sent = 0u64;
+    let mut ping = tokio::time::interval(s.cfg.ping);
+    ping.tick().await;
+    loop {
+        // Listen before looking, so an event added in between still wakes us.
+        let added = s.added.notified();
+        tokio::pin!(added);
+        added.as_mut().enable();
+        let fresh = s.queue.lock().unwrap().after(sent);
+        for h in fresh {
+            let seq = h.seq;
+            let mut frame = serde_json::to_value(&h).unwrap_or(Value::Null);
+            frame["type"] = json!("event");
+            if socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                info!("engine dropped");
+                return;
+            }
+            sent = seq;
+        }
+        tokio::select! {
+            _ = &mut added => {}
+            _ = replaced.changed() => {
+                if *replaced.borrow() != mine {
+                    info!("engine replaced by a newer connection");
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CLOSE_REPLACED,
+                            reason: "replaced".into(),
+                        })))
+                        .await;
+                    return;
+                }
+            }
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Default::default())).await.is_err() {
+                    info!("engine dropped");
+                    return;
+                }
+            }
+            m = socket.recv() => match m {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(ack) = serde_json::from_str::<Ack>(&t)
+                        && ack.ty == "ack"
+                    {
+                        let r = s.queue.lock().unwrap().ack(ack.seq, now());
+                        if let Err(e) = r {
+                            warn!("couldn't write the queue: {e}");
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                    info!("engine disconnected");
+                    return;
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cw-relay-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn same_secret_compares() {
+        assert!(same_secret("abc", "abc"));
+        assert!(!same_secret("abc", "abd"));
+        assert!(!same_secret("abc", "abcd"));
+        assert!(!same_secret("", "x"));
+    }
+
+    #[test]
+    fn the_queue_survives_a_restart_and_takes_an_id_once() {
+        let d = dir("restart");
+        let mut q = Queue::open(&d, HOLD).unwrap();
+        assert_eq!(
+            q.add("kofi", "t1", json!({"a": 1}), 1000).unwrap(),
+            Added::New(1)
+        );
+        assert_eq!(
+            q.add("kofi", "t1", json!({"a": 1}), 1001).unwrap(),
+            Added::Duplicate
+        );
+        assert_eq!(q.add("kofi", "t2", json!({}), 1002).unwrap(), Added::New(2));
+        drop(q);
+        let mut q = Queue::open(&d, HOLD).unwrap();
+        assert_eq!(q.after(0).iter().map(|h| h.seq).collect::<Vec<_>>(), [1, 2]);
+        assert!(q.ack(1, 1003).unwrap());
+        assert!(!q.ack(1, 1003).unwrap());
+        // Delivered: a redelivery from Ko-fi is still a repeat.
+        assert_eq!(
+            q.add("kofi", "t1", json!({}), 1004).unwrap(),
+            Added::Duplicate
+        );
+        drop(q);
+        let q = Queue::open(&d, HOLD).unwrap();
+        assert_eq!(
+            q.after(0).iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            ["t2"]
+        );
+        // New seqs never reuse old ones.
+        assert_eq!(q.next_seq, 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn events_go_after_the_hold() {
+        let d = dir("hold");
+        let mut q = Queue::open(&d, HOLD).unwrap();
+        q.add("kofi", "old", json!({}), 1_000).unwrap();
+        q.add("kofi", "new", json!({}), 1_000 + HOLD.as_secs() / 2)
+            .unwrap();
+        q.ack(2, 1_000 + HOLD.as_secs() / 2).unwrap();
+        assert!(q.prune(1_001 + HOLD.as_secs()));
+        assert!(q.is_empty());
+        // `new` was delivered at half the hold: still remembered.
+        assert_eq!(
+            q.add("kofi", "new", json!({}), 1_001 + HOLD.as_secs())
+                .unwrap(),
+            Added::Duplicate
+        );
+        assert!(q.prune(1_000 + 2 * HOLD.as_secs()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_damaged_queue_is_set_aside() {
+        let d = dir("damaged");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("queue.json"), b"{not json").unwrap();
+        let q = Queue::open(&d, HOLD).unwrap();
+        assert!(q.is_empty());
+        assert!(d.join("queue.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn debug_hides_the_tokens() {
+        let mut c = Config::new("/tmp/x", "engine-secret");
+        c.kofi_token = Some("kofi-secret".into());
+        let s = format!("{c:?}");
+        assert!(!s.contains("secret"), "{s}");
+    }
+}

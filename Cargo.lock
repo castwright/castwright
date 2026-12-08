@@ -533,6 +533,7 @@ dependencies = [
  "castwright-api",
  "castwright-core",
  "castwright-media",
+ "castwright-relay",
  "futures-util",
  "getrandom 0.3.4",
  "gstreamer",
@@ -570,6 +571,19 @@ dependencies = [
  "rustix",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "castwright-relay"
+version = "0.1.22"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -119,11 +119,11 @@ pub fn store_token(token: &Token) -> Result<(), String> {
 
 // ---------- mapping ----------
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn text(v: &Value) -> Option<String> {
+pub(crate) fn text(v: &Value) -> Option<String> {
     v.as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -132,7 +132,7 @@ fn text(v: &Value) -> Option<String> {
 
 /// A decimal amount (`3`, `4.5`, `"10.00"`) in millionths. No floats on the way: SE sends
 /// `4.1` and means 4.10, not 4.0999….
-fn micros(v: &Value) -> Option<u64> {
+pub(crate) fn micros(v: &Value) -> Option<u64> {
     let s = match v {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.trim().to_string(),
@@ -162,7 +162,7 @@ fn micros(v: &Value) -> Option<u64> {
     (m > 0).then_some(m)
 }
 
-fn currency(v: &Value) -> Option<String> {
+pub(crate) fn currency(v: &Value) -> Option<String> {
     let c = v.as_str()?.trim().to_uppercase();
     (c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic())).then_some(c)
 }

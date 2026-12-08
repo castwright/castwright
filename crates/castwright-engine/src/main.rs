@@ -50,6 +50,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["twitch-status"] => return twitch_status(),
         ["streamelements-login"] => return streamelements_login(None),
         ["streamelements-login", method] => return streamelements_login(Some(method)),
+        ["relay-login"] => return relay_login(),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
@@ -58,7 +59,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | control-url | overlay-token | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | relay-login | control-url | overlay-token | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -388,6 +389,29 @@ fn streamelements_login(method: Option<&str>) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// `castwright-engine relay-login`: store the castwright-relay engine token (#243) as
+/// `<service>/relay` in the keyring, under the sign-in service. Reads it with echo off, or one
+/// line from a pipe; never prints it.
+fn relay_login() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let raw = if std::io::stdin().is_terminal() {
+        eprintln!(
+            "Paste the relay's engine token (CASTWRIGHT_RELAY_ENGINE_TOKEN on the relay) and press Enter (it won't be shown):"
+        );
+        rpassword_line()?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    castwright_engine::relay::store_token(&raw)?;
+    eprintln!(
+        "stored as {} — a running engine picks it up within a minute",
+        castwright_engine::secrets::sign_in_ref(castwright_engine::relay::KEYRING_ACCOUNT),
+    );
+    Ok(())
+}
+
 /// Read one line from the terminal with echo off (Unix and Windows consoles).
 fn rpassword_line() -> std::io::Result<String> {
     rpassword::read_password()
@@ -594,6 +618,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let streamelements: Arc<
         std::sync::OnceLock<castwright_engine::streamelements::StreamElements>,
     > = Arc::default();
+    // The castwright-relay client (#243: Ko-fi), once started.
+    let relay: Arc<std::sync::OnceLock<castwright_engine::relay::RelayClient>> = Arc::default();
     // The Twitch counts reader (#218): viewers, subs and followers into the data channel.
     let twitch_counts = castwright_engine::twitch_counts::TwitchCounts::new();
     {
@@ -601,6 +627,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let platforms = platforms.clone();
         let eventsub = eventsub.clone();
         let streamelements = streamelements.clone();
+        let relay = relay.clone();
         let twitch_counts = twitch_counts.clone();
         let accounts = accounts.clone();
 
@@ -660,6 +687,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     None => castwright_engine::streamelements::off_json(
                         "stream events are off on this engine",
                     ),
+                };
+                // Tips through castwright-relay (#243).
+                report["platforms"]["relay"] = match relay.get() {
+                    Some(client) => client.status_json(),
+                    None if platforms.off() => castwright_engine::relay::off_json(
+                        castwright_engine::secrets::PLATFORMS_OFF,
+                    ),
+                    None => {
+                        castwright_engine::relay::off_json("stream events are off on this engine")
+                    }
                 };
                 *status.lock().unwrap() = report;
             }
@@ -793,6 +830,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
         );
         let _ = streamelements.set(client);
+    }
+    // Ko-fi through castwright-relay (#243): the engine connects out and acks each event.
+    if events_on && !sign_ins.platforms_off {
+        let (cfg, problems) = castwright_engine::relay::Config::from_extra(&config.extra);
+        for p in problems {
+            warn!("relay: {p}");
+        }
+        let recorder = api.clone();
+        let client = castwright_engine::relay::RelayClient::new();
+        client.spawn(
+            cfg,
+            Arc::new(castwright_engine::relay::stored_token),
+            Arc::new(move |e| castwright_engine::relay::delivery(recorder.record_stream_event(e))),
+        );
+        let _ = relay.set(client);
     }
     // Counts don't need the events store; with EventSub they also follow its events.
     if !sign_ins.platforms_off {

@@ -51,8 +51,8 @@ Hardware encode wants your GPU's VA-API (Linux) or VideoToolbox (macOS) plugins.
 
 Twitch and YouTube sign-ins live in the system keyring, under the service `castwright`. Twitch rotates its refresh token on every sign-in, and the engine writes the new one back. So a test engine on the same machine as your show engine would rewrite the show's sign-in. Two variables keep it out:
 
-- `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube and StreamElements sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
-- `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube and StreamElements out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
+- `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
+- `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube, StreamElements and the Ko-fi relay ([docs/relay.md](docs/relay.md)) out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
 - `CASTWRIGHT_COMPOSITOR_VA=off` keeps the compositor off VA-API. It reads the program back to system memory instead of rendering into VA frames. Without it, the compositor uses VA frames only when the encoders are VA too. With software encoders (`x264enc`, `x265enc`) it always reads back. Use it on a machine where VA is suspect (castwright/castwright#186). It doesn't change `CASTWRIGHT_VA_JPEG` or `CASTWRIGHT_VA_DMABUF`.
 
 ```bash
