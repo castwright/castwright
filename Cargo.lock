@@ -626,6 +626,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "castwright-plugin-echo"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "castwright-plugin-fake",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+]
+
+[[package]]
+name = "castwright-plugin-fake"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "boon",
+ "futures-util",
+ "getrandom 0.3.4",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+]
+
+[[package]]
 name = "castwright-relay"
 version = "0.1.25"
 dependencies = [

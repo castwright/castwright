@@ -20,7 +20,8 @@
       "include-component-in-tag": false,
       "exclude-paths": [
         "streamdeck",
-        "crates/castwright-relay"
+        "crates/castwright-relay",
+        "crates/castwright-plugin-fake"
       ]
     },
     "streamdeck": {
@@ -37,6 +38,21 @@
       "component": "castwright-relay",
       "include-component-in-tag": true,
       "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.package.version"
+        }
+      ]
+    },
+    "crates/castwright-plugin-fake": {
+      "release-type": "simple",
+      "package-name": "castwright-plugin-fake",
+      "component": "castwright-plugin-fake",
+      "include-component-in-tag": true,
+      "changelog-path": "CHANGELOG.md",
+      "initial-version": "0.1.0",
       "extra-files": [
         {
           "type": "toml",
