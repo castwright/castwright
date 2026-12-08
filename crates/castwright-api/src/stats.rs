@@ -228,6 +228,7 @@ mod tests {
             role,
         };
         Catalog {
+            plugin_sources: Vec::new(),
             scenes: vec![],
             units: vec![
                 unit("program", "Program", "core"),

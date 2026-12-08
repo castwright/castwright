@@ -105,6 +105,7 @@ fn catalog(config: &Config) -> castwright_api::Catalog {
         unit(o.id.as_str(), &o.name, role)
     }));
     castwright_api::Catalog {
+        plugin_sources: Vec::new(),
         scenes: config
             .scenes
             .iter()
@@ -833,6 +834,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("providers: {p}");
     }
     let _ = events_api.set(api.clone());
+    let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
     let plugin_supervisor = castwright_engine::plugin_supervisor::spawn(
@@ -1012,6 +1014,26 @@ fn va_dmabuf(caps: castwright_media::MediaCaps) -> bool {
 static DATA: std::sync::OnceLock<Arc<castwright_core::data::DataStore>> =
     std::sync::OnceLock::new();
 
+/// Running plugins' `base_url`s, for browser sources at `plugin://` URLs (#239). Set once the
+/// API exists; [`LatePluginUrls`] reads it on every resolve, so a source built before that
+/// just fails its first start and retries.
+static PLUGIN_URLS: std::sync::OnceLock<castwright_api::plugin_links::PluginUrls> =
+    std::sync::OnceLock::new();
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct LatePluginUrls;
+
+impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
+    fn base_url(&self, plugin: &str) -> Result<String, String> {
+        match PLUGIN_URLS.get() {
+            Some(urls) => urls.base_url(plugin),
+            None => Err(format!(
+                "plugin `{plugin}` isn't running (the engine is starting)"
+            )),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn source_unit(
     source: &castwright_core::model::Source,
@@ -1026,6 +1048,7 @@ fn source_unit(
             ..ctx.caps
         },
         data: DATA.get().cloned(),
+        plugin_urls: Some(Arc::new(LatePluginUrls)),
         ..ctx.clone()
     };
     if source_hosts() && castwright_media::host::hostable(source) {

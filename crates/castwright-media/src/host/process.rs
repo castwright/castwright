@@ -505,6 +505,8 @@ pub fn serve() -> i32 {
         program: Default::default(),
         on_frame: Some(hook),
         data: None,
+        // Browser sources never run in a source host (`hostable`).
+        plugin_urls: None,
     };
     if !super::hostable(&source) {
         return fail("this kind of source can't run in a source host".into());

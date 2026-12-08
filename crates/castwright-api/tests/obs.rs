@@ -170,6 +170,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             alerts: Default::default(),
             goals: None,
             catalog: Catalog {
+                plugin_sources: Vec::new(),
                 scenes: vec![
                     named("scope", "Scope Camera"),
                     named("overhead", "Overhead Camera"),

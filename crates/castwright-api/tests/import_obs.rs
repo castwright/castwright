@@ -91,11 +91,19 @@ impl Server {
 }
 
 async fn serve(name: &str) -> Server {
+    serve_with(name, BENCH_OBS, None).await
+}
+
+async fn serve_with(
+    name: &str,
+    obs: &str,
+    plugins: Option<castwright_api::SharedPlugins>,
+) -> Server {
     let dir = TempDir::new(name);
     std::fs::write(dir.0.join("bench.toml"), BENCH_TOML).unwrap();
     let scenes = dir.0.join("scenes");
     std::fs::create_dir_all(&scenes).unwrap();
-    std::fs::write(scenes.join("BENCH.json"), BENCH_OBS).unwrap();
+    std::fs::write(scenes.join("BENCH.json"), obs).unwrap();
     // Not collections: skipped.
     std::fs::write(scenes.join("BENCH.json.bak"), BENCH_OBS).unwrap();
     std::fs::write(scenes.join("other.json"), r#"{"modules": {}}"#).unwrap();
@@ -108,6 +116,7 @@ async fn serve(name: &str) -> Server {
             token: Some(TOKEN.into()),
             overlay_token: Some(OVERLAY.into()),
             obs_dirs: Some(vec![scenes, dir.0.join("no-such-folder")]),
+            plugins,
             ..Controls::default()
         },
     );
@@ -510,5 +519,96 @@ async fn the_overlay_token_cant_import() {
         s.saved(),
         Config::from_toml(BENCH_TOML).unwrap(),
         "nothing changed"
+    );
+}
+
+fn browser_urls(c: &Config) -> Vec<String> {
+    c.sources
+        .iter()
+        .filter_map(|s| match &s.kind {
+            castwright_core::model::SourceKind::Browser { url, .. } => Some(url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #239: with `plugin_urls`, a browser source at duplexchat's old port comes in as
+/// `plugin://duplexchat/…`, but only when duplexchat is installed.
+#[tokio::test]
+async fn plugin_urls_map_duplexchats_port_when_installed() {
+    let obs = BENCH_OBS.replace(
+        "http://127.0.0.1:8080/meter?token=s3cr3t-token",
+        "http://127.0.0.1:3131/overlay?size=22",
+    );
+    let plugins_dir = TempDir::new("plugin-urls-plugins");
+    let dc = plugins_dir.0.join("duplexchat");
+    std::fs::create_dir_all(&dc).unwrap();
+    std::fs::write(
+        dc.join(castwright_core::plugins::MANIFEST),
+        "id = \"duplexchat\"\nname = \"duplexchat\"\nversion = \"1.4.0\"\napi = \"1\"\npermissions = []\n",
+    )
+    .unwrap();
+    let registry = castwright_core::plugins::Registry::new(
+        Some(plugins_dir.0.clone()),
+        Default::default(),
+        Default::default(),
+    );
+    assert!(registry.get("duplexchat").unwrap().manifest.is_some());
+    let s = serve_with("plugin-urls", &obs, Some(Arc::new(Mutex::new(registry)))).await;
+    let mut ws = connect(s.addr, TOKEN).await;
+
+    // Off by default.
+    let off = call(
+        &mut ws,
+        1,
+        "import.obs.preview",
+        json!({"path": s.obs_path()}),
+    )
+    .await;
+    let notes = off["result"]["notes"].to_string();
+    assert!(!notes.contains("plugin://"), "{notes}");
+
+    let on = call(
+        &mut ws,
+        2,
+        "import.obs.apply",
+        json!({"path": s.obs_path(), "mode": "merge", "plugin_urls": true}),
+    )
+    .await;
+    assert!(on["error"].is_null(), "{on}");
+    let notes = on["result"]["notes"].to_string();
+    assert!(notes.contains("plugin://duplexchat/"), "{notes}");
+    assert!(
+        !notes.contains("3131"),
+        "notes never carry the URL: {notes}"
+    );
+    let urls = browser_urls(&s.saved());
+    assert!(
+        urls.contains(&"plugin://duplexchat/overlay?size=22".to_string()),
+        "{urls:?}"
+    );
+    assert!(!urls.iter().any(|u| u.contains("3131")), "{urls:?}");
+}
+
+#[tokio::test]
+async fn plugin_urls_leave_ports_alone_without_the_plugin() {
+    let obs = BENCH_OBS.replace(
+        "http://127.0.0.1:8080/meter?token=s3cr3t-token",
+        "http://127.0.0.1:3131/overlay",
+    );
+    let s = serve_with("plugin-urls-none", &obs, None).await;
+    let mut ws = connect(s.addr, TOKEN).await;
+    let on = call(
+        &mut ws,
+        1,
+        "import.obs.apply",
+        json!({"path": s.obs_path(), "mode": "merge", "plugin_urls": true}),
+    )
+    .await;
+    assert!(on["error"].is_null(), "{on}");
+    let urls = browser_urls(&s.saved());
+    assert!(
+        urls.contains(&"http://127.0.0.1:3131/overlay".to_string()),
+        "{urls:?}"
     );
 }

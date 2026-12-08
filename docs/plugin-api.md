@@ -906,14 +906,29 @@ plugin://duplexchat/overlay?size=22
   browser source loads. The path and query pass through as written, so
   `plugin://duplexchat/overlay?size=22` becomes `http://127.0.0.1:3131/overlay?size=22`.
 - When the plugin comes back on a different `base_url`, every source using it reloads.
+  The source checks on every health poll; a changed address fails it once, and the restart
+  opens the new one about a second later.
 - While the plugin is down, or isn't known, the source fails like any browser source: the
-  fallback slate, then a retry. Program output keeps rolling.
+  fallback slate, then a retry. The reason names the plugin and its state ("plugin
+  `duplexchat` isn't running (backoff)", "no plugin `echo` is installed"). Program output
+  keeps rolling, and other browser sources on the same helper are untouched.
 - **The engine never adds its own token to a plugin URL.** A plugin's pages authenticate
   however the plugin likes.
 - The booth resolves dock URLs the same way, from `plugins.list`, whose sources and docks
-  carry their `url`. `catalog.get` offers running plugins' sources in the add-source menu.
-- The OBS importer can map `http://127.0.0.1:3131/...` to `plugin://duplexchat/...` when
-  duplexchat is installed (#239, behind a flag).
+  carry their `url`. `catalog.get` offers running plugins' sources in the add-source menu as
+  `plugin_sources`, the ones each plugin's hello offers (the key is absent when there are
+  none):
+
+  ```text
+  "plugin_sources": [{ "plugin": "duplexchat", "id": "overlay", "name": "Chat overlay",
+                       "size": [450, 700], "url": "plugin://duplexchat/overlay" }]
+  ```
+
+- The OBS importer maps `http://127.0.0.1:3131/...` (and `localhost:3131`) to
+  `plugin://duplexchat/...` when duplexchat is installed, and a running plugin's current
+  `base_url` to its `plugin://` URL. It's off unless asked: `castwright-engine import-obs
+  --plugin-urls`, or `plugin_urls: true` on `import.obs.preview` / `import.obs.apply`. Each
+  mapped source gets a note naming the source and the plugin, never the URL.
 
 ## 12. Stream info
 

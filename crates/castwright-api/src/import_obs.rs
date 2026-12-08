@@ -8,7 +8,7 @@
 //!    "collections": [{"name": "BENCH", "path": "/home/a/…/BENCH.json", "scenes": 10,
 //!                     "modified_ms": 1765051200000}]}
 //!
-//! import.obs.preview {collection: {…OBS JSON…}} or {path: "/…/BENCH.json"}
+//! import.obs.preview {collection: {…OBS JSON…}} or {path: "/…/BENCH.json"}, plugin_urls?: bool
 //!                                    POST /import/obs/preview
 //! ← {"name": "BENCH", "canvas": {"width": 1920, "height": 1080, "fps": 60},
 //!    "resolution": [1920, 1080], "program_scene": "scope-camera",
@@ -17,7 +17,7 @@
 //!    "notes": ["…"],
 //!    "replace": PLAN, "merge": PLAN}
 //!
-//! import.obs.apply {collection | path, mode: "replace" | "merge"}
+//! import.obs.apply {collection | path, mode: "replace" | "merge", plugin_urls?: bool}
 //!                                    POST /import/obs/apply
 //! ← {"name", "mode", "unchanged", "scenes", "sources", "renamed", "problems": [], "notes",
 //!    "change": {seq, op, kind, save_error?} | null, "state": {seq, can_undo, can_redo}}
@@ -67,6 +67,10 @@ pub(crate) struct ImportParams {
     /// Apply only.
     #[serde(default)]
     mode: Option<Mode>,
+    /// Point browser sources at installed plugins' ports (duplexchat's
+    /// `http://127.0.0.1:3131/…`) as `plugin://` URLs instead (#239). Off by default.
+    #[serde(default)]
+    plugin_urls: bool,
 }
 
 /// OBS's scene collection folders on this machine, the usual install first.
@@ -223,6 +227,26 @@ fn plan_json(plan: &Plan, current: &Config) -> Value {
 }
 
 impl AppState {
+    /// Installed plugins' origins to map to `plugin://` URLs: their defaults, and where
+    /// each running one serves now.
+    fn plugin_origins(&self) -> Vec<(String, String)> {
+        let Some(plugins) = &self.plugins else {
+            return Vec::new();
+        };
+        let installed: Vec<(String, Option<String>)> = {
+            let r = plugins.lock().unwrap_or_else(|e| e.into_inner());
+            r.plugins()
+                .iter()
+                .filter(|p| p.manifest.is_some())
+                .map(|p| {
+                    let base = self.links.connected(&p.id).and_then(|c| c.base_url);
+                    (p.id.clone(), base)
+                })
+                .collect()
+        };
+        import_obs::plugin_origins(installed.iter().map(|(id, b)| (id.as_str(), b.as_deref())))
+    }
+
     fn obs_probe(&self) -> ObsProbe {
         self.obs_probe
             .clone()
@@ -248,9 +272,15 @@ impl AppState {
     ) -> Result<(Value, Config, Config, Vec<String>), ApiError> {
         let current = self.editor()?.config();
         let probe = self.obs_probe();
+        let origins = if p.plugin_urls {
+            self.plugin_origins()
+        } else {
+            Vec::new()
+        };
         tokio::task::spawn_blocking(move || {
             let json = read_collection(&p)?;
-            let (imported, notes) = import(&json, &current, probe.as_ref());
+            let (mut imported, mut notes) = import(&json, &current, probe.as_ref());
+            notes.extend(import_obs::map_plugin_urls(&mut imported, &origins));
             Ok((json, current, imported, notes))
         })
         .await

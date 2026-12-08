@@ -44,6 +44,22 @@ pub fn stable_link(dir: &Path, device: &Path) -> Option<String> {
     links.first().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// The plugin origins to map for the plugins installed in the engine's plugins folder.
+fn installed_plugin_origins() -> Vec<(String, String)> {
+    let registry = castwright_core::plugins::Registry::new(
+        crate::plugins::dir(),
+        Default::default(),
+        Default::default(),
+    );
+    import_obs::plugin_origins(
+        registry
+            .plugins()
+            .iter()
+            .filter(|p| p.manifest.is_some())
+            .map(|p| (p.id.as_str(), None)),
+    )
+}
+
 /// `Width/Height : 1280/720` from `v4l2-ctl --get-fmt-video`.
 pub fn v4l2_size(text: &str) -> Option<(u32, u32)> {
     let line = text.lines().find(|l| l.contains("Width/Height"))?;
@@ -51,18 +67,22 @@ pub fn v4l2_size(text: &str) -> Option<(u32, u32)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
-const USAGE: &str = "usage: castwright-engine import-obs <collection.json> [--profile <basic.ini>] [--base <castwright.toml>]";
+const USAGE: &str = "usage: castwright-engine import-obs <collection.json> [--profile <basic.ini>] [--base <castwright.toml>] [--plugin-urls]";
 
 /// Print the imported config on stdout and what didn't carry over on stderr. `--base` keeps
-/// that config's encoders and outputs; `--profile` takes the canvas from an OBS profile.
+/// that config's encoders and outputs; `--profile` takes the canvas from an OBS profile;
+/// `--plugin-urls` points browser sources at installed plugins' ports (duplexchat's
+/// `http://127.0.0.1:3131/…`) as `plugin://` URLs instead (#239).
 pub fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let mut collection = None;
     let (mut profile, mut base) = (None, None);
+    let mut plugin_urls = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
             "--profile" => profile = Some(*it.next().ok_or(USAGE)?),
             "--base" => base = Some(*it.next().ok_or(USAGE)?),
+            "--plugin-urls" => plugin_urls = true,
             p if collection.is_none() && !p.starts_with("--") => collection = Some(p),
             _ => return Err(USAGE.into()),
         }
@@ -92,6 +112,12 @@ pub fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let out = import_obs::import(&json, canvas, &SystemProbe);
     let mut config = out.config;
     let mut notes = out.notes;
+    if plugin_urls {
+        notes.extend(import_obs::map_plugin_urls(
+            &mut config,
+            &installed_plugin_origins(),
+        ));
+    }
     if let Some(b) = base {
         config.encoders = b.encoders;
         config.outputs = b.outputs;

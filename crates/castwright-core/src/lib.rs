@@ -16,6 +16,7 @@ pub mod import_obs;
 pub mod import_plan;
 pub mod keep_layout;
 pub mod model;
+pub mod plugin_url;
 pub mod plugins;
 pub mod preflight;
 pub mod presets;

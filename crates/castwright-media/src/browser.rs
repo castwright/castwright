@@ -6,6 +6,11 @@
 //! source is a view: the engine sends `open`/`close` over the helper's stdin and reads frames
 //! from the view's shared-memory file ([`castwright_core::frame_shm`]). If the helper dies,
 //! every browser source fails, the supervisor restarts them, and the first restart respawns it.
+//!
+//! A source's URL may be `plugin://<id>/<path>` (#239): it's resolved against the plugin's
+//! `base_url` on every start. While the plugin is down the source fails like any other (the
+//! fallback slate, then a retry), and when the plugin comes back on another `base_url` the
+//! source fails once so the restart opens the new address.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use castwright_core::frame_shm::FrameReader;
+use castwright_core::plugin_url::{self, BaseUrls};
 use castwright_core::unit::{Unit, UnitHealth};
 
 /// The shared helper process.
@@ -140,6 +146,10 @@ pub struct BrowserUnit {
     height: u32,
     fps: u32,
     host: Arc<BrowserHost>,
+    /// Where `plugin://` URLs point; `None` fails them.
+    plugin_urls: Option<Arc<dyn BaseUrls>>,
+    /// What the helper was told to open on the last start: `url`, resolved.
+    opened: Option<String>,
     shm: PathBuf,
     reader: Option<FrameReader>,
     started: Option<Instant>,
@@ -168,12 +178,29 @@ impl BrowserUnit {
             height,
             fps,
             host,
+            plugin_urls: None,
+            opened: None,
             shm: frame_path(id),
             reader: None,
             started: None,
             window: None,
             measured: None,
         }
+    }
+
+    /// Resolves `plugin://` URLs against these plugins' `base_url`s.
+    pub fn with_plugin_urls(mut self, urls: Option<Arc<dyn BaseUrls>>) -> Self {
+        self.plugin_urls = urls;
+        self
+    }
+
+    /// What the helper was told to open last: the URL with any `plugin://` resolved.
+    pub fn opened_url(&self) -> Option<&str> {
+        self.opened.as_deref()
+    }
+
+    fn resolve(&self) -> Result<String, String> {
+        plugin_url::resolve(&self.url, self.plugin_urls.as_deref())
     }
 
     /// The view's frame file — the compositor reads frames from here.
@@ -204,13 +231,16 @@ fn frame_path(id: &str) -> PathBuf {
 
 impl Unit for BrowserUnit {
     fn start(&mut self) -> Result<(), String> {
+        // A plugin that's down fails the start: the supervisor shows the fallback and retries.
+        let url = self.resolve()?;
         self.host.ensure()?;
         let _ = std::fs::remove_file(&self.shm);
         self.host.send(&serde_json::json!({
-            "op": "open", "id": self.id, "url": self.url,
+            "op": "open", "id": self.id, "url": url,
             "width": self.width, "height": self.height, "fps": self.fps,
             "shm": self.shm,
         }))?;
+        self.opened = Some(url);
         self.started = Some(Instant::now());
         self.reader = None;
         self.window = None;
@@ -226,12 +256,24 @@ impl Unit for BrowserUnit {
         }
         self.reader = None;
         self.started = None;
+        self.opened = None;
         let _ = std::fs::remove_file(&self.shm);
     }
 
     fn health(&mut self) -> UnitHealth {
         if !self.host.alive() {
             return UnitHealth::Failed("browser helper exited".into());
+        }
+        if plugin_url::is_plugin_url(&self.url) {
+            // The plugin went away, or came back somewhere else: fail, and the restart
+            // resolves again.
+            match self.resolve() {
+                Err(e) => return UnitHealth::Failed(e),
+                Ok(now) if Some(&now) != self.opened.as_ref() => {
+                    return UnitHealth::Failed(format!("the plugin moved to {now}; reloading"));
+                }
+                Ok(_) => {}
+            }
         }
         let started = self.started.unwrap_or_else(Instant::now);
         if self.reader.is_none() {

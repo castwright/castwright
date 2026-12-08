@@ -65,6 +65,7 @@ impl castwright_api::Editor for Editing {
     fn catalog(&self) -> Option<castwright_api::Catalog> {
         let run = self.config().running();
         Some(castwright_api::Catalog {
+            plugin_sources: Vec::new(),
             scenes: run
                 .scenes
                 .iter()
