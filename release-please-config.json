@@ -19,7 +19,8 @@
       "initial-version": "0.1.0",
       "include-component-in-tag": false,
       "exclude-paths": [
-        "streamdeck"
+        "streamdeck",
+        "crates/castwright-relay"
       ]
     },
     "streamdeck": {
@@ -29,6 +30,20 @@
       "include-component-in-tag": true,
       "changelog-path": "CHANGELOG.md",
       "initial-version": "0.1.0"
+    },
+    "crates/castwright-relay": {
+      "release-type": "simple",
+      "package-name": "castwright-relay",
+      "component": "castwright-relay",
+      "include-component-in-tag": true,
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.package.version"
+        }
+      ]
     }
   }
 }
