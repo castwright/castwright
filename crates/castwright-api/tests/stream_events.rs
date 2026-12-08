@@ -431,6 +431,7 @@ async fn a_removed_user_leaves_the_feed_and_the_boards_but_not_the_totals() {
             platform: Platform::External,
             user: troll.clone(),
             message_id: None,
+            event_id: None,
         })
         .unwrap();
     assert_eq!(removed, json!({"hidden": [1], "messages": []}));
@@ -478,6 +479,7 @@ async fn a_removed_user_leaves_the_feed_and_the_boards_but_not_the_totals() {
             platform: Platform::External,
             user: pat,
             message_id: Some("chat-1".into()),
+            event_id: None,
         })
         .unwrap();
     assert_eq!(removed, json!({"hidden": [], "messages": [2]}));
@@ -493,6 +495,7 @@ async fn a_removed_user_leaves_the_feed_and_the_boards_but_not_the_totals() {
             platform: Platform::Twitch,
             user: troll,
             message_id: None,
+            event_id: None,
         })
         .unwrap();
     assert_eq!(removed, json!({"hidden": [], "messages": []}));

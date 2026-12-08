@@ -361,6 +361,8 @@ pub(crate) struct AppState {
     stream_events: Option<stream_events::SharedStore>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
+    /// Twitch's own goals, as it last reported them (#279).
+    platform_goals: goals::SharedPlatformGoals,
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
     /// The alert queue every alert box plays from ([`alerts`]).
     alerts: Arc<alerts::Alerts>,
@@ -1148,6 +1150,7 @@ impl Api {
                 ),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
+                platform_goals: Arc::default(),
                 totals_throttle: Arc::default(),
                 alerts: Arc::new(alerts::Alerts::new(controls.alerts)),
                 catalog: Arc::new(controls.catalog),
@@ -1191,6 +1194,13 @@ impl Api {
         e: castwright_core::stream_events::StreamEvent,
     ) -> Result<serde_json::Value, ApiError> {
         self.state.record(e)
+    }
+
+    /// A platform's own goals changed (#279: Twitch's `channel.goal.*` and its seed from
+    /// `GET /helix/goals`). They're kept in memory and shown read-only in `goals.get`, and a
+    /// `goals` event goes out.
+    pub fn platform_goals(&self, u: castwright_core::goals::PlatformGoalUpdate) {
+        self.state.platform_goals_update(u);
     }
 
     /// Applies a moderator's removal from one of the engine's own platform clients: that

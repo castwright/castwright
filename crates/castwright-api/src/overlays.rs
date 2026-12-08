@@ -163,15 +163,16 @@ pub const PAGES: &[Page] = &[
         name: "goal",
         title: "Goal bar",
         description: "One goal's progress bar: subs and members, support in dollars, \
-                      followers, gifts or a custom mix, across both platforms (#224).",
+                      followers, gifts or a custom mix, across both platforms (#224), or one \
+                      of Twitch's own goals (#279).",
         options: &[
             PageOption {
                 name: "id",
-                kind: OptionKind::Text { max: 32 },
+                kind: OptionKind::Text { max: 64 },
                 default: "",
                 label: "Goal",
-                help: "Which goal to show, by id (goals.get lists them). Empty shows the \
-                       first goal.",
+                help: "Which goal to show, by id (goals.get lists them; Twitch's own goals \
+                       are `twitch-…`). Empty shows the first goal.",
             },
             PageOption {
                 name: "title",

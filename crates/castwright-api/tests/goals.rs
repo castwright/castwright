@@ -307,6 +307,7 @@ async fn a_weighted_goal_counts_both_platforms_and_resets() {
                 ..User::default()
             },
             message_id: None,
+            event_id: None,
         })
         .unwrap();
     assert_eq!(progress(&s, &subs).await, 34);
@@ -442,4 +443,101 @@ async fn the_overlay_token_reads_goals_but_cannot_change_them() {
     })
     .await;
     assert_eq!(goal(&pushed["data"], "g")["unit"], "gifts");
+}
+
+#[tokio::test]
+async fn twitch_goals_are_shown_read_only_beside_castwrights() {
+    use castwright_core::goals::{PlatformGoal, PlatformGoalUpdate};
+    let s = serve("twitch").await;
+    let (code, v) = http(
+        s.addr,
+        "POST",
+        "/goals",
+        Some(json!({"id": "mine", "preset": "followers", "target": 10})),
+        TOKEN,
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let (mut ws, _) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    let twitch = |progress| PlatformGoal {
+        id: "twitch-abc".into(),
+        source: Platform::Twitch,
+        kind: "new_bit".into(),
+        label: "Bits for a new mic".into(),
+        unit: "bits".into(),
+        progress,
+        target: 1000,
+    };
+    s.api
+        .platform_goals(PlatformGoalUpdate::Seed(Platform::Twitch, vec![twitch(5)]));
+    let pushed = next(&mut ws, |v| v["event"] == "goals").await;
+    assert_eq!(
+        goal(&pushed["data"], "twitch-abc"),
+        &json!({"id": "twitch-abc", "source": "twitch", "type": "new_bit",
+                "label": "Bits for a new mic", "unit": "bits", "progress": 5, "target": 1000})
+    );
+    s.api.platform_goals(PlatformGoalUpdate::Set(twitch(250)));
+    next(&mut ws, |v| {
+        v["event"] == "goals" && goal(&v["data"], "twitch-abc")["progress"] == 250
+    })
+    .await;
+
+    // Read-only: no set, reset or delete, over HTTP or the socket, even with the full token.
+    let (code, v) = http(
+        s.addr,
+        "POST",
+        "/goals",
+        Some(json!({"id": "twitch-abc", "preset": "followers", "target": 1})),
+        TOKEN,
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert!(v.to_string().contains("set it on Twitch"), "{v}");
+    let (code, _) = http(
+        s.addr,
+        "POST",
+        "/goals",
+        Some(json!({"id": "twitch-new", "preset": "followers", "target": 1})),
+        TOKEN,
+    )
+    .await;
+    assert_eq!(code, 400, "a Castwright goal can't take a Twitch id");
+    let (code, _) = http(s.addr, "POST", "/goals/twitch-abc/reset", None, TOKEN).await;
+    assert_eq!(code, 400);
+    let (code, _) = http(s.addr, "DELETE", "/goals/twitch-abc", None, TOKEN).await;
+    assert_eq!(code, 400);
+    let (mut full, _) = connect(s.addr, &format!("token={TOKEN}")).await;
+    for (i, method) in ["goals.reset", "goals.delete"].iter().enumerate() {
+        let r = call(&mut full, 1 + i as u64, method, json!({"id": "twitch-abc"})).await;
+        assert_eq!(r["error"]["code"], 400, "{method}: {r}");
+    }
+    let (_, v) = http(s.addr, "GET", "/goals", None, TOKEN).await;
+    assert_eq!(goal(&v, "twitch-abc")["progress"], 250, "untouched");
+    assert_eq!(
+        goal(&v, "mine")["target"],
+        10,
+        "Castwright's own goal is unchanged"
+    );
+    assert_eq!(v["goals"].as_array().unwrap().len(), 2);
+
+    // The goal bar takes a Twitch goal's id; goal.end drops it.
+    let (code, _) = http(
+        s.addr,
+        "GET",
+        &format!("/overlays/goal?token={OVERLAY}&id=twitch-1woowvbkiNv8BRxEWSqmQz6Zk92"),
+        None,
+        OVERLAY,
+    )
+    .await;
+    assert_eq!(code, 200);
+    s.api
+        .platform_goals(PlatformGoalUpdate::End("twitch-abc".into()));
+    let pushed = next(&mut ws, |v| v["event"] == "goals").await;
+    let ids: Vec<_> = pushed["data"]["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("mine")]);
 }

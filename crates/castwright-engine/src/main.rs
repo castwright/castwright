@@ -48,6 +48,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["twitch-login"] => return twitch_login(None),
         ["twitch-login", client_id] => return twitch_login(Some(client_id)),
         ["twitch-status"] => return twitch_status(),
+        ["streamelements-login"] => return streamelements_login(None),
+        ["streamelements-login", method] => return streamelements_login(Some(method)),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
@@ -56,7 +58,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | control-url | overlay-token | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | control-url | overlay-token | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -354,6 +356,38 @@ fn twitch_status() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `castwright-engine streamelements-login [jwt|oauth2|apikey]`: store the StreamElements
+/// token (#227) as `<service>/streamelements` in the keyring, under the sign-in service, so it
+/// follows `CASTWRIGHT_KEYRING_SERVICE`. Reads it with echo off, or one line from a pipe; never
+/// prints it. Without a method, a JWT is recognised and anything else is taken as OAuth2.
+fn streamelements_login(method: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    use castwright_engine::streamelements as se;
+    use std::io::{BufRead, IsTerminal};
+    if let Some(m) = method
+        && !se::METHODS.contains(&m)
+    {
+        return Err(format!("the method is jwt, oauth2 or apikey, not `{m}`").into());
+    }
+    let raw = if std::io::stdin().is_terminal() {
+        eprintln!(
+            "Paste the StreamElements JWT (dashboard → account → channels → show secrets) and press Enter (it won't be shown):"
+        );
+        rpassword_line()?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let token = se::Token::new(method, &raw)?;
+    se::store_token(&token)?;
+    eprintln!(
+        "stored as {} ({}) — a running engine picks it up within a minute",
+        castwright_engine::secrets::sign_in_ref(se::KEYRING_ACCOUNT),
+        token.method
+    );
+    Ok(())
+}
+
 /// Read one line from the terminal with echo off (Unix and Windows consoles).
 fn rpassword_line() -> std::io::Result<String> {
     rpassword::read_password()
@@ -367,7 +401,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let sign_ins = castwright_engine::secrets::sign_ins();
     if sign_ins.platforms_off {
         warn!(
-            "Twitch and YouTube are off (CASTWRIGHT_PLATFORMS=off): no sign-in is read or written"
+            "Twitch, YouTube and StreamElements are off (CASTWRIGHT_PLATFORMS=off): no sign-in is read or written"
         );
     } else if sign_ins.overridden() {
         warn!(service = %sign_ins.service, "platform sign-ins use another keyring service (CASTWRIGHT_KEYRING_SERVICE); the Twitch client ID comes only from the config");
@@ -556,12 +590,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
     // The Twitch EventSub client, once started (with the stream events store, below).
     let eventsub: Arc<std::sync::OnceLock<castwright_engine::eventsub::EventSub>> = Arc::default();
+    // The StreamElements tips client (#227), once started (with the stream events store).
+    let streamelements: Arc<
+        std::sync::OnceLock<castwright_engine::streamelements::StreamElements>,
+    > = Arc::default();
     // The Twitch counts reader (#218): viewers, subs and followers into the data channel.
     let twitch_counts = castwright_engine::twitch_counts::TwitchCounts::new();
     {
         let (supervisor, status) = (supervisor.clone(), status.clone());
         let platforms = platforms.clone();
         let eventsub = eventsub.clone();
+        let streamelements = streamelements.clone();
         let twitch_counts = twitch_counts.clone();
         let accounts = accounts.clone();
 
@@ -612,6 +651,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .waiting_json("youtube")
                         .unwrap_or(serde_json::Value::Null);
                 }
+                // StreamElements tips (#227): its socket's state, for the desk's Accounts view.
+                report["platforms"]["streamelements"] = match streamelements.get() {
+                    Some(client) => client.status_json(),
+                    None if platforms.off() => castwright_engine::streamelements::off_json(
+                        castwright_engine::secrets::PLATFORMS_OFF,
+                    ),
+                    None => castwright_engine::streamelements::off_json(
+                        "stream events are off on this engine",
+                    ),
+                };
                 *status.lock().unwrap() = report;
             }
         });
@@ -710,6 +759,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::debug!("Twitch removal not applied: {}", err.message);
             }
         }));
+        let goals = api.clone();
+        client.on_goals(Arc::new(move |u| goals.platform_goals(u)));
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,
@@ -722,6 +773,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
         );
         let _ = eventsub.set(client);
+    }
+    // StreamElements tips into the store (#227): a task of its own that waits for a token,
+    // and whose drops and crashes never reach program output.
+    if events_on && !sign_ins.platforms_off {
+        let (cfg, problems) = castwright_engine::streamelements::Config::from_extra(&config.extra);
+        for p in problems {
+            warn!("streamelements: {p}");
+        }
+        let recorder = api.clone();
+        let client = castwright_engine::streamelements::StreamElements::new();
+        client.spawn(
+            cfg,
+            Arc::new(castwright_engine::streamelements::stored_token),
+            Arc::new(move |e| {
+                if let Err(err) = recorder.record_stream_event(e) {
+                    tracing::debug!("StreamElements tip not recorded: {}", err.message);
+                }
+            }),
+        );
+        let _ = streamelements.set(client);
     }
     // Counts don't need the events store; with EventSub they also follow its events.
     if !sign_ins.platforms_off {
@@ -1817,7 +1888,7 @@ fn start_youtube_chat(
     chat: &Mutex<Option<castwright_engine::youtube_chat::Reader>>,
     sign_ins: castwright_engine::youtube_chat::SignIns,
 ) {
-    use castwright_engine::youtube_chat::{Cadence, Ledger, Reader};
+    use castwright_engine::youtube_chat::{Cadence, Ledger, Options, Reader};
     let Some(api) = events_api.get().cloned() else {
         return;
     };
@@ -1828,7 +1899,20 @@ fn start_youtube_chat(
         .and_then(|s| s.parse().ok())
         .map(|s| Cadence::with_min(Duration::from_secs(s)))
         .unwrap_or_default();
-    let reader = Reader::spawn_with_sign_ins(
+    // Bans and deleted messages (#256) take events off the overlays, like Twitch's (#259).
+    let remover = api.clone();
+    let options = Options {
+        sign_ins: Some(sign_ins),
+        removals: Some(Arc::new(
+            move |r: castwright_core::stream_events::Removal| {
+                remover
+                    .remove_stream_events(&r)
+                    .map(|_| ())
+                    .map_err(|e| e.message)
+            },
+        )),
+    };
+    let reader = Reader::spawn_with(
         broadcast.to_string(),
         Arc::new(castwright_engine::youtube::Api::connect),
         ledger,
@@ -1838,7 +1922,7 @@ fn start_youtube_chat(
                 .map_err(|e| e.message)
         }),
         cadence,
-        Some(sign_ins),
+        options,
     );
     info!(broadcast, "youtube live chat events");
     *chat.lock().unwrap() = Some(reader);

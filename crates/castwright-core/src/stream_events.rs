@@ -25,7 +25,9 @@
 //!   because the money was real and a goal bar going backwards on air looks broken. When one
 //!   message is deleted, only text goes: the event with that id loses its message, or, when
 //!   no event has that id (Twitch's sub and bits events carry no chat id), every message of
-//!   that user's this stream does. Erring toward less text on air is the safe side.
+//!   that user's this stream does. Erring toward less text on air is the safe side. When one
+//!   event is removed by its platform id (`event_id`: a YouTube `tombstone`, #256), that event
+//!   alone is hidden, under the same rules as a clear.
 //! - **A gifted sub or membership names its gift** (#254). Each recipient is its own `sub`
 //!   (Twitch) or `member` (YouTube) event with `gifted: true`, and `gift_of` holds the engine
 //!   id of the `gift` or `member_gift` it came from. The link sits on the recipient, not as a
@@ -405,7 +407,7 @@ fn looks_like_rfc3339(s: &str) -> bool {
 
 /// An RFC 3339 time (as [`looks_like_rfc3339`] takes it) as seconds since the Unix epoch, with
 /// any offset applied and fractions dropped.
-fn parse_rfc3339(s: &str) -> Option<i64> {
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
     if !looks_like_rfc3339(s) {
         return None;
     }
@@ -557,6 +559,11 @@ pub struct Removal {
     /// One deleted message (the platform's chat id); `None` clears all of the user's events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// One event, by its platform id, hidden whole (#256). A YouTube `tombstone`: the chat item
+    /// that *was* the Super Chat or milestone is gone, so the event goes with it. Matched
+    /// exactly, so `user` may be empty. Takes precedence over `message_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
 }
 
 /// What a [`Removal`] changed: engine ids. Both empty when it touched nothing.
@@ -631,6 +638,18 @@ impl Session {
     /// Applies a removal; says which events changed.
     fn remove(&mut self, r: &Removal) -> Removed {
         let mut out = Removed::default();
+        if let Some(pid) = &r.event_id {
+            for e in self.events.iter_mut().filter(|e| {
+                !e.hidden && e.platform == r.platform && e.platform_id.as_deref() == Some(pid)
+            }) {
+                e.hidden = true;
+                out.hidden.push(e.id);
+            }
+            if !out.hidden.is_empty() {
+                self.recount();
+            }
+            return out;
+        }
         let Some(who) = r.user.key() else {
             return out;
         };
@@ -1684,6 +1703,7 @@ mod tests {
             platform,
             user: who,
             message_id: None,
+            event_id: None,
         }
     }
 
@@ -1772,6 +1792,7 @@ mod tests {
                 platform: Platform::Twitch,
                 user: user("Cheerer"),
                 message_id: Some("chat-9".into()),
+                event_id: None,
             })
             .unwrap();
         }
@@ -1808,6 +1829,7 @@ mod tests {
             platform: Platform::Youtube,
             user: user("Yan"),
             message_id: Some(mid.into()),
+            event_id: None,
         };
         let removed = s.remove(&one("chat-1")).unwrap();
         assert_eq!(
@@ -1841,6 +1863,7 @@ mod tests {
                 platform: Platform::Twitch,
                 user: user("Tia"),
                 message_id: Some("some-chat-line".into()),
+                event_id: None,
             })
             .unwrap();
         assert_eq!(removed.messages, [3]);
@@ -1848,6 +1871,46 @@ mod tests {
             s.session().unwrap().events[4].message.as_deref(),
             Some("yo")
         );
+    }
+
+    #[test]
+    fn a_removed_event_is_hidden_whole_by_its_platform_id() {
+        let d = TempDir::new();
+        {
+            let mut s = live(&d);
+            let mut sc = said(
+                ev(Platform::Youtube, Kind::SuperChat, "chat-1", user("Yan")),
+                "gone",
+            );
+            sc.usd_cents = Some(500);
+            s.record(sc).unwrap();
+            s.record(gift(Platform::Youtube, "chat-2", user("Yan"), 3))
+                .unwrap();
+            // Same id on Twitch: another event.
+            s.record(ev(Platform::Twitch, Kind::Follow, "chat-1", user("Yan")))
+                .unwrap();
+            let tombstone = Removal {
+                platform: Platform::Youtube,
+                user: User::default(),
+                message_id: None,
+                event_id: Some("chat-1".into()),
+            };
+            assert_eq!(s.remove(&tombstone).unwrap().hidden, [1]);
+            assert!(s.remove(&tombstone).unwrap().is_empty(), "already hidden");
+            let gone = Removal {
+                event_id: Some("chat-2".into()),
+                ..tombstone
+            };
+            assert_eq!(s.remove(&gone).unwrap().hidden, [2]);
+        }
+        // Kept across a restart, with the money still counted.
+        let s = Store::open(&d.0).unwrap();
+        let session = s.session().unwrap();
+        let hidden: Vec<_> = session.events.iter().map(|e| e.hidden).collect();
+        assert_eq!(hidden, [true, true, false]);
+        assert_eq!(session.totals.usd_cents, 500);
+        assert_eq!(session.totals.gifts, 3);
+        assert!(session.leaderboard().is_empty());
     }
 
     #[test]

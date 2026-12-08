@@ -386,6 +386,7 @@ mod tests {
             platform: Twitch,
             user: user("Troll"),
             message_id: None,
+            event_id: None,
         })
         .unwrap();
         let c = s.credits().unwrap();
@@ -406,6 +407,7 @@ mod tests {
                 platform: Platform::Twitch,
                 user: user("Fay"),
                 message_id: None,
+                event_id: None,
             })
             .unwrap();
             s.credits().unwrap()
