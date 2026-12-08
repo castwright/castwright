@@ -755,6 +755,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let counts_platforms = platforms.clone();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
+    // Plugins (#234): found and checked, never started here. A bad manifest or a bad
+    // `[plugins.*]`/`[providers]` entry is a warning, never a failed start.
+    let plugins = {
+        let dir = castwright_engine::plugins::dir();
+        let (registry, problems) =
+            castwright_core::plugins::Registry::from_config(dir.clone(), &config.extra);
+        for p in problems {
+            warn!("plugins: {p}");
+        }
+        for p in registry.plugins() {
+            match p.state {
+                castwright_core::plugins::State::Invalid => {
+                    warn!(plugin = %p.id, reason = p.reason.as_deref().unwrap_or(""), "plugin is invalid")
+                }
+                s => {
+                    info!(plugin = %p.id, state = s.as_str(), reason = p.reason.as_deref().unwrap_or(""), "plugin found")
+                }
+            }
+            for w in &p.warnings {
+                warn!(plugin = %p.id, "{w}");
+            }
+        }
+        if let Some(d) = &dir {
+            info!(plugins = %d.display(), found = registry.plugins().len(), "plugins folder");
+        }
+        Arc::new(std::sync::Mutex::new(registry))
+    };
     if let Some(d) = &themes_dir {
         info!(themes = %d.display(), "user themes folder");
     }
@@ -791,6 +818,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
             obs_dirs: None,
+            plugins: Some(plugins),
         },
     )
     .with_tokens_file(tokens_path());

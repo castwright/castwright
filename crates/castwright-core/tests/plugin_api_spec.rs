@@ -527,3 +527,84 @@ fn the_doc_s_stream_events_are_ones_the_engine_takes() {
     }
     assert!(seen >= 2);
 }
+
+/// The manifest code (#234) and the spec agree: the scopes a manifest may ask for, every
+/// manifest in the doc, and what `plugins.list` and `plugin.state` send.
+#[test]
+fn the_plugin_registry_matches_the_spec() {
+    use castwright_core::plugins::{self, Registry};
+
+    let mut spec = Spec::load();
+    let scopes = read_json(&schema_dir().join("scope.schema.json"));
+    let schema_scopes: Vec<&str> = scopes["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert_eq!(plugins::SCOPES, schema_scopes.as_slice());
+    for slot in plugins::SLOTS {
+        spec.check("plugin-hello-result.schema.json#/$defs/slot", &json!(slot))
+            .unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+    }
+
+    // Every manifest in the doc parses, with no unknown keys, and they all go in one
+    // plugins folder to check the list against its schema.
+    let doc = std::fs::read_to_string(repo().join("docs/plugin-api.md")).unwrap();
+    let dir = std::env::temp_dir().join(format!("cw-spec-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut n = 0;
+    for b in blocks(&doc) {
+        if b.lang != "toml" || tag(&b, "schema") != Some("manifest.schema.json") {
+            continue;
+        }
+        let p = plugins::parse(&b.body)
+            .unwrap_or_else(|e| panic!("docs/plugin-api.md:{}: {e}", b.line));
+        assert!(p.warnings.is_empty(), "line {}: {:?}", b.line, p.warnings);
+        let d = dir.join(&p.manifest.id);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(plugins::MANIFEST), &b.body).unwrap();
+        n += 1;
+    }
+    assert!(n > 0, "the doc has no manifest");
+    std::fs::create_dir_all(dir.join("echo")).unwrap();
+    std::fs::write(
+        dir.join("echo").join(plugins::MANIFEST),
+        "id = 'echo'\nname = 'Echo'\nversion = '0.1.0'\napi = '2'\npermissions = []\n",
+    )
+    .unwrap();
+
+    let config: toml::Table = r#"
+        [plugins.duplexchat]
+        enabled = true
+        granted = ["chat:publish", "state:read"]
+        "#
+    .parse()
+    .unwrap();
+    let (mut r, problems) = Registry::from_config(Some(dir.clone()), &config);
+    assert!(problems.is_empty(), "{problems:?}");
+    let list = r.list_json();
+    spec.check("plugins-admin.schema.json#/$defs/list-result", &list)
+        .unwrap_or_else(|e| panic!("{e}\n{list:#}"));
+    let states: Vec<&str> = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["state"].as_str().unwrap())
+        .collect();
+    assert!(
+        states.contains(&"invalid") && states.contains(&"needs-approval"),
+        "{states:?}"
+    );
+
+    let change = r
+        .set_state(
+            "duplexchat",
+            plugins::State::Backoff,
+            Some("exited with status 2".into()),
+        )
+        .unwrap();
+    spec.check("plugin-state.schema.json", &change.to_json())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

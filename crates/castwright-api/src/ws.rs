@@ -67,6 +67,10 @@
 //! `tokens.list` and `tokens.revoke` {id} (extra tokens; making one is HTTP only, see
 //! [`crate::tokens`]). Event `tokens` (the list, after a change).
 //!
+//! `plugins.list` and `plugins.rescan` (the plugins found and their states; a rescan reads
+//! the plugins folder again first, see [`crate::plugins`]). Event `plugin.state` ({id,
+//! state, reason?, since}: a plugin's state changed).
+//!
 //! **Scopes** ([`crate::scopes`], #233): each method needs its scope, and a connection hears
 //! only the events its token's scopes cover; the API token (`admin`) has them all. With
 //! anything less, `hello` has `version`, plus `stream_events` and `goals` with
@@ -244,6 +248,8 @@ impl AppState {
                 let IdParams { id } = params(p)?;
                 self.tokens_revoke(&id)
             }
+            "plugins.list" => self.plugins_list(),
+            "plugins.rescan" => self.plugins_rescan().await,
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }

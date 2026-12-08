@@ -156,6 +156,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/tokens", ADMIN),
     ("POST", "/tokens", ADMIN),
     ("DELETE", "/tokens/{id}", ADMIN),
+    ("GET", "/plugins", ADMIN),
+    ("POST", "/plugins/rescan", ADMIN),
 ];
 
 /// The WebSocket methods at `/ws`: (method, scope).
@@ -216,6 +218,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("scene.still", STATE_READ),
     ("tokens.list", ADMIN),
     ("tokens.revoke", ADMIN),
+    ("plugins.list", ADMIN),
+    ("plugins.rescan", ADMIN),
 ];
 
 /// The scope `method path` needs, if the table has it.
@@ -285,6 +289,7 @@ mod tests {
             include_str!("import_obs.rs"),
             include_str!("scene_still.rs"),
             include_str!("tokens.rs"),
+            include_str!("plugins.rs"),
         ];
         let mut out = Vec::new();
         for src in sources {

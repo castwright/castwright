@@ -14,6 +14,7 @@ pub mod obs;
 mod obs_edit;
 pub mod overlay_token;
 pub mod overlays;
+mod plugins;
 mod preview;
 pub mod scene_still;
 pub mod scopes;
@@ -382,7 +383,12 @@ pub(crate) struct AppState {
     started: std::time::Instant,
     /// One scene still at a time ([`scene_still`]).
     stills: Arc<tokio::sync::Semaphore>,
+    /// The plugins the engine found ([`plugins`]).
+    plugins: Option<SharedPlugins>,
 }
+
+/// The engine's plugin registry, shared with whatever moves plugins through their states.
+pub type SharedPlugins = Arc<std::sync::Mutex<castwright_core::plugins::Registry>>;
 
 /// A theme to check or install: the id it would be saved under and either the file's text
 /// or a `.cwtheme` package (#177, a zip that carries fonts and images), base64.
@@ -523,6 +529,8 @@ pub struct Controls {
     pub obs_probe: Option<import_obs::ObsProbe>,
     /// Where to look for OBS scene collections. Default: [`import_obs::default_obs_dirs`].
     pub obs_dirs: Option<Vec<std::path::PathBuf>>,
+    /// The plugins the engine found, for `plugins.list` ([`plugins`]). None: an empty list.
+    pub plugins: Option<SharedPlugins>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1305,6 +1313,7 @@ impl Api {
                 stats_base: Arc::default(),
                 started: std::time::Instant::now(),
                 stills: Arc::new(tokio::sync::Semaphore::new(1)),
+                plugins: controls.plugins,
             },
         }
     }
@@ -1633,6 +1642,7 @@ fn native_router(state: AppState) -> Router {
         .merge(import_obs::routes())
         .merge(scene_still::routes())
         .merge(tokens::routes())
+        .merge(plugins::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
