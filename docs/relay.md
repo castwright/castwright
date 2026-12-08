@@ -18,77 +18,65 @@ A private tip (`is_public: false`) shows as "Anonymous" with no message. The rel
 name and message before it writes anything to disk. The relay also never keeps the e-mail
 address, the shipping address or the shop items.
 
-## What the relay needs
+## The image
 
-- A small always-on host with a public name and HTTPS: a $5 VPS, or the home relay box behind
-  a tunnel. One core and 64 MB of memory are plenty.
-- A reverse proxy for TLS (Caddy below). The relay itself speaks plain HTTP on localhost.
+CI publishes the relay as a container image for `linux/amd64` and `linux/arm64`:
 
-## Run it
+```
+ghcr.io/castwright/castwright-relay
+```
 
-1. Build it on the host, or build it elsewhere and copy the binary over:
+- **From `main`:** the tags `main` and `sha-<short sha>`.
+- **From each Castwright release:** the tags `<version>`, `<major>.<minor>` and `latest`.
 
-   ```bash
-   cargo build --release -p castwright-relay
-   ```
+Each run's summary names the multi-arch digest. Pin the deployment to that digest.
 
-2. Make two secrets. The engine token is yours. The Ko-fi token is on Ko-fi under
-   **Settings → More → API → Webhooks → Advanced → Verification Token**.
+The image holds the binary and nothing else: no tokens and no config. It runs as a non-root
+user, listens on `0.0.0.0:8790`, and keeps its queue in `/data`.
 
-   ```bash
-   sudo install -d -m 700 /etc/castwright-relay
-   openssl rand -hex 32 | sudo tee /etc/castwright-relay/engine-token >/dev/null
-   sudo tee /etc/castwright-relay/kofi-token >/dev/null   # paste it, then Ctrl-D
-   sudo chmod 600 /etc/castwright-relay/*
-   ```
+To build it yourself, from the repo root:
 
-3. Run it as a service. `/etc/systemd/system/castwright-relay.service`:
+```bash
+docker buildx build -f crates/castwright-relay/Dockerfile --platform linux/amd64,linux/arm64 .
+```
 
-   ```ini
-   [Unit]
-   Description=castwright-relay
-   After=network-online.target
+## Deploying it
 
-   [Service]
-   ExecStart=/usr/local/bin/castwright-relay
-   DynamicUser=yes
-   StateDirectory=castwright-relay
-   LoadCredential=engine-token:/etc/castwright-relay/engine-token
-   LoadCredential=kofi-token:/etc/castwright-relay/kofi-token
-   Environment=CASTWRIGHT_RELAY_ENGINE_TOKEN_FILE=%d/engine-token
-   Environment=CASTWRIGHT_RELAY_KOFI_TOKEN_FILE=%d/kofi-token
-   Restart=on-failure
+The relay runs on the home Kubernetes cluster (Raspberry Pi, so arm64). It's deployed with Flux
+from the private cluster-management repo. This repo holds no manifests; the Deployment, Service,
+Secret and tunnel route all live there. What that deployment needs to give the relay:
 
-   [Install]
-   WantedBy=multi-user.target
-   ```
-
-   ```bash
-   sudo systemctl enable --now castwright-relay
-   ```
-
-4. Put TLS in front. A `Caddyfile`:
-
-   ```
-   relay.example.com {
-       reverse_proxy 127.0.0.1:8790
-   }
-   ```
-
-5. In Ko-fi's webhook settings, set the URL to `https://relay.example.com/hooks/kofi`.
-
-### Settings
-
-All from the environment, so no token sits on a command line:
-
-| Variable | |
+| Setting | Value |
 | --- | --- |
-| `CASTWRIGHT_RELAY_LISTEN` | where to listen, default `127.0.0.1:8790` |
-| `CASTWRIGHT_RELAY_DATA` | the queue's folder, default `$STATE_DIRECTORY` (systemd) or `./relay-data` |
-| `CASTWRIGHT_RELAY_ENGINE_TOKEN` | the engine's token: required, 24 characters or more |
-| `CASTWRIGHT_RELAY_KOFI_TOKEN` | Ko-fi's verification token. Without it, `/hooks/kofi` is a 404 |
+| `CASTWRIGHT_RELAY_ENGINE_TOKEN_FILE` | path to the engine token, mounted from a Secret. Required, 24+ characters. Make one with `openssl rand -hex 32`. |
+| `CASTWRIGHT_RELAY_KOFI_TOKEN_FILE` | path to Ko-fi's verification token, mounted from the same Secret. Without it, `/hooks/kofi` returns 404. Ko-fi shows the token under **Settings → More → API → Webhooks → Advanced → Verification Token**. |
+| `CASTWRIGHT_RELAY_LISTEN` | `0.0.0.0:8790` (the image's default) |
+| `CASTWRIGHT_RELAY_DATA` | `/data` (the image's default). Mount a small volume there so held tips survive a restart. Without one, a restart loses tips the engine hasn't picked up yet. |
 
-Each token can come from a file instead: add `_FILE` to the name and give the path.
+- **Secrets:** both tokens live only in the Kubernetes Secret, never in the image or a manifest.
+  - Mount them as files and use the `_FILE` variables.
+  - `CASTWRIGHT_RELAY_ENGINE_TOKEN` and `CASTWRIGHT_RELAY_KOFI_TOKEN` also work as plain environment variables, filled from the Secret.
+  - The relay never logs either token.
+- **Replicas:** one. The queue is a file on that volume, not shared between pods, so use a `Recreate` rollout rather than a rolling one.
+- **Health:** `GET /healthz` answers `ok`, for liveness and readiness probes.
+
+### One public hostname
+
+Both kinds of traffic come in through one public hostname, `relay.example.com` below. A
+Cloudflare Tunnel route points it at the relay's Service on port 8790.
+
+- `POST https://relay.example.com/hooks/kofi`: Ko-fi's webhooks. Put this URL in Ko-fi's
+  webhook settings.
+- `wss://relay.example.com/engine`: the engine's WebSocket. The engine connects out to it and
+  authenticates with `Authorization: Bearer <engine token>`.
+
+Cloudflare carries WebSockets through a tunnel without extra settings. Cloudflare closes a
+connection that has been idle for about 100 s, so the relay pings the engine every 30 s to
+keep it open.
+
+If Cloudflare Access protects the hostname, exempt `/hooks/kofi` and `/engine`. Ko-fi can't
+sign in, and the engine authenticates with its own token. The relay refuses anything without
+the right token.
 
 ## Point the engine at it
 
@@ -113,7 +101,7 @@ taken only for localhost.
 ## Try it without a real tip
 
 Ko-fi's **Send Single Donation Test** button posts a made-up donation. Point it at a staging
-relay, never at the live one: a test from Ko-fi looks like a real tip and counts toward the
+relay (a second deployment with its own hostname and tokens), never at the live one: a test from Ko-fi looks like a real tip and counts toward the
 totals.
 
 ## How delivery works
