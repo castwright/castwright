@@ -1,0 +1,28 @@
+# The reference plugin's manifest (docs/plugin-api.md §2). Copy this folder to
+# <config>/castwright/plugins/echo/ with the castwright-plugin-echo binary beside it.
+id = "echo"
+name = "Echo"
+version = "0.1.0"
+api = "1"
+licence = "MIT OR Apache-2.0"
+homepage = "https://github.com/castwright/castwright/tree/main/examples/plugins/echo"
+description = "The reference plugin: publishes test chat and a test event, and answers an echo action."
+
+permissions = [
+  "chat:publish",
+  "events:publish:external",
+  "data:write:own",
+  "actions:provide",
+  "sources:provide",
+]
+
+[run]
+command = "castwright-plugin-echo"
+health = "/healthz"
+
+[provides]
+sources = [{ id = "card", name = "Echo card", path = "/card", size = [480, 120] }]
+actions = [
+  { id = "echo", name = "Echo", description = "Answers with the text it was given.", params = "schemas/echo.json" },
+  { id = "fail", name = "Fail on purpose", description = "Always answers an error, for testing callers." },
+]

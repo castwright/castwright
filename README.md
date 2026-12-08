@@ -44,6 +44,8 @@ What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ
 | [`crates/castwright-browser`](crates/castwright-browser) | The browser-source helper: renders pages off screen into shared memory, in its own process |
 | [`crates/castwright-api`](crates/castwright-api) | The HTTP/WebSocket control API, obs-websocket shim and overlay pages |
 | [`crates/castwright-relay`](crates/castwright-relay) | A small public webhook relay for Ko-fi — published as `ghcr.io/castwright/castwright-relay` |
+| [`crates/castwright-plugin-fake`](crates/castwright-plugin-fake) | A fake engine that runs the plugin API conformance suite against a plugin, for a plugin's own CI — its own `castwright-plugin-fake-v*` release |
+| [`examples/plugins/echo`](examples/plugins/echo) | The reference plugin: publishes test chat and answers an `echo` action |
 | [`streamdeck/`](streamdeck/) | The Stream Deck plugin (TypeScript) |
 | [`themes/`](themes/) | The built-in `dark` and `light` themes, and how to make your own |
 | [`schemas/plugin/v1/`](schemas/plugin/v1/) | JSON Schemas for the plugin API |
@@ -98,7 +100,7 @@ CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off 
 
 ## License
 
-Castwright is [AGPL-3.0-or-later](LICENSE), with an [additional permission](LICENSE-NDI-EXCEPTION.md) for use with the NDI® runtime. The [plugin API spec](docs/plugin-api.md) and its [JSON Schemas](schemas/plugin/v1/) are MIT OR Apache-2.0, and so will the plugin SDK be, so plugins can be under any licence.
+Castwright is [AGPL-3.0-or-later](LICENSE), with an [additional permission](LICENSE-NDI-EXCEPTION.md) for use with the NDI® runtime. The [plugin API spec](docs/plugin-api.md), its [JSON Schemas](schemas/plugin/v1/), the [conformance suite](crates/castwright-plugin-fake) and the [reference plugin](examples/plugins/echo) are MIT OR Apache-2.0, and so will the plugin SDK be, so plugins can be under any licence.
 
 Contributions need a DCO sign-off (`git commit -s`). There's no CLA.
 
