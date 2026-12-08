@@ -18,10 +18,12 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
-- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md) and [Ko-fi](docs/relay.md) — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
+- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md) and [Ko-fi](docs/relay.md) — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics. Buy Me a Coffee tips are on the way, through the same relay as Ko-fi ([#244](https://github.com/castwright/castwright/issues/244)).
+- **Themes you can share.** A theme is data — design tokens and a little CSS, never script — and the engine checks every one before it serves it. A `.cwtheme` package brings its own fonts and images along. See [themes/README.md](themes/README.md).
 - **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
 - **Imports from OBS.** `castwright-engine import-obs` (or the API) turns an OBS scene collection into a Castwright config, and the import notes tell you what didn't carry over.
+- **Plugins, out of process — in progress.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The [v1 spec](docs/plugin-api.md) and its schemas are merged; the engine side is being built now ([#234](https://github.com/castwright/castwright/issues/234)–[#238](https://github.com/castwright/castwright/issues/238)), with [duplexchat](https://github.com/IamMrCupp/duplexchat) as the first plugin.
 
 <p align="center">
   <img src="docs/screenshots/overlay-alert-gift.png" alt="Alert box: Gifty gifted 20 subs" width="420">
@@ -74,7 +76,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 
 ## Build it
 
-There are no prebuilt engine binaries yet, so build from source. You need Rust (stable) and GStreamer's development packages. On Debian or Ubuntu:
+The booth has installers — a `.dmg` for macOS and a `.deb` for Ubuntu — on its [releases page](https://github.com/castwright/booth/releases). There are no prebuilt engine binaries yet, so build the engine from source. You need Rust (stable) and GStreamer's development packages. On Debian or Ubuntu:
 
 ```bash
 sudo apt install pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
