@@ -10,6 +10,7 @@ pub mod obs_import;
 pub mod obs_password;
 pub mod preflight;
 pub mod profiles;
+pub mod relay;
 pub mod secrets;
 pub mod shutdown;
 pub mod stats;

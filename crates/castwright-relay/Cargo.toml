@@ -1,0 +1,22 @@
+[package]
+name = "castwright-relay"
+description = "A small public webhook relay: Ko-fi (and later Buy Me a Coffee) in, the engine connects out for them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["ws", "form"] }
+tokio = { workspace = true, features = ["sync", "time", "signal", "net", "rt-multi-thread", "macros"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+

@@ -1,0 +1,683 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Tips from `castwright-relay` as stream events (Phase 2d, #243).
+//!
+//! Ko-fi (and, with #244, Buy Me a Coffee) only talk webhooks, and the engine never listens on
+//! the internet. So they post to a small relay on a public host, and the engine connects out
+//! to it over a WebSocket, the same direction as everything else. See `docs/relay.md`.
+//!
+//! - **Sign-in:** the relay's engine token lives in the keyring as `<service>/relay`, stored
+//!   with `castwright-engine relay-login`. It follows `CASTWRIGHT_KEYRING_SERVICE`, and
+//!   `CASTWRIGHT_PLATFORMS=off` leaves it unread. The relay's address is `[relay] url`.
+//! - **Delivery:** the relay sends each held event; the engine records it and acks it. An
+//!   event the store won't take yet (off air) isn't acked: it is tried again every
+//!   [`Config::retry_later`], and the relay keeps it for 24 h. One that can never be recorded
+//!   is acked and counted as dropped. A redelivery is de-duped by the source's id.
+//! - **Ko-fi:** donations, commissions and shop orders become `platform: external, kind:
+//!   donation`; subscriptions become `member`. A private one shows as "Anonymous", with no
+//!   message (the relay already dropped both).
+//! - **Drops:** a new socket after a backoff (1 s, doubling to a minute). A refused token
+//!   waits for a new one.
+//!
+//! It runs as its own task; a panic is caught and restarted, and nothing here can reach
+//! program output. No token, payload or viewer message is ever logged.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use castwright_core::stream_events::{
+    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User,
+    parse_rfc3339, rfc3339,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tracing::{debug, info, warn};
+
+use crate::streamelements::{clip, currency, micros, text};
+
+/// Where the engine token lives under the sign-in service.
+pub const KEYRING_ACCOUNT: &str = "relay";
+
+/// The close code the relay sends when another engine took over the socket.
+pub const CLOSE_REPLACED: u16 = 4000;
+
+/// The stored engine token: `Ok(None)` when there's none.
+pub fn stored_token() -> Result<Option<String>, String> {
+    Ok(crate::secrets::load_sign_in(KEYRING_ACCOUNT)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Checks and keeps the engine token. Errors never hold it.
+pub fn store_token(token: &str) -> Result<(), String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Err("no token given".into());
+    }
+    if t.chars().any(char::is_whitespace) {
+        return Err("the token has spaces in it; paste only the token".into());
+    }
+    crate::secrets::store_sign_in(KEYRING_ACCOUNT, t)
+}
+
+// ---------- mapping ----------
+
+/// One relayed event as a stream event, or why it can't be one.
+pub fn to_event(
+    source: &str,
+    id: &str,
+    data: &Value,
+    received_at: u64,
+) -> Result<StreamEvent, String> {
+    match source {
+        "kofi" => kofi_event(id, data, received_at),
+        other => Err(format!("unknown source `{}`", clip(other, 20))),
+    }
+}
+
+/// A Ko-fi webhook's fields (as the relay kept them) as a stream event.
+pub fn kofi_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, String> {
+    let ty = d["type"].as_str().unwrap_or("Donation");
+    let micros = micros(&d["amount"]).ok_or("no amount")?;
+    let currency = currency(&d["currency"]).ok_or("no currency")?;
+    let public = d["is_public"].as_bool().unwrap_or(false);
+    let name = public
+        .then(|| text(&d["from_name"]))
+        .flatten()
+        .map(|s| clip(&s, MAX_NAME));
+    let message = public
+        .then(|| text(&d["message"]))
+        .flatten()
+        .map(|s| clip(&s, MAX_MESSAGE));
+    let at = text(&d["timestamp"])
+        .filter(|t| parse_rfc3339(t).is_some())
+        .unwrap_or_else(|| rfc3339(received_at));
+    let usd_cents = (currency == "USD").then_some(micros / 10_000);
+    let (kind, amount) = if ty == "Subscription" {
+        let tier = text(&d["tier_name"]).map(|s| clip(&s, 40));
+        (Kind::Member, Amount::Subs { count: 1, tier })
+    } else {
+        // Donation, Commission, Shop Order, and anything Ko-fi adds later that has a price.
+        (Kind::Donation, Amount::Money { micros, currency })
+    };
+    Ok(StreamEvent {
+        id: 0,
+        platform_id: Some(clip(&format!("kofi:{id}"), MAX_PLATFORM_ID)),
+        at,
+        platform: Platform::External,
+        kind,
+        user: User {
+            id: None,
+            login: None,
+            anonymous: name.is_none(),
+            display: name.unwrap_or_else(|| "Anonymous".into()),
+        },
+        amount: Some(amount),
+        usd_cents,
+        message,
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        test: false,
+        ack: false,
+        hidden: false,
+        message_removed: false,
+    })
+}
+
+// ---------- status ----------
+
+/// What `status` says about the client, under `platforms.relay`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Status {
+    /// `starting`, `waiting` (no token, or the relay refused it), `connecting`, `live` or
+    /// `offline`.
+    pub state: &'static str,
+    /// Whether an engine token is stored.
+    pub signed_in: bool,
+    /// Why it's waiting or offline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Events recorded (repeats not included).
+    pub events: u64,
+    /// Events the store won't take yet (off air), held for another try.
+    pub later: u64,
+    /// Events that could never be recorded, acked and dropped.
+    pub dropped: u64,
+    /// New sockets after a drop or a crash.
+    pub restarts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_in_ms: Option<u64>,
+}
+
+/// `status` when the client isn't running.
+pub fn off_json(why: &str) -> Value {
+    json!({ "state": "off", "disabled": true, "signed_in": false, "message": why })
+}
+
+// ---------- the client ----------
+
+/// What became of one event handed to the sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// Recorded, or a repeat of one that was: ack it.
+    Kept,
+    /// Not now (off air, or the disk failed): try again later, don't ack.
+    Later(String),
+    /// Never: ack it so the relay lets it go.
+    Dropped(String),
+}
+
+/// How the API's answer to `record_stream_event` settles a relayed event: recorded or a
+/// repeat is kept; not live (`409`) or a disk error (`5xx`) is for later; anything else (an
+/// event the store refuses) is dropped.
+pub fn delivery(r: Result<Value, castwright_api::ApiError>) -> Delivery {
+    match r {
+        Ok(_) => Delivery::Kept,
+        Err(e) if e.code.as_u16() == 409 || e.code.is_server_error() => Delivery::Later(e.message),
+        Err(e) => Delivery::Dropped(e.message),
+    }
+}
+
+/// Where events go: the engine records them through the API.
+pub type Sink = Arc<dyn Fn(StreamEvent) -> Delivery + Send + Sync>;
+/// Where the engine token comes from: the keyring in the engine.
+pub type TokenSource = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
+
+/// Settings. `url` comes from `[relay] url`; tests shorten the times.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The relay's engine socket, `wss://relay.example.com/engine`.
+    pub url: Option<String>,
+    /// First wait after a drop; it doubles up to `backoff_max`.
+    pub backoff: Duration,
+    pub backoff_max: Duration,
+    /// A socket that lasted this long resets the backoff.
+    pub stable_after: Duration,
+    /// How often to look again for a token, or after the relay refused one.
+    pub wait_ready: Duration,
+    /// How long opening the socket may take.
+    pub handshake_timeout: Duration,
+    /// How long the socket may stay silent (the relay pings every 30 s).
+    pub quiet: Duration,
+    /// How often an event the store wouldn't take yet is tried again.
+    pub retry_later: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            url: None,
+            backoff: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            stable_after: Duration::from_secs(60),
+            wait_ready: Duration::from_secs(60),
+            handshake_timeout: Duration::from_secs(15),
+            quiet: Duration::from_secs(90),
+            retry_later: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Whether `url`'s host is this machine.
+fn loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl Config {
+    /// The defaults, with `[relay] url` from the config. A bad value is reported and the
+    /// client stays off.
+    pub fn from_extra(extra: &toml::Table) -> (Self, Vec<String>) {
+        let mut c = Self::default();
+        let mut problems = Vec::new();
+        let Some(t) = extra.get("relay").and_then(|v| v.as_table()) else {
+            return (c, problems);
+        };
+        match t.get("url").map(|v| v.as_str().map(str::trim)) {
+            None => {}
+            Some(Some(u)) if u.starts_with("wss://") => c.url = Some(u.into()),
+            // Plain ws:// only to this machine: the token would cross the internet in clear.
+            Some(Some(u)) if u.starts_with("ws://") && loopback(u) => c.url = Some(u.into()),
+            Some(Some(u)) if u.starts_with("ws://") => {
+                problems.push("[relay] url must be wss:// (ws:// only to localhost)".into())
+            }
+            Some(_) => problems.push("[relay] url is a wss:// address".into()),
+        }
+        (c, problems)
+    }
+}
+
+/// The client's handle: its status.
+#[derive(Clone)]
+pub struct RelayClient {
+    status: Arc<Mutex<Status>>,
+}
+
+impl Default for RelayClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayClient {
+    pub fn new() -> Self {
+        Self {
+            status: Arc::new(Mutex::new(Status {
+                state: "starting",
+                ..Status::default()
+            })),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn status_json(&self) -> Value {
+        serde_json::to_value(self.status()).unwrap_or(Value::Null)
+    }
+
+    /// Runs the client until the runtime stops. Without `cfg.url` it only reports that.
+    pub fn spawn(
+        &self,
+        cfg: Config,
+        tokens: TokenSource,
+        sink: Sink,
+    ) -> tokio::task::JoinHandle<()> {
+        let ctx = Arc::new(Ctx {
+            cfg,
+            tokens,
+            sink,
+            status: self.status.clone(),
+        });
+        tokio::spawn(supervise(ctx))
+    }
+}
+
+struct Ctx {
+    cfg: Config,
+    tokens: TokenSource,
+    sink: Sink,
+    status: Arc<Mutex<Status>>,
+}
+
+impl Ctx {
+    fn set(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.status.lock().unwrap());
+    }
+}
+
+/// How a session ended.
+enum End {
+    Dropped(String),
+    Refused(String),
+}
+
+const REFUSED: &str =
+    "the relay refused the engine token; store the right one with `castwright-engine relay-login`";
+
+async fn supervise(ctx: Arc<Ctx>) {
+    let Some(url) = ctx.cfg.url.clone() else {
+        ctx.set(|s| {
+            s.state = "off";
+            s.message = Some("no [relay] url in the config".into());
+        });
+        return;
+    };
+    let mut backoff = ctx.cfg.backoff;
+    let mut refused: Option<String> = None;
+    loop {
+        let tokens = ctx.tokens.clone();
+        let token = tokio::task::spawn_blocking(move || tokens())
+            .await
+            .unwrap_or_else(|e| Err(format!("the keyring read crashed: {e}")));
+        let wait = |why: String| {
+            debug!("relay waiting: {why}");
+            let w = ctx.cfg.wait_ready;
+            ctx.set(|s| {
+                s.state = "waiting";
+                s.message = Some(why);
+                s.retry_in_ms = Some(w.as_millis() as u64);
+            });
+            tokio::time::sleep(w)
+        };
+        let token = match token {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                ctx.set(|s| s.signed_in = false);
+                wait("no relay token (`castwright-engine relay-login`)".into()).await;
+                continue;
+            }
+            Err(e) => {
+                wait(e).await;
+                continue;
+            }
+        };
+        ctx.set(|s| s.signed_in = true);
+        if refused.as_ref() == Some(&token) {
+            wait(REFUSED.into()).await;
+            continue;
+        }
+        refused = None;
+        ctx.set(|s| {
+            s.state = "connecting";
+            s.retry_in_ms = None;
+        });
+        let started = Instant::now();
+        let why = match tokio::spawn(session(ctx.clone(), url.clone(), token.clone())).await {
+            Ok(End::Refused(why)) => {
+                warn!("the relay refused the engine token: {why}");
+                refused = Some(token);
+                backoff = ctx.cfg.backoff;
+                ctx.set(|s| {
+                    s.restarts += 1;
+                    s.later = 0;
+                });
+                wait(REFUSED.into()).await;
+                continue;
+            }
+            Ok(End::Dropped(why)) => why,
+            Err(e) if e.is_panic() => "the relay client crashed".to_string(),
+            Err(e) => e.to_string(),
+        };
+        if started.elapsed() >= ctx.cfg.stable_after {
+            backoff = ctx.cfg.backoff;
+        }
+        warn!(retry_in = ?backoff, "relay dropped: {why}; it holds tips until the next socket");
+        ctx.set(|s| {
+            s.state = "offline";
+            s.message = Some(why);
+            s.later = 0;
+            s.restarts += 1;
+            s.retry_in_ms = Some(backoff.as_millis() as u64);
+        });
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(ctx.cfg.backoff_max);
+    }
+}
+
+async fn session(ctx: Arc<Ctx>, url: String, token: String) -> End {
+    match run_session(&ctx, &url, &token).await {
+        Ok(never) => match never {},
+        Err(e) => e,
+    }
+}
+
+enum Never {}
+
+/// One relayed event, as the relay sends it.
+#[derive(Deserialize)]
+struct Frame {
+    #[serde(rename = "type")]
+    ty: String,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    received_at: u64,
+    #[serde(default)]
+    data: Value,
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ack(ws: &mut Ws, seq: u64) -> Result<(), End> {
+    ws.send(Message::Text(
+        json!({"type": "ack", "seq": seq}).to_string().into(),
+    ))
+    .await
+    .map_err(|e| End::Dropped(format!("relay socket: {e}")))
+}
+
+/// Hands `e` to the sink; true if it's settled (ack it), false to try again later.
+fn deliver(ctx: &Ctx, e: StreamEvent) -> bool {
+    match (ctx.sink)(e) {
+        Delivery::Kept => {
+            ctx.set(|s| s.events += 1);
+            true
+        }
+        Delivery::Dropped(why) => {
+            debug!("relayed event dropped: {why}");
+            ctx.set(|s| s.dropped += 1);
+            true
+        }
+        Delivery::Later(why) => {
+            debug!("relayed event held for later: {why}");
+            false
+        }
+    }
+}
+
+async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
+    let drop = End::Dropped;
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| drop(format!("bad relay url: {e}")))?;
+    let auth = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| End::Refused("the token isn't a valid header value".into()))?;
+    req.headers_mut().insert("Authorization", auth);
+    let (mut ws, _) = match tokio::time::timeout(
+        ctx.cfg.handshake_timeout,
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    {
+        Err(_) => return Err(drop("the relay didn't answer in time".into())),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r)))
+            if r.status().as_u16() == 401 || r.status().as_u16() == 403 =>
+        {
+            return Err(End::Refused(format!("HTTP {}", r.status().as_u16())));
+        }
+        Ok(Err(e)) => return Err(drop(format!("couldn't open the relay socket: {e}"))),
+        Ok(Ok(x)) => x,
+    };
+    info!("relay live");
+    ctx.set(|s| {
+        s.state = "live";
+        s.message = None;
+        s.retry_in_ms = None;
+    });
+
+    // Events the store wouldn't take yet, by seq.
+    let mut later: Vec<(u64, StreamEvent)> = Vec::new();
+    let mut retry = tokio::time::interval(ctx.cfg.retry_later);
+    retry.tick().await;
+    let mut deadline = tokio::time::Instant::now() + ctx.cfg.quiet;
+    loop {
+        let msg = tokio::select! {
+            m = tokio::time::timeout_at(deadline, ws.next()) => m,
+            _ = retry.tick(), if !later.is_empty() => {
+                let mut still = Vec::new();
+                for (seq, e) in std::mem::take(&mut later) {
+                    if deliver(ctx, e.clone()) {
+                        ack(&mut ws, seq).await?;
+                    } else {
+                        still.push((seq, e));
+                    }
+                }
+                later = still;
+                ctx.set(|s| s.later = later.len() as u64);
+                continue;
+            }
+        };
+        let msg = match msg {
+            Err(_) => return Err(drop("the relay went quiet".into())),
+            Ok(None) => return Err(drop("the socket ended".into())),
+            Ok(Some(Err(e))) => return Err(drop(format!("relay socket: {e}"))),
+            Ok(Some(Ok(m))) => m,
+        };
+        deadline = tokio::time::Instant::now() + ctx.cfg.quiet;
+        match msg {
+            Message::Text(t) => {
+                let Ok(f) = serde_json::from_str::<Frame>(&t) else {
+                    continue;
+                };
+                if f.ty != "event" || f.seq == 0 {
+                    continue;
+                }
+                if later.iter().any(|(s, _)| *s == f.seq) {
+                    continue;
+                }
+                match to_event(&f.source, &f.id, &f.data, f.received_at) {
+                    Err(why) => {
+                        debug!(source = %clip(&f.source, 20), "relayed event not kept: {why}");
+                        ctx.set(|s| s.dropped += 1);
+                        ack(&mut ws, f.seq).await?;
+                    }
+                    Ok(e) => {
+                        if deliver(ctx, e.clone()) {
+                            ack(&mut ws, f.seq).await?;
+                        } else {
+                            later.push((f.seq, e));
+                            ctx.set(|s| s.later = later.len() as u64);
+                        }
+                    }
+                }
+            }
+            Message::Close(c) => {
+                return Err(drop(match c {
+                    Some(c) if u16::from(c.code) == CLOSE_REPLACED => {
+                        "another engine connected to the relay with this token".into()
+                    }
+                    Some(c) => format!("the relay closed the socket ({})", u16::from(c.code)),
+                    None => "the relay closed the socket".into(),
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Value {
+        let all: Value = serde_json::from_str(include_str!(
+            "../../castwright-relay/tests/fixtures/kofi.json"
+        ))
+        .unwrap();
+        // What the relay passes on: the checked, trimmed fields.
+        let post = all[name].to_string();
+        match castwright_relay::kofi::check(Some(&post), "made-up-verification-token") {
+            castwright_relay::kofi::Checked::Kept { data, .. } => data,
+            other => panic!("fixture {name}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_kofi_donation_is_an_external_donation() {
+        let e = kofi_event("tx1", &fixture("donation"), 0).unwrap();
+        e.validate().unwrap();
+        assert_eq!((e.platform, e.kind), (Platform::External, Kind::Donation));
+        assert_eq!(e.platform_id.as_deref(), Some("kofi:tx1"));
+        assert_eq!(e.user.display, "Ko-fi Team");
+        assert!(!e.user.anonymous);
+        assert_eq!(
+            e.amount,
+            Some(Amount::Money {
+                micros: 3_000_000,
+                currency: "USD".into()
+            })
+        );
+        assert_eq!(e.usd_cents, Some(300));
+        assert_eq!(
+            e.message.as_deref(),
+            Some("Good luck with the integration!")
+        );
+        assert_eq!(e.at, "2026-12-07T20:04:30Z");
+    }
+
+    #[test]
+    fn a_private_one_is_anonymous_with_no_message() {
+        // Even if a name and message got through, a private tip shows neither.
+        let mut d = fixture("private");
+        d["from_name"] = "Quiet Supporter".into();
+        d["message"] = "secret".into();
+        let e = kofi_event("tx2", &d, 0).unwrap();
+        e.validate().unwrap();
+        assert!(e.user.anonymous);
+        assert_eq!(e.user.display, "Anonymous");
+        assert_eq!(e.message, None);
+        assert_eq!(e.usd_cents, None, "EUR isn't counted as dollars");
+    }
+
+    #[test]
+    fn a_subscription_is_a_member_and_a_shop_order_a_donation() {
+        let m = kofi_event("tx3", &fixture("subscription"), 0).unwrap();
+        m.validate().unwrap();
+        assert_eq!(m.kind, Kind::Member);
+        assert_eq!(
+            m.amount,
+            Some(Amount::Subs {
+                count: 1,
+                tier: Some("Bronze".into())
+            })
+        );
+        assert_eq!(m.usd_cents, Some(500));
+        let s = kofi_event("tx4", &fixture("shop_order"), 0).unwrap();
+        s.validate().unwrap();
+        assert_eq!(s.kind, Kind::Donation);
+        assert_eq!(s.message, None);
+        assert_eq!(
+            s.amount,
+            Some(Amount::Money {
+                micros: 12_500_000,
+                currency: "GBP".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_time_takes_the_relays_and_junk_is_refused() {
+        let mut d = fixture("donation");
+        d["timestamp"] = "yesterday".into();
+        let e = kofi_event("tx", &d, 1_765_000_000).unwrap();
+        assert_eq!(e.at, rfc3339(1_765_000_000));
+        d["amount"] = "free".into();
+        assert!(kofi_event("tx", &d, 0).is_err());
+        assert!(to_event("paypal", "x", &d, 0).is_err());
+    }
+
+    #[test]
+    fn the_url_must_be_wss_unless_its_this_machine() {
+        let t = |u: &str| {
+            let extra: toml::Table = toml::from_str(&format!("[relay]\nurl = \"{u}\"")).unwrap();
+            Config::from_extra(&extra)
+        };
+        assert_eq!(
+            t("wss://relay.example.com/engine").0.url.as_deref(),
+            Some("wss://relay.example.com/engine")
+        );
+        assert!(t("ws://127.0.0.1:8790/engine").0.url.is_some());
+        assert!(t("ws://localhost:8790/engine").0.url.is_some());
+        assert!(t("ws://[::1]:8790/engine").0.url.is_some());
+        let (c, p) = t("ws://relay.example.com/engine");
+        assert!(c.url.is_none());
+        assert_eq!(p.len(), 1);
+        assert!(t("https://relay.example.com").0.url.is_none());
+        assert!(Config::from_extra(&toml::Table::new()).0.url.is_none());
+    }
+}
