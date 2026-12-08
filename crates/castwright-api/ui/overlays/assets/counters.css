@@ -1,0 +1,60 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The counter strip. A theme's own css may restyle any .cw-counters* class here. */
+.cw-counters {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.8em;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0.35em 0.8em;
+  border-radius: 0.5em;
+  background: var(--cw-overlay-bg);
+  white-space: nowrap;
+}
+
+.cw-counters-title {
+  font-size: 0.75em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-counters-list {
+  display: inline-flex;
+  gap: 1em;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cw-counter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+}
+
+.cw-counter-total {
+  padding-left: 1em;
+  border-left: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.cw-counter-name {
+  font-size: 0.75em;
+  opacity: 0.8;
+}
+
+.cw-counter-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.cw-counter-total .cw-counter-value { color: var(--cw-overlay-accent); }
+
+.cw-badge {
+  width: 1em;
+  height: 1em;
+  flex: none;
+}
+.cw-badge-twitch { fill: var(--cw-twitch); }
+.cw-badge-youtube { fill: var(--cw-youtube); }

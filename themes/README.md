@@ -127,6 +127,19 @@ The end-of-stream credits (`/overlays/credits`) use `.cw-credits` (the frame),
 Headings are in `--cw-overlay-accent`. The roll moves by a transform the page sets, so a theme
 shouldn't set `transform` on `.cw-credits-roll`.
 
+The ticker (`/overlays/ticker`) uses `.cw-ticker` (plus `.cw-ticker-rotate` or
+`.cw-ticker-scroll`), `.cw-ticker-track`, `.cw-ticker-item` (plus `.cw-slot-follow`,
+`.cw-slot-sub`, `.cw-slot-gift`, `.cw-slot-cheer`, `.cw-slot-super_chat`, `.cw-slot-raid` or
+`.cw-slot-tip`, and `.cw-twitch`, `.cw-youtube` or `.cw-external`), `.cw-ticker-label`,
+`.cw-ticker-name` and `.cw-ticker-detail`. In rotate, the item showing has `.cw-on`. In scroll,
+the track moves by an animation the page times, so a theme shouldn't set `transform` or
+`animation` on `.cw-ticker-track`.
+
+The counter strip (`/overlays/counters`) uses `.cw-counters`, `.cw-counters-title`,
+`.cw-counters-list`, `.cw-counter` (plus `.cw-counter-twitch`, `.cw-counter-youtube` or
+`.cw-counter-total`), `.cw-counter-name` and `.cw-counter-value`. The total is in
+`--cw-overlay-accent`. It reads `viewers.*`, which stays off air until `[data] on_air` names it.
+
 ## What the CSS can't do
 
 The CSS block is for small touches the tokens don't cover. It's checked so that a theme
