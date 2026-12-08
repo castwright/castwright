@@ -14,6 +14,7 @@ pub mod secrets;
 pub mod shutdown;
 pub mod stats;
 pub mod stream_info;
+pub mod streamelements;
 pub mod supervisor;
 pub mod themes;
 pub mod tokens;
