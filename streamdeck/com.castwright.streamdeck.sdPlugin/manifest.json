@@ -3,7 +3,7 @@
   "Name": "Castwright",
   "Version": "0.1.1.0",
   "Author": "Castwright",
-  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording and health.",
+  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts and live counts.",
   "URL": "https://github.com/castwright/castwright",
   "UUID": "com.castwright.streamdeck",
   "Icon": "imgs/plugin/marketplace",
@@ -168,6 +168,57 @@
       "States": [
         {
           "Image": "imgs/actions/profile/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Next on the hit list",
+      "UUID": "com.castwright.streamdeck.hitlist",
+      "Icon": "imgs/actions/hitlist/icon",
+      "Tooltip": "The oldest stream event not thanked yet. Press to tick it off.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/hitlist/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Alert box",
+      "UUID": "com.castwright.streamdeck.alerts",
+      "Icon": "imgs/actions/alerts/icon",
+      "Tooltip": "Pause and resume the alert queue, or skip the alert on screen.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/alerts/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Data value",
+      "UUID": "com.castwright.streamdeck.data",
+      "Icon": "imgs/actions/data/icon",
+      "Tooltip": "Shows a data channel value: viewers.total, subs.twitch, session.bits, \u2026",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/data/key",
           "ShowTitle": false
         }
       ]

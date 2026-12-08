@@ -14,6 +14,9 @@ A Stream Deck plugin that drives a Castwright engine over the LAN — go live, c
 | **Record** | Starts or stops recording, on air or off. | Recording clock and a red dot. |
 | **Engine status** | Steps through what's down. | `OK` (with bitrate while live), or how many units are offline or stalled and which. |
 | **Rig profile** | Switches to its profile (an id from the config), or with none set, to the next one. Off air only. | `BENCH / ACTIVE` (green), `PROFILE / Test rig`, `… / OFF AIR / FIRST` on air |
+| **Next on the hit list** | Ticks the event it shows off the hit list (`stream-events.ack`), so the desk sees it too. Nothing left: the key flashes. | The oldest event nobody has ticked yet: name, what it was (`BITS 100`, `GIFT ×5`, `$5`, `RAID 42`) and how many are left. `ALL DONE` when the list is clear, `OFF AIR` with no stream. A gift's recipients fold under the gift, like on the desk. |
+| **Alert box** | Set to *Pause / resume*: holds the alert queue, and lets it go on the next press. Set to *Skip*: ends the alert on screen. | `ALERTS / ON`, `PLAYING`, or amber `PAUSED` with how many wait. The skip key names the alert on screen. |
+| **Data value** | Reads the value again. | A data channel value, big: `viewers.total`, `subs.twitch`, `session.bits`, a benchhud reading. Large numbers shorten (`12.3K`). Viewer counts show `—` off air. |
 
 Page 2 is Stream Deck's own Next/Previous Page.
 
@@ -48,6 +51,6 @@ npm run watch     # rebuild and restart the plugin on save (needs `npx streamdec
 - `src/keys/` — what each key draws for a state (pure, so it's tested without Stream Deck) and the long press.
 - `src/actions/` — the Stream Deck side: one class per key.
 - `profiles/mk2.json` — the default layout; `scripts/make-profile.mjs` turns it into the `.streamDeckProfile`.
-- `scripts/fake-engine.mjs` — a stand-in engine on loopback that follows `crates/castwright-api`. Run it to try keys with no rig: `CASTWRIGHT_API_TOKEN=<throwaway> PORT=4477 node scripts/fake-engine.mjs`. `POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up}` (with the token) flips its state; `pause` is the pulled cable.
+- `scripts/fake-engine.mjs` — a stand-in engine on loopback that follows `crates/castwright-api`. Run it to try keys with no rig: `CASTWRIGHT_API_TOKEN=<throwaway> PORT=4477 node scripts/fake-engine.mjs`. `POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers}` (with the token) flips its state; `pause` is the pulled cable, `event` sends a stream event (go `live` first to keep it), `viewers` sets `viewers.total`.
 
 `test/plugin.test.ts` runs the built bundle the way Stream Deck does, against a stand-in Stream Deck and the stand-in engine. `test/real-engine.test.ts` is read-only against a real engine and runs only when `CW_ENGINE_HOST`, `CW_ENGINE_PORT` and `CW_ENGINE_TOKEN` are set.

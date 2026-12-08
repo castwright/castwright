@@ -2,12 +2,12 @@
 // The Castwright keys. Each is thin: the look comes from `keys/faces.ts`, the engine from
 // `EngineClient`.
 
-import streamDeck, { action, type KeyDownEvent, type KeyUpEvent } from "@elgato/streamdeck";
+import streamDeck, { action, type DidReceiveSettingsEvent, type KeyDownEvent, type KeyUpEvent } from "@elgato/streamdeck";
 
 import type { JsonObject } from "../json.js";
 
 import type { EngineClient } from "../engine/client.js";
-import type { EngineState } from "../engine/model.js";
+import { type EngineState, nextUp } from "../engine/model.js";
 import type { Face } from "../keys/face.js";
 import { stepVolume } from "../keys/face.js";
 import * as faces from "../keys/faces.js";
@@ -292,5 +292,140 @@ export class Profile extends EngineAction<ProfileSettings> {
     if (s.conn !== "online" || !target || s.live || s.recording) return void ev.action.showAlert();
     if (target === s.profiles.active) return;
     await this.act(ev.action.id, `switch profile to ${target}`, () => this.engine.call("profiles.switch", { profile: target }));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stream events (#228).
+
+/** "Next on the hit list": shows the oldest event not ticked off; a press ticks it off. Ticks
+ * go through `stream-events.ack`, so the desk and the tablet see them too. */
+@action({ UUID: "com.castwright.streamdeck.hitlist" })
+export class HitList extends EngineAction<Empty> {
+  private fetching?: ReturnType<typeof setTimeout>;
+  private session?: number;
+
+  constructor(engine: EngineClient) {
+    super(engine);
+    // `hello` carries only the last 50 events, and a new stream starts a new list: ask for
+    // the whole list then. Events in between are folded in as they come.
+    engine.onEvent((e) => {
+      if (e.event === "hello" || e.event === "live") this.refetch();
+    });
+    engine.onChange((s) => {
+      if (s.session !== this.session) {
+        this.session = s.session;
+        this.refetch();
+      }
+    });
+  }
+
+  protected override appeared(_id: string): void {
+    this.refetch();
+  }
+
+  private refetch(): void {
+    if (this.visible.size === 0 || this.engine.state.conn !== "online") return;
+    clearTimeout(this.fetching);
+    this.fetching = setTimeout(() => {
+      this.engine
+        .call("stream-events.get", { limit: 1000 })
+        .then((r) => this.engine.inject({ event: "stream-events.list", data: r }))
+        .catch((e) => streamDeck.logger.warn(`hit list: ${(e as Error).message}`));
+    }, 100);
+  }
+
+  protected face(s: EngineState): Face {
+    return faces.hitList(s);
+  }
+
+  override async onKeyDown(ev: KeyDownEvent<Empty>): Promise<void> {
+    const next = nextUp(this.engine.state).next;
+    if (this.engine.state.conn !== "online" || !next) return void ev.action.showAlert();
+    // Tick it here at once, so a quick second press goes to the one after.
+    this.engine.inject({ event: "stream.ack", data: { id: next.id, ack: true } });
+    const ok = await this.act(ev.action.id, `tick off ${next.id}`, () => this.engine.call("stream-events.ack", { id: next.id, ack: true }));
+    if (!ok) this.engine.inject({ event: "stream.ack", data: { id: next.id, ack: false } });
+  }
+}
+
+type AlertSettings = { mode?: faces.AlertMode };
+
+/** The alert box (#223): pause and resume the queue, or skip the alert on screen. */
+@action({ UUID: "com.castwright.streamdeck.alerts" })
+export class Alerts extends EngineAction<AlertSettings> {
+  protected face(s: EngineState, settings: AlertSettings): Face {
+    return faces.alerts(s, settings.mode === "skip" ? "skip" : "pause");
+  }
+
+  override async onKeyDown(ev: KeyDownEvent<AlertSettings>): Promise<void> {
+    const s = this.engine.state;
+    const q = s.alerts;
+    const skip = ev.payload.settings.mode === "skip";
+    if (s.conn !== "online" || !q || (skip && !q.current)) return void ev.action.showAlert();
+    const params = skip ? { skip: true } : { pause: !q.paused };
+    await this.act(ev.action.id, skip ? "skip alert" : q.paused ? "resume alerts" : "pause alerts", async () => {
+      const r = await this.engine.call("stream-events.alerts", params);
+      this.engine.inject({ event: "stream.alerts", data: r });
+    });
+  }
+}
+
+type DataSettings = { key?: string; label?: string };
+
+/** A data channel value: `viewers.total`, `subs.twitch`, `session.bits`, a benchhud reading.
+ * The plugin's one connection watches every key a visible data key names; a press re-reads. */
+@action({ UUID: "com.castwright.streamdeck.data" })
+export class DataValue extends EngineAction<DataSettings> {
+  private watching = "";
+
+  constructor(engine: EngineClient) {
+    super(engine);
+    engine.onChange((s) => {
+      if (s.conn !== "online") this.watching = "";
+      else this.watch();
+    });
+  }
+
+  protected override appeared(): void {
+    this.watch();
+  }
+
+  protected override disappeared(): void {
+    this.watch();
+  }
+
+  override onDidReceiveSettings(ev: DidReceiveSettingsEvent<DataSettings>): void {
+    super.onDidReceiveSettings(ev);
+    this.watch();
+  }
+
+  /** `data.watch` replaces the connection's list, so it always names every key on the deck. */
+  private watch(): void {
+    if (this.engine.state.conn !== "online") return;
+    const keys = [...new Set([...this.visible.values()].map((i) => i.settings.key?.trim()).filter((k): k is string => !!k))].sort();
+    const want = keys.join(",");
+    if (want === this.watching || keys.length === 0) return;
+    this.watching = want;
+    this.engine
+      .call("data.watch", { keys })
+      .then((r) => this.engine.inject({ event: "data.values", data: r }))
+      .catch((e) => {
+        this.watching = "";
+        streamDeck.logger.warn(`data.watch: ${(e as Error).message}`);
+      });
+  }
+
+  protected face(s: EngineState, settings: DataSettings): Face {
+    return faces.dataValue(s, settings.key?.trim() ?? "", settings.label);
+  }
+
+  override async onKeyDown(ev: KeyDownEvent<DataSettings>): Promise<void> {
+    const key = ev.payload.settings.key?.trim();
+    if (!key || this.engine.state.conn !== "online") return void ev.action.showAlert();
+    await this.act(ev.action.id, `read ${key}`, async () => {
+      const r = await this.engine.call("data.get", { keys: [key] });
+      this.engine.inject({ event: "data.values", data: r });
+    });
   }
 }

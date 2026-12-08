@@ -34,6 +34,11 @@ const keys: Record<string, { action: string; settings: Record<string, unknown> }
   rec: { action: "record", settings: {} },
   status: { action: "status", settings: {} },
   profile: { action: "profile", settings: {} },
+  hitlist: { action: "hitlist", settings: {} },
+  pause: { action: "alerts", settings: { mode: "pause" } },
+  skip: { action: "alerts", settings: { mode: "skip" } },
+  viewers: { action: "data", settings: { key: "viewers.total", label: "Viewers" } },
+  subs: { action: "data", settings: { key: "subs.twitch" } },
 };
 
 function text(svgUrl: string): string {
@@ -122,6 +127,12 @@ describe.skipIf(!existsSync(bundle))("the built plugin", () => {
     expect(face("brb")).toBe("BRB / SLATE");
     expect(face("rec")).toBe("REC / OFF");
     expect(face("profile")).toContain("PROFILE");
+    expect(face("hitlist")).toBe("HIT LIST / OFF AIR");
+    expect(face("pause")).toBe("ALERTS / ON");
+    expect(face("skip")).toBe("SKIP / NOTHING ON");
+    // viewers.* is null off air; subs.twitch has a value.
+    await until(() => face("subs") === "1234 / subs.twitch", 3000, "subs value");
+    expect(face("viewers")).toBe("— / Viewers");
   });
 
   it("lights a scene key when pressed", async () => {
@@ -175,14 +186,62 @@ describe.skipIf(!existsSync(bundle))("the built plugin", () => {
     await until(() => face("rec").startsWith("REC / 0:0"), 3000, "recording");
   });
 
+  it("the hit list names the oldest unticked event; a press ticks it off", async () => {
+    engine.dispatch("stream-events.test", { kind: "cheer", platform: "twitch", user: "Ann", amount: { bits: 100 } });
+    engine.dispatch("stream-events.test", { kind: "follow", platform: "twitch", user: "Bo" });
+    await until(() => face("hitlist") === "Ann / BITS 100 / 2 LEFT · TEST", 3000, "Ann next");
+    event("keyDown", "hitlist");
+    await until(() => face("hitlist") === "Bo / FOLLOW / 1 LEFT · TEST", 3000, "Bo next");
+    const events = engine.state.events as { id: number; ack?: boolean }[];
+    expect(events.find((e) => e.id === 1)?.ack).toBe(true);
+    event("keyDown", "hitlist");
+    await until(() => face("hitlist") === "HIT LIST / ALL DONE", 3000, "all done");
+    // Nothing left to tick: the key says no.
+    const before = alerts.length;
+    event("keyDown", "hitlist");
+    await until(() => alerts.length > before, 3000, "alert on an empty list");
+  });
+
+  it("the alert keys pause, skip and resume the queue", async () => {
+    // Ann's alert is on screen, Bo's waits.
+    await until(() => face("skip") === "SKIP / Ann / 1 WAITING", 3000, "Ann on screen");
+    event("keyDown", "pause");
+    await until(() => face("pause") === "ALERTS / PAUSED / 1 WAITING", 3000, "paused");
+    expect((engine.state.alerts as { paused: boolean }).paused).toBe(true);
+    event("keyDown", "skip");
+    await until(() => face("skip") === "SKIP / NOTHING ON / 1 WAITING", 3000, "skipped");
+    event("keyDown", "pause");
+    await until(() => face("skip") === "SKIP / Bo", 3000, "resumed with Bo");
+    expect(face("pause")).toBe("ALERTS / PLAYING");
+  });
+
+  it("a data key follows its value", async () => {
+    engine.setData("viewers.total", 87);
+    await until(() => face("viewers") === "87 / Viewers", 3000, "viewers");
+    engine.setData("viewers.total", 12345);
+    await until(() => face("viewers") === "12.3K / Viewers", 3000, "viewers 12.3K");
+    // Changing a key's setting watches the new key too.
+    keys.viewers.settings = { key: "viewers.twitch", label: "Twitch" };
+    event("didReceiveSettings", "viewers");
+    engine.setData("viewers.twitch", 40);
+    await until(() => face("viewers") === "40 / Twitch", 3000, "twitch viewers");
+    engine.setData("subs.twitch", 1235);
+    await until(() => face("subs") === "1235 / subs.twitch", 3000, "subs still watched");
+  });
+
   it("pulling the network shows offline on every key, never a stale live", async () => {
     engine.pause();
     await until(() => face("golive") === "GO LIVE / OFFLINE", 6000, "offline");
     expect(face("scope")).toBe("Scope / OFFLINE");
     expect(face("rec")).toBe("REC / OFFLINE");
     expect(face("status")).toBe("ENGINE / OFFLINE");
+    expect(face("hitlist")).toBe("HIT LIST / OFFLINE");
+    expect(face("viewers")).toBe("Twitch / OFFLINE");
     engine.resume();
     await until(() => face("golive").startsWith("LIVE / "), 8000, "back live");
+    // Back online, the keys come back from the engine's word: the list and the watched values.
+    await until(() => face("hitlist") === "HIT LIST / ALL DONE", 3000, "hit list back");
+    await until(() => face("viewers") === "40 / Twitch", 3000, "data watched again");
   });
 
   it("a hold on air ends the stream", async () => {

@@ -73,6 +73,37 @@ export interface EngineState {
   preflight?: Preflight;
   /** Rig profiles: the active one's id and every profile. Empty when the config has none. */
   profiles: Profiles;
+  /** The open stream session's events (the hit list), oldest first; hidden ones left out. */
+  events: HitEvent[];
+  /** The open session's id; `undefined` off air, when there's none. */
+  session?: number;
+  /** The engine's alert queue; `undefined` when the engine has no alert box. */
+  alerts?: AlertQueue;
+  /** Data channel values the plugin watches (`data.watch`), by key. `null` is a real value
+   * (a count with nothing to count, like viewers off air). */
+  data: Record<string, unknown>;
+}
+
+/** One stream event, as much of it as a key shows. */
+export interface HitEvent {
+  id: number;
+  kind: string;
+  platform: string;
+  /** The name to show. */
+  user: string;
+  amount?: Json;
+  /** Ticked off the hit list. */
+  ack: boolean;
+  /** A gifted sub's or membership's gift, when the gift is known: it folds under the gift. */
+  giftOf?: number;
+  test: boolean;
+}
+
+export interface AlertQueue {
+  paused: boolean;
+  queued: number;
+  /** The alert on screen. */
+  current?: { id: number; kind: string; user: string; text: string };
 }
 
 export interface Profiles {
@@ -93,6 +124,8 @@ export function disconnected(conn: Exclude<Conn, "online">, reason?: string): En
     strips: {},
     status: {},
     profiles: { list: [] },
+    events: [],
+    data: {},
   };
 }
 
@@ -179,6 +212,61 @@ function named(v: unknown): Named[] {
     : [];
 }
 
+/** The name the engine would show (`User::shown`). */
+function shown(u: unknown): string {
+  const o = obj(u);
+  if (o.anonymous === true) return "Anonymous";
+  return str(o.display) || str(o.login) || "Anonymous";
+}
+
+function hitEvent(v: unknown): HitEvent | undefined {
+  const o = obj(v);
+  const id = num(o.id);
+  const kind = str(o.kind);
+  if (id === undefined || !kind || o.hidden === true) return undefined;
+  return {
+    id,
+    kind,
+    platform: str(o.platform) ?? "external",
+    user: shown(o.user),
+    amount: o.amount && typeof o.amount === "object" ? obj(o.amount) : undefined,
+    ack: o.ack === true,
+    giftOf: num(o.gift_of),
+    test: o.test === true,
+  };
+}
+
+/** `stream-events.get`'s reply, or `hello`'s `stream_events`: the whole list, replaced. */
+function eventList(v: unknown): Pick<EngineState, "events" | "session"> {
+  const d = obj(v);
+  const list = Array.isArray(d.events) ? d.events.flatMap((e) => hitEvent(e) ?? []) : [];
+  return { events: list.sort((a, b) => a.id - b.id), session: num(d.session) };
+}
+
+function alertQueue(v: unknown): AlertQueue | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const d = obj(v);
+  const c = d.current ? obj(d.current) : undefined;
+  return {
+    paused: d.paused === true,
+    queued: num(d.queued) ?? 0,
+    current: c
+      ? { id: num(c.id) ?? 0, kind: str(c.kind) ?? "", user: str(c.user) ?? "", text: str(c.text) ?? "" }
+      : undefined,
+  };
+}
+
+function ids(v: unknown): Set<number> {
+  return new Set(Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []);
+}
+
+/** The data channel values in a `data.get`/`data.watch` reply. */
+function dataValues(v: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, e] of Object.entries(obj(obj(v).values))) out[k] = obj(e).value ?? null;
+  return out;
+}
+
 function profiles(v: unknown): Profiles {
   const p = obj(v);
   return { active: str(p.active), list: named(p.profiles) };
@@ -209,6 +297,10 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       // A fresh connection hasn't seen a preflight; the go-live key asks for one.
       preflight: undefined,
       profiles: profiles(d.profiles),
+      ...eventList(d.stream_events),
+      alerts: alertQueue(obj(d.stream_events).alerts),
+      // A fresh connection watches nothing yet; the data key asks (`data.watch`).
+      data: {},
     };
   }
   // Nothing an offline engine says is trusted; events only arrive online anyway.
@@ -229,6 +321,42 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       return { ...s, status: units(e.data) };
     case "profile.switched":
       return { ...s, profiles: profiles(e.data) };
+    // Not engine events: replies a key asked for, folded in with `EngineClient.inject`.
+    case "stream-events.list":
+      return { ...s, ...eventList(e.data) };
+    case "data.values":
+      return { ...s, data: { ...s.data, ...dataValues(e.data) } };
+    case "stream.event": {
+      const ev = hitEvent(e.data);
+      // Off air a test event isn't kept, so there'd be nothing to tick: leave it off.
+      if (!ev || s.session === undefined || s.events.some((x) => x.id === ev.id)) return s;
+      return { ...s, events: [...s.events, ev] };
+    }
+    case "stream.ack": {
+      const id = num(d.id);
+      if (id === undefined) return s;
+      return { ...s, events: s.events.map((x) => (x.id === id ? { ...x, ack: d.ack !== false } : x)) };
+    }
+    case "stream.removed": {
+      const hidden = ids(d.hidden);
+      return hidden.size ? { ...s, events: s.events.filter((x) => !hidden.has(x.id)) } : s;
+    }
+    case "stream.linked": {
+      const gift = num(d.gift);
+      const rs = ids(d.recipients);
+      if (gift === undefined || rs.size === 0) return s;
+      return { ...s, events: s.events.map((x) => (rs.has(x.id) ? { ...x, giftOf: gift } : x)) };
+    }
+    case "stream.totals": {
+      const session = num(d.session);
+      return session === s.session ? s : { ...s, session };
+    }
+    case "stream.alerts":
+      return { ...s, alerts: alertQueue(e.data) };
+    case "data.changed": {
+      const key = str(d.key);
+      return key ? { ...s, data: { ...s.data, [key]: d.value ?? null } } : s;
+    }
     default:
       return s;
   }
@@ -245,6 +373,19 @@ export function troubled(s: EngineState): { id: string; name: string; state: str
       state: u.state,
       reason: u.reason,
     }));
+}
+
+/** The hit list as the desk shows it: a gift's recipients fold under the gift, so they aren't
+ * rows of their own. Oldest first. */
+export function hitList(s: EngineState): HitEvent[] {
+  const present = new Set(s.events.map((e) => e.id));
+  return s.events.filter((e) => e.giftOf === undefined || !present.has(e.giftOf));
+}
+
+/** The oldest event not ticked off yet, and how many are left. */
+export function nextUp(s: EngineState): { next?: HitEvent; left: number } {
+  const open = hitList(s).filter((e) => !e.ack);
+  return { next: open[0], left: open.length };
 }
 
 export function sceneName(s: EngineState, id: string): string {

@@ -54,6 +54,20 @@
   <div data-for="scene slate mute volume">
     <label>Label <input data-setting="label" placeholder="(name from the engine)"></label>
   </div>
+  <div data-for="alerts">
+    <label>Does <select data-setting="mode"><option value="pause">Pause / resume</option><option value="skip">Skip the alert on screen</option></select></label>
+    <div class="hint">Paused, alerts wait in the queue and play when you resume.</div>
+  </div>
+  <div data-for="data">
+    <label>Data key <input data-setting="key" list="data-keys" placeholder="viewers.total" autocomplete="off" spellcheck="false"></label>
+    <datalist id="data-keys">
+      <option value="viewers.total"><option value="viewers.twitch"><option value="viewers.youtube">
+      <option value="subs.twitch"><option value="subs.youtube"><option value="followers.twitch">
+      <option value="session.bits"><option value="session.gifts"><option value="session.members"><option value="session.super_chats">
+    </datalist>
+    <label>Label <input data-setting="label" placeholder="(the key)"></label>
+    <div class="hint">Viewer counts are empty (—) off air.</div>
+  </div>
   <div data-for="profile">
     <label>Profile <input data-setting="profile" placeholder="bench"></label>
     <div class="hint">The profile's id from the config. Leave it empty to step to the next profile. Switching only works off air.</div>
