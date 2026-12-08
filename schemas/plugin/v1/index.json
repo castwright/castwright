@@ -33,6 +33,10 @@
       "params": "plugins-invoke.schema.json",
       "result": "plugins-invoke.schema.json#/$defs/result"
     },
+    "plugins.actions": {
+      "params": null,
+      "result": "plugins-invoke.schema.json#/$defs/actions-result"
+    },
     "plugins.list": {
       "params": null,
       "result": "plugins-admin.schema.json#/$defs/list-result"

@@ -235,7 +235,7 @@ read them. They stay in the keyring.
 | `events:publish:<platform>` | `stream-events.publish`, `stream-events.remove` (for the platform in the params) |
 | `events:read` | `stream-events.get`, `goals.get`, `credits.get` |
 | `actions:provide` | `plugin.action.result` |
-| `actions:invoke` | `plugins.invoke` |
+| `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `scenes:switch` | `program.switch` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set` |
@@ -259,7 +259,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `chat:read` | `GET /chat` |
 | `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
 | `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /stream-events/alerts`, `GET /goals`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
-| `actions:invoke` | `POST /plugins/{id}/actions/{action}` |
+| `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `scenes:switch` | `POST /program/scene` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo` |
 | `live:control` | `POST /live` |
@@ -577,6 +577,30 @@ What `plugins.invoke` can answer:
 | 4xx/5xx | The plugin's own error, passed through. |
 
 Over HTTP it's `POST /plugins/{id}/actions/{action}`, with the params as the body.
+
+**Finding actions without `admin`.** `plugins.list` is the plugin manager's and says too
+much for a Stream Deck key. `plugins.actions` (`GET /actions`), with `actions:invoke`, lists
+only running plugins and their actions, which is what a key's property inspector needs:
+
+```json result=plugins.actions
+{
+  "id": 22,
+  "result": {
+    "plugins": [
+      {
+        "id": "duplexchat",
+        "name": "duplexchat",
+        "actions": [
+          { "id": "chat.clear", "name": "Clear chat" },
+          { "id": "chat.send", "name": "Send to chat",
+            "params": { "type": "object", "required": ["text"],
+                        "properties": { "text": { "type": "string", "maxLength": 500 } } } }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ## 8. The chat stream
 
@@ -917,7 +941,7 @@ schemas and every event to its data schema, for code generators.
 | `plugin-state.schema.json` | `plugin.state` |
 | `plugin-shutdown.schema.json`, `plugin-providers.schema.json` | `plugin.shutdown`, `plugin.providers` |
 | `plugin-action.schema.json` | `plugin.action`, and `plugin.action.result` under `$defs/result` |
-| `plugins-invoke.schema.json` | `plugins.invoke` and its result |
+| `plugins-invoke.schema.json` | `plugins.invoke` and its result, and `plugins.actions`'s result |
 | `plugins-admin.schema.json` | the other `plugins.*`, and `providers.*` |
 | `chat-message.schema.json` | `ChatMessage` |
 | `chat-event.schema.json` | `chat.*` events, and `chat.publish`'s params |
