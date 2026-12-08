@@ -71,6 +71,10 @@
 //! the plugins folder again first, see [`crate::plugins`]). Event `plugin.state` ({id,
 //! state, reason?, since}: a plugin's state changed).
 //!
+//! `chat.publish` {event, data} (a provider plugin publishes a `chat.*` event) and
+//! `chat.get` {limit?} (the last messages, oldest first). Events `chat.message`,
+//! `chat.delete`, `chat.delete-user`, `chat.clear`. See [`crate::chat`].
+//!
 //! **Scopes** ([`crate::scopes`], #233): each method needs its scope, and a connection hears
 //! only the events its token's scopes cover; the API token (`admin`) has them all. With
 //! anything less, `hello` has `version`, plus `stream_events` and `goals` with
@@ -250,6 +254,8 @@ impl AppState {
             }
             "plugins.list" => self.plugins_list(),
             "plugins.rescan" => self.plugins_rescan().await,
+            "chat.publish" => self.chat_publish(p, role),
+            "chat.get" => self.chat_get(params(p)?),
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
@@ -300,7 +306,7 @@ fn hello(s: &AppState, role: &Role) -> Message {
 }
 
 /// Whether a connection with `role` hears `e`, and what it hears.
-fn for_role(e: &crate::Event, role: &Role) -> Option<serde_json::Value> {
+pub(crate) fn for_role(e: &crate::Event, role: &Role) -> Option<serde_json::Value> {
     if role.is_admin() {
         return Some(e.data.clone());
     }

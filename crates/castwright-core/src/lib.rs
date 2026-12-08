@@ -5,6 +5,7 @@
 //! depend on this crate; it depends on none of them.
 
 pub mod alerts;
+pub mod chat;
 pub mod config;
 pub mod credits;
 pub mod data;
