@@ -176,17 +176,22 @@ engine config:
 enabled = true
 granted = ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
            "actions:provide", "sources:provide", "docks:provide"]
+asked = ["chat:publish", "events:publish:twitch", "events:publish:youtube", "state:read",
+         "data:write:own", "actions:provide", "sources:provide", "docks:provide"]
 ```
 
 The grant is what was approved, intersected with the manifest. It can be less than the
 manifest asks for, and here it leaves out `events:publish:twitch` because the engine is the
 Twitch events provider. A plugin works with what it was given. Calls outside the grant get
-403.
+403. `asked` is the manifest's `permissions` at the time the grant was approved, saved with
+it so the engine can tell "approved less" from "asks for more now". An attached plugin also
+has `token`, the id of the token made for it (section 3). A bad entry here is a warning at
+start and leaves that plugin off; it never stops the engine.
 
-**The manifest is the ceiling.** When a rescan finds a manifest asking for a scope the
-grant doesn't hold, the plugin goes to `needs-approval` and is stopped until someone
-approves the new list. A manifest that asks for less just shrinks the grant. At runtime
-a plugin can offer less than its manifest says, never more.
+**The manifest is the ceiling.** When a rescan finds a manifest asking for a scope outside
+`asked` (or, if `asked` is missing, outside `granted`), the plugin goes to `needs-approval`
+and is stopped until someone approves the new list. A manifest that asks for less just
+shrinks the grant. At runtime a plugin can offer less than its manifest says, never more.
 
 ## 3. Scopes and tokens
 
@@ -462,7 +467,8 @@ The HTTP mirror is under `/plugins` and `/providers` (section 3).
 ```
 
 `plugins.list` gives the menus what they need: each running plugin's sources and docks with
-their `plugin://` URLs, and its actions with their params schemas.
+their `plugin://` URLs, and its actions with their params schemas. An entry whose manifest
+has keys this engine doesn't know also carries `warnings`, one line per key.
 
 ```json result=plugins.list
 {

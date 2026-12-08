@@ -165,6 +165,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         themes_dir: None,
         obs_probe: None,
         obs_dirs: None,
+        plugins: None,
         catalog: castwright_api::Catalog {
             scenes: vec![castwright_api::Named {
                 id: "scope".into(),

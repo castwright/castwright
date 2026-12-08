@@ -8,6 +8,7 @@ pub mod data_feed;
 pub mod eventsub;
 pub mod obs_import;
 pub mod obs_password;
+pub mod plugins;
 pub mod preflight;
 pub mod profiles;
 pub mod relay;
