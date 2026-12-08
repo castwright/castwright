@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.23](https://github.com/castwright/castwright/compare/v0.1.22...v0.1.23) (2026-12-08)
+
+
+### Features
+
+* **engine:** backfill YouTube Super Chats on start without counting them twice ([f57b6f3](https://github.com/castwright/castwright/commit/f57b6f3dd3f17c18acea3ac29b3d1b8872a704a4))
+* **engine:** backfill YouTube Super Chats on start without counting them twice ([30b8936](https://github.com/castwright/castwright/commit/30b893673da5239424de6552827308bcf8be69cd))
+* **overlays:** ticker and counter strip pages ([a2f75de](https://github.com/castwright/castwright/commit/a2f75de963c5ca0d7c1aaf3cf87fc0a8669a37c6))
+* **relay:** webhook relay and Ko-fi donations into stream events ([584449f](https://github.com/castwright/castwright/commit/584449f20d8e1bcbe73c8998ef661f655d6782b8))
+* **relay:** webhook relay and Ko-fi donations into stream events ([74fabc2](https://github.com/castwright/castwright/commit/74fabc26b948357179c10c1bf2ceaad183c3c3a7))
+
 ## [0.1.22](https://github.com/castwright/castwright/compare/v0.1.21...v0.1.22) (2026-12-08)
 
 
