@@ -1911,6 +1911,8 @@ fn start_youtube_chat(
                     .map_err(|e| e.message)
             },
         )),
+        // Super Chats sent while the engine was down (#257); the store counts each once.
+        backfill: true,
     };
     let reader = Reader::spawn_with(
         broadcast.to_string(),

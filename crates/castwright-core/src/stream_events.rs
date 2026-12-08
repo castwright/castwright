@@ -41,6 +41,15 @@
 //! - **A removal leaves links alone.** A hidden recipient is just one fewer row under its
 //!   gift. When the gifter is hidden their gift goes, but the recipients stay: they did
 //!   nothing, and a client shows a recipient whose gift it doesn't have as its own row.
+//! - **A backfilled YouTube Super Chat counts once** (#257). When its live chat reader starts,
+//!   the engine reads `superChatEvents.list` to catch Super Chats sent while it was down.
+//!   Those ids differ from the live chat's, so they're kept under [`BACKFILL_PREFIX`] and the
+//!   store matches the two sources instead: the same kind, the same channel id, the same
+//!   amount and currency, within [`ECHO_WINDOW_SECS`]. Each event stands in for at most one
+//!   from the other source, so two equal Super Chats in a row still count twice. Whichever
+//!   arrives second is dropped as a duplicate, in either order. A backfilled event from before
+//!   the session opened belongs to an earlier stream and is dropped too. Test events never
+//!   match.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -77,6 +86,14 @@ pub const MAX_NAME: usize = 100;
 pub const MAX_MESSAGE: usize = 1000;
 /// The longest platform id.
 pub const MAX_PLATFORM_ID: usize = 200;
+
+/// The `platform_id` prefix of a YouTube Super Chat read from `superChatEvents.list` rather
+/// than the live chat (#257). Its id there differs from the chat item's.
+pub const BACKFILL_PREFIX: &str = "superChatEvents:";
+
+/// How far apart a backfilled Super Chat and its live chat twin may be dated (#257). Both are
+/// YouTube's own timestamps for one purchase, so a minute is generous.
+pub const ECHO_WINDOW_SECS: i64 = 60;
 
 /// Where an event came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -250,6 +267,15 @@ pub struct StreamEvent {
 }
 
 impl StreamEvent {
+    /// Read from YouTube's `superChatEvents.list` rather than the live chat (#257).
+    pub fn is_backfilled(&self) -> bool {
+        self.platform == Platform::Youtube
+            && self
+                .platform_id
+                .as_deref()
+                .is_some_and(|p| p.starts_with(BACKFILL_PREFIX))
+    }
+
     /// Checks an event a producer outside the engine sent (`POST /stream-events`): sizes, the
     /// time's shape, and an amount that fits the kind. Says what's wrong.
     pub fn validate(&self) -> std::result::Result<(), String> {
@@ -593,6 +619,9 @@ pub struct Session {
     gifters: Vec<Gifter>,
     gifter_index: HashMap<GifterKey, usize>,
     seen: HashSet<(Platform, String)>,
+    /// Engine ids of events that already stand in for their twin from the other source
+    /// (#257), so each matches once.
+    paired: HashSet<u64>,
     closed: bool,
 }
 
@@ -611,10 +640,50 @@ impl Session {
             .is_some_and(|pid| self.seen.contains(&(e.platform, pid.clone())))
     }
 
+    /// The engine id of the event that `e` is the other source's copy of (#257): a backfilled
+    /// YouTube Super Chat and the same one from the live chat. See the module's rules.
+    fn twin_of(&self, e: &StreamEvent) -> Option<u64> {
+        if e.platform != Platform::Youtube
+            || e.test
+            || !matches!(e.kind, Kind::SuperChat | Kind::SuperSticker)
+        {
+            return None;
+        }
+        let who = e.user.id.as_deref()?;
+        let at = parse_rfc3339(&e.at)?;
+        let backfilled = e.is_backfilled();
+        self.events
+            .iter()
+            .filter(|x| {
+                x.platform == Platform::Youtube
+                    && !x.test
+                    && x.kind == e.kind
+                    && x.is_backfilled() != backfilled
+                    && x.user.id.as_deref() == Some(who)
+                    && x.amount == e.amount
+                    && !self.paired.contains(&x.id)
+            })
+            .filter_map(|x| Some((parse_rfc3339(&x.at)?.abs_diff(at), x.id)))
+            .filter(|(gap, _)| *gap <= ECHO_WINDOW_SECS as u64)
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    /// A backfilled event from before this session opened: an earlier stream's (#257).
+    fn is_stale_backfill(&self, e: &StreamEvent) -> bool {
+        e.is_backfilled() && parse_rfc3339(&e.at).is_some_and(|at| at < (self.id / 1000) as i64)
+    }
+
     /// Adds an event; false (and nothing changes) if it's a redelivery.
     fn apply(&mut self, e: StreamEvent) -> bool {
         if self.is_duplicate(&e) {
             return false;
+        }
+        // Replay: a pair that was recorded twice (dated too far apart at the time) stays as
+        // it was, but each side is spent.
+        if let Some(twin) = self.twin_of(&e) {
+            self.paired.insert(twin);
+            self.paired.insert(e.id);
         }
         if let Some(pid) = &e.platform_id {
             self.seen.insert((e.platform, pid.clone()));
@@ -881,7 +950,8 @@ impl AllTime {
 pub enum Recorded {
     /// New: the event as stored, with its engine id.
     New(Box<StreamEvent>),
-    /// Already recorded this session (same platform and platform id): nothing changed.
+    /// Already recorded this session (same platform and platform id, or a backfilled Super
+    /// Chat's live twin, #257), or a backfilled one from an earlier stream: nothing changed.
     Duplicate,
 }
 
@@ -1107,7 +1177,16 @@ impl Store {
             }
             return Err(StreamEventError::NotLive);
         };
-        if open.session.is_duplicate(&e) {
+        if open.session.is_duplicate(&e) || open.session.is_stale_backfill(&e) {
+            return Ok(Recorded::Duplicate);
+        }
+        // The other source's copy of a Super Chat already counted (#257). Not written down:
+        // after a restart it matches its twin again, or is a plain duplicate if backfilled.
+        if let Some(twin) = open.session.twin_of(&e) {
+            open.session.paired.insert(twin);
+            if let Some(pid) = e.platform_id.clone() {
+                open.session.seen.insert((e.platform, pid));
+            }
             return Ok(Recorded::Duplicate);
         }
         e.id = self.next_id;
@@ -2236,5 +2315,228 @@ mod tests {
         assert_eq!(parse_rfc3339("2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(parse_rfc3339("not a time"), None);
         assert_eq!(parse_rfc3339("2026-12-06T09:00:01+0800"), None);
+    }
+
+    /// A YouTube Super Chat from the live chat (`id`) or the backfill (`superChatEvents:id`).
+    fn super_chat(pid: &str, who: &str, usd: u64, at: &str) -> StreamEvent {
+        StreamEvent {
+            at: at.to_owned(),
+            amount: Some(Amount::Money {
+                micros: usd * 1_000_000,
+                currency: "USD".into(),
+            }),
+            usd_cents: Some(usd * 100),
+            ..ev(Platform::Youtube, Kind::SuperChat, pid, user(who))
+        }
+    }
+
+    fn backfilled(id: &str, who: &str, usd: u64, at: &str) -> StreamEvent {
+        super_chat(&format!("{BACKFILL_PREFIX}{id}"), who, usd, at)
+    }
+
+    fn new(s: &mut Store, e: StreamEvent) -> bool {
+        matches!(s.record(e).unwrap(), Recorded::New(_))
+    }
+
+    fn super_chats(s: &Store) -> (u64, u64) {
+        let t = &s.session().unwrap().totals;
+        (
+            t.counts.get(&Kind::SuperChat).copied().unwrap_or(0),
+            t.usd_cents,
+        )
+    }
+
+    #[test]
+    fn a_super_chat_seen_only_in_the_backfill_is_added_once() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        assert!(new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        // The next start reads the backfill again.
+        assert!(!new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        assert_eq!(super_chats(&s), (1, 500));
+        assert!(s.session().unwrap().events[0].is_backfilled());
+        // And again after a restart.
+        drop(s);
+        let mut s = Store::open(&d.0).unwrap();
+        assert!(!new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        assert_eq!(super_chats(&s), (1, 500));
+    }
+
+    #[test]
+    fn a_super_chat_in_both_the_backfill_and_the_live_chat_counts_once() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        // Live first (the backlog on start), then the backfill dated a second apart.
+        assert!(new(
+            &mut s,
+            super_chat("L1", "A", 5, "2026-12-07T20:00:01+00:00")
+        ));
+        assert!(!new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        // Backfill first (the engine came up mid-purchase), then the live chat.
+        assert!(new(
+            &mut s,
+            backfilled("E2", "B", 10, "2026-12-07T20:05:00Z")
+        ));
+        assert!(!new(
+            &mut s,
+            super_chat("L2", "B", 10, "2026-12-07T20:05:02Z")
+        ));
+        assert_eq!(super_chats(&s), (2, 1500));
+        // Repeats of the dropped twins stay dropped.
+        assert!(!new(
+            &mut s,
+            super_chat("L2", "B", 10, "2026-12-07T20:05:02Z")
+        ));
+        assert!(!new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        assert_eq!(super_chats(&s), (2, 1500));
+
+        // After a restart nothing about the twins was written down, and they still match.
+        drop(s);
+        let mut s = Store::open(&d.0).unwrap();
+        assert!(!new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        assert!(!new(
+            &mut s,
+            super_chat("L2", "B", 10, "2026-12-07T20:05:02Z")
+        ));
+        assert_eq!(super_chats(&s), (2, 1500));
+        let ids: Vec<_> = s.session().unwrap().events.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn twins_match_one_to_one_and_only_when_everything_agrees() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        // Two equal Super Chats a few seconds apart, both seen live; the backfill has both and
+        // a third that the engine missed.
+        assert!(new(
+            &mut s,
+            super_chat("L1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        assert!(new(
+            &mut s,
+            super_chat("L2", "A", 5, "2026-12-07T20:00:05Z")
+        ));
+        assert!(!new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        assert!(!new(
+            &mut s,
+            backfilled("E2", "A", 5, "2026-12-07T20:00:05Z")
+        ));
+        assert!(new(
+            &mut s,
+            backfilled("E3", "A", 5, "2026-12-07T20:00:09Z")
+        ));
+        assert_eq!(super_chats(&s), (3, 1500));
+
+        // A different viewer, amount, currency, kind or a time too far apart is its own.
+        assert!(new(
+            &mut s,
+            super_chat("L4", "A", 7, "2026-12-07T21:00:00Z")
+        ));
+        assert!(new(
+            &mut s,
+            backfilled("E4", "B", 7, "2026-12-07T21:00:00Z")
+        ));
+        assert!(new(
+            &mut s,
+            backfilled("E5", "A", 8, "2026-12-07T21:00:00Z")
+        ));
+        let mut yen = backfilled("E6", "A", 7, "2026-12-07T21:00:00Z");
+        yen.amount = Some(Amount::Money {
+            micros: 7_000_000,
+            currency: "JPY".into(),
+        });
+        yen.usd_cents = None;
+        assert!(new(&mut s, yen));
+        let mut sticker = backfilled("E7", "A", 7, "2026-12-07T21:00:00Z");
+        sticker.kind = Kind::SuperSticker;
+        assert!(new(&mut s, sticker));
+        assert!(new(
+            &mut s,
+            backfilled("E8", "A", 7, "2026-12-07T21:01:01Z")
+        ));
+        // Two live ones never match each other, nor two backfilled ones.
+        assert!(new(
+            &mut s,
+            super_chat("L9", "C", 3, "2026-12-07T22:00:00Z")
+        ));
+        assert!(new(
+            &mut s,
+            super_chat("L10", "C", 3, "2026-12-07T22:00:00Z")
+        ));
+        assert!(new(
+            &mut s,
+            backfilled("E9", "D", 3, "2026-12-07T22:00:00Z")
+        ));
+        assert!(new(
+            &mut s,
+            backfilled("E10", "D", 3, "2026-12-07T22:00:00Z")
+        ));
+        // Nothing without a channel id is matched.
+        let mut nobody = backfilled("E11", "C", 3, "2026-12-07T22:00:00Z");
+        nobody.user.id = None;
+        assert!(new(&mut s, nobody));
+    }
+
+    #[test]
+    fn test_super_chats_never_match_and_never_count() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let mut t = super_chat("T1", "A", 5, "2026-12-07T20:00:00Z");
+        t.test = true;
+        assert!(new(&mut s, t));
+        // The real one isn't swallowed by the test event, and a test twin doesn't vanish.
+        assert!(new(
+            &mut s,
+            backfilled("E1", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        let mut t2 = super_chat("T2", "A", 5, "2026-12-07T20:00:00Z");
+        t2.test = true;
+        assert!(new(&mut s, t2));
+        assert_eq!(super_chats(&s), (1, 500), "only the real one counts");
+        assert_eq!(s.session().unwrap().events.len(), 3);
+    }
+
+    #[test]
+    fn a_backfilled_super_chat_from_before_the_session_is_an_earlier_streams() {
+        let d = TempDir::new();
+        let mut s = Store::open(&d.0).unwrap();
+        // Opened 2026-12-07T20:00:00Z.
+        s.open_session(1_796_673_600_000).unwrap();
+        assert!(!new(
+            &mut s,
+            backfilled("OLD", "A", 5, "2026-12-07T19:59:59Z")
+        ));
+        assert!(new(
+            &mut s,
+            backfilled("NEW", "A", 5, "2026-12-07T20:00:00Z")
+        ));
+        // The live chat has no such bound: its backlog is this broadcast's.
+        assert!(new(
+            &mut s,
+            super_chat("L1", "B", 5, "2026-12-07T19:59:00Z")
+        ));
+        assert_eq!(super_chats(&s), (2, 1000));
     }
 }
