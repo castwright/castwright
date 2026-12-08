@@ -1,0 +1,961 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
+# Castwright plugin API, v1
+
+A plugin is a separate program that adds to Castwright: chat, stream events, browser
+sources, desk docks, and actions the desk and the Stream Deck can call. duplexchat is the
+first one. This document is the contract between the engine, plugins and the clients
+that manage them. The JSON Schemas in [`schemas/plugin/v1/`](../schemas/plugin/v1/) are
+the machine-readable half of it.
+
+**One rule shapes all of it: the stream stays up.** A plugin is a process the engine can
+kill. A plugin that hangs, crashes or floods the API can't stall program output.
+
+**Licence.** This document and the schemas are MIT OR Apache-2.0
+([`LICENSE-plugin-api`](LICENSE-plugin-api), [`schemas/plugin/LICENSE`](../schemas/plugin/LICENSE)),
+so a plugin under any licence can copy them or generate types from them. The engine is
+AGPL-3.0, and that doesn't change. A plugin talks to it over a socket and never links
+against it. Don't depend on an engine crate, `castwright-api` included. (#242)
+
+**Status.** This is v1 as agreed in #231 on 2026-12-07. The engine side is built by
+#233–#239, the conformance suite by #240 and the Stream Deck key by #241. Until those
+land, this document is ahead of the code. Where they disagree, fix whichever is wrong,
+in the same PR.
+
+Words used here:
+
+- **Engine**: `castwright-engine`, the headless process with the API.
+- **Plugin**: a program that connects with a *plugin token* and says `plugin.hello`.
+- **Client**: anything else on the API with a token: the booth (desk), the tablet page,
+  the Stream Deck, overlay pages.
+- **Provider**: whoever the engine takes chat, events or counts from for one platform.
+  That's the engine itself, a plugin, or nobody.
+
+## Contents
+
+1. [Process model](#1-process-model)
+2. [The manifest](#2-the-manifest)
+3. [Scopes and tokens](#3-scopes-and-tokens)
+4. [Connecting: `plugin.hello`](#4-connecting-pluginhello)
+5. [Lifecycle](#5-lifecycle)
+6. [Managing plugins: `plugins.*`](#6-managing-plugins-plugins)
+7. [Actions](#7-actions)
+8. [The chat stream](#8-the-chat-stream)
+9. [Stream events from a plugin](#9-stream-events-from-a-plugin)
+10. [Providers](#10-providers)
+11. [`plugin://` URLs](#11-plugin-urls)
+12. [Stream info](#12-stream-info)
+13. [Versioning](#13-versioning)
+14. [Schemas and the CI check](#14-schemas-and-the-ci-check)
+15. [Not in v1](#15-not-in-v1)
+
+## 1. Process model
+
+**Out of process only.** A plugin is its own program, in any language. It talks to the
+engine over the API the desk uses: JSON frames on the `/ws` WebSocket, plus HTTP for a few
+things. Nothing loads into the engine. In-process kinds (WGSL filters, WASM) may come
+later, with their own permission and licence decision. The manifest's `kind` field is
+reserved for them.
+
+A plugin runs one of two ways:
+
+- **Managed.** The engine starts it from the manifest's `[run]`, watches it, restarts it
+  when it dies, and stops it on exit.
+- **Attached.** It's already running (a systemd unit, a launchd agent, something you started
+  by hand) and connects with a token made for it. The engine tracks the connection but
+  doesn't own the process. This is how the bench moves duplexchat over without touching
+  `multichat.service` on day one.
+
+Both kinds need a manifest. An attach-only plugin leaves out `[run]`. A managed plugin
+can also attach: if it's running when the engine starts, and connects first, the engine
+treats it as attached until it goes away.
+
+### What a managed plugin gets
+
+The engine starts `[run].command` with `[run].args`, in the plugin's folder, in its own
+process group (a kill-on-close Job Object on Windows), with these in its environment:
+
+| Variable | Value |
+|---|---|
+| `CASTWRIGHT_API` | The engine's base URL, e.g. `http://127.0.0.1:4466`. The WebSocket is `<CASTWRIGHT_API>/ws`. |
+| `CASTWRIGHT_PLUGIN_ID` | The plugin's id. |
+| `CASTWRIGHT_PLUGIN_TOKEN_FILE` | The path of a file holding its token, mode 0600, under the engine's runtime dir. A fresh token every start. The file is deleted, and the token revoked, when the plugin stops. |
+| `CASTWRIGHT_PLUGIN_API` | The plugin API majors the engine supports, comma-separated, e.g. `1`. |
+
+**A token never goes on a command line, in an environment variable or in a log.** Read the
+file, then forget the path if you like. Send the token as `Authorization: Bearer <token>`.
+The API also accepts `?token=` for browsers, but a plugin can set headers, so use the
+header.
+
+stdout and stderr go to a per-plugin rotating log in the engine's state dir. The plugin
+manager shows it (`plugins.log`). Don't print secrets.
+
+### Frames
+
+The same as every other `/ws` client:
+
+```text
+→ {"id": 1, "method": "chat.get", "params": {"limit": 50}}
+← {"id": 1, "result": {"messages": [...]}}
+← {"id": 2, "error": {"code": 403, "message": "…"}}
+← {"event": "chat.message", "data": {...}}
+```
+
+An error's `code` is the HTTP status the same call gets over HTTP. `id` is the caller's,
+echoed back. The engine sends events whenever it likes, in between results.
+
+## 2. The manifest
+
+Each plugin is a folder under `<config>/castwright/plugins/<id>/` holding a
+`castwright-plugin.toml`. `<config>` is the OS's config dir: `~/.config` on Linux,
+`~/Library/Application Support` on macOS, `%APPDATA%` on Windows. The folder's name must
+be the manifest's `id`.
+
+This is duplexchat's:
+
+```toml schema=manifest.schema.json
+id = "duplexchat"
+name = "duplexchat"
+version = "1.4.0"
+api = "1"
+licence = "MIT"
+homepage = "https://github.com/IamMrCupp/duplexchat"
+description = "Twitch and YouTube chat in one feed."
+
+permissions = [
+  "chat:publish",
+  "events:publish:twitch",
+  "events:publish:youtube",
+  "state:read",
+  "data:write:own",
+  "actions:provide",
+  "sources:provide",
+  "docks:provide",
+]
+
+[run]
+command = "duplexchat"
+args = ["--castwright"]
+health = "/healthz"
+
+[provides]
+sources = [{ id = "overlay", name = "Chat overlay", path = "/overlay", size = [450, 700] }]
+docks = [{ id = "dock", name = "Chat", path = "/dock" }]
+actions = [
+  { id = "chat.send", name = "Send to chat", params = "schemas/chat-send.json" },
+  { id = "chat.clear", name = "Clear chat" },
+  { id = "chat.target", name = "Reply target", params = "schemas/chat-target.json" },
+]
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `id` | yes | `[a-z0-9][a-z0-9-]*`, at most 40 characters, unique on the machine. `engine` and `off` are taken. |
+| `name` | yes | Shown in the plugin manager. |
+| `version` | yes | The plugin's own semver. Unrelated to `api`. |
+| `api` | yes | The plugin API major it speaks: `"1"`. |
+| `permissions` | yes | The scopes it may ever hold (section 3). Can be empty. |
+| `kind` | no | `"process"`, the only v1 kind and the default. |
+| `licence` | no | An SPDX expression, shown in the plugin manager. |
+| `homepage`, `description` | no | Shown in the plugin manager. |
+| `[run]` | no | `command`, `args`, `health`. Without it the plugin is attach-only. `command` is a path relative to the folder, an absolute path, or a bare name looked up in the folder and then on `PATH`. `health` is an HTTP path on the plugin's `base_url` that answers 2xx while it's well. |
+| `[provides]` | no | `sources`, `docks` and `actions` it can offer. Each needs its matching `*:provide` permission. A source's `size` is its default `[width, height]`. An action's `params` is a JSON Schema file, relative to the folder. Without one, the action takes no params. |
+
+**Discovery.** The engine scans the plugins folder at start and on `plugins.rescan`. A
+folder without a manifest is ignored. A bad manifest shows up as `invalid`, with the reason,
+and never stops the engine starting. Two folders claiming one id are both `invalid`. The
+engine ignores keys it doesn't know, with a warning, so a manifest written for a later v1
+still loads. The schema is stricter and refuses unknown keys, which catches typos in CI.
+
+**Nothing runs until it's enabled.** A new plugin is `found`. Enabling it shows the
+person its permissions, like a phone's install prompt. What they approve is saved in the
+engine config:
+
+```toml schema=none
+[plugins.duplexchat]
+enabled = true
+granted = ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
+           "actions:provide", "sources:provide", "docks:provide"]
+```
+
+The grant is what was approved, intersected with the manifest. It can be less than the
+manifest asks for, and here it leaves out `events:publish:twitch` because the engine is the
+Twitch events provider. A plugin works with what it was given. Calls outside the grant get
+403.
+
+**The manifest is the ceiling.** When a rescan finds a manifest asking for a scope the
+grant doesn't hold, the plugin goes to `needs-approval` and is stopped until someone
+approves the new list. A manifest that asks for less just shrinks the grant. At runtime
+a plugin can offer less than its manifest says, never more.
+
+## 3. Scopes and tokens
+
+Every WebSocket method and HTTP route needs one scope. A token carries a set of scopes,
+and a call outside the set gets 403. **The tables below are normative.** #233 makes the
+code match them, and a test there fails for any method or route without an entry. A new
+method or route adds its row here in the same PR.
+
+### The scopes
+
+| Scope | Allows |
+|---|---|
+| `state:read` | Reading the engine's state: status, program, live, stream info, audio, profiles, themes. |
+| `data:read` | Reading data keys, and watching them. |
+| `data:write:own` | Writing keys under `plugin.<id>.*`, plus the count keys of the slots it provides (section 10). Nothing else. |
+| `chat:publish` | Publishing to the chat stream, for platforms where it's the chat provider. |
+| `chat:read` | Reading the chat stream. |
+| `events:publish:twitch`, `events:publish:youtube`, `events:publish:external` | Publishing stream events for that platform. Twitch and YouTube also need the events slot (section 10). |
+| `events:read` | Reading stream events, totals, goals and credits, the overlay pages, and the active theme's stylesheet. |
+| `actions:provide` | Offering actions and answering `plugin.action`. |
+| `actions:invoke` | Calling any running plugin's actions. |
+| `sources:provide`, `docks:provide` | Offering browser sources and desk docks in `plugin.hello`. |
+| `scenes:switch` | Switching the program scene. |
+| `scenes:edit` | Reading and editing the scene config. |
+| `live:control` | Going live and ending the stream. The plugin manager shows it in red. |
+| `record:control` | Starting and stopping recording. |
+| `stream-info:write` | Setting the title, category and tags. |
+| `audio:write` | Volume, mute and sync offset. |
+| `themes:write` | Checking, installing and switching themes. |
+| `admin` | Everything. Never grantable to a plugin. |
+
+**Never grantable, by anyone: a stream key, a destination URL, or a platform token.** No
+method or route returns one, and none ever will. `admin` holds every scope and still can't
+read them. They stay in the keyring.
+
+### Methods
+
+| Scope | WebSocket methods |
+|---|---|
+| none: a plugin token | `plugin.hello` |
+| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `live.preflight`, `stream-info.get`, `audio.get`, `audio.devices`, `profiles.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active` |
+| `data:read` | `data.get`, `data.watch` |
+| `data:write:own` | `data.set` (inside its prefix and slots; `admin` writes any key) |
+| `chat:publish` | `chat.publish` |
+| `chat:read` | `chat.get` |
+| `events:publish:<platform>` | `stream-events.publish`, `stream-events.remove` (for the platform in the params) |
+| `events:read` | `stream-events.get`, `goals.get`, `credits.get` |
+| `actions:provide` | `plugin.action.result` |
+| `actions:invoke` | `plugins.invoke` |
+| `scenes:switch` | `program.switch` |
+| `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
+| `live:control` | `live.set` |
+| `stream-info:write` | `stream-info.set` |
+| `audio:write` | `audio.set` |
+| `themes:write` | `themes.check`, `themes.install`, `themes.use` |
+| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.get`, `profiles.layout.set`, `stream-type.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `goals.set`, `goals.reset`, `goals.delete`, `credits.roll`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `scene.still`, `program.shm`, `program.shm.release`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set`, and #233's token methods |
+
+`edit.get` is under `scenes:edit` and not `state:read` because the scene config is the whole
+config file. A plugin that wants the scene list reads `catalog.get` or `status.get`.
+
+### HTTP routes
+
+| Scope | Routes |
+|---|---|
+| open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/*`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
+| any valid token | `GET /ws` (each method is then checked as above) |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /live/preflight`, `GET /stream-info`, `GET /audio`, `GET /profiles`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}` (except `active.css`) |
+| `data:read` | `GET /data`, `GET /data/{key}` |
+| `data:write:own` | `POST /data` (inside its prefix and slots) |
+| `chat:read` | `GET /chat` |
+| `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
+| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /stream-events/alerts`, `GET /goals`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
+| `actions:invoke` | `POST /plugins/{id}/actions/{action}` |
+| `scenes:switch` | `POST /program/scene` |
+| `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo` |
+| `live:control` | `POST /live` |
+| `record:control` | `POST /record` |
+| `stream-info:write` | `POST /stream-info` |
+| `audio:write` | `POST /audio/{source}` |
+| `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
+| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `GET /profiles/{profile}/layout`, `PUT /profiles/{profile}/layout`, `POST /stream-type`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /credits/roll`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `GET /scenes/{id}/still`, `GET /preview`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, and #233's token routes |
+
+obs-websocket is separate. It keeps its own password and stays on loopback by default.
+
+### Events
+
+A connection only hears the events its scopes cover. An event not listed here is `admin`.
+
+| Scope | Events |
+|---|---|
+| `state:read` | `program.scene`, `live`, `preflight`, `stream-info`, `status`, `stats`, `audio.strip`, `audio.meters`, `themes.changed`, `themes.active` |
+| `data:read` | `data.changed` (for keys it watches) |
+| `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
+| `events:read` | `stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `goals`, `goals.test`, `credits` |
+| the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
+| `admin` | `hello`, `plugin.state`, `providers`, `scene.edited`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
+
+A plugin connection doesn't get the `hello` snapshot the desk gets. After `plugin.hello` it
+reads what it needs with the `*.get` calls. A plugin with `events:read` gets viewers'
+message text. The overlay token doesn't, unless the page asks with `messages=1`.
+
+### Tokens
+
+- **The API token** the desk, tablet page and Stream Deck use today is an `admin` token.
+  Nothing about them changes.
+- **The overlay token** (#215) is a token with `events:read` and `data:read`, plus two limits
+  only it carries: it reads on-air data keys only, and viewers' message text only with
+  `messages=1`.
+- **A plugin token** is bound to one plugin id and holds that plugin's grant. A managed
+  plugin gets a fresh one each start (section 1). An attached plugin's token is made in the
+  plugin manager, shown once, and kept by the person in the plugin's own config. Changing
+  the grant changes what the token can do, at once.
+- **Other tokens** (a Stream Deck key with only `actions:invoke`, say) are made, listed and
+  revoked by an `admin` token through #233's token API. All of them are stored hashed and
+  never returned after creation.
+
+## 4. Connecting: `plugin.hello`
+
+A plugin opens `<CASTWRIGHT_API>/ws` with its token and sends `plugin.hello` first.
+Anything else before it gets 403. A managed plugin has 10 seconds from being started.
+An attached plugin has 10 seconds from connecting.
+
+```json
+{
+  "id": 1,
+  "method": "plugin.hello",
+  "params": {
+    "id": "duplexchat",
+    "version": "1.4.0",
+    "api": "1",
+    "base_url": "http://127.0.0.1:3131",
+    "provides": {
+      "sources": ["overlay"],
+      "docks": ["dock"],
+      "actions": ["chat.send", "chat.clear", "chat.target"]
+    }
+  }
+}
+```
+
+- `id` and `version` must match its manifest. The token must be the one made for that id.
+- `api` is the major the plugin speaks on this connection: one of `CASTWRIGHT_PLUGIN_API`.
+- `base_url` is where it serves HTTP: its sources, docks and health path. **Loopback only
+  in v1**: `http://127.0.0.1:<port>`, `http://[::1]:<port>` or `http://localhost:<port>`.
+  It's required when it provides a source or a dock, or has a health path.
+- `provides` names entries from the manifest's `[provides]`, by id: what this run offers.
+  A plugin that can't serve its overlay today leaves it out.
+
+The engine answers:
+
+```json result=plugin.hello
+{
+  "id": 1,
+  "result": {
+    "api": "1",
+    "api_versions": ["1"],
+    "engine": { "version": "0.2.0" },
+    "granted": ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
+                "actions:provide", "sources:provide", "docks:provide"],
+    "providing": ["chat.twitch", "chat.youtube"]
+  }
+}
+```
+
+- `granted`: the scopes it holds. Use it to decide what to run. A plugin without
+  `events:publish:youtube` shouldn't bother reading YouTube's paid messages.
+- `providing`: the provider slots it's selected for right now (section 10).
+  `plugin.providers` says when that changes.
+- `api_versions`: every major this engine speaks.
+
+The plugin is then `running`. A refused hello gets an error and the socket is closed. For a
+managed plugin, that counts as a crash.
+
+| Code | Why |
+|---|---|
+| 400 | Params don't fit the schema. |
+| 403 | Not a plugin token, or the token was made for another id. |
+| 409 | `version` isn't the manifest's (rescan). `provides` names something the manifest doesn't, or needs a scope that wasn't granted. The plugin is already connected. The plugin is in `needs-approval` or disabled. |
+| 409 | `api` isn't supported. `error.data.api_versions` lists what is. |
+
+```json
+{
+  "id": 1,
+  "error": {
+    "code": 409,
+    "message": "plugin API 2 isn't supported here; this engine speaks 1",
+    "data": { "api_versions": ["1"] }
+  }
+}
+```
+
+**One connection per plugin.** A second hello for a plugin that's already connected is
+refused, and the first connection stays. A plugin may open other connections for reading
+(`chat.get` from a worker, say) with the same token. They work, as long as the hello'd
+connection is open.
+
+## 5. Lifecycle
+
+| State | Means |
+|---|---|
+| `found` | Its manifest is fine and it isn't enabled. A disabled plugin goes back here. |
+| `invalid` | Its manifest is broken. `reason` says how. |
+| `needs-approval` | Enabled, but its manifest now asks for more than was granted. It stays down until approved. |
+| `enabled` | Enabled and granted. A managed plugin is about to start. An attached plugin is waiting for it to connect, or to reconnect after a disconnect (`reason: "disconnected"`). |
+| `starting` | Managed: started, waiting for `plugin.hello`. |
+| `running` | It said hello and is connected. |
+| `degraded` | Running, but its health check failed once or twice. |
+| `crashed` | Managed: the process exited, its socket closed, it missed 3 health checks in a row, or its hello was refused. It moves on to `backoff` at once. |
+| `backoff` | Managed: waiting to start it again. |
+| `failed` | Managed: 5 crashes in 5 minutes. It stays down until `plugins.restart`. |
+| `stopped` | Stopped on purpose: the engine is exiting, or it's mid-restart. |
+
+```text
+found ──enable──▶ enabled ──spawn──▶ starting ──hello──▶ running ◀──▶ degraded
+  ▲                  ▲                   │                  │
+  └────disable───────┤                   ▼                  ▼
+                     │                crashed ──▶ backoff ──┘ (start again)
+needs-approval ◀─────┘ rescan             │
+                                          └─ 5 in 5 min ─▶ failed
+```
+
+- **Health.** The socket has to stay open. If the manifest has `health`, the engine also
+  GETs `<base_url><health>` every 10 seconds, with a 2-second timeout. One or two misses
+  in a row is `degraded`, and three is a crash. An attached plugin is never restarted, so
+  for one, three misses just closes its socket.
+- **Restart.** The engine's supervisor backoff: 1 s, doubling to 8 s, reset after 30 s up.
+  Five crashes in five minutes is `failed`. A plugin that keeps dying doesn't get to spin.
+- **Stop.** The engine sends `plugin.shutdown`, waits `grace_ms` (2 seconds), then sends
+  SIGTERM, waits 2 seconds more, then SIGKILL. On Windows, after the grace period the Job
+  Object is closed. An attached plugin gets `plugin.shutdown` and then its socket is
+  closed. When the engine exits, plugins stop after the API stops serving, like the
+  engine's other units.
+
+```json
+{ "event": "plugin.shutdown", "data": { "reason": "engine-exit", "grace_ms": 2000 } }
+```
+
+`reason` is `engine-exit`, `disabled`, `restart`, `revoked` (its token or grant was
+withdrawn) or `update` (its manifest changed).
+
+**While a plugin is down, nothing on air notices.** Its browser sources fail the way any
+browser source fails: the fallback slate, then a retry. Its docks say it's down. Its
+actions answer 503. Its provider slots go quiet, with no fallback to another provider
+(section 10). Program output keeps rolling.
+
+## 6. Managing plugins: `plugins.*`
+
+These are for the booth's plugin manager and other `admin` clients. Plugins can't call
+them.
+
+| Method | Params | Does |
+|---|---|---|
+| `plugins.list` | none | Every plugin the engine knows, with its state, grant and what it offers. |
+| `plugins.enable` | `{id, scopes?}` | Enables it and grants `scopes`, intersected with its manifest. |
+| `plugins.disable` | `{id}` | Stops it if it's running and marks it `found`. Keeps the grant. |
+| `plugins.restart` | `{id}` | Stops it and starts it again. Also the way out of `failed`. |
+| `plugins.grant` | `{id, scopes}` | Replaces the grant. A running plugin restarts with the new token. |
+| `plugins.rescan` | none | Reads the plugins folder again and answers like `plugins.list`. |
+| `plugins.log` | `{id, lines?}` | The last lines of its log (200 by default, at most 2000). Tokens are redacted. |
+| `providers.get`, `providers.set` | see section 10 | Who provides what. |
+
+The HTTP mirror is under `/plugins` and `/providers` (section 3).
+
+```json
+{ "id": 7, "method": "plugins.enable", "params": { "id": "duplexchat", "scopes": ["chat:publish", "state:read"] } }
+```
+
+`plugins.list` gives the menus what they need: each running plugin's sources and docks with
+their `plugin://` URLs, and its actions with their params schemas.
+
+```json result=plugins.list
+{
+  "id": 8,
+  "result": {
+    "plugins": [
+      {
+        "id": "duplexchat",
+        "name": "duplexchat",
+        "version": "1.4.0",
+        "licence": "MIT",
+        "mode": "managed",
+        "state": "running",
+        "since": "2026-12-07T19:58:12Z",
+        "permissions": ["chat:publish", "events:publish:twitch", "events:publish:youtube",
+                        "state:read", "data:write:own", "actions:provide",
+                        "sources:provide", "docks:provide"],
+        "granted": ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
+                    "actions:provide", "sources:provide", "docks:provide"],
+        "base_url": "http://127.0.0.1:3131",
+        "providing": ["chat.twitch", "chat.youtube"],
+        "provides": {
+          "sources": [{ "id": "overlay", "name": "Chat overlay", "path": "/overlay",
+                        "size": [450, 700], "url": "plugin://duplexchat/overlay" }],
+          "docks": [{ "id": "dock", "name": "Chat", "path": "/dock", "url": "plugin://duplexchat/dock" }],
+          "actions": [
+            { "id": "chat.clear", "name": "Clear chat" },
+            { "id": "chat.send", "name": "Send to chat",
+              "params": { "type": "object", "required": ["text"],
+                          "properties": { "text": { "type": "string", "maxLength": 500 } } } }
+          ]
+        }
+      },
+      {
+        "id": "echo",
+        "state": "invalid",
+        "reason": "castwright-plugin.toml: `api` must be \"1\"",
+        "since": "2026-12-07T19:58:10Z"
+      }
+    ]
+  }
+}
+```
+
+Every state change goes to `admin` connections as `plugin.state`:
+
+```json
+{
+  "event": "plugin.state",
+  "data": { "id": "duplexchat", "state": "backoff", "reason": "exited with status 2", "since": "2026-12-07T20:14:03Z" }
+}
+```
+
+A `reason` is for a person to read. It never holds a token, a path under the runtime dir,
+or chat text.
+
+## 7. Actions
+
+An action is something a plugin can do when asked: duplexchat's **Send to chat**,
+**Clear chat** and **Reply target**. The manifest declares it, `plugin.hello` offers it,
+and the desk, the tablet page and the Stream Deck call it. The plugin needs no inbound
+port for this. Calls arrive down its own WebSocket.
+
+A client with `actions:invoke` calls:
+
+```json
+{
+  "id": 21,
+  "method": "plugins.invoke",
+  "params": { "plugin": "duplexchat", "action": "chat.send", "params": { "text": "BRB, swapping the board" } }
+}
+```
+
+The engine checks `params` against the action's schema. If it fits, the engine sends the
+plugin:
+
+```json
+{
+  "event": "plugin.action",
+  "data": {
+    "call_id": "c-8f2e",
+    "action": "chat.send",
+    "params": { "text": "BRB, swapping the board" },
+    "timeout_ms": 5000
+  }
+}
+```
+
+The plugin does it and answers with its result. The result can be any JSON it likes, and
+the caller gets it as it was sent:
+
+```json
+{ "id": 9, "method": "plugin.action.result", "params": { "call_id": "c-8f2e", "result": { "sent": 2 } } }
+```
+
+```json result=plugins.invoke
+{ "id": 21, "result": { "result": { "sent": 2 } } }
+```
+
+Or it fails, and the caller gets the plugin's code and message:
+
+```json
+{
+  "id": 9,
+  "method": "plugin.action.result",
+  "params": { "call_id": "c-8f2e", "error": { "code": 502, "message": "YouTube refused the message" } }
+}
+```
+
+What `plugins.invoke` can answer:
+
+| Code | Why |
+|---|---|
+| 200 | The plugin's result. |
+| 400 | `params` don't fit the action's schema. The plugin never sees them. |
+| 404 | No such plugin, or it doesn't offer that action right now. |
+| 503 | The plugin isn't running. |
+| 504 | No answer in 5 seconds, or the plugin disconnected mid-call. A late answer is dropped. |
+| 4xx/5xx | The plugin's own error, passed through. |
+
+Over HTTP it's `POST /plugins/{id}/actions/{action}`, with the params as the body.
+
+## 8. The chat stream
+
+**The engine relays chat. It never reads it.** No IRC, no InnerTube, no live-chat client
+in the engine. A provider (duplexchat, by default) reads chat and publishes it. The engine
+keeps one stream that every client can read: the desk's chat panel, the tablet page, later
+overlays. Replying is the provider's own action (`chat.send`), so the engine never holds a
+sign-in that can write to chat.
+
+### `ChatMessage`
+
+```json schema=chat-message.schema.json
+{
+  "id": "b6f1c0de-5a5e-4f00-9d3b-2f1a7c9e8d11",
+  "at": "2026-12-07T20:15:42.120Z",
+  "platform": "twitch",
+  "channel": "iammrcupp",
+  "user": {
+    "id": "41245072",
+    "login": "solder_fumes",
+    "display": "Solder_Fumes",
+    "color": "#1E90FF",
+    "roles": ["subscriber", "vip"]
+  },
+  "parts": [
+    { "type": "text", "text": "that cap is cooked " },
+    { "type": "emote", "url": "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", "alt": "Kappa" }
+  ],
+  "kind": "chat",
+  "provider": "duplexchat"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The platform's message id. With `platform`, it's what `chat.delete` names. |
+| `at` | When it was sent, RFC 3339, as the platform says. |
+| `platform` | `twitch` or `youtube`. |
+| `channel` | Whose chat: the login on Twitch, the channel id on YouTube. |
+| `user` | `id` and `display` always. `login`, `color` (`#rrggbb`) and `roles` when the platform has them. Known roles: `broadcaster`, `moderator`, `vip`, `subscriber`, `member`, `verified`. |
+| `parts` | The message in order: `{type: "text", text}` and `{type: "emote", url, alt}`. Emote URLs are https. |
+| `kind` | `chat`, `system` (from the platform: a raid notice, a mode change) or `highlight` (highlighted, pinned or paid). |
+| `provider` | The plugin that published it. Set by the engine. |
+
+A Super Chat or a cheer is a stream event (section 9). The provider may also publish its
+chat line as a `highlight`, which is what the chat panel shows.
+
+### Events
+
+`chat.message` (a `ChatMessage`), and three removals:
+
+```json
+{ "event": "chat.delete", "data": { "platform": "twitch", "id": "b6f1c0de-5a5e-4f00-9d3b-2f1a7c9e8d11" } }
+```
+
+```json
+{ "event": "chat.delete-user", "data": { "platform": "youtube", "user": { "id": "UCq3V1Xf0dZ1oD4mJ8m8m8mQ" } } }
+```
+
+```json
+{ "event": "chat.clear", "data": {} }
+```
+
+`chat.delete` is one message, `chat.delete-user` is everything from one user (a ban or a
+timeout), and `chat.clear` is one platform's chat, or every platform's when `platform` is
+left out. Clients drop what they're told to drop, everywhere they show it.
+
+### Publishing
+
+A chat provider publishes exactly the frame clients will hear, as `chat.publish`'s params:
+
+```json
+{
+  "id": 30,
+  "method": "chat.publish",
+  "params": {
+    "event": "chat.message",
+    "data": {
+      "id": "LCC.CjkKGkNKX2E",
+      "at": "2026-12-07T20:16:03Z",
+      "platform": "youtube",
+      "channel": "UCq3V1Xf0dZ1oD4mJ8m8m8mQ",
+      "user": { "id": "UCx9b0zW2c4n6m8p0r2t4v6x", "display": "Flux Pen" },
+      "parts": [{ "type": "text", "text": "is that the 2019 board again?" }],
+      "kind": "chat"
+    }
+  }
+}
+```
+
+```json result=chat.publish
+{ "id": 30, "result": { "accepted": true } }
+```
+
+- Only from the selected chat provider for that platform (section 10). Anyone else gets
+  `{accepted: false, reason: "not-provider"}`. That isn't an error. The message is
+  dropped and counted in `plugin.<id>.dropped`.
+- `chat.clear` without a platform clears only the platforms the caller provides.
+- **Limits:** 2048 bytes of text per message across its parts, 200 parts, 50 messages a
+  second per provider. Over a limit is `accepted: false` (`too-long`, `rate-limit`).
+- The engine sets `provider`, and replaces whatever was sent.
+
+### Reading
+
+```json
+{ "id": 31, "method": "chat.get", "params": { "limit": 50 } }
+```
+
+The last messages, oldest first, at most 200. Over HTTP it's `GET /chat?limit=50`. Then
+listen for `chat.*`.
+
+**The ring is in memory only.** The engine keeps the last 200 messages. It never writes
+chat to disk or to a log, and a restart forgets it.
+
+**On air:** chat text isn't a data key, and no native on-air source shows it. A future
+chat overlay page would be an explicit opt-in, the same rule as stream events' message
+text. A provider's own overlay (duplexchat's `plugin://duplexchat/overlay`) is the
+provider's business: it's a browser source the person chose to put in a scene.
+
+## 9. Stream events from a plugin
+
+Follows, subs, gifts, cheers, Super Chats, raids and donations share one model:
+**`StreamEvent`**, from Phase 2d (#214). Its normative definition is the Rust type in
+[`crates/castwright-core/src/stream_events.rs`](../crates/castwright-core/src/stream_events.rs).
+[`stream-event.schema.json`](../schemas/plugin/v1/stream-event.schema.json) mirrors it, so
+a plugin can generate types without reading AGPL code. CI serializes real `StreamEvent`s
+and checks them against it, so the two can't drift apart unnoticed.
+
+A plugin with `events:publish:<platform>` publishes one:
+
+```json
+{
+  "id": 40,
+  "method": "stream-events.publish",
+  "params": {
+    "platform_id": "LCC.CjkKGkNKX2Fsb2xh",
+    "at": "2026-12-07T20:21:09Z",
+    "platform": "youtube",
+    "kind": "super_chat",
+    "user": { "id": "UCx9b0zW2c4n6m8p0r2t4v6x", "display": "Flux Pen" },
+    "amount": { "micros": 5000000, "currency": "USD" },
+    "usd_cents": 500,
+    "message": "for the flux budget"
+  }
+}
+```
+
+```json result=stream-events.publish
+{ "id": 40, "result": { "accepted": true, "id": 1187 } }
+```
+
+- **Twitch and YouTube events need both the scope and the slot.** The publisher must be the
+  selected events provider for that platform (section 10). Otherwise it gets
+  `accepted: false, reason: "not-provider"`. `external` events (a donation relay, a script)
+  need only `events:publish:external`.
+- The engine checks the event the same way it checks `POST /stream-events`: sizes, an
+  RFC 3339 `at`, an amount that fits the kind. A bad one is a 400.
+- A redelivery, with the same `(platform, platform_id)`, is `accepted: false, reason: "duplicate"`.
+- The engine sets `id`, `gift_of`, `ack`, `hidden` and `message_removed`, and replaces
+  whatever was sent.
+- `POST /stream-events` takes the same body. With a plugin token it follows the same rules.
+  With the `admin` token it keeps today's behaviour: the platform is always `external`.
+
+A moderator's removal, a ban or a deleted message, goes in as `stream-events.remove`, from
+the same provider, with the same shape as the engine's own `Removal`:
+
+```json
+{
+  "id": 41,
+  "method": "stream-events.remove",
+  "params": { "platform": "youtube", "user": { "id": "UCx9b0zW2c4n6m8p0r2t4v6x" }, "event_id": "LCC.CjkKGkNKX2Fsb2xh" }
+}
+```
+
+The rules are #259's and #256's. Leave out `message_id` and `event_id` to hide all of that
+user's events this stream. Give `message_id` to drop one message's text. Give `event_id` to
+hide one event. Clients hear `stream.removed` as they do today.
+
+`stream.event` reaches `events:read` connections with the engine's fields filled in:
+
+```json
+{
+  "event": "stream.event",
+  "data": {
+    "id": 1187,
+    "platform_id": "LCC.CjkKGkNKX2Fsb2xh",
+    "at": "2026-12-07T20:21:09Z",
+    "platform": "youtube",
+    "kind": "super_chat",
+    "user": { "id": "UCx9b0zW2c4n6m8p0r2t4v6x", "display": "Flux Pen" },
+    "amount": { "micros": 5000000, "currency": "USD" },
+    "usd_cents": 500,
+    "message": "for the flux budget"
+  }
+}
+```
+
+## 10. Providers
+
+The engine reads Twitch EventSub (#217) and YouTube's official API (#219). duplexchat sees
+many of the same things: Twitch's `USERNOTICE` subs, raids, gifts and cheers, and YouTube's
+Super Chats and members through InnerTube. Two producers of one sub make a doubled
+leaderboard, and IRC and EventSub don't share ids, so de-duplicating by id can't fix that.
+**So each kind of thing has one provider per platform.**
+
+| Slot | Values | Default |
+|---|---|---|
+| `chat.twitch`, `chat.youtube` | a plugin id or `off` (the engine never reads chat) | `duplexchat` |
+| `events.twitch` | `engine`, a plugin id, or `off` | `engine` (EventSub) |
+| `events.youtube` | `engine`, a plugin id, or `off` | `engine` (official API) |
+| `viewers.twitch`, `viewers.youtube` | `engine`, a plugin id, or `off` | `engine` |
+| `subs.twitch`, `subs.youtube` | `engine`, a plugin id, or `off` | `engine` |
+
+YouTube through duplexchat's InnerTube is the **opt-in fallback** for when the API quota is
+tight: set `events.youtube` and `viewers.youtube` to `duplexchat`. InnerTube is unofficial.
+That's the trade.
+
+They live in the engine config:
+
+```toml schema=none
+[providers]
+chat.twitch = "duplexchat"
+chat.youtube = "duplexchat"
+events.twitch = "engine"
+events.youtube = "engine"
+viewers.youtube = "engine"
+```
+
+- **Anything from a producer that isn't the slot's provider is dropped and counted**
+  (`plugin.<id>.dropped`). For chat and events, that's `accepted: false, reason: "not-provider"`.
+- **Count keys follow the slot.** The `viewers.<platform>` and `subs.<platform>` data keys
+  take writes only from that slot's provider. A plugin holding the slot writes them with
+  `data.set` under `data:write:own`.
+- **No automatic fallback.** When the provider is down, its slots go quiet and
+  `plugin.state` says why. Switching providers mid-stream is how totals get counted twice,
+  so it's a person's decision (`providers.set`), never the engine's.
+- A plugin hears its own slots in `plugin.hello`'s `providing`, and again whenever they
+  change:
+
+```json
+{ "event": "plugin.providers", "data": { "providing": ["chat.twitch", "chat.youtube", "events.youtube"] } }
+```
+
+`providers.get` returns every slot, and `providers.set` takes just the slots it changes and
+answers with all of them. Both are `admin`, and `admin` connections hear `providers` after a
+change.
+
+```json
+{ "id": 50, "method": "providers.set", "params": { "events.youtube": "duplexchat", "viewers.youtube": "duplexchat" } }
+```
+
+```json result=providers.set
+{
+  "id": 50,
+  "result": {
+    "chat.twitch": "duplexchat",
+    "chat.youtube": "duplexchat",
+    "events.twitch": "engine",
+    "events.youtube": "duplexchat",
+    "viewers.twitch": "engine",
+    "viewers.youtube": "duplexchat",
+    "subs.twitch": "engine",
+    "subs.youtube": "engine"
+  }
+}
+```
+
+`providers.set` refuses `engine` for a chat slot, and a plugin id the engine doesn't know,
+with a 400. A slot set to a plugin that's disabled is allowed. It's just quiet.
+
+## 11. `plugin://` URLs
+
+A scene that stores `http://127.0.0.1:3131/overlay` breaks when duplexchat ends up on 3132.
+So scenes and docks store the plugin, not its port:
+
+```text
+plugin://<id>/<path>?<query>
+plugin://duplexchat/overlay?size=22
+```
+
+- The engine resolves it against the plugin's `base_url` from `plugin.hello` when the
+  browser source loads. The path and query pass through as written, so
+  `plugin://duplexchat/overlay?size=22` becomes `http://127.0.0.1:3131/overlay?size=22`.
+- When the plugin comes back on a different `base_url`, every source using it reloads.
+- While the plugin is down, or isn't known, the source fails like any browser source: the
+  fallback slate, then a retry. Program output keeps rolling.
+- **The engine never adds its own token to a plugin URL.** A plugin's pages authenticate
+  however the plugin likes.
+- The booth resolves dock URLs the same way, from `plugins.list`, whose sources and docks
+  carry their `url`. `catalog.get` offers running plugins' sources in the add-source menu.
+- The OBS importer can map `http://127.0.0.1:3131/...` to `plugin://duplexchat/...` when
+  duplexchat is installed (#239, behind a flag).
+
+## 12. Stream info
+
+**The engine owns the title, category and tags** (#88). Two forms writing the same title is
+how titles get clobbered. A plugin that wants to read them asks `stream-info.get` with
+`state:read`. `stream-info:write` exists, but duplexchat's manifest doesn't ask for it, and
+duplexchat's `/info` panel isn't offered as a dock under Castwright. It keeps working
+for OBS.
+
+## 13. Versioning
+
+- **The plugin API has its own version**, apart from the engine's and the plugin's. It's a
+  major number, `"1"`. The manifest's `api` and `plugin.hello`'s `api` name it.
+- **Inside a major, changes are additive only.** A v1 change can add methods, events,
+  optional params, result and event fields, scopes, provider slots and platforms, and
+  values in lists documented as open (roles, `reason`s, slots). It can't remove or rename
+  any of them, change a type, or make an optional param required.
+- **So clients and plugins ignore what they don't know**: unknown fields, unknown events,
+  unknown values in open lists, unknown scope names in `granted`. A plugin that validates
+  the engine's output against these schemas should treat extra fields as fine, which they
+  are. The result and event schemas leave `additionalProperties` open for that reason.
+- **The engine speaks the current major and the one before it.** `plugin.hello`'s answer
+  and `CASTWRIGHT_PLUGIN_API` list them. When v2 ships, v1 keeps working for at least one
+  engine release cycle. A plugin asking for a major the engine doesn't speak is refused with
+  409, plus `api_versions`.
+- **A new major gets a new folder**, `schemas/plugin/v2/`, beside v1. Files under `v1/`
+  only ever change in additive ways.
+- **A plugin's own version is its business.** duplexchat's semver covers duplexchat. A
+  plugin API change never forces a plugin release unless it's a new major, and a plugin
+  adds a new major in its own minor release.
+- **Conformance.** `castwright-plugin-fake` (#240) is a fake engine that runs a scripted
+  suite against a plugin, with no GPU, GStreamer or real engine, and exits non-zero on a
+  failure. A plugin's CI can run it. It's MIT OR Apache-2.0, like this spec.
+
+## 14. Schemas and the CI check
+
+Everything is in [`schemas/plugin/v1/`](../schemas/plugin/v1/), in JSON Schema 2020-12.
+[`index.json`](../schemas/plugin/v1/index.json) maps every method to its params and result
+schemas and every event to its data schema, for code generators.
+
+| File | Checks |
+|---|---|
+| `manifest.schema.json` | `castwright-plugin.toml`, as JSON |
+| `scope.schema.json` | One grantable scope |
+| `plugin-hello.schema.json` / `plugin-hello-result.schema.json` | `plugin.hello` and its answer |
+| `plugin-state.schema.json` | `plugin.state` |
+| `plugin-shutdown.schema.json`, `plugin-providers.schema.json` | `plugin.shutdown`, `plugin.providers` |
+| `plugin-action.schema.json` | `plugin.action`, and `plugin.action.result` under `$defs/result` |
+| `plugins-invoke.schema.json` | `plugins.invoke` and its result |
+| `plugins-admin.schema.json` | the other `plugins.*`, and `providers.*` |
+| `chat-message.schema.json` | `ChatMessage` |
+| `chat-event.schema.json` | `chat.*` events, and `chat.publish`'s params |
+| `chat-get.schema.json` | `chat.get` and its result |
+| `stream-event.schema.json` | `StreamEvent` (#214), and `Removal` under `$defs/removal` |
+| `publish-result.schema.json` | What `chat.publish`, `stream-events.publish` and `stream-events.remove` answer |
+| `error.schema.json` | The `error` of an error frame |
+
+**Every example in this document is checked in CI**
+(`crates/castwright-core/tests/plugin_api_spec.rs`):
+
+- A ` ```json ` block that is a call frame is checked against its method's params schema.
+  An event frame is checked against its event's data schema. An error frame is checked
+  against `error.schema.json`.
+- A result frame is tagged ` ```json result=<method> ` and checked against that method's
+  result schema.
+- Anything else names its schema: ` ```json schema=<file> ` or ` ```toml schema=<file> `.
+  TOML is converted to JSON first. `schema=none` marks a block that isn't the API's (the
+  engine's own config, above).
+- An untagged JSON block that isn't a frame fails the test, and so does a method or event
+  missing from `index.json`. So does a method or event in `index.json` that this document
+  never mentions.
+
+The same test checks that the Rust `StreamEvent` and `Removal` serialize into JSON that
+`stream-event.schema.json` accepts.
+
+## 15. Not in v1
+
+Deliberately left out, so nothing here pretends to cover them:
+
+- **In-process plugins** (WGSL filters, WASM). They'll be new `kind`s, with their own
+  permission and licence decision.
+- **Plugins on another machine.** `base_url` is loopback only. A LAN plugin needs a story
+  for TLS and for tokens crossing the network first.
+- **A plugin's own config UI and storage.** A plugin keeps its settings itself, and its
+  dock is where it edits them. There's no `config` section in the manifest and no state dir
+  handed to the plugin yet.
+- **Chat replies, badges, pinned messages and polls** in `ChatMessage`. Additive later.
+- **Dependencies between plugins**, and plugin-to-plugin events beyond `plugins.invoke`.
+- **Distribution**: a plugin index, signatures, auto-update. Installing is putting a folder
+  in place.

@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugins-admin.schema.json",
+  "title": "plugins.* and providers.* (admin)",
+  "description": "Params and results of the plugin manager's methods. Each is under $defs; index.json says which is which.",
+  "$defs": {
+    "empty": { "type": "object", "maxProperties": 0 },
+    "id": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": { "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" } }
+    },
+    "enable": {
+      "description": "Enable a plugin. scopes is what the person approved; the grant is that, intersected with the manifest. Without scopes, the plugin's current grant stands (a first enable without it grants nothing).",
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+        "scopes": { "$ref": "#/$defs/scopes" }
+      }
+    },
+    "grant": {
+      "description": "Replace a plugin's grant. A running plugin is restarted so its token matches.",
+      "type": "object",
+      "required": ["id", "scopes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+        "scopes": { "$ref": "#/$defs/scopes" }
+      }
+    },
+    "scopes": {
+      "type": "array",
+      "items": { "$ref": "scope.schema.json" },
+      "uniqueItems": true
+    },
+    "log": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+        "lines": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 200 }
+      }
+    },
+    "log-result": {
+      "type": "object",
+      "required": ["lines"],
+      "properties": {
+        "lines": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "list-result": {
+      "type": "object",
+      "required": ["plugins"],
+      "properties": {
+        "plugins": { "type": "array", "items": { "$ref": "#/$defs/plugin" } }
+      }
+    },
+    "plugin": {
+      "description": "One plugin as the plugin manager sees it. For an invalid manifest only id, state, reason and since are certain.",
+      "type": "object",
+      "required": ["id", "state", "since"],
+      "properties": {
+        "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+        "state": { "$ref": "plugin-state.schema.json#/$defs/state" },
+        "reason": { "type": "string" },
+        "since": { "type": "string", "format": "date-time" },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "licence": { "type": "string" },
+        "homepage": { "type": "string" },
+        "mode": { "enum": ["managed", "attached"] },
+        "permissions": {
+          "description": "What the manifest asks for.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "granted": {
+          "description": "What it holds.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "base_url": { "type": "string" },
+        "providing": {
+          "type": "array",
+          "items": { "$ref": "plugin-hello-result.schema.json#/$defs/slot" }
+        },
+        "provides": {
+          "description": "What it offers right now: the manifest's entries named in its plugin.hello. Empty while it isn't running. Each source and dock carries its plugin:// url; each action carries its params schema, inlined.",
+          "type": "object",
+          "properties": {
+            "sources": {
+              "type": "array",
+              "items": { "type": "object", "required": ["id", "name", "url"] }
+            },
+            "docks": { "type": "array", "items": { "type": "object", "required": ["id", "name", "url"] } },
+            "actions": { "type": "array", "items": { "type": "object", "required": ["id", "name"] } }
+          }
+        }
+      }
+    },
+    "providers": {
+      "description": "providers.get's result and providers.set's params: slot → \"engine\", a plugin id, or \"off\". set takes only the slots it changes.",
+      "type": "object",
+      "propertyNames": { "$ref": "plugin-hello-result.schema.json#/$defs/slot" },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+      }
+    }
+  }
+}

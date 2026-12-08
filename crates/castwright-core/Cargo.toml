@@ -23,5 +23,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
+# The plugin API spec check (#232): every JSON example in docs/plugin-api.md against its schema.
+boon = "0.6"
 pretty_assertions = "1.4.1"
 proptest = { version = "1", default-features = false, features = ["std"] }

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugin-state.schema.json",
+  "title": "plugin.state event data",
+  "description": "A plugin's lifecycle state changed. Also each entry's state fields in plugins.list.",
+  "type": "object",
+  "required": ["id", "state", "since"],
+  "properties": {
+    "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+    "state": { "$ref": "#/$defs/state" },
+    "reason": {
+      "description": "Why, in words for a person. Never a token, a path under the runtime dir, or chat text.",
+      "type": "string",
+      "maxLength": 300
+    },
+    "since": { "type": "string", "format": "date-time" }
+  },
+  "$defs": {
+    "state": {
+      "enum": [
+        "found",
+        "invalid",
+        "needs-approval",
+        "enabled",
+        "starting",
+        "running",
+        "degraded",
+        "crashed",
+        "backoff",
+        "failed",
+        "stopped"
+      ]
+    }
+  }
+}

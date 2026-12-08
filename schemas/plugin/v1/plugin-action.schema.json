@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugin-action.schema.json",
+  "title": "plugin.action event data",
+  "description": "The engine asks the plugin to run one of its actions. The plugin answers with plugin.action.result within timeout_ms.",
+  "type": "object",
+  "required": ["call_id", "action", "params", "timeout_ms"],
+  "properties": {
+    "call_id": {
+      "description": "Opaque. Echo it back in plugin.action.result.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "action": { "$ref": "manifest.schema.json#/$defs/item_id" },
+    "params": {
+      "description": "Already checked against the action's params schema. {} when it takes none."
+    },
+    "timeout_ms": { "type": "integer", "minimum": 1 }
+  },
+  "$defs": {
+    "result": {
+      "title": "plugin.action.result params",
+      "description": "The plugin's answer: a result or an error, never both.",
+      "type": "object",
+      "required": ["call_id"],
+      "properties": {
+        "call_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "result": {},
+        "error": { "$ref": "error.schema.json" }
+      },
+      "oneOf": [{ "required": ["result"] }, { "required": ["error"] }]
+    }
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/chat-message.schema.json",
+  "title": "ChatMessage",
+  "description": "One chat message, normalized across platforms. Clients ignore fields they don't know. The engine also limits a message to 2048 bytes of text across all its parts, which a schema can't say.",
+  "type": "object",
+  "required": ["id", "at", "platform", "channel", "user", "parts", "kind"],
+  "properties": {
+    "id": {
+      "description": "The platform's own message id. With platform, what chat.delete names.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "at": {
+      "description": "When it was sent, as the platform reports it (RFC 3339).",
+      "type": "string",
+      "format": "date-time"
+    },
+    "platform": { "$ref": "#/$defs/platform" },
+    "channel": {
+      "description": "Whose chat: the channel login on Twitch, the channel id on YouTube.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "user": { "$ref": "#/$defs/user" },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": {
+        "oneOf": [{ "$ref": "#/$defs/text" }, { "$ref": "#/$defs/emote" }]
+      }
+    },
+    "kind": {
+      "description": "chat: an ordinary message. system: from the platform (a raid notice, a mode change). highlight: a highlighted, pinned or paid message.",
+      "enum": ["chat", "system", "highlight"]
+    },
+    "provider": {
+      "description": "The plugin id that published it. Set by the engine; whatever a provider sends is replaced.",
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "platform": {
+      "description": "Platforms with chat in v1. A later v1 may add more; clients skip messages from a platform they don't know.",
+      "enum": ["twitch", "youtube"]
+    },
+    "user": {
+      "type": "object",
+      "required": ["id", "display"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "login": { "type": "string", "maxLength": 100 },
+        "display": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "color": {
+          "description": "The name colour the user picked, if the platform has one.",
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "roles": {
+          "description": "Known values: broadcaster, moderator, vip, subscriber, member, verified. Clients ignore ones they don't know.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+          "uniqueItems": true,
+          "maxItems": 16
+        }
+      }
+    },
+    "text": {
+      "type": "object",
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "text" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2048 }
+      }
+    },
+    "emote": {
+      "type": "object",
+      "required": ["type", "url", "alt"],
+      "properties": {
+        "type": { "const": "emote" },
+        "url": {
+          "description": "An image URL. https only: a client may load it on another machine.",
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "maxLength": 500
+        },
+        "alt": {
+          "description": "The emote's code or name, shown where images aren't.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugin-providers.schema.json",
+  "title": "plugin.providers event data",
+  "description": "Sent to a plugin when the provider slots it's selected for change. The full list each time, not a diff.",
+  "type": "object",
+  "required": ["providing"],
+  "properties": {
+    "providing": {
+      "type": "array",
+      "items": { "$ref": "plugin-hello-result.schema.json#/$defs/slot" },
+      "uniqueItems": true
+    }
+  }
+}

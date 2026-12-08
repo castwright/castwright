@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/chat-event.schema.json",
+  "title": "chat.* events",
+  "description": "The chat stream's events, as {event, data}. The engine sends these to chat:read connections, and a provider sends the same shape as chat.publish's params.",
+  "type": "object",
+  "required": ["event", "data"],
+  "oneOf": [
+    {
+      "properties": {
+        "event": { "const": "chat.message" },
+        "data": { "$ref": "chat-message.schema.json" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "chat.delete" },
+        "data": { "$ref": "#/$defs/delete" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "chat.delete-user" },
+        "data": { "$ref": "#/$defs/delete-user" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "chat.clear" },
+        "data": { "$ref": "#/$defs/clear" }
+      }
+    }
+  ],
+  "$defs": {
+    "delete": {
+      "description": "One message is gone (a moderator deleted it).",
+      "type": "object",
+      "required": ["platform", "id"],
+      "properties": {
+        "platform": { "$ref": "chat-message.schema.json#/$defs/platform" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "delete-user": {
+      "description": "Every message from one user is gone (a ban or a timeout).",
+      "type": "object",
+      "required": ["platform", "user"],
+      "properties": {
+        "platform": { "$ref": "chat-message.schema.json#/$defs/platform" },
+        "user": {
+          "type": "object",
+          "required": ["id"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+            "login": { "type": "string", "maxLength": 100 }
+          }
+        }
+      }
+    },
+    "clear": {
+      "description": "Chat was cleared: one platform's, or every platform's when platform is absent.",
+      "type": "object",
+      "properties": {
+        "platform": { "$ref": "chat-message.schema.json#/$defs/platform" }
+      }
+    }
+  }
+}

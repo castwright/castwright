@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/stream-event.schema.json",
+  "title": "StreamEvent",
+  "description": "A follow, sub, gift, cheer, Super Chat, raid or donation, in one shape for every platform (#214). The normative definition is StreamEvent in crates/castwright-core/src/stream_events.rs; this schema mirrors it so plugins can generate types without reading AGPL code, and CI checks the two agree. Fields marked 'set by the engine' are replaced whatever a producer sends.",
+  "type": "object",
+  "required": ["at", "platform", "kind"],
+  "properties": {
+    "id": {
+      "description": "The engine's id. Set by the engine.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "platform_id": {
+      "description": "The platform's own id for the event; redeliveries with the same (platform, platform_id) are dropped.",
+      "type": "string",
+      "maxLength": 200
+    },
+    "at": { "type": "string", "format": "date-time" },
+    "platform": { "enum": ["twitch", "youtube", "external"] },
+    "kind": {
+      "enum": [
+        "follow",
+        "sub",
+        "resub",
+        "gift",
+        "cheer",
+        "super_chat",
+        "super_sticker",
+        "member",
+        "member_milestone",
+        "member_gift",
+        "raid",
+        "redemption",
+        "hype_train",
+        "charity",
+        "donation"
+      ]
+    },
+    "user": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100 },
+        "login": { "type": "string", "maxLength": 100 },
+        "display": { "type": "string", "maxLength": 100 },
+        "anonymous": { "type": "boolean" }
+      }
+    },
+    "amount": {
+      "oneOf": [
+        { "$ref": "#/$defs/money" },
+        { "$ref": "#/$defs/bits" },
+        { "$ref": "#/$defs/subs" },
+        { "$ref": "#/$defs/viewers" },
+        { "$ref": "#/$defs/hype_train" }
+      ]
+    },
+    "usd_cents": {
+      "description": "A rough value in US cents, for goals and sorting only.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "message": {
+      "description": "The viewer's own words. Off air unless an overlay opts in.",
+      "type": "string",
+      "maxLength": 1000
+    },
+    "gifter_total": { "type": "integer", "minimum": 0 },
+    "gifted": {
+      "description": "A sub or member someone else gifted to user (#254).",
+      "type": "boolean"
+    },
+    "gift_platform_id": { "type": "string", "maxLength": 200 },
+    "gift_of": { "description": "Set by the engine.", "type": "integer", "minimum": 0 },
+    "test": { "type": "boolean" },
+    "ack": { "description": "Set by the engine.", "type": "boolean" },
+    "hidden": { "description": "Set by the engine.", "type": "boolean" },
+    "message_removed": { "description": "Set by the engine.", "type": "boolean" }
+  },
+  "allOf": [
+    {
+      "description": "Only a sub or a member can be gifted.",
+      "if": {
+        "anyOf": [
+          { "required": ["gifted"], "properties": { "gifted": { "const": true } } },
+          { "required": ["gift_platform_id"] }
+        ]
+      },
+      "then": { "properties": { "kind": { "enum": ["sub", "member"] } } }
+    },
+    {
+      "description": "gift_platform_id needs gifted: true.",
+      "if": { "required": ["gift_platform_id"] },
+      "then": { "required": ["gifted"], "properties": { "gifted": { "const": true } } }
+    },
+    {
+      "description": "The amount fits the kind.",
+      "if": { "required": ["amount"] },
+      "then": {
+        "oneOf": [
+          {
+            "properties": { "kind": { "const": "cheer" }, "amount": { "$ref": "#/$defs/bits" } }
+          },
+          {
+            "properties": {
+              "kind": { "enum": ["super_chat", "super_sticker", "donation", "charity"] },
+              "amount": { "$ref": "#/$defs/money" }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": ["sub", "resub", "gift", "member", "member_milestone", "member_gift"]
+              },
+              "amount": { "$ref": "#/$defs/subs", "properties": { "count": { "minimum": 1 } } }
+            }
+          },
+          {
+            "properties": {
+              "kind": { "enum": ["raid", "hype_train"] },
+              "amount": { "$ref": "#/$defs/viewers" }
+            }
+          },
+          {
+            "properties": {
+              "kind": { "const": "hype_train" },
+              "amount": { "$ref": "#/$defs/hype_train" }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "money": {
+      "description": "Millionths of the currency's unit (YouTube's amountMicros). No conversion between currencies.",
+      "type": "object",
+      "required": ["micros", "currency"],
+      "properties": {
+        "micros": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Za-z]{3}$" }
+      }
+    },
+    "bits": {
+      "type": "object",
+      "required": ["bits"],
+      "properties": { "bits": { "type": "integer", "minimum": 0 } },
+      "not": { "required": ["micros"] }
+    },
+    "subs": {
+      "description": "How many subs or memberships, and the tier or level name if the platform gives one.",
+      "type": "object",
+      "required": ["count"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "tier": { "type": "string" }
+      },
+      "not": { "anyOf": [{ "required": ["micros"] }, { "required": ["bits"] }] }
+    },
+    "viewers": {
+      "type": "object",
+      "required": ["viewers"],
+      "properties": { "viewers": { "type": "integer", "minimum": 0 } },
+      "not": {
+        "anyOf": [{ "required": ["micros"] }, { "required": ["bits"] }, { "required": ["count"] }]
+      }
+    },
+    "hype_train": {
+      "type": "object",
+      "required": ["level", "total"],
+      "properties": {
+        "level": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "goal": { "type": "integer", "minimum": 0 },
+        "ended": { "type": "boolean" }
+      },
+      "not": {
+        "anyOf": [
+          { "required": ["micros"] },
+          { "required": ["bits"] },
+          { "required": ["count"] },
+          { "required": ["viewers"] }
+        ]
+      }
+    },
+    "removal": {
+      "title": "Removal",
+      "description": "stream-events.remove params: a moderator took a user, one message or one event away (#259, #256). Removal in stream_events.rs is normative.",
+      "type": "object",
+      "required": ["platform", "user"],
+      "properties": {
+        "platform": { "enum": ["twitch", "youtube", "external"] },
+        "user": { "$ref": "#/properties/user" },
+        "message_id": { "type": "string", "maxLength": 200 },
+        "event_id": { "type": "string", "maxLength": 200 }
+      }
+    }
+  }
+}

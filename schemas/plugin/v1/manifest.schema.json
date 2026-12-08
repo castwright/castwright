@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/manifest.schema.json",
+  "title": "castwright-plugin.toml",
+  "description": "A plugin's manifest, as JSON (the file itself is TOML). A manifest that passes this schema loads on every v1 engine. The engine ignores keys it doesn't know, with a warning, so a manifest written for a later v1 still loads on an earlier one.",
+  "type": "object",
+  "required": ["id", "name", "version", "api", "permissions"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "$ref": "#/$defs/plugin_id" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "version": {
+      "description": "The plugin's own version (semver). It has nothing to do with `api`.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)([-+][0-9A-Za-z.+-]+)?$"
+    },
+    "api": {
+      "description": "The plugin API major the plugin speaks, as a string.",
+      "const": "1"
+    },
+    "kind": {
+      "description": "Reserved for later in-process kinds (WGSL filters, WASM). v1 has one.",
+      "enum": ["process"],
+      "default": "process"
+    },
+    "description": { "type": "string", "maxLength": 300 },
+    "licence": {
+      "description": "SPDX expression, shown in the plugin manager.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "homepage": { "type": "string", "format": "uri", "pattern": "^https?://" },
+    "permissions": {
+      "description": "The ceiling: what the plugin may ever be granted. It may use less, never more.",
+      "type": "array",
+      "items": { "$ref": "scope.schema.json" },
+      "uniqueItems": true
+    },
+    "run": {
+      "description": "How the engine starts the plugin. Omit it for an attach-only plugin.",
+      "type": "object",
+      "required": ["command"],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "A path relative to the plugin's folder, an absolute path, or a bare name looked up in the plugin's folder and then on PATH.",
+          "type": "string",
+          "minLength": 1
+        },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "health": {
+          "description": "An HTTP path on the plugin's base_url that answers 2xx while it's healthy.",
+          "$ref": "#/$defs/path"
+        }
+      }
+    },
+    "provides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sources": { "type": "array", "items": { "$ref": "#/$defs/source" } },
+        "docks": { "type": "array", "items": { "$ref": "#/$defs/dock" } },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/action" } }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "required": ["provides"], "properties": { "provides": { "required": ["sources"], "properties": { "sources": { "minItems": 1 } } } } },
+      "then": { "properties": { "permissions": { "contains": { "const": "sources:provide" } } } }
+    },
+    {
+      "if": { "required": ["provides"], "properties": { "provides": { "required": ["docks"], "properties": { "docks": { "minItems": 1 } } } } },
+      "then": { "properties": { "permissions": { "contains": { "const": "docks:provide" } } } }
+    },
+    {
+      "if": { "required": ["provides"], "properties": { "provides": { "required": ["actions"], "properties": { "actions": { "minItems": 1 } } } } },
+      "then": { "properties": { "permissions": { "contains": { "const": "actions:provide" } } } }
+    }
+  ],
+  "$defs": {
+    "plugin_id": {
+      "description": "Unique on the machine. `engine` and `off` are taken: they're provider values.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+      "not": { "enum": ["engine", "off"] }
+    },
+    "item_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,39}$" },
+    "path": { "type": "string", "pattern": "^/[^\\s#]*$", "maxLength": 200 },
+    "source": {
+      "type": "object",
+      "required": ["id", "name", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/item_id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "path": { "$ref": "#/$defs/path" },
+        "size": {
+          "description": "The source's default size in pixels, [width, height].",
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 1, "maximum": 7680 },
+            { "type": "integer", "minimum": 1, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        }
+      }
+    },
+    "dock": {
+      "type": "object",
+      "required": ["id", "name", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/item_id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "path": { "$ref": "#/$defs/path" }
+      }
+    },
+    "action": {
+      "type": "object",
+      "required": ["id", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/item_id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 300 },
+        "params": {
+          "description": "A JSON Schema file for the action's params, relative to the plugin's folder. No file means the action takes no params.",
+          "type": "string",
+          "pattern": "^[^/][^\\\\]*\\.json$"
+        }
+      }
+    }
+  }
+}

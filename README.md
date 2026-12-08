@@ -61,7 +61,7 @@ CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off 
 
 ## License
 
-Castwright is [AGPL-3.0-or-later](LICENSE), with an [additional permission](LICENSE-NDI-EXCEPTION.md) for use with the NDI® runtime. The plugin SDK will be MIT OR Apache-2.0 once it exists.
+Castwright is [AGPL-3.0-or-later](LICENSE), with an [additional permission](LICENSE-NDI-EXCEPTION.md) for use with the NDI® runtime. The [plugin API spec](docs/plugin-api.md) and its [JSON Schemas](schemas/plugin/v1/) are MIT OR Apache-2.0, and so will the plugin SDK be, so plugins can be under any licence.
 
 Contributions need a DCO sign-off (`git commit -s`). There's no CLA.
 

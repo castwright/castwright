@@ -1,0 +1,73 @@
+{
+  "description": "Plugin API v1: which schema checks each method's params and result and each event's data, for code generators and for the doc's own CI check. Paths are relative to this folder. null means no payload ({} or absent). See docs/plugin-api.md.",
+  "api": "1",
+  "frame": {
+    "error": "error.schema.json"
+  },
+  "methods": {
+    "plugin.hello": {
+      "params": "plugin-hello.schema.json",
+      "result": "plugin-hello-result.schema.json"
+    },
+    "plugin.action.result": {
+      "params": "plugin-action.schema.json#/$defs/result",
+      "result": null
+    },
+    "chat.publish": {
+      "params": "chat-event.schema.json",
+      "result": "publish-result.schema.json"
+    },
+    "chat.get": {
+      "params": "chat-get.schema.json",
+      "result": "chat-get.schema.json#/$defs/result"
+    },
+    "stream-events.publish": {
+      "params": "stream-event.schema.json",
+      "result": "publish-result.schema.json"
+    },
+    "stream-events.remove": {
+      "params": "stream-event.schema.json#/$defs/removal",
+      "result": "publish-result.schema.json"
+    },
+    "plugins.invoke": {
+      "params": "plugins-invoke.schema.json",
+      "result": "plugins-invoke.schema.json#/$defs/result"
+    },
+    "plugins.list": {
+      "params": null,
+      "result": "plugins-admin.schema.json#/$defs/list-result"
+    },
+    "plugins.enable": { "params": "plugins-admin.schema.json#/$defs/enable", "result": null },
+    "plugins.disable": { "params": "plugins-admin.schema.json#/$defs/id", "result": null },
+    "plugins.restart": { "params": "plugins-admin.schema.json#/$defs/id", "result": null },
+    "plugins.grant": { "params": "plugins-admin.schema.json#/$defs/grant", "result": null },
+    "plugins.rescan": {
+      "params": null,
+      "result": "plugins-admin.schema.json#/$defs/list-result"
+    },
+    "plugins.log": {
+      "params": "plugins-admin.schema.json#/$defs/log",
+      "result": "plugins-admin.schema.json#/$defs/log-result"
+    },
+    "providers.get": {
+      "params": null,
+      "result": "plugins-admin.schema.json#/$defs/providers"
+    },
+    "providers.set": {
+      "params": "plugins-admin.schema.json#/$defs/providers",
+      "result": "plugins-admin.schema.json#/$defs/providers"
+    }
+  },
+  "events": {
+    "plugin.action": "plugin-action.schema.json",
+    "plugin.shutdown": "plugin-shutdown.schema.json",
+    "plugin.providers": "plugin-providers.schema.json",
+    "plugin.state": "plugin-state.schema.json",
+    "providers": "plugins-admin.schema.json#/$defs/providers",
+    "chat.message": "chat-message.schema.json",
+    "chat.delete": "chat-event.schema.json#/$defs/delete",
+    "chat.delete-user": "chat-event.schema.json#/$defs/delete-user",
+    "chat.clear": "chat-event.schema.json#/$defs/clear",
+    "stream.event": "stream-event.schema.json"
+  }
+}

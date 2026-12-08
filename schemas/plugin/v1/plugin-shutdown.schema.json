@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugin-shutdown.schema.json",
+  "title": "plugin.shutdown event data",
+  "description": "The engine is about to stop the plugin. A managed plugin gets SIGTERM after grace_ms, then SIGKILL; an attached one has its socket closed.",
+  "type": "object",
+  "required": ["reason", "grace_ms"],
+  "properties": {
+    "reason": { "enum": ["engine-exit", "disabled", "restart", "revoked", "update"] },
+    "grace_ms": { "type": "integer", "minimum": 0 }
+  }
+}
