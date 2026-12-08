@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugin-hello.schema.json",
+  "title": "plugin.hello params",
+  "description": "The first call a plugin makes on its WebSocket. Within 10 s of connecting for a managed plugin.",
+  "type": "object",
+  "required": ["id", "version", "api"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "description": "Must match the manifest's id and the id the token was made for.",
+      "$ref": "manifest.schema.json#/$defs/plugin_id"
+    },
+    "version": {
+      "description": "Must match the manifest's version.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "api": {
+      "description": "The plugin API major this connection speaks. One of the engine's api_versions.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "base_url": {
+      "description": "Where the plugin serves HTTP: its sources, docks and health path. Loopback only in v1. Required when it provides sources or docks, or its manifest has a health path.",
+      "type": "string",
+      "format": "uri",
+      "pattern": "^http://(127\\.0\\.0\\.1|\\[::1\\]|localhost)(:[0-9]{1,5})?/?$"
+    },
+    "provides": {
+      "description": "Ids of the manifest's sources, docks and actions that this run offers. A subset of the manifest; omitted lists mean none.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sources": { "$ref": "#/$defs/ids" },
+        "docks": { "$ref": "#/$defs/ids" },
+        "actions": { "$ref": "#/$defs/ids" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["provides"],
+        "properties": {
+          "provides": {
+            "anyOf": [
+              { "required": ["sources"], "properties": { "sources": { "minItems": 1 } } },
+              { "required": ["docks"], "properties": { "docks": { "minItems": 1 } } }
+            ]
+          }
+        }
+      },
+      "then": { "required": ["base_url"] }
+    }
+  ],
+  "$defs": {
+    "ids": {
+      "type": "array",
+      "items": { "$ref": "manifest.schema.json#/$defs/item_id" },
+      "uniqueItems": true
+    }
+  }
+}

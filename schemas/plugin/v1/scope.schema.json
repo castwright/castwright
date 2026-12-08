@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/scope.schema.json",
+  "title": "Scope",
+  "description": "A scope a plugin can ask for in its manifest. The table in docs/plugin-api.md says what each one allows. `admin` exists but is never grantable to a plugin, so it isn't here.",
+  "type": "string",
+  "enum": [
+    "state:read",
+    "data:read",
+    "data:write:own",
+    "chat:publish",
+    "chat:read",
+    "events:publish:twitch",
+    "events:publish:youtube",
+    "events:publish:external",
+    "events:read",
+    "actions:provide",
+    "actions:invoke",
+    "sources:provide",
+    "docks:provide",
+    "scenes:switch",
+    "scenes:edit",
+    "live:control",
+    "record:control",
+    "stream-info:write",
+    "audio:write",
+    "themes:write"
+  ]
+}

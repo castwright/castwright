@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/publish-result.schema.json",
+  "title": "Publish result",
+  "description": "What chat.publish, stream-events.publish and stream-events.remove answer. A well-formed item the engine won't take isn't an error: it's accepted: false with a reason, and counted in plugin.<id>.dropped. Malformed params are a 400.",
+  "type": "object",
+  "required": ["accepted"],
+  "properties": {
+    "accepted": { "type": "boolean" },
+    "reason": {
+      "description": "Why it wasn't taken. Known values: not-provider, rate-limit, too-long, duplicate. Clients treat unknown ones as a drop.",
+      "type": "string"
+    },
+    "id": {
+      "description": "stream-events.publish only: the engine's id for the event.",
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "if": { "properties": { "accepted": { "const": false } } },
+  "then": { "required": ["reason"] }
+}

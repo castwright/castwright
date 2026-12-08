@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugins-invoke.schema.json",
+  "title": "plugins.invoke params",
+  "description": "Call a plugin's action. The engine checks params against the action's own schema, forwards it as plugin.action and returns the plugin's result.",
+  "type": "object",
+  "required": ["plugin", "action"],
+  "additionalProperties": false,
+  "properties": {
+    "plugin": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+    "action": { "$ref": "manifest.schema.json#/$defs/item_id" },
+    "params": {
+      "description": "Whatever the action's params schema allows. Absent means {}."
+    }
+  },
+  "$defs": {
+    "actions-result": {
+      "title": "plugins.actions result",
+      "description": "What an actions:invoke client can call: running plugins and their actions, nothing else about them.",
+      "type": "object",
+      "required": ["plugins"],
+      "properties": {
+        "plugins": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "actions"],
+            "properties": {
+              "id": { "$ref": "manifest.schema.json#/$defs/plugin_id" },
+              "name": { "type": "string" },
+              "actions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "name"],
+                  "properties": {
+                    "id": { "$ref": "manifest.schema.json#/$defs/item_id" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "params": {
+                      "description": "The action's params schema, inlined. Absent when it takes none.",
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "result": {
+      "description": "The plugin's own result, passed through as it sent it.",
+      "type": "object",
+      "required": ["result"],
+      "properties": {
+        "result": {}
+      }
+    }
+  }
+}

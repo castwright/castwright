@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/plugin-hello-result.schema.json",
+  "title": "plugin.hello result",
+  "description": "The engine's answer to plugin.hello. Clients ignore fields they don't know.",
+  "type": "object",
+  "required": ["api", "api_versions", "engine", "granted", "providing"],
+  "properties": {
+    "api": {
+      "description": "The major this connection now speaks: the one the plugin asked for.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "api_versions": {
+      "description": "Every major this engine supports: the current one and the one before it.",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "engine": {
+      "type": "object",
+      "required": ["version"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "granted": {
+      "description": "The scopes this token holds. Unknown scope names (from a later v1) are fine to ignore.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/scope_name" },
+      "uniqueItems": true
+    },
+    "providing": {
+      "description": "The provider slots this plugin is selected for right now. plugin.providers says when that changes.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/slot" },
+      "uniqueItems": true
+    }
+  },
+  "$defs": {
+    "scope_name": { "type": "string", "pattern": "^[a-z][a-z-]*(:[a-z][a-z-]*)*$" },
+    "slot": {
+      "description": "<kind>.<platform>. Later v1 releases may add kinds or platforms.",
+      "type": "string",
+      "pattern": "^[a-z][a-z-]*\\.[a-z][a-z-]*$"
+    }
+  }
+}
