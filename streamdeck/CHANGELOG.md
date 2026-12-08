@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/castwright/castwright/compare/streamdeck-v0.1.1...streamdeck-v0.1.2) (2026-12-08)
+
+
+### Features
+
+* **streamdeck:** hit list, alert box and data value keys ([66bd4d0](https://github.com/castwright/castwright/commit/66bd4d0368036f851aa4aea72f8782de68c76816))
+* **streamdeck:** hit list, alert box and data value keys ([f2e496f](https://github.com/castwright/castwright/commit/f2e496ffccdd34bd11209e0d4d53380a93af1e90))
+
 ## [0.1.1](https://github.com/castwright/castwright/compare/streamdeck-v0.1.0...streamdeck-v0.1.1) (2026-12-05)
 
 
