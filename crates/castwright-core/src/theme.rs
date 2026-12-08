@@ -31,6 +31,20 @@
 //!
 //! Each token becomes a `--cw-*` CSS variable on `:root` ([`token_var`]). `css` is a top-level
 //! key, so it goes before the first `[table]`.
+//!
+//! **Fonts and images** (#177) ship in a `.cwtheme` package ([`crate::theme_pack`]): the theme
+//! file plus `fonts/` and `images/`. A theme names its fonts in `[[faces]]` and the engine
+//! writes the `@font-face` rules; its CSS may use `url(images/<file>)` for its own images.
+//! Both are refused unless the file is really in the theme, so nothing is ever fetched from
+//! elsewhere:
+//!
+//! ```toml
+//! [[faces]]
+//! family = "Plex"           # then use it: [fonts] ui = ["Plex", "sans-serif"]
+//! src = "fonts/plex.woff2"
+//! weight = 400              # optional: 1-1000, "normal" or "bold"
+//! style = "normal"          # optional: normal or italic
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -92,6 +106,8 @@ pub const EXTENSION: &str = ".cwtheme.toml";
 pub const RESERVED_IDS: &[&str] = &["active"];
 /// The file in the themes folder that names the active theme (the one overlays wear).
 pub const ACTIVE_FILE: &str = ".active";
+/// The most `[[faces]]` a theme may declare.
+pub const MAX_FACES: usize = 16;
 
 const BUILTIN: &[(&str, &str)] = &[
     ("dark", include_str!("../../../themes/dark.cwtheme.toml")),
@@ -153,6 +169,31 @@ struct Raw {
     radii: BTreeMap<String, String>,
     #[serde(default)]
     spacing: BTreeMap<String, String>,
+    #[serde(default)]
+    faces: Vec<RawFace>,
+}
+
+/// One `[[faces]]` entry, as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFace {
+    family: String,
+    src: String,
+    #[serde(default)]
+    weight: Option<toml::Value>,
+    #[serde(default)]
+    style: Option<String>,
+}
+
+/// A font the theme carries, checked: the engine writes its `@font-face` rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Face {
+    /// The family name, as written (unquoted).
+    pub family: String,
+    /// The font's path in the theme, `fonts/<file>`.
+    pub src: String,
+    pub weight: String,
+    pub style: String,
 }
 
 /// Who made a theme and what it's for.
@@ -175,6 +216,10 @@ pub struct Theme {
     pub vars: BTreeMap<String, String>,
     /// The sanitised extra CSS, if any.
     pub css: Option<String>,
+    /// The fonts it carries (`[[faces]]`).
+    pub faces: Vec<Face>,
+    /// The files it carries, `fonts/<file>` and `images/<file>`, sorted.
+    pub assets: Vec<String>,
 }
 
 /// The CSS variable a token sets, or `None` for a token that doesn't exist.
@@ -204,8 +249,15 @@ pub fn valid_id(id: &str) -> bool {
         && !id.starts_with('-')
 }
 
-/// Parse and check a theme file. Every problem is reported, not just the first.
+/// Parse and check a theme file that carries no fonts or images. Every problem is reported,
+/// not just the first.
 pub fn parse(id: &str, text: &str) -> Result<Theme, Vec<String>> {
+    parse_with(id, text, &[])
+}
+
+/// Parse and check a theme file whose package holds `assets` (`fonts/<file>` and
+/// `images/<file>`): its `[[faces]]` and `url(images/…)` may name those, and nothing else.
+pub fn parse_with(id: &str, text: &str, assets: &[String]) -> Result<Theme, Vec<String>> {
     let mut problems = Vec::new();
     if !valid_id(id) {
         problems.push(format!(
@@ -275,9 +327,20 @@ pub fn parse(id: &str, text: &str) -> Result<Theme, Vec<String>> {
         token("spacing", k, check_length(v));
     }
 
+    if raw.faces.len() > MAX_FACES {
+        problems.push(format!("more than {MAX_FACES} `[[faces]]`"));
+    }
+    let mut faces = Vec::new();
+    for (i, f) in raw.faces.iter().enumerate() {
+        match check_face(f, assets) {
+            Ok(face) => faces.push(face),
+            Err(why) => problems.push(format!("`faces[{i}]`: {why}")),
+        }
+    }
+
     let css = match raw.css.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(css) => match check_css(css) {
+        Some(css) => match check_css_with(css, assets) {
             Ok(()) => Some(css.to_string()),
             Err(why) => {
                 problems.extend(why.into_iter().map(|w| format!("`css`: {w}")));
@@ -301,6 +364,64 @@ pub fn parse(id: &str, text: &str) -> Result<Theme, Vec<String>> {
         },
         vars,
         css,
+        faces,
+        assets: {
+            let mut a = assets.to_vec();
+            a.sort();
+            a.dedup();
+            a
+        },
+    })
+}
+
+/// Does `src` look like it points off the machine?
+fn remote(src: &str) -> bool {
+    let s = src.trim();
+    s.contains(':') || s.starts_with("//")
+}
+
+fn check_face(f: &RawFace, assets: &[String]) -> Result<Face, String> {
+    let family = f.family.trim();
+    let quoted = check_fonts(&[family.to_string()])?;
+    if !quoted.starts_with('"') {
+        return Err(format!("`{family}` is a generic family: name the font"));
+    }
+    let src = f.src.trim();
+    if remote(src) {
+        return Err(format!(
+            "`{src}` is remote: ship the font in the theme's `fonts/` folder"
+        ));
+    }
+    if !src.starts_with("fonts/") || !assets.iter().any(|a| a == src) {
+        return Err(format!(
+            "`{src}` isn't one of the theme's fonts (`fonts/<file>`)"
+        ));
+    }
+    let weight = match &f.weight {
+        None => "normal".to_string(),
+        Some(toml::Value::Integer(n)) if (1..=1000).contains(n) => n.to_string(),
+        Some(toml::Value::String(w)) if matches!(w.trim(), "normal" | "bold") => {
+            w.trim().to_string()
+        }
+        Some(toml::Value::String(w))
+            if w.trim()
+                .parse::<u16>()
+                .is_ok_and(|n| (1..=1000).contains(&n)) =>
+        {
+            w.trim().to_string()
+        }
+        Some(w) => return Err(format!("weight `{w}` won't do: 1-1000, normal or bold")),
+    };
+    let style = match f.style.as_deref().map(str::trim) {
+        None | Some("normal") => "normal",
+        Some("italic") => "italic",
+        Some(s) => return Err(format!("style `{s}` won't do: normal or italic")),
+    };
+    Ok(Face {
+        family: family.to_string(),
+        src: src.to_string(),
+        weight,
+        style: style.to_string(),
     })
 }
 
@@ -414,6 +535,26 @@ pub fn check_fonts(families: &[String]) -> Result<String, String> {
 
 /// Check a theme's extra CSS. It's styling only: nothing that fetches, runs or escapes.
 pub fn check_css(css: &str) -> Result<(), Vec<String>> {
+    check_css_with(css, &[])
+}
+
+/// What a `url(` at the start of `rest` holds: the text up to its `)`, without whitespace or
+/// quotes, and how many bytes the whole `url(…)` takes. `None` without a closing `)`.
+fn url_arg(rest: &str) -> Option<(&str, usize)> {
+    let inner = &rest[4..];
+    let close = inner.find(')')?;
+    let arg = inner[..close].trim();
+    let arg = arg
+        .strip_prefix('"')
+        .and_then(|a| a.strip_suffix('"'))
+        .or_else(|| arg.strip_prefix('\'').and_then(|a| a.strip_suffix('\'')))
+        .unwrap_or(arg);
+    Some((arg, 4 + close + 1))
+}
+
+/// [`check_css`] for a theme that carries `assets`: `url(images/<file>)` may name its own
+/// images too.
+pub fn check_css_with(css: &str, assets: &[String]) -> Result<(), Vec<String>> {
     let mut why = Vec::new();
     if css.len() > MAX_CSS {
         why.push(format!("more than {} KiB", MAX_CSS / 1024));
@@ -456,12 +597,18 @@ pub fn check_css(css: &str) -> Result<(), Vec<String>> {
         let mut rest = text.as_str();
         while let Some(at) = rest.find("url(") {
             let arg = rest[at + 4..].trim_start().trim_start_matches(['"', '\'']);
-            let ok = ["png", "jpeg", "jpg", "gif", "webp"].iter().any(|t| {
+            let data = ["png", "jpeg", "jpg", "gif", "webp"].iter().any(|t| {
                 arg.starts_with(&format!("data:image/{t};"))
                     || arg.starts_with(&format!("data:image/{t},"))
             });
-            if !ok {
-                why.push("`url(` may only hold a data:image/png, jpeg, gif or webp".into());
+            let own = url_arg(&rest[at..])
+                .is_some_and(|(a, _)| a.starts_with("images/") && assets.iter().any(|x| x == a));
+            if !data && !own {
+                why.push(
+                    "`url(` may only hold a data:image/png, jpeg, gif or webp, or one of the \
+                     theme's own images (`images/<file>`)"
+                        .into(),
+                );
                 break;
             }
             rest = &rest[at + 4..];
@@ -514,24 +661,72 @@ impl Theme {
         vars
     }
 
-    /// The theme as a stylesheet: every `--cw-*` variable on `:root` (tokens it leaves out
-    /// come from its base), then its extra CSS.
+    /// Where the engine serves one of this theme's files (`fonts/<file>`, `images/<file>`).
+    pub fn asset_url(&self, asset: &str) -> String {
+        format!("/themes/{}/{asset}", self.id)
+    }
+
+    /// The theme as a stylesheet: an `@font-face` rule per font it carries, every `--cw-*`
+    /// variable on `:root` (tokens it leaves out come from its base), then its extra CSS with
+    /// its own images pointed at where the engine serves them.
     pub fn to_css(&self) -> String {
         let vars = self.all_vars();
         let mut out = format!(
-            "/* Castwright theme `{}` ({}) */\n:root {{\n  color-scheme: {};\n",
+            "/* Castwright theme `{}` ({}) */\n",
             self.id,
             self.meta.base.as_str(),
-            self.meta.base.as_str()
         );
+        for f in &self.faces {
+            out.push_str(&format!(
+                "@font-face {{ font-family: \"{}\"; src: url(\"{}\") format(\"{}\"); \
+                 font-weight: {}; font-style: {}; font-display: swap; }}\n",
+                f.family,
+                self.asset_url(&f.src),
+                crate::theme_pack::font_format(&f.src).unwrap_or("woff2"),
+                f.weight,
+                f.style
+            ));
+        }
+        out.push_str(&format!(
+            ":root {{\n  color-scheme: {};\n",
+            self.meta.base.as_str()
+        ));
         for (k, v) in &vars {
             out.push_str(&format!("  {k}: {v};\n"));
         }
         out.push_str("}\n");
         if let Some(css) = &self.css {
-            out.push_str(css);
+            out.push_str(&self.point_urls(css));
             out.push('\n');
         }
+        out
+    }
+
+    /// `css` with each `url(images/<file>)` naming one of the theme's own images rewritten
+    /// to where the engine serves it. Everything else is left as written.
+    fn point_urls(&self, css: &str) -> String {
+        if self.assets.is_empty() {
+            return css.to_string();
+        }
+        // ASCII lowercasing keeps every byte where it was, so offsets carry over.
+        let lower = css.to_ascii_lowercase();
+        let mut out = String::with_capacity(css.len());
+        let mut from = 0;
+        let mut at = 0;
+        while let Some(i) = lower[at..].find("url(") {
+            let start = at + i;
+            // Matched on the lowercased text, as the check does.
+            match url_arg(&lower[start..]) {
+                Some((arg, len)) if self.assets.iter().any(|a| a == arg) => {
+                    out.push_str(&css[from..start]);
+                    out.push_str(&format!("url(\"{}\")", self.asset_url(arg)));
+                    from = start + len;
+                    at = from;
+                }
+                _ => at = start + 4,
+            }
+        }
+        out.push_str(&css[from..]);
         out
     }
 }
@@ -550,6 +745,8 @@ pub struct Entry {
     pub base: Option<String>,
     /// The file as written, for export and the desk's editor. `None` when it couldn't be read.
     pub source: Option<String>,
+    /// The fonts and images installed with it, `fonts/<file>` and `images/<file>`.
+    pub assets: Vec<String>,
 }
 
 /// What `GET /themes` lists for one theme.
@@ -571,10 +768,20 @@ pub struct Listing {
     pub valid: bool,
     /// Why it isn't valid; empty when it is.
     pub problems: Vec<String>,
+    /// The fonts and images it carries (`fonts/<file>`, `images/<file>`). A theme with any
+    /// exports as a `.cwtheme` package.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<String>,
 }
 
 impl Entry {
-    fn from_text(id: &str, text: &str, builtin: bool, path: Option<PathBuf>) -> Self {
+    fn from_text(
+        id: &str,
+        text: &str,
+        builtin: bool,
+        path: Option<PathBuf>,
+        assets: Vec<String>,
+    ) -> Self {
         let loose: Option<toml::Table> = toml::from_str(text).ok();
         let field = |k: &str| {
             loose
@@ -590,8 +797,9 @@ impl Entry {
             name: field("name"),
             author: field("author"),
             base: field("base"),
-            theme: parse(id, text),
+            theme: parse_with(id, text, &assets),
             source: Some(text.to_string()),
+            assets,
         }
     }
 
@@ -605,6 +813,7 @@ impl Entry {
             author: None,
             base: None,
             source: None,
+            assets: Vec::new(),
         }
     }
 
@@ -621,6 +830,7 @@ impl Entry {
                 builtin: self.builtin,
                 valid: true,
                 problems: Vec::new(),
+                assets: self.assets.clone(),
             },
             Err(problems) => Listing {
                 id: self.id.clone(),
@@ -633,6 +843,7 @@ impl Entry {
                 builtin: self.builtin,
                 valid: false,
                 problems: problems.clone(),
+                assets: self.assets.clone(),
             },
         }
     }
@@ -643,7 +854,7 @@ impl Entry {
 pub fn load(user_dir: Option<&Path>) -> Vec<Entry> {
     let mut out: Vec<Entry> = BUILTIN
         .iter()
-        .map(|(id, text)| Entry::from_text(id, text, true, None))
+        .map(|(id, text)| Entry::from_text(id, text, true, None, Vec::new()))
         .collect();
     let Some(dir) = user_dir else { return out };
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -683,7 +894,10 @@ pub fn load(user_dir: Option<&Path>) -> Vec<Entry> {
                 format!("the file is bigger than {} KiB", MAX_FILE / 1024),
             ),
             Ok(_) => match std::fs::read_to_string(&path) {
-                Ok(text) => Entry::from_text(&id, &text, false, Some(path)),
+                Ok(text) => {
+                    let assets = crate::theme_pack::assets_in(dir, &id);
+                    Entry::from_text(&id, &text, false, Some(path), assets)
+                }
                 Err(e) => Entry::broken(&id, path, format!("can't read it: {e}")),
             },
             Err(e) => Entry::broken(&id, path, format!("can't read it: {e}")),
@@ -722,6 +936,11 @@ pub fn is_builtin(id: &str) -> bool {
 /// Check a theme someone wants to add (a dropped file, a URL, the desk's editor) by the same
 /// rules [`load`] applies to the themes folder: the size cap, a free id, and [`parse`].
 pub fn check_import(id: &str, text: &str) -> Result<Theme, Vec<String>> {
+    check_import_with(id, text, &[])
+}
+
+/// [`check_import`] for a theme that carries `assets` (`fonts/<file>`, `images/<file>`).
+pub fn check_import_with(id: &str, text: &str, assets: &[String]) -> Result<Theme, Vec<String>> {
     if text.len() as u64 > MAX_FILE {
         return Err(vec![format!(
             "the file is bigger than {} KiB",
@@ -736,7 +955,7 @@ pub fn check_import(id: &str, text: &str) -> Result<Theme, Vec<String>> {
     } else if RESERVED_IDS.contains(&id) {
         problems.push(format!("`{id}` is a reserved name: pick another id"));
     }
-    match parse(id, text) {
+    match parse_with(id, text, assets) {
         Ok(t) if problems.is_empty() => Ok(t),
         Ok(_) => Err(problems),
         Err(p) => {
@@ -817,9 +1036,19 @@ impl std::fmt::Display for InstallError {
 
 /// Save a checked theme as `<dir>/<id>.cwtheme.toml`, written whole (a temporary file, then a
 /// rename) so the folder never holds half a theme. The text is saved exactly as given, once
-/// [`check_import`] passes it.
+/// [`check_import`] passes it. Fonts and images already installed with that id stay, and the
+/// theme is checked against them: this is how an edit to a packaged theme is saved.
 pub fn install(dir: &Path, id: &str, text: &str, replace: bool) -> Result<Theme, InstallError> {
-    let theme = check_import(id, text).map_err(InstallError::Invalid)?;
+    let assets = crate::theme_pack::assets_in(dir, id);
+    let theme = check_import_with(id, text, &assets).map_err(InstallError::Invalid)?;
+    room_for(dir, id, replace)?;
+    write_whole(dir, id, text)?;
+    Ok(theme)
+}
+
+/// May a theme be saved as `id`? Not over one that's there unless `replace`, and not past
+/// [`MAX_USER_THEMES`].
+pub(crate) fn room_for(dir: &Path, id: &str, replace: bool) -> Result<(), InstallError> {
     let path = dir.join(format!("{id}{EXTENSION}"));
     let exists = path.exists();
     if exists && !replace {
@@ -837,6 +1066,12 @@ pub fn install(dir: &Path, id: &str, text: &str, replace: bool) -> Result<Theme,
             return Err(InstallError::Full);
         }
     }
+    Ok(())
+}
+
+/// Write `<dir>/<id>.cwtheme.toml` whole: a temporary file, then a rename.
+pub(crate) fn write_whole(dir: &Path, id: &str, text: &str) -> Result<(), InstallError> {
+    let path = dir.join(format!("{id}{EXTENSION}"));
     let io = |e: std::io::Error| InstallError::Io(e.to_string());
     std::fs::create_dir_all(dir).map_err(io)?;
     let tmp = dir.join(format!(".{id}{EXTENSION}.part"));
@@ -845,7 +1080,7 @@ pub fn install(dir: &Path, id: &str, text: &str, replace: bool) -> Result<Theme,
         let _ = std::fs::remove_file(&tmp);
         io(e)
     })?;
-    Ok(theme)
+    Ok(())
 }
 
 #[cfg(test)]

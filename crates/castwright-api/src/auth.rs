@@ -3,7 +3,8 @@
 //! where they can't set headers (a browser's WebSocket). `/health` and the control page itself
 //! are open; the page reads the token from its URL fragment, which browsers never send. So
 //! are the overlay pages' scripts and stylesheets (`/overlays/assets/`): built in, the same
-//! for everyone, no secrets.
+//! for everyone, no secrets. And a theme's own fonts and images (`/themes/<id>/fonts/…`,
+//! `/themes/<id>/images/…`, #177), which a stylesheet fetches without the token.
 //!
 //! **The overlay token** (#215) is a second, read-only token for overlay pages and browser
 //! sources. It reads stream events (`GET /stream-events`, `GET /stream-events/totals`), on-air
@@ -28,6 +29,20 @@ fn is_open(path: &str) -> bool {
         || path == "/"
         || path.starts_with("/ui/")
         || path.starts_with("/overlays/assets/")
+        || theme_asset(path)
+}
+
+/// `/themes/<id>/fonts/<file>` or `/themes/<id>/images/<file>`: a theme's own fonts and
+/// images (#177). Open because a stylesheet's `url()` and `@font-face` can't carry the token;
+/// they're fonts and pictures the streamer chose to wear on stream, no secrets.
+fn theme_asset(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/themes/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 3
+        && castwright_core::theme_pack::FOLDERS.contains(&parts[1])
+        && !parts.iter().any(|p| p.is_empty())
 }
 
 /// The token a request carries, if any.
