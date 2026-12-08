@@ -2,7 +2,7 @@
 // What each key shows for an engine state. Every face handles "not online" first, so no key can
 // show a live, lit or recording state while the engine isn't vouching for it.
 
-import { type EngineState, sceneName, troubled } from "../engine/model.js";
+import { type EngineState, type HitEvent, nextUp, sceneName, troubled } from "../engine/model.js";
 import { C, type Face, clip, db, elapsed } from "./face.js";
 
 /** The face for any key while the engine isn't online. */
@@ -179,4 +179,101 @@ export function profile(s: EngineState, id?: string, label?: string): Face {
   if (id && p.id === s.profiles.active) return { bg: C.green, fg: "#fff", lines: [name, "ACTIVE"] };
   if (s.live || s.recording) return { bg: C.off, fg: C.dim, lines: [name, "OFF AIR", "FIRST"] };
   return { bg: C.off, fg: C.text, lines: [id ? "PROFILE" : "NEXT", name] };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stream events: the hit list, the alert box and data channel values (#228).
+
+const KINDS: Record<string, string> = {
+  follow: "FOLLOW",
+  sub: "SUB",
+  resub: "RESUB",
+  member: "MEMBER",
+  member_milestone: "MEMBER",
+  gift: "GIFT",
+  member_gift: "GIFT",
+  cheer: "BITS",
+  super_chat: "SUPER CHAT",
+  super_sticker: "STICKER",
+  donation: "TIP",
+  charity: "CHARITY",
+  raid: "RAID",
+  redemption: "REWARD",
+  hype_train: "HYPE TRAIN",
+};
+
+/** Money in a currency's own unit, from the engine's millionths. */
+function money(micros: number, currency: string): string {
+  const v = micros / 1_000_000;
+  const sym: Record<string, string> = { USD: "$", CAD: "$", AUD: "$", EUR: "€", GBP: "£", JPY: "¥" };
+  const n = Number.isInteger(v) ? String(v) : v.toFixed(2);
+  return sym[currency] ? `${sym[currency]}${n}` : `${n} ${currency}`;
+}
+
+/** What an event was, short enough for a key: `BITS 100`, `GIFT ×5`, `$5`, `RAID 42`. */
+export function what(e: Pick<HitEvent, "kind" | "amount">): string {
+  const a = e.amount ?? {};
+  const kind = KINDS[e.kind] ?? e.kind.toUpperCase();
+  if (typeof a.micros === "number" && typeof a.currency === "string") return money(a.micros, a.currency);
+  if (typeof a.bits === "number") return `${kind} ${a.bits}`;
+  if (typeof a.viewers === "number") return `${kind} ${a.viewers}`;
+  if (typeof a.count === "number" && a.count > 1) return `${kind} ×${a.count}`;
+  if (typeof a.level === "number") return `${kind} ${a.level}`;
+  return kind;
+}
+
+/** "Next on the hit list": the oldest event not ticked off, and how many are left. */
+export function hitList(s: EngineState, pending = false): Face {
+  if (s.conn !== "online") return notOnline(s, "HIT LIST");
+  if (s.session === undefined && s.events.length === 0) return { bg: C.off, fg: C.dim, lines: ["HIT LIST", "OFF AIR"] };
+  const { next, left } = nextUp(s);
+  if (!next) return { bg: C.off, fg: C.text, lines: ["HIT LIST", "ALL DONE"], border: C.green };
+  return {
+    bg: pending ? C.grey : C.off,
+    fg: C.text,
+    lines: [clip(next.user, 12), what(next), `${left} LEFT${next.test ? " · TEST" : ""}`],
+    border: next.test ? C.grey : C.amber,
+  };
+}
+
+export type AlertMode = "pause" | "skip";
+
+/** The alert box: hold and let go of the queue, or skip the alert on screen. */
+export function alerts(s: EngineState, mode: AlertMode): Face {
+  const top = mode === "skip" ? "SKIP" : "ALERTS";
+  if (s.conn !== "online") return notOnline(s, top);
+  const q = s.alerts;
+  if (!q) return { bg: C.off, fg: C.dim, lines: [top, "NO ALERTS"] };
+  const waiting = q.queued > 0 ? `${q.queued} WAITING` : "";
+  if (mode === "skip") {
+    if (!q.current) return { bg: C.off, fg: C.dim, lines: ["SKIP", "NOTHING ON", waiting].filter(Boolean) };
+    return { bg: C.blue, fg: "#fff", lines: ["SKIP", clip(q.current.user || q.current.kind.toUpperCase()), waiting].filter(Boolean) };
+  }
+  if (q.paused) {
+    return { bg: C.slate, fg: "#fff", lines: ["ALERTS", "PAUSED", waiting].filter(Boolean), border: C.amber };
+  }
+  return { bg: C.off, fg: C.text, lines: ["ALERTS", q.current ? "PLAYING" : "ON", waiting].filter(Boolean) };
+}
+
+/** A value short enough for a key: 1234 stays, 12 345 is 12.3K, 1 234 567 is 1.2M. */
+export function shortValue(v: unknown): string {
+  if (v === null || v === undefined) return "—";
+  if (typeof v === "number") {
+    const a = Math.abs(v);
+    if (a >= 1_000_000) return `${(v / 1_000_000).toFixed(a >= 10_000_000 ? 0 : 1)}M`;
+    if (a >= 10_000) return `${(v / 1000).toFixed(a >= 100_000 ? 0 : 1)}K`;
+    return Number.isInteger(v) ? String(v) : v.toFixed(1);
+  }
+  if (typeof v === "boolean") return v ? "YES" : "NO";
+  if (typeof v === "string") return clip(v, 10);
+  return "…";
+}
+
+/** A data channel value, e.g. `viewers.total`. */
+export function dataValue(s: EngineState, key: string, label?: string): Face {
+  const name = clip(label || key || "DATA");
+  if (s.conn !== "online") return notOnline(s, name);
+  if (!key) return { bg: C.off, fg: C.dim, lines: ["DATA", "PICK A KEY"] };
+  if (!(key in s.data)) return { bg: C.off, fg: C.dim, lines: [name, "—"] };
+  return { bg: C.off, fg: C.text, lines: [shortValue(s.data[key]), name] };
 }

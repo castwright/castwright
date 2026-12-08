@@ -15,6 +15,9 @@ const glyphs = {
   volume: `<path d="M30 58h20l26-22v72L50 86H30z" fill="#f2f2f7"/><path d="M90 52a28 28 0 0 1 0 40M102 40a44 44 0 0 1 0 64" fill="none" stroke="#f2f2f7" stroke-width="8"/>`,
   record: `<circle cx="72" cy="72" r="34" fill="#d0021b"/>`,
   status: `<path d="M20 76h26l12-30 18 56 14-40 8 14h26" fill="none" stroke="#1e7a3a" stroke-width="10" stroke-linejoin="round"/>`,
+  hitlist: `<rect x="28" y="34" width="20" height="20" rx="4" fill="none" stroke="#1e7a3a" stroke-width="6"/><path d="M32 44l5 5 9-11" fill="none" stroke="#1e7a3a" stroke-width="5"/><rect x="58" y="38" width="58" height="12" rx="4" fill="#8e8e93"/><rect x="28" y="70" width="20" height="20" rx="4" fill="none" stroke="#f2f2f7" stroke-width="6"/><rect x="58" y="74" width="58" height="12" rx="4" fill="#f2f2f7"/><rect x="28" y="104" width="20" height="20" rx="4" fill="none" stroke="#8e8e93" stroke-width="6"/><rect x="58" y="108" width="58" height="12" rx="4" fill="#8e8e93"/>`,
+  alerts: `<path d="M72 26a8 8 0 0 1 8 8v4a30 30 0 0 1 22 29v21l10 12H32l10-12V67a30 30 0 0 1 22-29v-4a8 8 0 0 1 8-8z" fill="#f2f2f7"/><circle cx="72" cy="112" r="10" fill="#f2f2f7"/><rect x="88" y="78" width="8" height="26" fill="#b26a00"/><rect x="102" y="78" width="8" height="26" fill="#b26a00"/>`,
+  data: `<text x="72" y="88" font-family="Helvetica" font-weight="700" font-size="44" fill="#f2f2f7" text-anchor="middle">123</text><rect x="30" y="104" width="84" height="8" rx="4" fill="#0a5bd6"/>`,
   profile: `<rect x="30" y="36" width="84" height="18" rx="4" fill="#f2f2f7"/><rect x="30" y="64" width="84" height="18" rx="4" fill="#8e8e93"/><rect x="30" y="92" width="84" height="18" rx="4" fill="#8e8e93"/>`,
 };
 

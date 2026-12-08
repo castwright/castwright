@@ -29,9 +29,19 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     problems: [],
     refuse: true,
     units: { program: { state: "live", restarts: 0, fps: 30 }, mic: { state: "live", restarts: 0 } },
+    // Stream events (#215): the open session's events, opened by going live.
+    session: null,
+    events: [],
+    nextId: 1,
+    // The alert box (#223): no timers here; an alert stays on until skipped.
+    alerts: { paused: false, waiting: [], current: null },
+    // The data channel: key → value. `viewers.*` is null off air, like the engine's.
+    data: { "viewers.total": null, "viewers.twitch": null, "subs.twitch": 1234 },
   };
   let paused = false;
   const clients = new Set();
+  /** Each connection's `data.watch` list. */
+  const watches = new Map();
 
   const live = () => ({
     live: st.liveSince !== null,
@@ -51,7 +61,51 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     live: live(),
     audio: { strips: st.strips },
     status: status(),
+    stream_events: streamEvents({}),
   });
+  const alertState = () => ({ paused: st.alerts.paused, queued: st.alerts.waiting.length, current: st.alerts.current });
+  const streamEvents = ({ limit = 50, since, kinds }) => {
+    const list = st.events.filter((e) => !e.hidden && (since === undefined || e.id > since) && (!kinds || kinds.includes(e.kind)));
+    return { session: st.session, totals: st.session === null ? null : {}, events: list.slice(-Math.min(limit, 1000)), alerts: alertState() };
+  };
+  const matches = (pattern, key) => (pattern.endsWith(".*") ? key.startsWith(pattern.slice(0, -1)) : pattern === key);
+  const dataValues = (keys) => ({
+    values: Object.fromEntries(
+      Object.entries(st.data)
+        .filter(([k]) => keys.length === 0 || keys.some((p) => matches(p, k)))
+        .map(([k, value]) => [k, { value, at_ms: Date.now(), by: "fake", on_air: !k.startsWith("viewers.") }]),
+    ),
+  });
+  function setData(key, value) {
+    st.data[key] = value;
+    if (paused) return;
+    const text = JSON.stringify({ event: "data.changed", data: { key, value, at_ms: Date.now(), by: "fake", on_air: !key.startsWith("viewers.") } });
+    for (const c of clients) if ((watches.get(c) ?? []).some((p) => matches(p, key))) c.send(text);
+  }
+  function alertsChanged() {
+    emit("stream.alerts", alertState());
+  }
+  function streamEvent(p) {
+    const e = {
+      id: st.nextId++,
+      at: new Date().toISOString(),
+      platform: p.platform ?? "external",
+      kind: p.kind,
+      user: { display: p.user ?? "Test viewer" },
+      ...(p.amount ? { amount: p.amount } : {}),
+      ...(p.message ? { message: p.message } : {}),
+      ...(p.gift_of ? { gifted: true, gift_of: p.gift_of } : {}),
+      ...(p.test === false ? {} : { test: true }),
+    };
+    if (st.session !== null) st.events.push(e);
+    emit("stream.event", e);
+    if (st.session !== null) emit("stream.totals", { session: st.session, totals: {} });
+    const a = { seq: e.id, id: e.id, kind: e.kind, platform: e.platform, user: e.user.display, text: `${e.user.display}!`, volume: 1, duration_ms: 5000, replay: false };
+    if (!st.alerts.paused && !st.alerts.current) st.alerts.current = { ...a, remaining_ms: 5000 };
+    else st.alerts.waiting.push(a);
+    alertsChanged();
+    return { event: e };
+  }
   const emit = (event, data) => {
     if (paused) return;
     const text = JSON.stringify({ event, data });
@@ -99,12 +153,17 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         const wasRecording = st.recordingSince !== null;
         if (p.live && st.liveSince === null) {
           st.liveSince = now();
+          if (st.session === null) {
+            st.session = st.liveSince;
+            st.events = [];
+          }
           if (!wasRecording) {
             st.recordingSince = now();
             st.recordingByLive = true;
           }
         } else if (!p.live) {
           st.liveSince = null;
+          if (p.end_broadcast !== false) st.session = null;
           if (st.recordingByLive) st.recordingSince = null;
           st.recordingByLive = false;
         }
@@ -123,6 +182,30 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         emit("audio.strip", s);
         return s;
       }
+      case "stream-events.get":
+        return streamEvents(p);
+      case "stream-events.test":
+        return streamEvent({ ...p, test: true });
+      case "stream-events.ack": {
+        const e = st.session === null ? undefined : st.events.find((x) => x.id === p.id);
+        if (!e) throw new Err(404, `no event ${p.id} in this stream`);
+        e.ack = p.ack !== false;
+        emit("stream.ack", { id: e.id, ack: e.ack });
+        return { id: e.id, ack: e.ack };
+      }
+      case "stream-events.alerts": {
+        const q = st.alerts;
+        if (p.skip && q.current) q.current = null;
+        if (typeof p.pause === "boolean") q.paused = p.pause;
+        if (!q.current && !q.paused && q.waiting.length) q.current = { ...q.waiting.shift(), remaining_ms: 5000 };
+        alertsChanged();
+        return alertState();
+      }
+      case "data.get":
+        return dataValues(p.keys ?? []);
+      case "data.set":
+        setData(p.key, p.value);
+        return { key: p.key, value: p.value };
       default:
         throw new Err(404, `no method \`${method}\``);
     }
@@ -143,7 +226,7 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     };
     if (req.url === "/health") return json(200, { status: "ok" });
     if (!authed(req)) return json(401, { error: "missing or wrong API token" });
-    // Test controls, for driving keys by hand: /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up}.
+    // Test controls, for driving keys by hand: /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers}.
     if (req.method === "POST" && req.url.startsWith("/_fake/")) {
       const what = req.url.slice(7);
       if (what === "live") dispatch("live.set", { live: st.liveSince === null, force: true });
@@ -151,6 +234,8 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
       else if (what === "clear") st.problems = [];
       else if (what === "unit-down") st.units.mic = { state: "offline", reason: "unplugged", retry_in_ms: 2000, restarts: 1 };
       else if (what === "unit-up") st.units.mic = { state: "live", restarts: 1 };
+      else if (what === "event") streamEvent({ kind: "cheer", platform: "twitch", user: `Viewer ${st.nextId}`, amount: { bits: 100 } });
+      else if (what === "viewers") setData("viewers.total", Math.floor(Math.random() * 500));
       else if (what === "kick") for (const c of clients) c.terminate();
       else if (what === "pause") {
         json(200, { paused: true });
@@ -177,7 +262,10 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
       clients.add(ws);
-      ws.on("close", () => clients.delete(ws));
+      ws.on("close", () => {
+        clients.delete(ws);
+        watches.delete(ws);
+      });
       ws.send(JSON.stringify({ event: "hello", data: hello() }));
       ws.on("message", (raw) => {
         if (paused) return;
@@ -187,8 +275,10 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         } catch {
           return ws.send(JSON.stringify({ id: null, error: { code: 400, message: "bad JSON" } }));
         }
+        if (call.method === "data.watch") watches.set(ws, call.params?.keys ?? []);
         try {
-          ws.send(JSON.stringify({ id: call.id, result: dispatch(call.method, call.params ?? {}) }));
+          const method = call.method === "data.watch" ? "data.get" : call.method;
+          ws.send(JSON.stringify({ id: call.id, result: dispatch(method, call.params ?? {}) }));
         } catch (e) {
           ws.send(JSON.stringify({ id: call.id, error: { code: e.code ?? 500, message: e.message } }));
         }
@@ -204,6 +294,8 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         state: st,
         dispatch,
         emit,
+        /** Set a data channel value, telling the connections that watch it. */
+        setData,
         /** Stop answering without closing sockets, like a pulled network cable. */
         pause: () => (paused = true),
         resume: () => (paused = false),
@@ -235,5 +327,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const names = ["Starting Soon", "Overhead Camera", "Scope Camera", "Logic Analyzer", "Board View", "Chip Programmer", "Browser", "Terminal", "Ending", "Overhead Background", "BRB"];
   const scenes = names.map((name) => ({ id: name.toLowerCase().replace(/ /g, "-"), name }));
   const e = await startFakeEngine({ port, token, scenes });
-  console.log(`fake engine on 127.0.0.1:${e.port}; POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up} with the token`);
+  console.log(`fake engine on 127.0.0.1:${e.port}; POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers} with the token`);
 }
