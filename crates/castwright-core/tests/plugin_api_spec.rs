@@ -692,3 +692,33 @@ fn chat_events_match_the_spec() {
     }
     assert!(seen >= 4, "{seen}");
 }
+
+/// Providers (#238): what `providers.get` and `providers.set` answer fits the schema, and the
+/// doc's `providers.set` example is one the engine takes.
+#[test]
+fn providers_match_the_spec() {
+    use castwright_core::plugins::Providers;
+
+    let mut spec = Spec::load();
+    let mut p = Providers::default();
+    let v = serde_json::to_value(p.slots()).unwrap();
+    spec.check("plugins-admin.schema.json#/$defs/providers", &v)
+        .unwrap_or_else(|e| panic!("{v}: {e}"));
+    let doc = std::fs::read_to_string(repo().join("docs/plugin-api.md")).unwrap();
+    let mut seen = 0;
+    for b in blocks(&doc).into_iter().filter(|b| b.lang == "json") {
+        let v: Value = serde_json::from_str(&b.body).unwrap();
+        if v["method"] != "providers.set" {
+            continue;
+        }
+        for (slot, value) in v["params"].as_object().unwrap() {
+            p.set(slot, value.as_str().unwrap())
+                .unwrap_or_else(|e| panic!("line {}: {e}", b.line));
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 1);
+    let v = serde_json::to_value(p.slots()).unwrap();
+    spec.check("plugins-admin.schema.json#/$defs/providers", &v)
+        .unwrap_or_else(|e| panic!("{v}: {e}"));
+}

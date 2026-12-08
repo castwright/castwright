@@ -25,10 +25,17 @@
 //! - `stream-events.ack` {id, ack}: tick one off the hit list.
 //! - `stream-events.test` {kind, platform?, user?, amount?, message?}: a fake event for
 //!   trying overlays, flagged `test`, never in the totals; works off air too.
-//! - `POST /stream-events`: an event from a producer outside the engine (duplexchat, a
-//!   donation relay, a script). It's checked against the model, and its platform is always
-//!   `external`: only the engine's own clients ([`crate::Api::record_stream_event`]) speak for
-//!   Twitch or YouTube.
+//! - `stream-events.publish` and `POST /stream-events`: an event from a producer outside the
+//!   engine (duplexchat, a donation relay, a script), checked against the model. With a
+//!   plugin's token it needs `events:publish:<platform>`, and for Twitch and YouTube the
+//!   events slot too ([`crate::providers`], #238): anyone else gets `{accepted: false,
+//!   reason: "not-provider"}`, counted in `plugin.<id>.dropped`, and so does a redelivery
+//!   (`duplicate`). The engine sets `id`, `gift_of`, `ack`, `hidden`, `message_removed` and
+//!   `test`. With the API token the platform is always `external`, as before.
+//! - `stream-events.remove` {platform, user, message_id?, event_id?}: a moderator's removal
+//!   from the same provider, under the same rules.
+//! - The engine's own Twitch and YouTube events ([`crate::Api::record_stream_event`]) are
+//!   dropped while the platform's events slot isn't `engine`.
 //!
 //! A session opens when the stream goes live and closes when it ends with the broadcast. An
 //! end that keeps the broadcast (`end_broadcast: false`) keeps the session too, so the next
@@ -177,6 +184,27 @@ fn test_amount(kind: Kind) -> Option<Amount> {
     })
 }
 
+/// The provider slot for a platform's events; `None` for `external`, which has none.
+pub(crate) fn events_slot(p: Platform) -> Option<&'static str> {
+    match p {
+        Platform::Twitch => Some("events.twitch"),
+        Platform::Youtube => Some("events.youtube"),
+        Platform::External => None,
+    }
+}
+
+fn platform_name(p: Platform) -> &'static str {
+    match p {
+        Platform::Twitch => "twitch",
+        Platform::Youtube => "youtube",
+        Platform::External => "external",
+    }
+}
+
+fn refused(reason: &str) -> Value {
+    json!({ "accepted": false, "reason": reason })
+}
+
 /// An event as a client sees it: any token but the API token gets the message only if it
 /// asked.
 pub(crate) fn event_json(e: &StreamEvent, role: &Role) -> Value {
@@ -310,6 +338,88 @@ impl AppState {
         e.validate()
             .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
         self.record(e)
+    }
+
+    /// `stream-events.publish`, and `POST /stream-events` with a plugin's token: see the
+    /// module docs. The API token keeps `POST /stream-events`'s behaviour (always
+    /// `external`), answered in the publish shape.
+    pub(crate) fn stream_publish(&self, mut body: Value, role: &Role) -> Reply {
+        let Some(id) = role.owner() else {
+            let r = self.stream_ingest(body)?;
+            return Ok(match r.get("event") {
+                Some(e) => json!({ "accepted": true, "id": e["id"] }),
+                None => refused("duplicate"),
+            });
+        };
+        let Some(o) = body.as_object_mut() else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "an event is a JSON object",
+            ));
+        };
+        o.entry("at")
+            .or_insert_with(|| castwright_core::stream_events::rfc3339(now_ms() / 1000).into());
+        let mut e: StreamEvent = serde_json::from_value(body)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        self.may_publish(role, e.platform, "`stream-events.publish`")?;
+        if let Some(slot) = events_slot(e.platform)
+            && !self.provides(id, slot)
+        {
+            self.count_drop(id);
+            return Ok(refused("not-provider"));
+        }
+        e.id = 0;
+        e.gift_of = None;
+        e.ack = false;
+        e.hidden = false;
+        e.message_removed = false;
+        e.test = false;
+        e.validate()
+            .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+        let r = self.record(e)?;
+        Ok(match r.get("event") {
+            Some(e) => json!({ "accepted": true, "id": e["id"] }),
+            None => {
+                self.count_drop(id);
+                refused("duplicate")
+            }
+        })
+    }
+
+    /// `POST /stream-events`: the API token's old behaviour, or a plugin's publish.
+    pub(crate) fn stream_post(&self, body: Value, role: &Role) -> Reply {
+        if role.owner().is_none() {
+            self.stream_ingest(body)
+        } else {
+            self.stream_publish(body, role)
+        }
+    }
+
+    /// `stream-events.remove`: a moderator's removal from the platform's events provider.
+    pub(crate) fn stream_remove(&self, p: Value, role: &Role) -> Reply {
+        let r: Removal = serde_json::from_value(p)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if let Some(id) = role.owner() {
+            self.may_publish(role, r.platform, "`stream-events.remove`")?;
+            if let Some(slot) = events_slot(r.platform)
+                && !self.provides(id, slot)
+            {
+                self.count_drop(id);
+                return Ok(refused("not-provider"));
+            }
+        }
+        self.remove(&r)?;
+        Ok(json!({ "accepted": true }))
+    }
+
+    /// A 403 unless `role` holds `events:publish:<platform>`.
+    fn may_publish(&self, role: &Role, platform: Platform, what: &str) -> Result<(), ApiError> {
+        let need = format!("events:publish:{}", platform_name(platform));
+        if role.allow(&need) {
+            Ok(())
+        } else {
+            Err(role.refusal(what, Some(&need)))
+        }
     }
 
     /// Records `e` and tells everyone: `{"event": …}`, or `{"duplicate": true}` for a

@@ -17,6 +17,7 @@ pub mod overlay_token;
 pub mod overlays;
 mod plugins;
 mod preview;
+mod providers;
 pub mod scene_still;
 pub mod scopes;
 pub mod shm;
@@ -388,6 +389,9 @@ pub(crate) struct AppState {
     plugins: Option<SharedPlugins>,
     /// The chat stream ([`chat`]): in memory only.
     chat: Arc<std::sync::Mutex<castwright_core::chat::Chat>>,
+    /// The provider slots ([`providers`]), and the file `providers.set` keeps them in.
+    slots: providers::Slots,
+    providers_file: Option<Arc<std::path::Path>>,
     /// Publishes dropped per plugin, mirrored in `plugin.<id>.dropped`.
     dropped: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
 }
@@ -951,7 +955,23 @@ impl AppState {
     /// `data.set` / `POST /data`. A token with `data:write:own` writes only under
     /// `plugin.<its id>.`, and the value is marked as by `plugin:<id>`.
     fn set_data_as(&self, req: DataSet, role: &auth::Role) -> Reply {
-        if !role.may_write_key(&req.key) {
+        // A count key (#238) is its slot provider's to write, under `data:write:own`.
+        let slot = castwright_core::plugins::Providers::count_slot(&req.key);
+        let provider = slot.zip(role.owner()).is_some_and(|(slot, id)| {
+            role.allow(scopes::DATA_WRITE_OWN) && self.provides(id, slot)
+        });
+        if slot.is_some()
+            && !provider
+            && !role.is_admin()
+            && let Some(id) = role.owner()
+        {
+            self.count_drop(id);
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("`{}` takes writes only from its provider", req.key),
+            ));
+        }
+        if !provider && !role.may_write_key(&req.key) {
             let prefix = role.own_prefix().unwrap_or_else(|| "plugin.<id>.".into());
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -1264,7 +1284,14 @@ pub struct Api {
 impl Api {
     pub fn new(status: StatusFn, controls: Controls) -> Self {
         let events = tokio::sync::broadcast::channel(256).0;
+        let slots = providers::Slots {
+            plugins: controls.plugins.clone(),
+            fallback: Arc::default(),
+        };
         if let Some(data) = &controls.data {
+            // Count keys take writes only from their slot's provider (#238).
+            let gate = slots.clone();
+            data.set_gate(Arc::new(move |key, by| gate.gate(key, by)));
             let tx: tokio::sync::broadcast::Sender<Event> = events.clone();
             data.subscribe(move |key, entry| {
                 let _ = tx.send(Event {
@@ -1318,6 +1345,8 @@ impl Api {
                 stats_base: Arc::default(),
                 started: std::time::Instant::now(),
                 stills: Arc::new(tokio::sync::Semaphore::new(1)),
+                slots,
+                providers_file: None,
                 plugins: controls.plugins,
                 chat: Arc::default(),
                 dropped: Arc::default(),
@@ -1330,6 +1359,15 @@ impl Api {
     pub fn with_tokens_file(mut self, path: std::path::PathBuf) -> Self {
         self.state.tokens = Arc::new(tokens::TokenStore::open(Some(path)));
         self
+    }
+
+    /// Keeps `providers.set`'s slots ([`providers`]) in `path`, and reads the ones already
+    /// there over `[providers]` now. Returns the problems reading it, for the log. Without
+    /// it, a change lasts until the engine stops.
+    pub fn with_providers_file(mut self, path: std::path::PathBuf) -> (Self, Vec<String>) {
+        let problems = self.state.load_providers(&path);
+        self.state.providers_file = Some(Arc::from(path));
+        (self, problems)
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.
@@ -1346,10 +1384,18 @@ impl Api {
     /// Records a stream event from one of the engine's own platform clients (EventSub,
     /// YouTube live chat, …) and announces it, keeping its platform. Returns the event as
     /// stored (`{"event": …}`) or `{"duplicate": true}`.
+    ///
+    /// A Twitch or YouTube event is dropped, answered `{"dropped": "not-provider"}`, while
+    /// that platform's events slot isn't `engine` ([`providers`], #238).
     pub fn record_stream_event(
         &self,
         e: castwright_core::stream_events::StreamEvent,
     ) -> Result<serde_json::Value, ApiError> {
+        if let Some(slot) = stream_events::events_slot(e.platform)
+            && !self.state.engine_provides(slot)
+        {
+            return Ok(serde_json::json!({ "dropped": "not-provider" }));
+        }
         self.state.record(e)
     }
 
@@ -1363,10 +1409,18 @@ impl Api {
     /// Applies a moderator's removal from one of the engine's own platform clients: that
     /// user's events leave the hit list and overlays (`stream.removed`). Returns
     /// `{"hidden": [id…], "messages": [id…]}`.
+    ///
+    /// Like events, a removal for Twitch or YouTube is dropped while that platform's events
+    /// slot isn't `engine`: the provider that published the events removes them.
     pub fn remove_stream_events(
         &self,
         r: &castwright_core::stream_events::Removal,
     ) -> Result<serde_json::Value, ApiError> {
+        if let Some(slot) = stream_events::events_slot(r.platform)
+            && !self.state.engine_provides(slot)
+        {
+            return Ok(serde_json::json!({ "hidden": [], "messages": [] }));
+        }
         self.state.remove(r)
     }
 }
@@ -1503,8 +1557,10 @@ fn native_router(state: AppState) -> Router {
                 },
             )
             .post(
-                |State(s): State<AppState>, Json(body): Json<serde_json::Value>| async move {
-                    s.stream_ingest(body).map(Json)
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(body): Json<serde_json::Value>| async move {
+                    s.stream_post(body, &auth::Role::of(&ext)).map(Json)
                 },
             ),
         )
@@ -1651,6 +1707,7 @@ fn native_router(state: AppState) -> Router {
         .merge(tokens::routes())
         .merge(plugins::routes())
         .merge(chat::routes())
+        .merge(providers::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

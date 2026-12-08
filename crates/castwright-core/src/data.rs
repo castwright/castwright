@@ -63,6 +63,10 @@ pub enum DataError {
     BadKey,
     #[error("a value may be at most {MAX_VALUE} bytes as JSON")]
     TooBig,
+    /// The gate ([`DataStore::set_gate`]) refused this writer for this key: it isn't the
+    /// key's provider (#238).
+    #[error("only the selected provider writes this key")]
+    NotProvider,
 }
 
 /// Whether `key` is a usable key: dot-separated parts of `[a-z0-9_-]`.
@@ -128,12 +132,16 @@ pub struct Entry {
 
 type Listener = Arc<dyn Fn(&str, &Entry) + Send + Sync>;
 
+/// Decides whether writer `by` may set `key` (#238's provider slots).
+pub type Gate = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// The channel's values, and who to tell when one changes.
 pub struct DataStore {
     values: Mutex<BTreeMap<String, Entry>>,
     whitelist: Whitelist,
     listeners: Mutex<Vec<(u64, Listener)>>,
     next_listener: std::sync::atomic::AtomicU64,
+    gate: Mutex<Option<Gate>>,
 }
 
 impl Default for DataStore {
@@ -149,7 +157,15 @@ impl DataStore {
             whitelist,
             listeners: Default::default(),
             next_listener: Default::default(),
+            gate: Default::default(),
         }
+    }
+
+    /// Every write first asks `gate(key, by)`; a `false` is [`DataError::NotProvider`]. The
+    /// API uses it so the count keys (`viewers.<platform>`, `subs.<platform>`) take writes
+    /// only from their slot's provider, the engine's own counters included.
+    pub fn set_gate(&self, gate: Gate) {
+        *self.gate.lock().unwrap() = Some(gate);
     }
 
     /// Call `f` with each change (after it's stored), from whichever thread made it, until
@@ -174,6 +190,10 @@ impl DataStore {
         }
         if serde_json::to_vec(&value).map_or(true, |v| v.len() > MAX_VALUE) {
             return Err(DataError::TooBig);
+        }
+        let gate = self.gate.lock().unwrap().clone();
+        if gate.is_some_and(|g| !g(key, by)) {
+            return Err(DataError::NotProvider);
         }
         let entry = Entry {
             value,
@@ -414,5 +434,21 @@ mod tests {
             Err(DataError::TooBig)
         );
         assert!(store.all().is_empty());
+    }
+
+    #[test]
+    fn a_gate_refuses_writers_it_doesn_t_take() {
+        let store = DataStore::default();
+        store.set("viewers.youtube", json!(3), "youtube").unwrap();
+        store.set_gate(Arc::new(|key, by| {
+            key != "viewers.youtube" || by == "plugin:dx"
+        }));
+        assert_eq!(
+            store.set("viewers.youtube", json!(4), "youtube"),
+            Err(DataError::NotProvider)
+        );
+        store.set("viewers.youtube", json!(5), "plugin:dx").unwrap();
+        store.set("psu.watts", json!(1), "benchhud").unwrap();
+        assert_eq!(store.get("viewers.youtube").unwrap().value, json!(5));
     }
 }

@@ -9,7 +9,7 @@
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
-//! | `events:publish:<platform>` | publish stream events for that platform: today only `external`, through `POST /stream-events` |
+//! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, credits; overlay pages and the active theme's stylesheet |
 //! | `actions:provide` / `actions:invoke` | offer actions / call other plugins' actions (#236; no routes yet) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
@@ -35,6 +35,10 @@ use std::sync::Arc;
 pub const OPEN: &str = "open";
 /// Any good token.
 pub const ANY: &str = "token";
+/// `events:publish:<platform>`, for the platform in the call: a route or method with it
+/// lets in a token with any `events:publish:*`, and the handler checks the platform
+/// (`stream-events.publish`, `stream-events.remove`, `POST /stream-events`).
+pub const PER_PLATFORM: &str = "events:publish:<platform>";
 
 pub const ADMIN: &str = "admin";
 pub(crate) const STATE_READ: &str = "state:read";
@@ -43,7 +47,6 @@ pub(crate) const DATA_WRITE_OWN: &str = "data:write:own";
 pub(crate) const EVENTS_READ: &str = "events:read";
 pub(crate) const CHAT_PUBLISH: &str = "chat:publish";
 pub(crate) const CHAT_READ: &str = "chat:read";
-const EVENTS_PUBLISH_EXTERNAL: &str = "events:publish:external";
 const SCENES_SWITCH: &str = "scenes:switch";
 const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
@@ -114,7 +117,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/data", DATA_WRITE_OWN),
     ("GET", "/data/{key}", DATA_READ),
     ("GET", "/stream-events", EVENTS_READ),
-    ("POST", "/stream-events", EVENTS_PUBLISH_EXTERNAL),
+    ("POST", "/stream-events", PER_PLATFORM),
     ("GET", "/stream-events/totals", EVENTS_READ),
     ("GET", "/stream-events/alerts", STATE_READ),
     ("POST", "/stream-events/alerts", ADMIN),
@@ -161,6 +164,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/plugins", ADMIN),
     ("POST", "/plugins/rescan", ADMIN),
     ("GET", "/chat", CHAT_READ),
+    ("GET", "/providers", ADMIN),
+    ("POST", "/providers", ADMIN),
 ];
 
 /// The WebSocket methods at `/ws`: (method, scope).
@@ -225,6 +230,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("plugins.rescan", ADMIN),
     ("chat.publish", CHAT_PUBLISH),
     ("chat.get", CHAT_READ),
+    ("stream-events.publish", PER_PLATFORM),
+    ("stream-events.remove", PER_PLATFORM),
+    ("providers.get", ADMIN),
+    ("providers.set", ADMIN),
 ];
 
 /// The scope `method path` needs, if the table has it.
@@ -272,9 +281,14 @@ impl Scopes {
         self.0.contains(ADMIN)
     }
 
-    /// Whether these scopes reach something that needs `need` ([`ANY`] and [`OPEN`] always).
+    /// Whether these scopes reach something that needs `need` ([`ANY`] and [`OPEN`] always;
+    /// [`PER_PLATFORM`] with any `events:publish:*`).
     pub(crate) fn allow(&self, need: &str) -> bool {
-        need == ANY || need == OPEN || self.is_admin() || self.0.contains(need)
+        need == ANY
+            || need == OPEN
+            || self.is_admin()
+            || self.0.contains(need)
+            || (need == PER_PLATFORM && self.0.iter().any(|s| s.starts_with(EVENTS_PUBLISH)))
     }
 }
 
@@ -297,6 +311,7 @@ mod tests {
             include_str!("tokens.rs"),
             include_str!("plugins.rs"),
             include_str!("chat.rs"),
+            include_str!("providers.rs"),
         ];
         let mut out = Vec::new();
         for src in sources {
@@ -438,10 +453,13 @@ mod tests {
     #[test]
     fn every_scope_in_the_tables_is_a_scope() {
         for (m, p, s) in ROUTES {
-            assert!(*s == OPEN || *s == ANY || valid(s), "`{m} {p}` needs `{s}`");
+            assert!(
+                *s == OPEN || *s == ANY || *s == PER_PLATFORM || valid(s),
+                "`{m} {p}` needs `{s}`"
+            );
         }
         for (m, s) in METHODS {
-            assert!(valid(s), "`{m}` needs `{s}`");
+            assert!(*s == PER_PLATFORM || valid(s), "`{m}` needs `{s}`");
         }
     }
 
@@ -481,5 +499,9 @@ mod tests {
         assert_eq!(route("HEAD", "/status"), Some(STATE_READ));
         assert_eq!(method("live.set"), Some(LIVE));
         assert_eq!(method("nope"), None);
+        let yt = Scopes::of(["events:publish:youtube"]);
+        assert!(yt.allow(PER_PLATFORM) && yt.allow("events:publish:youtube"));
+        assert!(!yt.allow("events:publish:twitch"));
+        assert!(!s.allow(PER_PLATFORM));
     }
 }
