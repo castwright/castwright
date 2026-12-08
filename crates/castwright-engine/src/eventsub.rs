@@ -327,6 +327,7 @@ pub fn to_removal(sub_type: &str, e: &Value) -> Option<Removal> {
         platform: Platform::Twitch,
         user,
         message_id,
+        event_id: None,
     })
 }
 

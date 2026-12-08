@@ -1817,7 +1817,7 @@ fn start_youtube_chat(
     chat: &Mutex<Option<castwright_engine::youtube_chat::Reader>>,
     sign_ins: castwright_engine::youtube_chat::SignIns,
 ) {
-    use castwright_engine::youtube_chat::{Cadence, Ledger, Reader};
+    use castwright_engine::youtube_chat::{Cadence, Ledger, Options, Reader};
     let Some(api) = events_api.get().cloned() else {
         return;
     };
@@ -1828,7 +1828,20 @@ fn start_youtube_chat(
         .and_then(|s| s.parse().ok())
         .map(|s| Cadence::with_min(Duration::from_secs(s)))
         .unwrap_or_default();
-    let reader = Reader::spawn_with_sign_ins(
+    // Bans and deleted messages (#256) take events off the overlays, like Twitch's (#259).
+    let remover = api.clone();
+    let options = Options {
+        sign_ins: Some(sign_ins),
+        removals: Some(Arc::new(
+            move |r: castwright_core::stream_events::Removal| {
+                remover
+                    .remove_stream_events(&r)
+                    .map(|_| ())
+                    .map_err(|e| e.message)
+            },
+        )),
+    };
+    let reader = Reader::spawn_with(
         broadcast.to_string(),
         Arc::new(castwright_engine::youtube::Api::connect),
         ledger,
@@ -1838,7 +1851,7 @@ fn start_youtube_chat(
                 .map_err(|e| e.message)
         }),
         cadence,
-        Some(sign_ins),
+        options,
     );
     info!(broadcast, "youtube live chat events");
     *chat.lock().unwrap() = Some(reader);

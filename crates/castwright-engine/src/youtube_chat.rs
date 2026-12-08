@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! YouTube live chat events (castwright/castwright#219): Super Chats, Super Stickers, new
 //! members, milestones and gifted memberships from the broadcast's live chat, recorded as
-//! [`StreamEvent`]s. Plain chat is left to duplexchat.
+//! [`StreamEvent`]s. Plain chat is left to duplexchat. A moderator's ban or deleted message
+//! becomes a [`Removal`] (#256), the same model Twitch's chat removals use (#259).
 //!
 //! The reader holds `liveChatMessages.streamList` open. YouTube closes each open after about
 //! 10 s and bills 5 units per open, however busy the chat (measured in R19, #213), so the
@@ -17,7 +18,7 @@
 //! of the model are kept, and nothing from a payload or a token is logged.
 
 use castwright_core::stream_events::{
-    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User,
+    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, StreamEvent, User,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -432,6 +433,48 @@ pub fn to_event(item: &Value) -> Option<StreamEvent> {
     Some(e)
 }
 
+/// A moderator's removal as a [`Removal`] (#256), else `None`:
+/// - `userBannedEvent` (a ban or a timeout) clears the banned channel: all of its events this
+///   stream leave the overlays, like Twitch's `clear_user_messages`.
+/// - `tombstone` stands in for a deleted message under its original id, so the event with
+///   that id is hidden whole. A deleted Super Chat or milestone *is* that chat item.
+///
+/// YouTube also simply leaves removed paid and membership messages out of later responses
+/// (R19, #213); there's nothing to read there, and what was already recorded stays.
+pub fn to_removal(item: &Value) -> Option<Removal> {
+    let s = &item["snippet"];
+    match s["type"].as_str()? {
+        "userBannedEvent" => {
+            let b = &s["userBannedDetails"]["bannedUserDetails"];
+            let id = b["channelId"].as_str().filter(|c| !c.is_empty())?;
+            Some(Removal {
+                platform: Platform::Youtube,
+                user: User {
+                    id: Some(clip(id, MAX_NAME)),
+                    login: None,
+                    display: clip(b["displayName"].as_str().unwrap_or_default(), MAX_NAME),
+                    anonymous: false,
+                },
+                message_id: None,
+                event_id: None,
+            })
+        }
+        "tombstone" => {
+            let id = item["id"].as_str()?;
+            if id.is_empty() || id.chars().count() > MAX_PLATFORM_ID {
+                return None;
+            }
+            Some(Removal {
+                platform: Platform::Youtube,
+                user: User::default(),
+                message_id: None,
+                event_id: Some(id.to_string()),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// What kind of message an item is, for the log: no names, no text.
 fn item_type(item: &Value) -> &str {
     item["snippet"]["type"].as_str().unwrap_or("?")
@@ -441,6 +484,9 @@ fn item_type(item: &Value) -> &str {
 
 /// Where events go: `Ok(true)` for a new one, `Ok(false)` for one already recorded.
 pub type Sink = Arc<dyn Fn(StreamEvent) -> Result<bool, String> + Send + Sync>;
+/// Where removals go. They're never retried: a page read again sends them again, and the
+/// store says a repeat changed nothing.
+pub type RemovalSink = Arc<dyn Fn(Removal) -> Result<(), String> + Send + Sync>;
 /// Signs in (again, after a token expires).
 pub type Connect = Arc<dyn Fn() -> Result<crate::youtube::Api, String> + Send + Sync>;
 
@@ -489,6 +535,8 @@ pub struct Status {
     pub opens: u64,
     /// New events recorded.
     pub events: u64,
+    /// Bans and deleted messages passed on as removals (#256).
+    pub removals: u64,
     pub gap_s: u64,
     pub restarts: u32,
 }
@@ -500,6 +548,16 @@ struct Shared {
     page: Mutex<Option<String>>,
     /// Bumps on each new YouTube sign-in (#272): sign in again at once.
     sign_ins: Option<SignIns>,
+    removals: Option<RemovalSink>,
+}
+
+/// What a [`Reader`] takes besides its events sink.
+#[derive(Default, Clone)]
+pub struct Options {
+    /// Sign in again as soon as this bumps (#272).
+    pub sign_ins: Option<SignIns>,
+    /// Bans and deleted messages (#256); without one they're skipped.
+    pub removals: Option<RemovalSink>,
 }
 
 /// Bumps on each new YouTube sign-in ([`crate::stream_info::Platforms::youtube_sign_ins`]).
@@ -570,6 +628,22 @@ impl Reader {
         cadence: Cadence,
         sign_ins: Option<SignIns>,
     ) -> Self {
+        let options = Options {
+            sign_ins,
+            ..Options::default()
+        };
+        Self::spawn_with(broadcast, connect, ledger, sink, cadence, options)
+    }
+
+    /// [`Self::spawn`] with [`Options`].
+    pub fn spawn_with(
+        broadcast: String,
+        connect: Connect,
+        ledger: Arc<Ledger>,
+        sink: Sink,
+        cadence: Cadence,
+        options: Options,
+    ) -> Self {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
                 state: "connecting",
@@ -577,7 +651,8 @@ impl Reader {
             }),
             stop: AtomicBool::new(false),
             page: Mutex::new(None),
-            sign_ins,
+            sign_ins: options.sign_ins,
+            removals: options.removals,
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -749,10 +824,24 @@ fn run(
         let opened = Instant::now();
         let page = shared.page.lock().unwrap().clone();
         let mut ended = false;
-        let (mut new, mut seen) = (0u64, 0u64);
+        let (mut new, mut seen, mut removals) = (0u64, 0u64, 0u64);
         let r = api.stream_chat(&chat, page.as_deref(), &mut |response| {
             for item in response["items"].as_array().into_iter().flatten() {
                 seen += 1;
+                // In order: a ban or tombstone after an event in the same page takes it away.
+                if let Some(r) = to_removal(item) {
+                    let Some(remove) = &shared.removals else {
+                        continue;
+                    };
+                    match remove(r) {
+                        Ok(()) => removals += 1,
+                        Err(err) => {
+                            let kind = item_type(item);
+                            tracing::warn!(kind, "youtube live chat: removal not applied: {err}");
+                        }
+                    }
+                    continue;
+                }
                 let Some(e) = to_event(item) else { continue };
                 let kind = item_type(item).to_string();
                 match sink(e) {
@@ -773,6 +862,7 @@ fn run(
             let mut st = shared.status.lock().unwrap();
             st.opens += 1;
             st.events += new;
+            st.removals += removals;
         }
         if new > 0 {
             tracing::info!(new, messages = seen, "youtube live chat events");
@@ -1102,6 +1192,50 @@ mod tests {
     }
 
     #[test]
+    fn a_ban_and_a_tombstone_map_to_removals() {
+        let all = every_kind();
+        let got: Vec<_> = all.iter().filter_map(to_removal).collect();
+        assert_eq!(
+            got,
+            vec![
+                Removal {
+                    platform: Platform::Youtube,
+                    user: User {
+                        id: Some("UCtroll".into()),
+                        login: None,
+                        display: "Troll".into(),
+                        anonymous: false,
+                    },
+                    message_id: None,
+                    event_id: None,
+                },
+                Removal {
+                    platform: Platform::Youtube,
+                    user: User::default(),
+                    message_id: None,
+                    event_id: Some("M9".into()),
+                },
+            ],
+            "the banned channel, not the moderator; the tombstone by its own id"
+        );
+        // A ban with no channel, or a tombstone with no usable id, removes nothing.
+        let no_channel = msg(
+            "B1",
+            "userBannedEvent",
+            (
+                "userBannedDetails",
+                json!({"bannedUserDetails": {"displayName": "Troll"}}),
+            ),
+            ("UCmod", "Mod"),
+        );
+        assert_eq!(to_removal(&no_channel), None);
+        let mut long = msg("T", "tombstone", ("", Value::Null), ("UC1", "a"));
+        long["id"] = "x".repeat(MAX_PLATFORM_ID + 1).into();
+        assert_eq!(to_removal(&long), None);
+        assert_eq!(to_removal(&all[1]), None, "a Super Chat isn't a removal");
+    }
+
+    #[test]
     fn oversized_fields_are_clipped_and_broken_items_skipped() {
         let long = "x".repeat(MAX_MESSAGE + 50);
         let item = msg(
@@ -1323,6 +1457,95 @@ mod tests {
             ledger.used() > OPEN_COST * opens,
             "5 per open, and the lookup"
         );
+    }
+
+    /// #256: a ban and a tombstone in the stream reach the removal sink in order, after the
+    /// events they take away; a page read again sends them again (the store ignores repeats).
+    #[test]
+    fn bans_and_tombstones_reach_the_removal_sink_in_order() {
+        let (base, _) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            let all = every_kind();
+            let mut sc = all[1].clone();
+            sc["id"] = "M9".into(); // the Super Chat that's tombstoned below
+            let mut troll = all[2].clone();
+            troll["authorDetails"]["channelId"] = "UCtroll".into();
+            let items = match f.opens.len() {
+                1 => vec![sc, troll, all[7].clone(), all[8].clone()],
+                _ => vec![],
+            };
+            (
+                200,
+                vec![json!({"items": items, "nextPageToken": "P1"}).to_string()],
+            )
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let o = order.clone();
+        let sink: Sink = Arc::new(move |e: StreamEvent| {
+            o.lock()
+                .unwrap()
+                .push(format!("event {}", e.platform_id.unwrap()));
+            Ok(true)
+        });
+        let o = order.clone();
+        let removals: RemovalSink = Arc::new(move |r: Removal| {
+            let what = match (&r.event_id, &r.user.id) {
+                (Some(id), _) => format!("tombstone {id}"),
+                (None, Some(ch)) => format!("ban {ch}"),
+                _ => "?".into(),
+            };
+            o.lock().unwrap().push(what);
+            Ok(())
+        });
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            sink,
+            quick(),
+            Options {
+                removals: Some(removals),
+                ..Options::default()
+            },
+        );
+        wait_for("both removals", || r.status()["removals"] == 2);
+        r.stop();
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["event M9", "event M3", "ban UCtroll", "tombstone M9"]
+        );
+        assert_eq!(r.status()["events"], 2);
+    }
+
+    #[test]
+    fn without_a_removal_sink_bans_and_tombstones_are_skipped() {
+        let (base, _) = fake(Box::new(|path, _| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            let all = every_kind();
+            (
+                200,
+                vec![json!({"items": [all[7], all[8]], "nextPageToken": "P1"}).to_string()],
+            )
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let (sink, got) = store();
+        let r = Reader::spawn(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            sink,
+            quick(),
+        );
+        wait_for("reading", || r.status()["state"] == "reading");
+        r.stop();
+        assert!(got.lock().unwrap().is_empty());
+        assert_eq!(r.status()["removals"], 0);
     }
 
     #[test]

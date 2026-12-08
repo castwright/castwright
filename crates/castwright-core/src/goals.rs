@@ -848,6 +848,7 @@ mod tests {
                 platform: Platform::Twitch,
                 user: user("troll"),
                 message_id: None,
+                event_id: None,
             })
             .unwrap();
         assert_eq!(removed.hidden.len(), 1);
