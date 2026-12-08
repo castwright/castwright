@@ -45,6 +45,10 @@
 //!
 //! Goals are kept in a JSON file beside the stream events (`goals.json`), written whole on
 //! every change.
+//!
+//! **Platform goals** (#279). Twitch's own goals, the ones set in its Creator Dashboard, are
+//! [`PlatformGoal`]s: read-only, kept in memory as Twitch last reported them, never counted
+//! here. Their ids start with the platform (`twitch-…`), which Castwright's own goals can't.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -202,6 +206,13 @@ impl GoalSpec {
         {
             return bad(format!(
                 "a goal id is 1 to {MAX_ID} of a-z, 0-9, - and _, not `{id}`"
+            ));
+        }
+        if let Some(id) = &self.id
+            && platform_goal(id).is_some()
+        {
+            return bad(format!(
+                "`{id}` is a Twitch goal: set it on Twitch, not in Castwright"
             ));
         }
         if !(1..=MAX_TARGET).contains(&self.target) {
@@ -634,10 +645,163 @@ fn spec_id(goals: &[Goal], existing: Option<usize>) -> String {
     g.id().to_owned()
 }
 
+/// The longest platform goal id kept, its `twitch-` prefix included.
+pub const MAX_PLATFORM_GOAL_ID: usize = 64;
+
+/// A goal a platform keeps itself (#279): Twitch's, from `channel.goal.*` and
+/// `GET /helix/goals`. Shown beside Castwright's own goals, never counted or changed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformGoal {
+    /// `twitch-<Twitch's id>`.
+    pub id: String,
+    /// Where it lives: `twitch`.
+    pub source: Platform,
+    /// Twitch's type: `follow`, `subscription`, `subscription_count`, `new_subscription`,
+    /// `new_subscription_count`, `new_bit`, `new_cheerer`, …
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The goal's description on the platform (may be empty).
+    pub label: String,
+    /// What progress and target are in: `follows`, `points` (sub points), `subs`, `bits`,
+    /// `cheerers`, or `count` for a type Castwright doesn't know.
+    pub unit: String,
+    pub progress: u64,
+    pub target: u64,
+}
+
+impl PlatformGoal {
+    /// The unit a Twitch goal type counts in.
+    pub fn twitch_unit(kind: &str) -> &'static str {
+        match kind {
+            "follow" => "follows",
+            "subscription" | "new_subscription" => "points",
+            "subscription_count" | "new_subscription_count" => "subs",
+            "new_bit" => "bits",
+            "new_cheerer" => "cheerers",
+            _ => "count",
+        }
+    }
+}
+
+/// What a platform's client says about its goals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformGoalUpdate {
+    /// Everything the platform has now (on connect): replaces that platform's goals.
+    Seed(Platform, Vec<PlatformGoal>),
+    /// A goal began or moved.
+    Set(PlatformGoal),
+    /// A goal ended: it leaves the list.
+    End(String),
+}
+
+/// The platform a goal id belongs to, if it's a platform goal's (`twitch-…`).
+pub fn platform_goal(id: &str) -> Option<Platform> {
+    id.starts_with("twitch-").then_some(Platform::Twitch)
+}
+
+/// Platform goals, in the order they began.
+#[derive(Debug, Clone, Default)]
+pub struct PlatformGoals(Vec<PlatformGoal>);
+
+impl PlatformGoals {
+    /// Applies an update. Returns whether the list changed.
+    pub fn apply(&mut self, u: PlatformGoalUpdate) -> bool {
+        let before = self.0.clone();
+        match u {
+            PlatformGoalUpdate::Seed(source, goals) => {
+                self.0.retain(|g| g.source != source);
+                for g in goals {
+                    self.set(g);
+                }
+            }
+            PlatformGoalUpdate::Set(g) => self.set(g),
+            PlatformGoalUpdate::End(id) => self.0.retain(|g| g.id != id),
+        }
+        self.0 != before
+    }
+
+    fn set(&mut self, g: PlatformGoal) {
+        if let Some(x) = self.0.iter_mut().find(|x| x.id == g.id) {
+            *x = g;
+        } else if self.0.len() < MAX_GOALS {
+            self.0.push(g);
+        }
+    }
+
+    pub fn list(&self) -> &[PlatformGoal] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stream_events::{Removal, User};
+
+    fn twitch(id: &str, progress: u64) -> PlatformGoal {
+        PlatformGoal {
+            id: format!("twitch-{id}"),
+            source: Platform::Twitch,
+            kind: "follow".into(),
+            label: "Follows".into(),
+            unit: PlatformGoal::twitch_unit("follow").into(),
+            progress,
+            target: 100,
+        }
+    }
+
+    #[test]
+    fn platform_goals_seed_move_and_end() {
+        let mut p = PlatformGoals::default();
+        p.apply(PlatformGoalUpdate::Seed(
+            Platform::Twitch,
+            vec![twitch("a", 1), twitch("b", 2)],
+        ));
+        p.apply(PlatformGoalUpdate::Set(twitch("a", 5)));
+        p.apply(PlatformGoalUpdate::Set(twitch("c", 0)));
+        let ids: Vec<_> = p
+            .list()
+            .iter()
+            .map(|g| (g.id.as_str(), g.progress))
+            .collect();
+        assert_eq!(ids, [("twitch-a", 5), ("twitch-b", 2), ("twitch-c", 0)]);
+        assert!(p.apply(PlatformGoalUpdate::End("twitch-b".into())));
+        assert!(
+            !p.apply(PlatformGoalUpdate::End("twitch-b".into())),
+            "nothing to drop"
+        );
+        // A new seed is all there is: goals that ended while away are gone.
+        p.apply(PlatformGoalUpdate::Seed(
+            Platform::Twitch,
+            vec![twitch("c", 9)],
+        ));
+        assert_eq!(p.list(), [twitch("c", 9)]);
+        let v = serde_json::to_value(&p.list()[0]).unwrap();
+        assert_eq!(v["source"], "twitch");
+        assert_eq!(v["type"], "follow");
+        assert_eq!(v["unit"], "follows");
+    }
+
+    #[test]
+    fn castwright_goals_cant_take_a_twitch_id() {
+        let mut goals = Goals::in_memory(Rates::default());
+        let dir = std::env::temp_dir().join(format!("cw-goals-twitch-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let spec: GoalSpec = serde_json::from_value(
+            serde_json::json!({"id": "twitch-x", "preset": "followers", "target": 5}),
+        )
+        .unwrap();
+        match goals.set(spec, &store, 0) {
+            Err(GoalError::Invalid(m)) => assert!(m.contains("set it on Twitch"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
 
     struct TempDir(PathBuf);
