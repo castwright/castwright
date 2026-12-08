@@ -759,6 +759,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::debug!("Twitch removal not applied: {}", err.message);
             }
         }));
+        let goals = api.clone();
+        client.on_goals(Arc::new(move |u| goals.platform_goals(u)));
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,

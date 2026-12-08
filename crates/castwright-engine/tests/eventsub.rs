@@ -549,3 +549,218 @@ async fn a_new_sign_in_is_picked_up_without_a_restart() {
         helix.sessions.lock().unwrap().iter().any(|s| s == "s2")
     });
 }
+
+/// A sign-in whose channel already has two goals on Twitch (#279).
+struct GoalsHelix;
+
+impl Helix for GoalsHelix {
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn broadcaster(&self) -> Result<String, String> {
+        Ok("1234".into())
+    }
+    fn subscribe(&self, _: &Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn goals(&self, broadcaster: &str) -> Result<Vec<Value>, String> {
+        assert_eq!(broadcaster, "1234");
+        // Get Creator Goals rows.
+        Ok(vec![
+            serde_json::json!({"id": "seeded", "broadcaster_id": "1234", "type": "follow",
+                               "description": "Follower goal", "current_amount": 40,
+                               "target_amount": 100, "created_at": "2026-12-01T00:00:00Z"}),
+            serde_json::json!({"id": "gone", "broadcaster_id": "1234", "type": "new_bit",
+                               "description": "Bits", "current_amount": 0,
+                               "target_amount": 500, "created_at": "2026-12-01T00:00:00Z"}),
+        ])
+    }
+}
+
+/// A `channel.goal.*` notification.
+fn goal(ty: &str, n: u32, id: &str, current: u64) -> Value {
+    serde_json::json!({
+        "metadata": {"message_id": format!("g{n}"), "message_type": "notification",
+                     "message_timestamp": "2026-12-06T20:00:02Z",
+                     "subscription_type": ty, "subscription_version": "1"},
+        "payload": {"subscription": {"id": "sub-g", "type": ty},
+                    "event": {"id": id, "broadcaster_user_id": "1234",
+                              "type": "new_subscription", "description": "Sub goal",
+                              "current_amount": current, "target_amount": 10,
+                              "started_at": "2026-12-06T20:00:00Z"}}
+    })
+}
+
+/// `GET <path>` on the API with a token: the status and the JSON body.
+fn get(addr: std::net::SocketAddr, path: &str, token: &str) -> (u16, Value) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut r = agent
+        .get(format!("http://{addr}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .unwrap();
+    let code = r.status().as_u16();
+    let body = r.body_mut().read_to_string().unwrap_or_default();
+    (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+fn goals_get(addr: std::net::SocketAddr) -> Vec<Value> {
+    let (code, v) = get(addr, "/goals", "full");
+    assert_eq!(code, 200, "{v}");
+    v["goals"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twitch_goals_reach_goals_get_and_the_goal_bar() {
+    use castwright_core::goals::{Goals, Rates};
+    use castwright_core::stream_events::Store;
+    use std::sync::Mutex;
+
+    // After the Helix seed, the socket begins a goal, moves it twice, then ends a seeded one.
+    let addr = fake_twitch(|n| match n {
+        1 => vec![
+            goal("channel.goal.begin", 1, "live-one", 0),
+            goal("channel.goal.progress", 2, "live-one", 4),
+            goal("channel.goal.progress", 3, "live-one", 7),
+            goal("channel.goal.end", 4, "gone", 0),
+        ],
+        _ => vec![keepalive(n)],
+    })
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("cw-eventsub-goals-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let api = castwright_api::Api::new(
+        Arc::new(|| serde_json::json!({"units": {}})),
+        castwright_api::Controls {
+            token: Some("full".into()),
+            overlay_token: Some("overlay".into()),
+            stream_events: Some(Arc::new(Mutex::new(
+                Store::open(dir.join("events")).unwrap(),
+            ))),
+            goals: Some(Arc::new(Mutex::new(Goals::in_memory(Rates::default())))),
+            ..castwright_api::Controls::default()
+        },
+    );
+    // One of Castwright's own goals, which stays as it is.
+    let mine: castwright_core::goals::GoalSpec = serde_json::from_value(
+        serde_json::json!({"id": "mine", "preset": "followers", "target": 5}),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = listener.local_addr().unwrap();
+    let router = api.router();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (code, v) = tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut r = agent
+            .post(format!("http://{http}/goals"))
+            .header("Authorization", "Bearer full")
+            .send_json(&mine)
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{v}");
+
+    // An overlay listening for `goals` events.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{http}/ws?token=overlay"))
+        .await
+        .unwrap();
+
+    let client = EventSub::new();
+    let sink = api.clone();
+    client.on_goals(Arc::new(move |u| sink.platform_goals(u)));
+    client.spawn(
+        Config {
+            ws_url: format!("ws://{addr}/ws"),
+            ..Config::default()
+        },
+        Arc::new(GoalsHelix),
+        Arc::new(|_| {}),
+    );
+    let s = wait_for(&client, "live", |s| s.state == "live");
+    for t in [
+        "channel.goal.begin",
+        "channel.goal.progress",
+        "channel.goal.end",
+    ] {
+        assert!(s.subscribed.contains(&t), "{t}: {s:#?}");
+    }
+
+    // Each step reaches overlays as a `goals` event: the live goal at 0, 4 and 7, then the
+    // ended one gone.
+    let mut seen = Vec::new();
+    let last = tokio::time::timeout(WAIT, async {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            let Some(Ok(Message::Text(t))) = ws.next().await else {
+                panic!("the API socket closed")
+            };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["event"] != "goals" {
+                continue;
+            }
+            let goals = v["data"]["goals"].as_array().cloned().unwrap_or_default();
+            if let Some(g) = goals.iter().find(|g| g["id"] == "twitch-live-one") {
+                let p = g["progress"].as_u64().unwrap();
+                if seen.last() != Some(&p) {
+                    seen.push(p);
+                }
+            }
+            if !goals.iter().any(|g| g["id"] == "twitch-gone") && !seen.is_empty() {
+                break goals;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("goals events: {seen:?}"));
+    assert_eq!(seen, [0, 4, 7]);
+    let ids: Vec<&str> = last.iter().map(|g| g["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["mine", "twitch-seeded", "twitch-live-one"]);
+
+    // goals.get says the same: Castwright's own goal first and untouched, then Twitch's as
+    // Twitch reports them.
+    let goals = tokio::task::spawn_blocking(move || goals_get(http))
+        .await
+        .unwrap();
+    assert_eq!(goals, last);
+    assert_eq!(
+        goals[1],
+        serde_json::json!({"id": "twitch-seeded", "source": "twitch", "type": "follow",
+                           "label": "Follower goal", "unit": "follows", "progress": 40,
+                           "target": 100})
+    );
+    assert_eq!(
+        (&goals[2]["type"], &goals[2]["unit"], &goals[2]["target"]),
+        (&"new_subscription".into(), &"points".into(), &10.into())
+    );
+    assert_eq!(
+        goals[0]["preset"], "followers",
+        "Castwright's own: {:?}",
+        goals[0]
+    );
+    assert_eq!(goals[0]["target"], 5);
+    assert!(goals[0].get("source").is_none());
+
+    // The goal bar takes a Twitch goal's id.
+    let (code, _) = tokio::task::spawn_blocking(move || {
+        get(
+            http,
+            "/overlays/goal?token=overlay&id=twitch-live-one",
+            "overlay",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    let _ = std::fs::remove_dir_all(&dir);
+}

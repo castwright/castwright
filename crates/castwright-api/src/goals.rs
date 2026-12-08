@@ -21,9 +21,22 @@
 //!
 //! The overlay token may read goals (`GET /goals`, `goals.get`, and both events) but not
 //! change them.
+//!
+//! Twitch's own goals (#279) follow Castwright's in the same `goals` list, as Twitch reports
+//! them, read-only:
+//!
+//! ```text
+//! {"id": "twitch-<id>", "source": "twitch", "type": "subscription" | "new_subscription" |
+//!  "follow" | "new_bit" | "new_cheerer" | …, "label": <description>, "unit": "points",
+//!  "progress": <current_amount>, "target": <target_amount>}
+//! ```
+//!
+//! `goals.set`, `goals.reset` and `goals.delete` refuse them with a 400: they're set on Twitch.
 
 use axum::http::StatusCode;
-use castwright_core::goals::{GoalError, GoalSpec, Goals, Preset};
+use castwright_core::goals::{
+    GoalError, GoalSpec, Goals, PlatformGoalUpdate, PlatformGoals, Preset, platform_goal,
+};
 use castwright_core::stream_events::StreamEvent;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +44,19 @@ use serde_json::{Value, json};
 use crate::{ApiError, AppState, Reply};
 
 pub(crate) type SharedGoals = std::sync::Arc<std::sync::Mutex<Goals>>;
+/// Twitch's own goals, as it last reported them (#279).
+pub(crate) type SharedPlatformGoals = std::sync::Arc<std::sync::Mutex<PlatformGoals>>;
+
+/// A platform goal can't be changed here: 400.
+fn read_only(id: &str) -> Result<(), ApiError> {
+    match platform_goal(id) {
+        Some(_) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("`{id}` is a Twitch goal: set it on Twitch, not in Castwright"),
+        )),
+        None => Ok(()),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,8 +96,21 @@ impl AppState {
             .iter()
             .map(|p| json!({ "id": p, "label": p.label(), "unit": p.unit(), "help": p.help() }))
             .collect();
+        let mut list: Vec<Value> = goals
+            .view(&store)
+            .into_iter()
+            .filter_map(|g| serde_json::to_value(g).ok())
+            .collect();
+        list.extend(
+            self.platform_goals
+                .lock()
+                .unwrap()
+                .list()
+                .iter()
+                .filter_map(|g| serde_json::to_value(g).ok()),
+        );
         Ok(json!({
-            "goals": goals.view(&store),
+            "goals": list,
             "presets": presets,
             "rates": goals.rates(),
         }))
@@ -82,7 +121,10 @@ impl AppState {
         let Some(goals) = &self.goals else {
             return;
         };
-        if !force && goals.lock().unwrap().is_empty() {
+        if !force
+            && goals.lock().unwrap().is_empty()
+            && self.platform_goals.lock().unwrap().is_empty()
+        {
             return;
         }
         if let Ok(v) = self.goals_get() {
@@ -93,6 +135,9 @@ impl AppState {
     /// `goals.set` / `POST /goals`.
     pub(crate) fn goals_set(&self, spec: GoalSpec) -> Reply {
         let (store, goals) = self.goals_parts()?;
+        if let Some(id) = &spec.id {
+            read_only(id)?;
+        }
         let view = {
             let store = store.lock().unwrap();
             let mut goals = goals.lock().unwrap();
@@ -109,6 +154,7 @@ impl AppState {
     /// `goals.reset` / `POST /goals/{id}/reset`.
     pub(crate) fn goals_reset(&self, id: &str) -> Reply {
         let (store, goals) = self.goals_parts()?;
+        read_only(id)?;
         {
             let store = store.lock().unwrap();
             goals
@@ -124,9 +170,17 @@ impl AppState {
     /// `goals.delete` / `DELETE /goals/{id}`.
     pub(crate) fn goals_delete(&self, id: &str) -> Reply {
         let (_, goals) = self.goals_parts()?;
+        read_only(id)?;
         goals.lock().unwrap().delete(id).map_err(goal_error)?;
         self.goals_changed(true);
         Ok(json!({ "id": id, "deleted": true }))
+    }
+
+    /// A platform's goals changed (#279): kept in memory and announced.
+    pub(crate) fn platform_goals_update(&self, u: PlatformGoalUpdate) {
+        if self.platform_goals.lock().unwrap().apply(u) {
+            self.goals_changed(true);
+        }
     }
 
     /// After a test event: what it would have added to each goal (`goals.test`).

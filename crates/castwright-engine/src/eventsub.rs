@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Twitch EventSub over WebSocket (Phase 2d, #217): follows, subs, gifts, bits, raids,
 //! redemptions, hype trains and charity donations, as [`StreamEvent`]s; and moderators'
-//! chat removals, as [`Removal`]s (#259).
+//! chat removals, as [`Removal`]s (#259); and Twitch's own goals, as [`PlatformGoalUpdate`]s
+//! (#279), seeded on each new socket from `GET /helix/goals`.
 //!
 //! The engine connects out to Twitch (no public URL), and within the 10 seconds Twitch allows
 //! it subscribes to [`TOPICS`] with the broadcaster's own sign-in (each costs 0).
@@ -32,6 +33,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use castwright_core::goals::{MAX_LABEL, MAX_PLATFORM_GOAL_ID, PlatformGoal, PlatformGoalUpdate};
 use castwright_core::stream_events::{
     Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, StreamEvent, User,
 };
@@ -74,10 +76,11 @@ const fn topic(name: &'static str, version: &'static str, cond: Cond) -> Topic {
     }
 }
 
-/// What the engine subscribes to: types that become a [`StreamEvent`] or a [`Removal`]. Not
-/// subscribed (#259): `channel.hype_train.progress` (one per contribution would flood the hit
-/// list; begin and end carry the level and total), `channel.goal.*` (goal state, not events:
-/// #224's) and `stream.online`/`offline` (sessions follow the engine's own go-live).
+/// What the engine subscribes to: types that become a [`StreamEvent`], a [`Removal`] or a
+/// [`PlatformGoalUpdate`] (`channel.goal.*`, #279: goal state, not events). Not subscribed
+/// (#259): `channel.hype_train.progress` (one per contribution would flood the hit list;
+/// begin and end carry the level and total) and `stream.online`/`offline` (sessions follow
+/// the engine's own go-live).
 pub const TOPICS: &[Topic] = &[
     topic("channel.bits.use", "1", Cond::Broadcaster),
     topic("channel.subscribe", "1", Cond::Broadcaster),
@@ -99,7 +102,15 @@ pub const TOPICS: &[Topic] = &[
         Cond::BroadcasterAsUser,
     ),
     topic("channel.chat.message_delete", "1", Cond::BroadcasterAsUser),
+    topic("channel.goal.begin", "1", Cond::Broadcaster),
+    topic("channel.goal.progress", "1", Cond::Broadcaster),
+    topic("channel.goal.end", "1", Cond::Broadcaster),
 ];
+
+/// Whether `t` is one of Twitch's goal types.
+fn is_goal_topic(t: &str) -> bool {
+    t.starts_with("channel.goal.")
+}
 
 impl Topic {
     /// The `POST /eventsub/subscriptions` body for this type on `session`.
@@ -331,6 +342,44 @@ pub fn to_removal(sub_type: &str, e: &Value) -> Option<Removal> {
     })
 }
 
+/// One of Twitch's goals, from a `channel.goal.*` event or a `GET /helix/goals` row (the
+/// same fields). `None` without a usable id or target.
+pub fn twitch_goal(e: &Value) -> Option<PlatformGoal> {
+    let id = format!("twitch-{}", text(&e["id"])?);
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    if id.len() > MAX_PLATFORM_GOAL_ID || !id.bytes().all(safe) {
+        return None;
+    }
+    let kind = clip(&text(&e["type"]).unwrap_or_default(), 40);
+    Some(PlatformGoal {
+        id,
+        source: Platform::Twitch,
+        unit: PlatformGoal::twitch_unit(&kind).into(),
+        label: clip(
+            e["description"].as_str().unwrap_or_default().trim(),
+            MAX_LABEL,
+        ),
+        progress: e["current_amount"].as_u64().unwrap_or(0),
+        target: e["target_amount"].as_u64().filter(|t| *t > 0)?,
+        kind,
+    })
+}
+
+/// A `channel.goal.*` notification as an update: begin and progress set the goal, end drops
+/// it. `None` for other types.
+pub fn to_goal(sub_type: &str, e: &Value) -> Option<PlatformGoalUpdate> {
+    match sub_type {
+        "channel.goal.begin" | "channel.goal.progress" => {
+            twitch_goal(e).map(PlatformGoalUpdate::Set)
+        }
+        "channel.goal.end" => {
+            let id = format!("twitch-{}", text(&e["id"])?);
+            Some(PlatformGoalUpdate::End(clip(&id, MAX_PLATFORM_GOAL_ID)))
+        }
+        _ => None,
+    }
+}
+
 // ---------- status ----------
 
 /// What `status` says about the client, under `platforms.twitch.eventsub`.
@@ -403,6 +452,11 @@ pub trait Helix: Send + Sync + 'static {
     fn broadcaster(&self) -> Result<String, String>;
     /// Creates one subscription. Blocks.
     fn subscribe(&self, body: &Value) -> Result<(), String>;
+    /// The channel's goals now (`GET /helix/goals`, its `data` rows), to seed from on each
+    /// new socket (#279). `Err`: no seed, the goals already known stay. Blocks.
+    fn goals(&self, _broadcaster: &str) -> Result<Vec<Value>, String> {
+        Err("no Helix goals here".into())
+    }
     /// Bumps on each new sign-in (#270): a waiting client looks again at once, and a running
     /// socket is replaced with one on the new sign-in. `None`: no such signal.
     fn sign_ins(&self) -> Option<watch::Receiver<u64>> {
@@ -435,6 +489,13 @@ impl Helix for crate::stream_info::Platforms {
         self.twitch_subscribe(body)
     }
 
+    fn goals(&self, broadcaster: &str) -> Result<Vec<Value>, String> {
+        let r = self
+            .twitch_helix_get("goals", &[("broadcaster_id", broadcaster)])
+            .map_err(|e| e.to_string())?;
+        Ok(r.body["data"].as_array().cloned().unwrap_or_default())
+    }
+
     fn sign_ins(&self) -> Option<watch::Receiver<u64>> {
         Some(crate::stream_info::Platforms::sign_ins(self))
     }
@@ -457,6 +518,8 @@ pub(crate) async fn signed_in(rx: &mut Option<watch::Receiver<u64>>) {
 pub type Sink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
 /// Where moderators' removals go: the engine applies them through the API.
 pub type RemovalSink = Arc<dyn Fn(Removal) + Send + Sync>;
+/// Where Twitch's goals go: the engine keeps them in the API (#279).
+pub type GoalSink = Arc<dyn Fn(PlatformGoalUpdate) + Send + Sync>;
 
 /// Timings. The defaults are Twitch's; tests shorten them.
 #[derive(Debug, Clone)]
@@ -495,6 +558,7 @@ pub struct EventSub {
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
     removals: Arc<Mutex<Option<RemovalSink>>>,
+    goals: Arc<Mutex<Option<GoalSink>>>,
 }
 
 impl Default for EventSub {
@@ -512,7 +576,14 @@ impl EventSub {
             })),
             sessions: Arc::new(watch::channel(0).0),
             removals: Arc::default(),
+            goals: Arc::default(),
         }
+    }
+
+    /// Where Twitch's goals go, set before [`EventSub::spawn`]. Without one they're dropped
+    /// and `GET /helix/goals` isn't read.
+    pub fn on_goals(&self, sink: GoalSink) {
+        *self.goals.lock().unwrap() = Some(sink);
     }
 
     /// Where removals go, set before [`EventSub::spawn`]. Without one they're dropped.
@@ -546,6 +617,7 @@ impl EventSub {
             helix,
             sink,
             removals: self.removals.lock().unwrap().clone(),
+            goals: self.goals.lock().unwrap().clone(),
             status: self.status.clone(),
             sessions: self.sessions.clone(),
         });
@@ -558,6 +630,7 @@ struct Ctx {
     helix: Arc<dyn Helix>,
     sink: Sink,
     removals: Option<RemovalSink>,
+    goals: Option<GoalSink>,
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
 }
@@ -732,6 +805,18 @@ fn handle(ctx: &Ctx, v: &Value) -> Then {
         "notification" => {
             let ty = meta["subscription_type"].as_str().unwrap_or_default();
             ctx.set(|s| s.events += 1);
+            if is_goal_topic(ty) {
+                match to_goal(ty, &v["payload"]["event"]) {
+                    Some(u) => {
+                        debug!(r#type = ty, "Twitch goal");
+                        if let Some(sink) = &ctx.goals {
+                            sink(u);
+                        }
+                    }
+                    None => debug!(r#type = ty, "Twitch goal not kept"),
+                }
+                return Then::Carry;
+            }
             if let Some(r) = to_removal(ty, &v["payload"]["event"]) {
                 debug!(r#type = ty, "Twitch removal");
                 if let Some(sink) = &ctx.removals {
@@ -786,7 +871,8 @@ async fn session(ctx: Arc<Ctx>) -> Result<(), String> {
     let (mut ws, welcome) = open(&ctx.cfg.ws_url, ctx.cfg.welcome_timeout).await?;
     let helix = ctx.helix.clone();
     let id = welcome.id.clone();
-    let (accepted, failed) = blocking(move || {
+    let wants_goals = ctx.goals.is_some();
+    let (accepted, failed, seed) = blocking(move || {
         let broadcaster = helix.broadcaster()?;
         let mut accepted = Vec::new();
         let mut failed = BTreeMap::new();
@@ -798,9 +884,24 @@ async fn session(ctx: Arc<Ctx>) -> Result<(), String> {
                 }
             }
         }
-        Ok((accepted, failed))
+        // Subscribed first, then read: a goal that moves in between arrives after the seed,
+        // since nothing on the socket is read until this returns.
+        let seed = (wants_goals && accepted.iter().any(|t| is_goal_topic(t)))
+            .then(|| helix.goals(&broadcaster));
+        Ok((accepted, failed, seed))
     })
     .await?;
+    match seed {
+        Some(Ok(rows)) => {
+            let goals: Vec<_> = rows.iter().filter_map(twitch_goal).collect();
+            debug!(goals = goals.len(), "Twitch goals read");
+            if let Some(sink) = &ctx.goals {
+                sink(PlatformGoalUpdate::Seed(Platform::Twitch, goals));
+            }
+        }
+        Some(Err(e)) => warn!("couldn't read Twitch's goals: {e}"),
+        None => {}
+    }
     for (t, e) in &failed {
         warn!(r#type = t, "Twitch refused a subscription: {e}");
     }
@@ -1166,9 +1267,12 @@ mod tests {
         let sample = json!({"user_id": "1", "user_name": "A", "bits": 1, "viewers": 1,
                             "amount": {"value": 1, "decimal_places": 2, "currency": "USD"}});
         let removal = json!({"target_user_id": "1", "message_id": "m"});
+        let goal = json!({"id": "g", "type": "follow", "current_amount": 1, "target_amount": 2});
         for t in TOPICS {
             assert!(
-                map(t.name, sample.clone()).is_some() || to_removal(t.name, &removal).is_some(),
+                map(t.name, sample.clone()).is_some()
+                    || to_removal(t.name, &removal).is_some()
+                    || to_goal(t.name, &goal).is_some(),
                 "{}",
                 t.name
             );
@@ -1236,6 +1340,57 @@ mod tests {
             chat.body("42", "s1")["condition"],
             json!({"broadcaster_user_id": "42", "user_id": "42"})
         );
+    }
+
+    #[test]
+    fn twitch_goals_map_from_events_and_helix_rows() {
+        // channel.goal.progress v1, from the docs.
+        let progress = json!({"id": "12345-cool-event", "broadcaster_user_id": "141981764",
+            "type": "subscription", "description": "Help me get partner!",
+            "current_amount": 120, "target_amount": 220, "started_at": AT});
+        let Some(PlatformGoalUpdate::Set(g)) = to_goal("channel.goal.progress", &progress) else {
+            panic!()
+        };
+        assert_eq!(
+            g,
+            PlatformGoal {
+                id: "twitch-12345-cool-event".into(),
+                source: Platform::Twitch,
+                kind: "subscription".into(),
+                label: "Help me get partner!".into(),
+                unit: "points".into(),
+                progress: 120,
+                target: 220,
+            }
+        );
+        assert_eq!(
+            to_goal("channel.goal.begin", &progress),
+            Some(PlatformGoalUpdate::Set(g))
+        );
+        let mut end = progress.clone();
+        end["is_achieved"] = false.into();
+        assert_eq!(
+            to_goal("channel.goal.end", &end),
+            Some(PlatformGoalUpdate::End("twitch-12345-cool-event".into()))
+        );
+        // A Get Creator Goals row: the same fields, `created_at` instead.
+        let row = json!({"id": "1woowvbkiNv8BRxEWSqmQz6Zk92", "broadcaster_id": "141981764",
+            "type": "new_cheerer", "description": "", "current_amount": 3,
+            "target_amount": 10, "created_at": AT});
+        let g = twitch_goal(&row).unwrap();
+        assert_eq!((g.unit.as_str(), g.label.as_str()), ("cheerers", ""));
+        // No id, no target, or an id that couldn't go in a URL: nothing.
+        assert_eq!(
+            twitch_goal(&json!({"type": "follow", "target_amount": 5})),
+            None
+        );
+        assert_eq!(twitch_goal(&json!({"id": "a", "type": "follow"})), None);
+        assert_eq!(
+            twitch_goal(&json!({"id": "a b/c", "type": "follow", "target_amount": 5})),
+            None
+        );
+        // Goals aren't events.
+        assert_eq!(map("channel.goal.begin", progress), None);
     }
 
     #[test]
