@@ -377,7 +377,9 @@ fn spawn_child(mut cmd: Command) -> std::io::Result<Child> {
     use std::sync::mpsc;
     type Req = (Command, mpsc::Sender<std::io::Result<Child>>);
     static SPAWNER: OnceLock<Mutex<mpsc::Sender<Req>>> = OnceLock::new();
-    // Safety: prctl is async-signal-safe, and the closure touches nothing else.
+    // SAFETY: only prctl, which is async-signal-safe, between fork and exec. PDEATHSIG fires
+    // when the spawning *thread* ends, which is why the spawner below lives for good.
+    #[allow(unsafe_code)]
     unsafe {
         cmd.pre_exec(|| {
             rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
