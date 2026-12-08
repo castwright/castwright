@@ -226,6 +226,7 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
     };
     match sub_type {
         "channel.follow" => {

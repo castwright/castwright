@@ -204,7 +204,7 @@ and a call outside the set gets 403. **The tables below are normative.** The cod
 is `crates/castwright-api/src/scopes.rs` (#233), and a test there fails for any route or
 method without an entry. A new method or route adds its row in both places, in the same
 PR. Rows for methods that aren't built yet (`plugin.*`, `plugins.*`, `providers.*`,
-`chat.*`, `stream-events.publish`/`remove`) go into the code with the issue that builds them
+`stream-events.publish`/`remove`) go into the code with the issue that builds them
 (#235–#238).
 
 ### The scopes
@@ -718,7 +718,8 @@ A chat provider publishes exactly the frame clients will hear, as `chat.publish`
 - `chat.clear` without a platform clears only the platforms the caller provides.
 - **Limits:** 2048 bytes of text per message across its parts, 200 parts, 50 messages a
   second per provider. Over a limit is `accepted: false` (`too-long`, `rate-limit`).
-- The engine sets `provider`, and replaces whatever was sent.
+- The engine sets `provider`, and replaces whatever was sent. The caller is the plugin its
+  token was made for. The API token isn't a plugin, so it's never a chat provider.
 
 ### Reading
 

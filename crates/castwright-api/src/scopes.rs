@@ -8,7 +8,7 @@
 //! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview and scene stills: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
-//! | `chat:publish` / `chat:read` | publish to / read the chat stream (#237; no routes yet) |
+//! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `events:publish:<platform>` | publish stream events for that platform: today only `external`, through `POST /stream-events` |
 //! | `events:read` | read stream events, goals, credits; overlay pages and the active theme's stylesheet |
 //! | `actions:provide` / `actions:invoke` | offer actions / call other plugins' actions (#236; no routes yet) |
@@ -41,6 +41,8 @@ pub(crate) const STATE_READ: &str = "state:read";
 pub(crate) const DATA_READ: &str = "data:read";
 pub(crate) const DATA_WRITE_OWN: &str = "data:write:own";
 pub(crate) const EVENTS_READ: &str = "events:read";
+pub(crate) const CHAT_PUBLISH: &str = "chat:publish";
+pub(crate) const CHAT_READ: &str = "chat:read";
 const EVENTS_PUBLISH_EXTERNAL: &str = "events:publish:external";
 const SCENES_SWITCH: &str = "scenes:switch";
 const SCENES_EDIT: &str = "scenes:edit";
@@ -55,8 +57,8 @@ pub const SCOPES: &[&str] = &[
     STATE_READ,
     DATA_READ,
     DATA_WRITE_OWN,
-    "chat:publish",
-    "chat:read",
+    CHAT_PUBLISH,
+    CHAT_READ,
     EVENTS_READ,
     "actions:provide",
     "actions:invoke",
@@ -158,6 +160,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("DELETE", "/tokens/{id}", ADMIN),
     ("GET", "/plugins", ADMIN),
     ("POST", "/plugins/rescan", ADMIN),
+    ("GET", "/chat", CHAT_READ),
 ];
 
 /// The WebSocket methods at `/ws`: (method, scope).
@@ -220,6 +223,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("tokens.revoke", ADMIN),
     ("plugins.list", ADMIN),
     ("plugins.rescan", ADMIN),
+    ("chat.publish", CHAT_PUBLISH),
+    ("chat.get", CHAT_READ),
 ];
 
 /// The scope `method path` needs, if the table has it.
@@ -243,6 +248,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "program.scene" | "live" | "preflight" | "stream-info" | "audio.strip" | "status"
         | "stats" | "audio.meters" => Some(STATE_READ),
         "goals" | "goals.test" | "credits" | "themes.active" => Some(EVENTS_READ),
+        "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
         "data.changed" => Some(DATA_READ),
         _ => None,
@@ -290,6 +296,7 @@ mod tests {
             include_str!("scene_still.rs"),
             include_str!("tokens.rs"),
             include_str!("plugins.rs"),
+            include_str!("chat.rs"),
         ];
         let mut out = Vec::new();
         for src in sources {

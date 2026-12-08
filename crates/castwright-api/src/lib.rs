@@ -7,6 +7,7 @@
 pub mod accounts;
 mod alerts;
 mod auth;
+mod chat;
 mod credits;
 mod goals;
 pub mod import_obs;
@@ -392,6 +393,10 @@ pub(crate) struct AppState {
     plugins: Option<SharedPlugins>,
     /// The plugins that said `plugin.hello` and are connected ([`plugin_links`]).
     links: plugin_links::PluginLinks,
+    /// The chat stream ([`chat`]): in memory only.
+    chat: Arc<std::sync::Mutex<castwright_core::chat::Chat>>,
+    /// Publishes dropped per plugin, mirrored in `plugin.<id>.dropped`.
+    dropped: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -1265,7 +1270,7 @@ pub struct Api {
 
 impl Api {
     pub fn new(status: StatusFn, controls: Controls) -> Self {
-        let events = tokio::sync::broadcast::channel(64).0;
+        let events = tokio::sync::broadcast::channel(256).0;
         if let Some(data) = &controls.data {
             let tx: tokio::sync::broadcast::Sender<Event> = events.clone();
             data.subscribe(move |key, entry| {
@@ -1322,6 +1327,8 @@ impl Api {
                 stills: Arc::new(tokio::sync::Semaphore::new(1)),
                 plugins: controls.plugins,
                 links: plugin_links::PluginLinks::default(),
+                chat: Arc::default(),
+                dropped: Arc::default(),
             },
         }
     }
@@ -1674,6 +1681,7 @@ fn native_router(state: AppState) -> Router {
         .merge(scene_still::routes())
         .merge(tokens::routes())
         .merge(plugins::routes())
+        .merge(chat::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

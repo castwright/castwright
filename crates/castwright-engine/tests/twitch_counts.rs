@@ -229,6 +229,7 @@ fn event(kind: Kind) -> StreamEvent {
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
     }
 }
 

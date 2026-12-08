@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Ko-fi through `castwright-relay` into the hit list (#243), with the relay and the engine's
-//! API both in this process on loopback. Ko-fi's posts are the recorded payloads in
-//! `castwright-relay/tests/fixtures/kofi.json`; nothing here talks to ko-fi.com, and every
-//! token is made up.
+//! Ko-fi (#243) and Buy Me a Coffee (#244) through `castwright-relay` into the hit list, with
+//! the relay and the engine's API both in this process on loopback. The posts are the recorded
+//! payloads in `castwright-relay/tests/fixtures/{kofi,bmac}.json`; nothing here talks to
+//! ko-fi.com or buymeacoffee.com, and every token and secret is made up.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 const API_TOKEN: &str = "test-api-token";
 const ENGINE_TOKEN: &str = "made-up-engine-token-0123456789";
 const KOFI_TOKEN: &str = "made-up-verification-token";
+const BMAC_SECRET: &str = "made-up-bmac-signing-secret";
 const WAIT: Duration = Duration::from_secs(10);
 
 struct TempDir(PathBuf);
@@ -43,10 +44,20 @@ fn fixture(name: &str) -> Value {
     all[name].clone()
 }
 
+fn bmac_fixture(name: &str) -> Value {
+    let all: Value = serde_json::from_str(include_str!(
+        "../../castwright-relay/tests/fixtures/bmac.json"
+    ))
+    .unwrap();
+    assert!(all[name].is_object(), "no fixture {name}");
+    all[name].clone()
+}
+
 /// A relay on loopback, serving the queue in `dir`.
 async fn relay(dir: &std::path::Path) -> (Relay, SocketAddr) {
     let mut cfg = castwright_relay::Config::new(dir, ENGINE_TOKEN);
     cfg.kofi_token = Some(KOFI_TOKEN.into());
+    cfg.bmac_secret = Some(BMAC_SECRET.into());
     cfg.ping = Duration::from_millis(200);
     let relay = Relay::open(cfg).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -69,6 +80,28 @@ async fn post_kofi(addr: SocketAddr, data: Value) -> u16 {
             .unwrap()
             .status()
             .as_u16()
+    })
+    .await
+    .unwrap()
+}
+
+/// Posts `body` as BMAC does: raw JSON, signed with `secret` in `x-signature-sha256` (no
+/// header when `None`). The HTTP status.
+async fn post_bmac(addr: SocketAddr, body: Value, secret: Option<&str>) -> u16 {
+    let body = serde_json::to_vec(&body).unwrap();
+    let sig = secret.map(|s| castwright_relay::bmac::sign(&body, s));
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut req = agent
+            .post(&format!("http://{addr}/hooks/bmac"))
+            .header("Content-Type", "application/json");
+        if let Some(sig) = sig {
+            req = req.header("x-signature-sha256", &sig);
+        }
+        req.send(&body[..]).unwrap().status().as_u16()
     })
     .await
     .unwrap()
@@ -307,4 +340,171 @@ async fn a_tip_that_arrives_off_air_waits_for_the_show() {
     .await;
     let s = c.status();
     assert_eq!((s.events, s.later, s.dropped), (1, 0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bmac_webhook_reaches_the_hit_list_through_the_relay() {
+    let (rd, ed) = (TempDir::new("bmac-relay"), TempDir::new("bmac-engine"));
+    let (relay, raddr) = relay(&rd.0).await;
+    let (api, store, eaddr) = engine_api(&ed.0, true).await;
+    let c = client(&api, raddr, ENGINE_TOKEN);
+    until("the relay socket", || {
+        let s = c.status();
+        async move { s.state == "live" }
+    })
+    .await;
+
+    let ok = |name: &'static str| post_bmac(raddr, bmac_fixture(name), Some(BMAC_SECRET));
+    assert_eq!(ok("donation").await, 200);
+    assert_eq!(ok("private").await, 200);
+    assert_eq!(ok("membership").await, 200);
+    // BMAC retries a post it didn't hear back about, with a new `event_id` and `attempt`:
+    // taken once.
+    let mut retry = bmac_fixture("donation");
+    retry["event_id"] = 9999.into();
+    retry["attempt"] = 2.into();
+    assert_eq!(post_bmac(raddr, retry, Some(BMAC_SECRET)).await, 200);
+    assert_eq!(ok("refund").await, 200);
+    assert_eq!(ok("cancelled").await, 200);
+    // An event type the hit list doesn't show is answered, so BMAC keeps the webhook on.
+    let mut other = bmac_fixture("donation");
+    other["type"] = "extra_purchase.created".into();
+    assert_eq!(post_bmac(raddr, other, Some(BMAC_SECRET)).await, 200);
+
+    until("five events on the hit list", || async {
+        hit_list(eaddr).await.len() == 5
+    })
+    .await;
+    let events = hit_list(eaddr).await;
+    assert_eq!(
+        ids(&events),
+        [
+            "bmac:donation.created:98765",
+            "bmac:donation.created:98766",
+            "bmac:membership.started:4321",
+            "bmac:donation.refunded:98765",
+            "bmac:membership.cancelled:4321",
+        ]
+    );
+    let d = &events[0];
+    assert_eq!(
+        (d["platform"].as_str(), d["kind"].as_str()),
+        (Some("external"), Some("donation"))
+    );
+    assert_eq!(d["user"]["display"], "Alex");
+    assert_eq!(d["message"], "Keep up the great work!");
+    assert_eq!(d["amount"]["micros"], 15_000_000);
+    let p = &events[1];
+    assert_eq!(p["user"]["display"], "Anonymous");
+    assert_eq!(p["user"]["anonymous"], true);
+    assert!(p.get("message").is_none_or(Value::is_null));
+    assert_eq!(events[2]["kind"], "member");
+    assert_eq!(events[2]["amount"]["tier"], "Gold supporter");
+    // The refund and the cancellation are notes: on the list, flagged, never counted.
+    for (e, note) in [
+        (&events[3], "Refunded"),
+        (&events[4], "Membership cancelled"),
+    ] {
+        assert_eq!(e["refund"], true);
+        assert_eq!(e["message"], note);
+    }
+    {
+        let store = store.lock().unwrap();
+        let t = &store.session().unwrap().totals;
+        assert_eq!(
+            t.usd_cents,
+            1500 + 1000,
+            "the $15 tip and the $10 membership, once each"
+        );
+        assert_eq!(
+            t.counts
+                .get(&castwright_core::stream_events::Kind::Donation),
+            Some(&2)
+        );
+        assert_eq!(
+            t.counts.get(&castwright_core::stream_events::Kind::Member),
+            Some(&1)
+        );
+    }
+
+    until("the relay to let them go", || {
+        let n = relay.held();
+        async move { n == 0 }
+    })
+    .await;
+    assert_eq!(c.status().events, 5);
+    // The queue file never holds the secret, an e-mail address or a Stripe id.
+    let disk = std::fs::read_to_string(rd.0.join("queue.json")).unwrap();
+    assert!(!disk.contains(BMAC_SECRET) && !disk.contains("@example.com"));
+    assert!(!disk.contains("pi_3Q") && !disk.contains("sub_1X"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bmac_dashboard_test_is_shown_but_not_counted() {
+    let (rd, ed) = (
+        TempDir::new("bmac-test-relay"),
+        TempDir::new("bmac-test-engine"),
+    );
+    let (_relay, raddr) = relay(&rd.0).await;
+    let (api, store, eaddr) = engine_api(&ed.0, true).await;
+    let _c = client(&api, raddr, ENGINE_TOKEN);
+    assert_eq!(
+        post_bmac(raddr, bmac_fixture("test_donation"), Some(BMAC_SECRET)).await,
+        200
+    );
+    until("the test on the hit list", || async {
+        hit_list(eaddr).await.len() == 1
+    })
+    .await;
+    let e = &hit_list(eaddr).await[0];
+    assert_eq!(e["test"], true);
+    assert_eq!(e["user"]["display"], "Test Supporter");
+    assert_eq!(store.lock().unwrap().session().unwrap().totals.usd_cents, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_bmac_signature_is_refused() {
+    let rd = TempDir::new("bmac-refused");
+    let (relay, raddr) = relay(&rd.0).await;
+    let body = bmac_fixture("donation");
+    assert_eq!(post_bmac(raddr, body.clone(), None).await, 401, "unsigned");
+    assert_eq!(
+        post_bmac(raddr, body.clone(), Some("guessed-secret")).await,
+        401,
+        "signed with the wrong secret"
+    );
+    // Signed, then changed on the way: a bigger tip.
+    let raw = serde_json::to_vec(&body).unwrap();
+    let sig = castwright_relay::bmac::sign(&raw, BMAC_SECRET);
+    let mut forged = body.clone();
+    forged["data"]["amount"] = 1500.0.into();
+    let status = tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        agent
+            .post(&format!("http://{raddr}/hooks/bmac"))
+            .header("Content-Type", "application/json")
+            .header("x-signature-sha256", &sig)
+            .send(&serde_json::to_vec(&forged).unwrap()[..])
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 401, "tampered");
+    assert_eq!(relay.held(), 0, "nothing refused is held");
+
+    // A relay without a BMAC secret doesn't take BMAC at all.
+    let rd2 = TempDir::new("bmac-off");
+    let mut cfg = castwright_relay::Config::new(&rd2.0, ENGINE_TOKEN);
+    cfg.kofi_token = Some(KOFI_TOKEN.into());
+    let off = Relay::open(cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = off.router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert_eq!(post_bmac(addr, body, Some(BMAC_SECRET)).await, 404);
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.25](https://github.com/castwright/castwright/compare/v0.1.24...v0.1.25) (2026-12-08)
+
+
+### Features
+
+* **core:** plugin manifest, discovery and enable/grant config ([ec322bb](https://github.com/castwright/castwright/commit/ec322bb3d093dd7079d3ff37a1fd2b8242f93ab8))
+* **core:** plugin manifest, discovery and enable/grant config ([3a0dfc2](https://github.com/castwright/castwright/commit/3a0dfc2768e5c869c209d16fb6e1f8fe674e0f93))
+* **relay:** Buy Me a Coffee donations into stream events ([1858a13](https://github.com/castwright/castwright/commit/1858a1374cf8411fc1b4b32da187e82b6b947269))
+* **relay:** Buy Me a Coffee donations into stream events ([5af2c03](https://github.com/castwright/castwright/commit/5af2c03a621ff5d79e1aeff1ece71d5f626a998d))
+
 ## [0.1.24](https://github.com/castwright/castwright/compare/v0.1.23...v0.1.24) (2026-12-08)
 
 

@@ -285,6 +285,7 @@ impl AppState {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
         };
         e.validate()
             .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;

@@ -433,6 +433,7 @@ pub fn to_event(item: &Value) -> Option<StreamEvent> {
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
     };
     e.validate().ok()?;
     Some(e)
@@ -530,6 +531,7 @@ pub fn to_backfill_event(item: &Value) -> Option<StreamEvent> {
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
     };
     e.validate().ok()?;
     Some(e)

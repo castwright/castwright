@@ -89,9 +89,9 @@ impl AlertsConfig {
     }
 
     /// Whether `e` makes an alert: its kind is on and it meets the minimum. Hidden events
-    /// never do. `replay`: asked for by hand, so the minimum doesn't apply.
+    /// and refunds never do. `replay`: asked for by hand, so the minimum doesn't apply.
     pub fn wants(&self, e: &StreamEvent, replay: bool) -> bool {
-        if e.hidden || is_gift_recipient(e) {
+        if e.hidden || e.refund || is_gift_recipient(e) {
             return false;
         }
         let Some(k) = self.enabled(e.kind) else {
@@ -315,6 +315,7 @@ mod tests {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
@@ -372,6 +373,9 @@ mod tests {
         let mut hidden = cheer(500);
         hidden.hidden = true;
         assert!(!c.wants(&hidden, true));
+        let mut refund = cheer(500);
+        refund.refund = true;
+        assert!(!c.wants(&refund, true), "a refund never alerts");
     }
 
     #[test]

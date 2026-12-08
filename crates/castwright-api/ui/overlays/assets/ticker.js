@@ -45,7 +45,9 @@
   let timer = null;
 
   // A gifted sub is a gift's recipient: the gifter has the gift slot, so the sub slot skips it.
-  const fits = (e, slot) => SLOTS[slot].kinds.includes(e.kind) && !(slot === "sub" && e.gifted);
+  // A refund or a cancelled membership (#244) is a note for the hit list, never a ticker slot.
+  const fits = (e, slot) =>
+    SLOTS[slot].kinds.includes(e.kind) && !e.refund && !(slot === "sub" && e.gifted);
 
   function name(u) {
     u = u || {};

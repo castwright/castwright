@@ -467,6 +467,7 @@ fn rust_stream_events_fit_the_schema() {
     full.ack = true;
     full.hidden = true;
     full.message_removed = true;
+    full.refund = true;
     events.push(full);
 
     for e in &events {
@@ -607,4 +608,87 @@ fn the_plugin_registry_matches_the_spec() {
     spec.check("plugin-state.schema.json", &change.to_json())
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The chat stream (#237) and the spec agree: Rust's `ChatEvent`s fit `chat-event.schema.json`
+/// and their data its event schemas, and every chat frame in the doc is one the engine takes.
+#[test]
+fn chat_events_match_the_spec() {
+    use castwright_core::chat::{ChatEvent, ChatMessage, Kind, Part, Platform, User, UserRef};
+
+    let mut spec = Spec::load();
+    let message = ChatMessage {
+        id: "b6f1c0de".into(),
+        at: "2026-12-07T20:15:42.120Z".into(),
+        platform: Platform::Twitch,
+        channel: "iammrcupp".into(),
+        user: User {
+            id: "41245072".into(),
+            display: "Solder_Fumes".into(),
+            login: Some("solder_fumes".into()),
+            color: Some("#1E90FF".into()),
+            roles: vec!["subscriber".into(), "vip".into()],
+        },
+        parts: vec![
+            Part::Text {
+                text: "that cap is cooked ".into(),
+            },
+            Part::Emote {
+                url: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0".into(),
+                alt: "Kappa".into(),
+            },
+        ],
+        kind: Kind::Highlight,
+        provider: "duplexchat".into(),
+    };
+    let events = [
+        ChatEvent::Message(message.clone()),
+        ChatEvent::Delete {
+            platform: Platform::Youtube,
+            id: "LCC.x".into(),
+        },
+        ChatEvent::DeleteUser {
+            platform: Platform::Youtube,
+            user: UserRef {
+                id: "UCq3".into(),
+                login: None,
+            },
+        },
+        ChatEvent::Clear { platform: None },
+        ChatEvent::Clear {
+            platform: Some(Platform::Twitch),
+        },
+    ];
+    for e in &events {
+        let v = serde_json::to_value(e).unwrap();
+        if let Err(err) = spec.check("chat-event.schema.json", &v) {
+            panic!("{v} doesn't fit chat-event.schema.json:\n{err}");
+        }
+        let index = read_json(&schema_dir().join("index.json"));
+        let data_schema = index["events"][e.name()].as_str().unwrap().to_owned();
+        if let Err(err) = spec.check(&data_schema, &e.data()) {
+            panic!("{} doesn't fit {data_schema}:\n{err}", e.data());
+        }
+    }
+    let got = json!({ "messages": [message] });
+    spec.check("chat-get.schema.json#/$defs/result", &got)
+        .unwrap_or_else(|e| panic!("chat.get's result: {e}"));
+
+    let doc = std::fs::read_to_string(repo().join("docs/plugin-api.md")).unwrap();
+    let mut seen = 0;
+    for b in blocks(&doc).into_iter().filter(|b| b.lang == "json") {
+        let v: Value = serde_json::from_str(&b.body).unwrap();
+        let frame = match (v["method"].as_str(), v["event"].as_str()) {
+            (Some("chat.publish"), _) => v["params"].clone(),
+            (_, Some(e)) if e.starts_with("chat.") => v.clone(),
+            _ => continue,
+        };
+        let e: ChatEvent =
+            serde_json::from_value(frame).unwrap_or_else(|e| panic!("line {}: {e}", b.line));
+        if let ChatEvent::Message(m) = &e {
+            assert_eq!(m.check(), Ok(()), "line {}", b.line);
+        }
+        seen += 1;
+    }
+    assert!(seen >= 4, "{seen}");
 }

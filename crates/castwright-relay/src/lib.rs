@@ -2,18 +2,19 @@
 //! `castwright-relay` (#243): a small public service that takes tip webhooks and holds them for
 //! the engine.
 //!
-//! The engine never listens on the internet. Ko-fi (and, with #244, Buy Me a Coffee) only talk
-//! webhooks, so they post here instead, and the engine connects out to the relay.
+//! The engine never listens on the internet. Ko-fi and Buy Me a Coffee only talk webhooks, so
+//! they post here instead, and the engine connects out to the relay.
 //!
-//! - **In:** `POST /hooks/kofi`, checked against Ko-fi's verification token ([`kofi`]).
-//!   A refused post gets `401` and the log says only "refused".
+//! - **In:** `POST /hooks/kofi`, checked against Ko-fi's verification token ([`kofi`]), and
+//!   `POST /hooks/bmac`, checked against BMAC's HMAC signature ([`bmac`], #244). A refused post
+//!   gets `401` and the log says only "refused".
 //! - **Held:** each event is written to a small queue on disk (`queue.json` in the data
 //!   folder, replaced atomically) and kept until the engine acks it, or for 24 h.
 //!   A redelivered post (same source and transaction id) is taken once, also for 24 h after
 //!   the engine acked it.
 //! - **Out:** `GET /engine` is a WebSocket for the engine, with `Authorization: Bearer
 //!   <engine token>`. The relay sends every held event in order as
-//!   `{"type":"event","seq":…,"source":"kofi","id":…,"received_at":…,"data":{…}}`, and the
+//!   `{"type":"event","seq":…,"source":"kofi"|"bmac","id":…,"received_at":…,"data":{…}}`, and the
 //!   engine answers `{"type":"ack","seq":…}` once it has it. An event isn't dropped before its
 //!   ack, so one that was in flight when the socket dropped comes again on the next one; the
 //!   engine de-dups by the source's id. One engine at a time: a new connection replaces the
@@ -22,6 +23,7 @@
 //!
 //! No token, payload or viewer message is ever logged.
 
+pub mod bmac;
 pub mod kofi;
 
 use std::collections::{HashMap, VecDeque};
@@ -30,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -76,6 +79,8 @@ pub struct Config {
     pub engine_token: String,
     /// Ko-fi's verification token. Without one, `/hooks/kofi` is `404`.
     pub kofi_token: Option<String>,
+    /// Buy Me a Coffee's signing secret. Without one, `/hooks/bmac` is `404`.
+    pub bmac_secret: Option<String>,
     /// How long events are held (24 h).
     pub hold: Duration,
     /// How often the engine socket is pinged, to keep proxies from closing it.
@@ -88,6 +93,7 @@ impl std::fmt::Debug for Config {
             .field("data_dir", &self.data_dir)
             .field("engine_token", &"…")
             .field("kofi_token", &self.kofi_token.as_ref().map(|_| "…"))
+            .field("bmac_secret", &self.bmac_secret.as_ref().map(|_| "…"))
             .field("hold", &self.hold)
             .field("ping", &self.ping)
             .finish()
@@ -100,6 +106,7 @@ impl Config {
             data_dir: data_dir.into(),
             engine_token: engine_token.into(),
             kofi_token: None,
+            bmac_secret: None,
             hold: HOLD,
             ping: Duration::from_secs(30),
         }
@@ -112,9 +119,10 @@ impl Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Held {
     pub seq: u64,
-    /// `kofi` (later `bmac`).
+    /// `kofi` or `bmac`.
     pub source: String,
-    /// The source's own id for it (Ko-fi's `kofi_transaction_id`).
+    /// The source's own id for it (Ko-fi's `kofi_transaction_id`; for BMAC, the event type
+    /// and the payment's or membership's id).
     pub id: String,
     /// When the relay took it, in seconds since the Unix epoch.
     pub received_at: u64,
@@ -307,6 +315,7 @@ impl Relay {
         Router::new()
             .route("/healthz", get(|| async { "ok" }))
             .route("/hooks/kofi", post(kofi_hook))
+            .route("/hooks/bmac", post(bmac_hook))
             .route("/engine", get(engine_socket))
             .with_state(self.clone())
     }
@@ -340,6 +349,42 @@ async fn kofi_hook(
             Err(e) => {
                 warn!("kofi: couldn't write the queue: {e}");
                 // Ko-fi tries again later.
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        },
+    }
+}
+
+async fn bmac_hook(State(relay): State<Relay>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(secret) = relay.shared.cfg.bmac_secret.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let signature = headers.get(bmac::SIGNATURE).and_then(|v| v.to_str().ok());
+    match bmac::check(&body, signature, secret) {
+        bmac::Checked::Refused => {
+            info!("bmac: refused");
+            (StatusCode::UNAUTHORIZED, "refused").into_response()
+        }
+        bmac::Checked::Bad(why) => {
+            info!("bmac: not taken: {why}");
+            (StatusCode::BAD_REQUEST, why).into_response()
+        }
+        bmac::Checked::Ignored(ty) => {
+            info!(%ty, "bmac: not an event the engine shows");
+            StatusCode::OK.into_response()
+        }
+        bmac::Checked::Kept { id, data } => match relay.add("bmac", &id, data) {
+            Ok(Added::New(seq)) => {
+                info!(seq, "bmac: held");
+                StatusCode::OK.into_response()
+            }
+            Ok(Added::Duplicate) => {
+                info!("bmac: a repeat, already taken");
+                StatusCode::OK.into_response()
+            }
+            Err(e) => {
+                warn!("bmac: couldn't write the queue: {e}");
+                // BMAC tries again later.
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
         },
@@ -529,9 +574,10 @@ mod tests {
 
     #[test]
     fn debug_hides_the_tokens() {
-        let mut c = Config::new("/tmp/x", "engine-secret");
-        c.kofi_token = Some("kofi-secret".into());
+        let mut c = Config::new("/tmp/x", "engine-value");
+        c.kofi_token = Some("kofi-value".into());
+        c.bmac_secret = Some("bmac-value".into());
         let s = format!("{c:?}");
-        assert!(!s.contains("secret"), "{s}");
+        assert!(!s.contains("-value"), "{s}");
     }
 }
