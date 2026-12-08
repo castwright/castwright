@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.22](https://github.com/castwright/castwright/compare/v0.1.21...v0.1.22) (2026-12-08)
+
+
+### Features
+
+* **engine:** take YouTube bans and deleted messages off the overlays ([d7546a1](https://github.com/castwright/castwright/commit/d7546a18afb7e76b3169bed145cab548e62de938))
+* **engine:** take YouTube bans and deleted messages off the overlays ([f781053](https://github.com/castwright/castwright/commit/f781053cfc3fc15b3e78bb47993e4c6ead3b874b))
+
+
+### Bug Fixes
+
+* **media:** keep the compositor off VA output frames unless the encoders are VA ([4a841d3](https://github.com/castwright/castwright/commit/4a841d3bdf61a4fcc8467d88e6787c94ead3e661))
+* **media:** keep the compositor off VA output frames unless the encoders are VA ([84784ad](https://github.com/castwright/castwright/commit/84784ad58a7154d2a6078d63e220e22c5ee460c7))
+
 ## [0.1.21](https://github.com/castwright/castwright/compare/v0.1.20...v0.1.21) (2026-12-07)
 
 
