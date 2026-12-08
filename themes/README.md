@@ -145,7 +145,8 @@ The counter strip (`/overlays/counters`) uses `.cw-counters`, `.cw-counters-titl
 The CSS block is for small touches the tokens don't cover. It's checked so that a theme
 from a stranger can't phone home, track whoever uses it, or run anything:
 
-- `url()` only with an inline `data:image/png`, `jpeg`, `gif` or `webp`. Nothing remote and no SVG.
+- `url()` only with an inline `data:image/png`, `jpeg`, `gif` or `webp`, or one of the theme's
+  own images (`url(images/grain.png)`, in a `.cwtheme` package). Nothing remote and no SVG.
 - No `@import`, `image-set()`, `src()`, `expression()`, `javascript:`, `behavior` or
   `-moz-binding`.
 - No backslash escapes and no `<`, so nothing can be smuggled past these checks or out
@@ -154,6 +155,52 @@ from a stranger can't phone home, track whoever uses it, or run anything:
 
 The control page's content security policy blocks remote loads as well, so these checks aren't
 the only thing standing between a theme and the network.
+
+## Fonts and images: `.cwtheme` packages
+
+A theme that brings its own fonts or pictures ships as a `.cwtheme` file: a zip holding the
+theme and two folders.
+
+```text
+grain.cwtheme
+├── theme.cwtheme.toml
+├── fonts/plex.woff2        woff2, woff, ttf or otf
+└── images/grain.png        png, jpeg, gif or webp
+```
+
+The theme names its fonts in `[[faces]]`, and Castwright writes the `@font-face` rules itself.
+Its CSS refers to its images by relative path:
+
+```toml
+css = ".panel { background-image: url(images/grain.png); }"
+
+[fonts]
+ui = ["Plex", "sans-serif"]
+
+[[faces]]
+family = "Plex"
+src = "fonts/plex.woff2"
+weight = 400        # optional: 1-1000, normal or bold
+style = "normal"    # optional: normal or italic
+```
+
+A package comes from strangers too, so the engine refuses one that breaks any of these rules,
+and says why:
+
+- Only `theme.cwtheme.toml`, `fonts/<file>` and `images/<file>`. File names are lowercase
+  letters, digits, `.`, `-` and `_`. One wrapping folder, like the one you get from zipping a
+  folder, is fine, and so is macOS's `__MACOSX/` litter.
+- No `..`, no absolute paths, no symlinks, nothing encrypted.
+- Only the types above, checked by name and by the file's first bytes. No SVG, since it can carry
+  script.
+- A face or `url()` may only name a file the package carries. Nothing remote.
+- At most 64 entries, 2 MiB per file, 6 MiB for the package, and 6 MiB once unzipped. Sizes are
+  counted as the bytes come out, so a zip bomb stops at the cap.
+
+Installed, the theme sits in the themes folder as `<id>.cwtheme.toml` with its files in
+`<id>/fonts/` and `<id>/images/`. The engine serves them at `/themes/<id>/fonts/<file>` and
+`/themes/<id>/images/<file>` with their own type and `nosniff`, and no token, because a
+stylesheet can't send one. Saving an edit to the theme's file keeps its fonts and images.
 
 ## In the desk
 
@@ -177,7 +224,7 @@ the theme and follows the computer's light or dark setting.
 ## Over the API
 
 All of these need the API token, like every other control route, except that the overlay token
-may read `/themes/active.css`.
+may read `/themes/active.css` and a package's fonts and images need none.
 
 | HTTP | WebSocket | |
 |---|---|---|
@@ -187,11 +234,13 @@ may read `/themes/active.css`.
 | `GET /themes/active` | `themes.active` | the active theme's id |
 | `POST /themes/active` `{id}` | `themes.use` `{id}` | make a good theme the active one |
 | `GET /themes/<id>.cwtheme.toml` | | the file as written, to share |
+| `GET /themes/<id>.cwtheme` | | the theme as a package, with its fonts and images |
+| `GET /themes/<id>/fonts/<file>`, `/images/<file>` | | a package's files; open, no token |
 | | `themes.get` `{id}` | one theme in full: its file, every `--cw-*` value and the token list |
-| `POST /themes/check` | `themes.check` `{id, text}` | would it pass? `ok`, `problems`, and the `stylesheet` it makes |
-| `POST /themes/install` | `themes.install` `{id, text, replace}` | check it and save it to the themes folder |
+| `POST /themes/check` | `themes.check` `{id, text}` or `{id, package}` | would it pass? `ok`, `problems`, the `stylesheet` it makes and its `assets` |
+| `POST /themes/install` | `themes.install` `{id, text, replace}` or `{id, package, replace}` | check it and save it to the themes folder |
 
-`check` answers a bad theme with `ok: false` and the reasons, not an error. `install` refuses a
+`package` is a `.cwtheme` file, base64. `check` answers a bad theme with `ok: false` and the reasons, not an error. `install` refuses a
 bad theme (422), an id that's taken unless `replace` is set (409), and a built-in's id. A
 successful install sends a `themes.changed` event to every client. Picking the active theme, or
 reinstalling it, sends `themes.active` `{id}` to every client, overlays included. `GET /themes`
@@ -199,6 +248,7 @@ also says which theme is `active`.
 
 ## Share one
 
-Send the `.cwtheme.toml` file. Whoever gets it adds it from the desk or drops it in their themes
+Send the `.cwtheme.toml` file, or the `.cwtheme` package if it carries fonts or images. Whoever
+gets it adds it from the desk or drops it in their themes
 folder. A catalog repo people can submit to and browse from the desk comes later
 (castwright/castwright#167).

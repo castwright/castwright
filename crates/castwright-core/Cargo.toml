@@ -18,6 +18,9 @@ thiserror.workspace = true
 toml.workspace = true
 # Saving edits into the file as it stands, comments and all.
 toml_edit = "0.25"
+# `.cwtheme` theme packages (#177): read and write zips, deflate only.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"

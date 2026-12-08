@@ -26,8 +26,8 @@
 //! `stream-events.alerts` {pause?, skip?} (pause or resume the alert queue, skip the alert on
 //! screen; no params reads its state) and `stream-events.replay` {id} (that event's alert
 //! again, never counted). See [`crate::alerts`].
-//! `themes.list`, `themes.get` {id}, `themes.check` {id, text}, `themes.install` {id, text,
-//! replace?}, `themes.active` (the active theme's id) and `themes.use` {id} (make it active:
+//! `themes.list`, `themes.get` {id}, `themes.check` {id, text | package}, `themes.install`
+//! {id, text | package, replace?} (`package`: a `.cwtheme` zip, base64), `themes.active` (the active theme's id) and `themes.use` {id} (make it active:
 //! the look overlays wear, served at `/themes/active.css`).
 //! `accounts.sign-in` {platform} and `accounts.cancel` {platform} (a device-code sign-in run
 //! by the engine; see [`crate::accounts`]).

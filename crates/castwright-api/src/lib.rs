@@ -380,14 +380,46 @@ pub(crate) struct AppState {
     stills: Arc<tokio::sync::Semaphore>,
 }
 
-/// A theme to check or install: the id it would be saved under and the file's text.
+/// A theme to check or install: the id it would be saved under and either the file's text
+/// or a `.cwtheme` package (#177, a zip that carries fonts and images), base64.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ThemeText {
     pub id: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub package: Option<String>,
     /// Install over a user theme with the same id.
     #[serde(default)]
     pub replace: bool,
+}
+
+/// The most a theme check or install request may be: a base64 package and then some.
+const MAX_THEME_REQUEST: usize = castwright_core::theme_pack::MAX_PACK * 4 / 3 + 64 * 1024;
+
+impl ThemeText {
+    /// The package's bytes, when the request carries one.
+    fn package(&self) -> Result<Option<Vec<u8>>, ApiError> {
+        use base64::Engine;
+        let Some(b64) = self.package.as_deref() else {
+            return Ok(None);
+        };
+        if !self.text.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "send the theme's `text` or a `package`, not both",
+            ));
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map(Some)
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("`package` isn't base64: {e}"),
+                )
+            })
+    }
 }
 
 /// `themes.get`'s `tokens`: each token's table, key and CSS variable, in order.
@@ -961,26 +993,42 @@ impl AppState {
             v["own"] = serde_json::to_value(&t.vars).unwrap_or_default();
             v["css"] = t.css.clone().into();
             v["stylesheet"] = t.to_css().into();
+            v["faces"] = serde_json::to_value(&t.faces).unwrap_or_default();
         }
+        v["assets"] = serde_json::to_value(&entry.assets).unwrap_or_default();
         Ok(v)
     }
 
     /// `POST /themes/check` and `themes.check`: would this theme be accepted? A refusal isn't
     /// an error here: the answer says why, in plain words, and a good theme comes back as the
     /// stylesheet it makes, so the desk can preview it before it's saved.
+    /// A package's fonts and images aren't served until it's installed, so its preview
+    /// stylesheet points at where they will be.
     fn theme_check(&self, req: &ThemeText) -> Reply {
-        Ok(
-            match castwright_core::theme::check_import(&req.id, &req.text) {
-                Ok(t) => serde_json::json!({
-                    "ok": true,
-                    "problems": [],
-                    "name": t.meta.name,
-                    "exists": self.theme_entries().iter().any(|e| e.id == req.id),
-                    "stylesheet": t.to_css(),
-                }),
-                Err(problems) => serde_json::json!({ "ok": false, "problems": problems }),
-            },
-        )
+        let checked = match req.package()? {
+            Some(bytes) => castwright_core::theme_pack::check(&req.id, &bytes).map(|(t, _)| t),
+            None => {
+                // A text theme is checked against the files already installed with its id,
+                // as installing it would.
+                let assets = self
+                    .themes_dir
+                    .as_deref()
+                    .map(|d| castwright_core::theme_pack::assets_in(d, &req.id))
+                    .unwrap_or_default();
+                castwright_core::theme::check_import_with(&req.id, &req.text, &assets)
+            }
+        };
+        Ok(match checked {
+            Ok(t) => serde_json::json!({
+                "ok": true,
+                "problems": [],
+                "name": t.meta.name,
+                "exists": self.theme_entries().iter().any(|e| e.id == req.id),
+                "stylesheet": t.to_css(),
+                "assets": t.assets,
+            }),
+            Err(problems) => serde_json::json!({ "ok": false, "problems": problems }),
+        })
     }
 
     /// `POST /themes/install` and `themes.install`: check a theme and save it as a user theme.
@@ -990,7 +1038,11 @@ impl AppState {
             .themes_dir
             .as_deref()
             .ok_or_else(|| ApiError::not_found("this engine has no user themes folder"))?;
-        let t = install(dir, &req.id, &req.text, req.replace).map_err(|e| {
+        let installed = match req.package()? {
+            Some(bytes) => castwright_core::theme_pack::install(dir, &req.id, &bytes, req.replace),
+            None => install(dir, &req.id, &req.text, req.replace),
+        };
+        let t = installed.map_err(|e| {
             let code = match e {
                 InstallError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 InstallError::Exists(_) | InstallError::Full => StatusCode::CONFLICT,
@@ -1011,6 +1063,33 @@ impl AppState {
     /// is the active theme, or its base built-in if that theme has broken since.
     fn theme_file(&self, file: &str) -> Result<axum::response::Response, ApiError> {
         use axum::response::IntoResponse;
+        if let Some(id) = file.strip_suffix(castwright_core::theme_pack::EXTENSION) {
+            let entry = self.theme_entry(id)?;
+            let bytes = castwright_core::theme_pack::export(self.themes_dir.as_deref(), &entry)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            return Ok((
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/zip".to_string(),
+                    ),
+                    (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!(
+                            "attachment; filename=\"{id}{}\"",
+                            castwright_core::theme_pack::EXTENSION
+                        ),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response());
+        }
         if let Some(id) = file.strip_suffix(castwright_core::theme::EXTENSION) {
             let entry = self.theme_entry(id)?;
             let text = entry
@@ -1041,7 +1120,8 @@ impl AppState {
         }
         let id = file.strip_suffix(".css").ok_or_else(|| {
             ApiError::not_found(
-                "themes are served as `/themes/<id>.css` or `/themes/<id>.cwtheme.toml`",
+                "themes are served as `/themes/<id>.css`, `/themes/<id>.cwtheme.toml` or \
+                 `/themes/<id>.cwtheme`",
             )
         })?;
         let entries = self.theme_entries();
@@ -1075,6 +1155,32 @@ impl AppState {
             )
         })?;
         Ok(css(theme.to_css()))
+    }
+
+    /// `GET /themes/<id>/fonts/<file>` and `/themes/<id>/images/<file>`: a file a `.cwtheme`
+    /// package installed (#177), with its own type and `nosniff`. Open like the overlay
+    /// assets ([`auth`]): a stylesheet's `url()` can't carry the token.
+    fn theme_asset(
+        &self,
+        id: &str,
+        folder: &str,
+        name: &str,
+    ) -> Result<axum::response::Response, ApiError> {
+        use axum::response::IntoResponse;
+        let missing = || ApiError::not_found(format!("theme `{id}` has no `{folder}/{name}`"));
+        let dir = self.themes_dir.as_deref().ok_or_else(missing)?;
+        let (path, ty) =
+            castwright_core::theme_pack::asset_file(dir, id, folder, name).ok_or_else(missing)?;
+        let bytes = std::fs::read(path).map_err(|_| missing())?;
+        Ok((
+            [
+                (axum::http::header::CONTENT_TYPE, ty),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response())
     }
 
     /// Peaks only, for meters.
@@ -1420,7 +1526,8 @@ fn native_router(state: AppState) -> Router {
                 |State(s): State<AppState>, Json(req): Json<ThemeText>| async move {
                     s.theme_check(&req).map(Json)
                 },
-            ),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_THEME_REQUEST)),
         )
         .route(
             "/themes/install",
@@ -1428,6 +1535,18 @@ fn native_router(state: AppState) -> Router {
                 |State(s): State<AppState>, Json(req): Json<ThemeText>| async move {
                     s.theme_install(&req).map(Json)
                 },
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_THEME_REQUEST)),
+        )
+        .route(
+            "/themes/{id}/{folder}/{file}",
+            get(
+                |State(s): State<AppState>,
+                 axum::extract::Path((id, folder, file)): axum::extract::Path<(
+                    String,
+                    String,
+                    String,
+                )>| async move { s.theme_asset(&id, &folder, &file) },
             ),
         )
         .route(
