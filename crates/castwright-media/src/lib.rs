@@ -81,6 +81,36 @@ fn opted_in(value: Option<&str>) -> bool {
     )
 }
 
+/// Whether the environment variable `name` switches something off (`0`, `false`, `no`,
+/// `off`). Unset or anything else leaves it on.
+pub fn env_opt_out(name: &str) -> bool {
+    opted_out(std::env::var(name).ok().as_deref())
+}
+
+fn opted_out(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// Turns the wgpu compositor's VA output frames off: `CASTWRIGHT_COMPOSITOR_VA=off`.
+pub const COMPOSITOR_VA_ENV: &str = "CASTWRIGHT_COMPOSITOR_VA";
+
+/// Whether the wgpu compositor may render the program into VA output frames, DMA-BUFs the
+/// encoders read in place. It follows the encoders: only when they're VA too
+/// ([`MediaCaps::va`], the same test [`output::encoder_element`] makes). A software encode
+/// (`videoconvert ! x264enc`) can't take DMA-BUF caps, so the program is read back instead
+/// (castwright/castwright#294). `CASTWRIGHT_COMPOSITOR_VA=off` keeps the compositor off VA
+/// entirely, for test rigs on the G11 (castwright/castwright#186).
+pub fn compositor_va(caps: MediaCaps) -> bool {
+    compositor_va_with(caps, std::env::var(COMPOSITOR_VA_ENV).ok().as_deref())
+}
+
+fn compositor_va_with(caps: MediaCaps, switch: Option<&str>) -> bool {
+    caps.va && !opted_out(switch)
+}
+
 /// The inter-pipeline channel a source's audio goes out on. The mixer reads it with
 /// `interaudiosrc`, which plays silence while nothing's sending — a dead mic is a silent strip,
 /// never a stalled mix.
@@ -679,6 +709,39 @@ mod tests {
         }
         for off in [None, Some(""), Some("0"), Some("false"), Some("no")] {
             assert!(!opted_in(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn compositor_va_follows_the_encoders_and_can_be_switched_off() {
+        // Software encoders: never VA output frames, whatever the switch says (#294).
+        for switch in [None, Some("on"), Some("1"), Some("off")] {
+            assert!(!compositor_va_with(SW, switch), "{switch:?}");
+        }
+        // VA encoders: on unless switched off (#186).
+        for switch in [None, Some(""), Some("1"), Some("on"), Some("auto")] {
+            assert!(compositor_va_with(VA, switch), "{switch:?}");
+        }
+        for off in ["off", "OFF", " 0 ", "false", "no"] {
+            assert!(!compositor_va_with(VA, Some(off)), "{off}");
+        }
+        // The jpeg and dmabuf opt-ins don't move it.
+        let va_all = MediaCaps {
+            va_jpeg: true,
+            dmabuf: true,
+            ..VA
+        };
+        assert!(compositor_va_with(va_all, None));
+    }
+
+    #[cfg(feature = "gst")]
+    #[test]
+    fn the_compositor_and_the_encoders_agree_on_va() {
+        for caps in [VA, SW] {
+            assert_eq!(
+                compositor_va_with(caps, None),
+                output::encoder_element(castwright_core::model::Codec::H264, caps) == "vah264enc"
+            );
         }
     }
 

@@ -926,7 +926,7 @@ fn media_context() -> &'static castwright_media::Context {
             .unwrap_or_else(|| "restore-tokens.toml".into());
         info!(path = %path.display(), "window-capture restore tokens");
         let ctx = castwright_media::Context::detect();
-        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), "media");
+        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), compositor_va = castwright_media::compositor_va(ctx.caps), "media");
         castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
     })
 }
@@ -1614,7 +1614,12 @@ fn program_unit(
     let shm = Arc::new(castwright_core::program_shm::ProgramShm::new(
         shm_dir, c.width, c.height, c.fps,
     ));
-    let unit = unit.encode_sizes(sizes).program_shm(shm.clone());
+    // VA output frames only when the encoders are VA too, and not with
+    // CASTWRIGHT_COMPOSITOR_VA=off (castwright/castwright#294, #186).
+    let unit = unit
+        .encode_sizes(sizes)
+        .program_shm(shm.clone())
+        .va_output(castwright_media::compositor_va(ctx.caps));
     let (control, still) = (unit.control(), unit.program());
     let unit: Box<dyn castwright_core::unit::Unit> = Box::new(unit);
     let switch: Arc<dyn castwright_api::Program> = Arc::new(Switch(control.clone()));

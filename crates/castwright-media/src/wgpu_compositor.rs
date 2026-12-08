@@ -65,6 +65,9 @@ pub struct WgpuCompositorUnit {
     render_ms: Option<f32>,
     /// Local clients' program in shared memory (castwright/castwright#201).
     shm: Option<Arc<castwright_core::program_shm::ProgramShm>>,
+    /// Whether the program may go out in VA output frames (DMA-BUFs). Off unless the encoders
+    /// can take them: see [`crate::compositor_va`].
+    va_output: bool,
 }
 
 /// The adapter the compositor would render on: its name, and whether it's a software
@@ -112,6 +115,7 @@ impl WgpuCompositorUnit {
             render_window: None,
             render_ms: None,
             shm: None,
+            va_output: false,
         })
     }
 
@@ -141,6 +145,14 @@ impl WgpuCompositorUnit {
     /// GPU to the size they asked for.
     pub fn program_shm(mut self, shm: Arc<castwright_core::program_shm::ProgramShm>) -> Self {
         self.shm = Some(shm);
+        self
+    }
+
+    /// Render the program into VA output frames the encoders read in place, when the GPU can
+    /// import them. Only for VA encoders: anything else gets the program read back to system
+    /// memory (castwright/castwright#294). Off by default; pass [`crate::compositor_va`].
+    pub fn va_output(mut self, on: bool) -> Self {
+        self.va_output = on;
         self
     }
 
@@ -589,6 +601,7 @@ struct Render {
     render_ns: Arc<AtomicU64>,
     behind_ns: Arc<AtomicU64>,
     shm: Option<Arc<castwright_core::program_shm::ProgramShm>>,
+    va_output: bool,
 }
 
 fn run_render(r: Render) {
@@ -668,6 +681,12 @@ fn nv12_caps(width: u32, height: u32, fps: u32, dmabuf: bool) -> gst::Caps {
     caps
 }
 
+/// Whether to try VA output rings: the GPU can import DMA-BUFs and the encoders take them.
+/// Otherwise no VA display is even opened.
+fn wants_va_rings(gpu_import: bool, va_output: bool) -> bool {
+    gpu_import && va_output
+}
+
 /// The outputs: the canvas size and each encode size. With VA, VA-allocated rings; otherwise
 /// read back.
 fn outputs(comp: &Compositor, r: &Render, gpu_import: bool) -> Result<Vec<Output>, String> {
@@ -676,7 +695,7 @@ fn outputs(comp: &Compositor, r: &Render, gpu_import: bool) -> Result<Vec<Output
         .chain(r.sizes.iter().copied())
         .collect();
     #[cfg(target_os = "linux")]
-    let display = if gpu_import {
+    let display = if wants_va_rings(gpu_import, r.va_output) {
         match crate::va::shared_display() {
             Ok(d) => Some(d),
             Err(e) => {
@@ -690,7 +709,7 @@ fn outputs(comp: &Compositor, r: &Render, gpu_import: bool) -> Result<Vec<Output
         None
     };
     #[cfg(not(target_os = "linux"))]
-    let _ = gpu_import;
+    let _ = wants_va_rings(gpu_import, r.va_output);
     sizes
         .into_iter()
         .map(|(w, h)| {
@@ -1262,6 +1281,7 @@ impl Unit for WgpuCompositorUnit {
             render_ns: self.render_ns.clone(),
             behind_ns: self.behind_ns.clone(),
             shm: self.shm.clone(),
+            va_output: self.va_output,
         };
         let thread = std::thread::Builder::new()
             .name("cw-wgpu".into())
@@ -1437,6 +1457,112 @@ mod tests {
             "{d}"
         );
         assert!(gst::parse::launch(&d).is_ok(), "{d}");
+    }
+
+    /// Push one program frame with `caps` into a software encode's head (`videoconvert`, as
+    /// in `videoconvert ! x264enc`) and say whether it got through.
+    fn software_encode_takes(caps: &gst::Caps) -> Result<(), String> {
+        use gst::prelude::*;
+        let p = gst::parse::launch(
+            "appsrc name=src format=time ! videoconvert ! video/x-raw,format=I420 ! fakesink",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = p
+            .by_name("src")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        src.set_caps(Some(caps));
+        p.set_state(gst::State::Playing).unwrap();
+        let (w, h) = (64u32, 36u32);
+        let mut buf = nv12_buffer(&vec![16u8; (w * h * 3 / 2) as usize], w, h);
+        buf.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        let _ = src.push_buffer(buf);
+        let _ = src.end_of_stream();
+        let bus = p.bus().unwrap();
+        let r = match bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        ) {
+            Some(m) => match m.view() {
+                gst::MessageView::Eos(_) => Ok(()),
+                gst::MessageView::Error(e) => Err(format!("{} ({:?})", e.error(), e.debug())),
+                _ => unreachable!(),
+            },
+            None => Err("timed out".into()),
+        };
+        p.set_state(gst::State::Null).unwrap();
+        r
+    }
+
+    #[test]
+    fn a_software_encode_gets_a_program_it_can_negotiate() {
+        gst::init().unwrap();
+        let sw = crate::MediaCaps {
+            va: false,
+            va_jpeg: false,
+            dmabuf: false,
+        };
+        // The GPU could import DMA-BUFs, but the encoders are software: no VA rings, so the
+        // program's caps are system-memory NV12 (castwright/castwright#294).
+        let va_rings = wants_va_rings(true, crate::compositor_va_with(sw, None));
+        assert!(!va_rings);
+        let caps = nv12_caps(64, 36, 30, va_rings);
+        assert!(
+            caps.features(0)
+                .is_none_or(|f| !f.contains("memory:DMABuf")),
+            "{caps}"
+        );
+        software_encode_takes(&caps).unwrap();
+    }
+
+    #[test]
+    fn a_software_encode_cant_take_the_va_rings_caps() {
+        // What #294 hit: VA rings' DMA_DRM caps into `videoconvert ! x264enc`.
+        gst::init().unwrap();
+        let err = software_encode_takes(&nv12_caps(64, 36, 30, true)).unwrap_err();
+        assert!(
+            err.contains("not-negotiated") || err.contains("negotiat"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn va_rings_need_an_importing_gpu_and_va_encoders() {
+        let va = crate::MediaCaps {
+            va: true,
+            va_jpeg: false,
+            dmabuf: false,
+        };
+        assert!(wants_va_rings(true, crate::compositor_va_with(va, None)));
+        assert!(!wants_va_rings(false, crate::compositor_va_with(va, None)));
+        assert!(!wants_va_rings(
+            true,
+            crate::compositor_va_with(va, Some("off"))
+        ));
+    }
+
+    #[test]
+    fn the_unit_keeps_off_va_output_unless_told() {
+        gst::init().unwrap();
+        let unit = || {
+            WgpuCompositorUnit::with_scenes(
+                Canvas {
+                    width: 64,
+                    height: 36,
+                    fps: 30,
+                },
+                &[SceneLayers::new("a", vec![placement()])],
+                "a",
+                Arc::default(),
+                Arc::default(),
+            )
+            .unwrap()
+        };
+        assert!(!unit().va_output, "off by default");
+        assert!(unit().va_output(true).va_output);
     }
 
     #[test]
