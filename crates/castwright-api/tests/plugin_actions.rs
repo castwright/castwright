@@ -404,6 +404,10 @@ async fn timeout_and_a_late_answer() {
     )
     .await;
     let call_ev = next(&mut p, |v| v["event"] == "plugin.action").await;
+    // The caller's socket isn't held while it waits: its other calls answer meanwhile.
+    let r = rpc(&mut d, 2, "plugins.actions", json!({})).await;
+    assert_eq!(r["result"]["plugins"][0]["id"], "echo", "{r}");
+    assert!(started.elapsed() < Duration::from_secs(2));
     let r = next(&mut d, |v| v["id"] == 1).await;
     assert_eq!(r["error"]["code"], 504, "{r}");
     assert!(started.elapsed() >= Duration::from_millis(4900));

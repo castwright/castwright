@@ -339,6 +339,13 @@ fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value
     (call.method == "plugin.hello").then_some((call.id, call.params))
 }
 
+/// Whether `text` is a call that waits on someone else (a plugin's action), and so runs
+/// beside the socket instead of holding it: the connection keeps hearing events and
+/// answering pings, and its other calls answer meanwhile.
+fn slow_call(text: &str) -> bool {
+    serde_json::from_str::<Call>(text).is_ok_and(|c| c.method == "plugins.invoke")
+}
+
 /// A call's id, for refusing it without reading the rest.
 fn call_id(text: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(text)
@@ -419,6 +426,8 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
     // A plugin's token (#235): no snapshot; it says `plugin.hello` first.
     let plugin = s.plugin_of(&role);
     let mut link: Option<Link> = None;
+    // Answers to slow calls, from their own tasks.
+    let (slow_tx, mut slow_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
     if plugin.is_none() && socket.send(hello(&s, &role)).await.is_err() {
         return;
     }
@@ -472,6 +481,13 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                             Err(e) => error_json(id, e),
                         }.to_string())
                     }
+                    None if slow_call(&t) => {
+                        let (s, role, tx) = (s.clone(), role.clone(), slow_tx.clone());
+                        tokio::spawn(async move {
+                            let _ = tx.send(s.handle(&t, local, &role).await);
+                        });
+                        continue;
+                    }
                     None => Message::text(s.handle(&t, local, &role).await.to_string()),
                 },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
@@ -508,6 +524,7 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                 }
                 continue;
             }
+            Some(reply) = slow_rx.recv() => Message::text(reply.to_string()),
             cmd = next_cmd(&mut link), if link.is_some() => match cmd {
                 Some(crate::plugin_links::LinkCmd::Shutdown { reason, grace }) => event(
                     "plugin.shutdown",
