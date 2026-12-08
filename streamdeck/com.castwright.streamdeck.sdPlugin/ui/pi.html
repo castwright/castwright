@@ -12,12 +12,14 @@
   fieldset { border: 0; padding: 0; margin: 0 0 12px; }
   legend { font-weight: 600; color: #fff; margin-bottom: 6px; padding: 0; }
   label { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; margin: 4px 0; }
-  input, select { font: inherit; color: #eee; background: #3d3d3d; border: 1px solid #555; border-radius: 3px; padding: 3px 5px; min-width: 0; }
+  input, select, textarea { font: inherit; color: #eee; background: #3d3d3d; border: 1px solid #555; border-radius: 3px; padding: 3px 5px; min-width: 0; }
   input[type=checkbox] { justify-self: start; }
   .status { margin: 6px 0 0 100px; color: #aaa; }
   .status.online { color: #6fd08c; } .status.bad { color: #ffb454; }
   [hidden] { display: none !important; }
   .hint { margin: 2px 0 0 100px; color: #888; font-size: 11px; }
+  .hint.bad { color: #ffb454; }
+  textarea { font-family: ui-monospace, Menlo, monospace; resize: vertical; }
 </style>
 </head>
 <body>
@@ -68,6 +70,16 @@
     <label>Label <input data-setting="label" placeholder="(the key)"></label>
     <div class="hint">Viewer counts are empty (—) off air.</div>
   </div>
+  <div data-for="plugin-action">
+    <label>Plugin <select id="pa-plugin"></select></label>
+    <label>Action <select id="pa-action"></select></label>
+    <div id="pa-desc" class="hint"></div>
+    <div id="pa-fields"></div>
+    <label>Params (JSON) <textarea id="pa-json" rows="3" spellcheck="false" placeholder="{}"></textarea></label>
+    <div id="pa-json-hint" class="hint">Sent with every press. The fields above fill it in; type here for anything they don't cover.</div>
+    <label>Label <input data-setting="label" placeholder="(the action's name)"></label>
+    <div id="pa-state" class="hint"></div>
+  </div>
   <div data-for="profile">
     <label>Profile <input data-setting="profile" placeholder="bench"></label>
     <div class="hint">The profile's id from the config. Leave it empty to step to the next profile. Switching only works off air.</div>
@@ -77,6 +89,8 @@
 <script>
 "use strict";
 let ws, uuid, action, settings = {}, global = {}, lists = { scenes: [], strips: [] };
+// The plugin action key's menus: running plugins and their actions, from `plugins.actions`.
+let plugins = null, drawn = "";
 const $ = (id) => document.getElementById(id);
 const defaults = { "scene": "", "slate": "brb", "mute": "mic", "volume": "music" };
 
@@ -98,8 +112,9 @@ window.connectElgatoStreamDeckSocket = (port, inUuid, registerEvent, _info, acti
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.event === "didReceiveGlobalSettings") { global = msg.payload.settings || {}; showGlobal(); setTimeout(ask, 800); }
-    if (msg.event === "didReceiveSettings") { settings = msg.payload.settings || {}; showKey(); }
+    if (msg.event === "didReceiveSettings") { settings = msg.payload.settings || {}; showKey(); showPluginAction(); }
     if (msg.event === "sendToPropertyInspector" && msg.payload && msg.payload.event === "engine") engine(msg.payload);
+    if (msg.event === "sendToPropertyInspector" && msg.payload && msg.payload.event === "plugins") { plugins = msg.payload; showPluginAction(); }
   };
   setInterval(ask, 3000);
   showKey();
@@ -174,6 +189,130 @@ for (const el of document.querySelectorAll("[data-setting]")) {
     send("setSettings", { payload: settings });
   });
 }
+
+// ---- Plugin action key ----------------------------------------------------------------------
+
+function saveSettings() { send("setSettings", { payload: settings }); }
+
+function keyParams() {
+  try {
+    const v = JSON.parse(settings.params || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+
+function setParams(obj) {
+  settings = { ...settings, params: JSON.stringify(obj) };
+  if (settings.params === "{}") delete settings.params;
+  saveSettings();
+  if (document.activeElement !== $("pa-json")) $("pa-json").value = settings.params || "";
+}
+
+function options(el, list, want, missing) {
+  const opts = list.slice();
+  if (want && !opts.some(([id]) => id === want)) opts.unshift([want, `${want} (${missing})`]);
+  if (!want) opts.unshift(["", "— pick —"]);
+  el.replaceChildren(...opts.map(([id, name]) => new Option(name, id, false, id === want)));
+}
+
+/** One field per simple top-level property of the action's params schema. */
+function fields(schema, values) {
+  const box = $("pa-fields");
+  const props = (schema && schema.properties) || {};
+  const required = (schema && schema.required) || [];
+  box.replaceChildren();
+  for (const [name, p] of Object.entries(props)) {
+    const type = Array.isArray(p.type) ? p.type.find((t) => t !== "null") : p.type;
+    if (!["string", "number", "integer", "boolean"].includes(type)) continue;
+    const label = document.createElement("label");
+    label.append(`${p.title || name}${required.includes(name) ? " *" : ""} `);
+    let el;
+    if (Array.isArray(p.enum)) {
+      el = document.createElement("select");
+      el.append(new Option("—", ""), ...p.enum.map((x) => new Option(String(x), String(x))));
+      el.value = values[name] === undefined ? "" : String(values[name]);
+    } else if (type === "boolean") {
+      el = document.createElement("input");
+      el.type = "checkbox";
+      el.checked = values[name] === true;
+    } else {
+      el = document.createElement("input");
+      if (type !== "string") el.type = "number";
+      if (p.maxLength) el.maxLength = p.maxLength;
+      if (p.examples && p.examples[0] !== undefined) el.placeholder = String(p.examples[0]);
+      el.value = values[name] === undefined ? "" : String(values[name]);
+    }
+    el.addEventListener("change", () => {
+      const next = keyParams();
+      let v = el.type === "checkbox" ? el.checked : el.value;
+      if (type === "number" || type === "integer") v = v === "" ? undefined : Number(v);
+      if (Array.isArray(p.enum) && v !== "" && v !== undefined) v = p.enum.find((x) => String(x) === v);
+      if (v === "" || v === undefined) delete next[name]; else next[name] = v;
+      setParams(next);
+    });
+    label.append(el);
+    box.append(label);
+    if (p.description) {
+      const d = document.createElement("div");
+      d.className = "hint";
+      d.textContent = p.description;
+      box.append(d);
+    }
+  }
+}
+
+function showPluginAction() {
+  if (kind() !== "plugin-action" || !plugins) return;
+  const list = plugins.plugins || [];
+  const key = JSON.stringify([list, settings.plugin, settings.action]);
+  const p = list.find((x) => x.id === settings.plugin);
+  const a = p && p.actions.find((x) => x.id === settings.action);
+  const state = $("pa-state");
+  state.className = "hint" + (plugins.known && settings.plugin && (!p || !a) ? " bad" : "");
+  state.textContent = !plugins.known ? "The engine isn't connected; the menus fill in once it is."
+    : !settings.plugin ? (list.length ? "" : "No plugin with actions is running.")
+    : !p ? `${settings.plugin} isn't running: the key shows PLUGIN DOWN until it is.`
+    : settings.action && !a ? `${p.name} doesn't offer ${settings.action} right now.` : "";
+  if (document.activeElement !== $("pa-json")) $("pa-json").value = settings.params || "";
+  // Rebuilding the menus while someone types would lose what they typed.
+  if (key === drawn || $("pa-fields").contains(document.activeElement)) return;
+  drawn = key;
+  options($("pa-plugin"), list.map((x) => [x.id, x.name]), settings.plugin, "not running");
+  options($("pa-action"), p ? p.actions.map((x) => [x.id, x.name]) : [], settings.action, "not offered now");
+  $("pa-desc").textContent = (a && a.description) || "";
+  fields(a && a.params, keyParams());
+}
+
+$("pa-plugin").addEventListener("change", () => {
+  settings = { ...settings, plugin: $("pa-plugin").value };
+  delete settings.action;
+  delete settings.params;
+  saveSettings();
+  showPluginAction();
+});
+$("pa-action").addEventListener("change", () => {
+  // Another action takes other params.
+  settings = { ...settings, action: $("pa-action").value };
+  delete settings.params;
+  saveSettings();
+  showPluginAction();
+});
+$("pa-json").addEventListener("change", () => {
+  const t = $("pa-json").value.trim();
+  const hint = $("pa-json-hint");
+  try {
+    const v = t ? JSON.parse(t) : {};
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not an object");
+    hint.className = "hint";
+    hint.textContent = "Sent with every press. The fields above fill it in; type here for anything they don't cover.";
+    setParams(v);
+    drawn = "";
+    showPluginAction();
+  } catch {
+    hint.className = "hint bad";
+    hint.textContent = "That isn't a JSON object, so it wasn't saved.";
+  }
+});
 </script>
 </body>
 </html>

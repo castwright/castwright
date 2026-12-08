@@ -4,6 +4,8 @@
 //
 // A pulled network cable doesn't close a TCP socket, so the client doesn't wait for one: the
 // engine sends `status` every second, and a connection silent for `staleMs` counts as offline.
+// A token without `state:read` (an `actions:invoke`-only key) gets no `status`, so a quiet
+// connection is pinged; the engine's pong counts as word from it.
 // Going offline wipes the state (see `disconnected`), so no key keeps a stale "live".
 
 import WebSocket from "ws";
@@ -23,7 +25,10 @@ export interface Socket {
   on(event: "close", cb: () => void): void;
   on(event: "error", cb: (err: Error) => void): void;
   on(event: "unexpected-response", cb: (req: unknown, res: { statusCode?: number }) => void): void;
+  on(event: "pong", cb: () => void): void;
   send(data: string): void;
+  /** A WebSocket ping; the engine answers with a pong. Optional for fakes. */
+  ping?(): void;
   terminate(): void;
 }
 
@@ -82,6 +87,7 @@ export class EngineClient {
   private nextId = 1;
   private calls = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private lastHeard = 0;
+  private lastPing = 0;
   private watchdog?: ReturnType<typeof setInterval>;
   private retry?: ReturnType<typeof setTimeout>;
   private backoff = 1000;
@@ -207,12 +213,28 @@ export class EngineClient {
       if (gen !== this.generation) return;
       this.lost(gen, "connection closed");
     });
+    sock.on("pong", () => {
+      if (gen !== this.generation) return;
+      this.lastHeard = Date.now();
+    });
     this.watchdog = setInterval(() => {
       if (gen !== this.generation) return;
-      if (Date.now() - this.lastHeard > this.o.staleMs) {
+      const now = Date.now();
+      const quiet = now - this.lastHeard;
+      if (quiet > this.o.staleMs) {
         this.lost(gen, `no word from the engine for ${Math.round(this.o.staleMs / 1000)} s`);
+        return;
       }
-    }, 500);
+      // Quiet for a while: ask for a pong, at most every third of the stale window.
+      if (quiet > this.o.staleMs / 3 && now - this.lastPing > this.o.staleMs / 3) {
+        this.lastPing = now;
+        try {
+          sock.ping?.();
+        } catch {
+          // not open yet, or closing: the watchdog decides
+        }
+      }
+    }, 250);
   }
 
   private lost(gen: number, reason: string): void {

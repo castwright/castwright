@@ -3,7 +3,7 @@
   "Name": "Castwright",
   "Version": "0.1.2.0",
   "Author": "Castwright",
-  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts and live counts.",
+  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts, live counts and plugin actions.",
   "URL": "https://github.com/castwright/castwright",
   "UUID": "com.castwright.streamdeck",
   "Icon": "imgs/plugin/marketplace",
@@ -219,6 +219,23 @@
       "States": [
         {
           "Image": "imgs/actions/data/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Plugin action",
+      "UUID": "com.castwright.streamdeck.plugin-action",
+      "Icon": "imgs/actions/plugin-action/icon",
+      "Tooltip": "Calls a running plugin's action, like duplexchat's Clear chat or a canned Send to chat.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/plugin-action/key",
           "ShowTitle": false
         }
       ]

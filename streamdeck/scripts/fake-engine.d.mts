@@ -7,6 +7,7 @@ export interface FakeEngine {
   pause(): void;
   resume(): void;
   kick(): void;
+  setPluginRunning(id: string, running: boolean): void;
   close(): Promise<void>;
 }
-export function startFakeEngine(opts?: { port?: number; token?: string; statusEveryMs?: number; scenes?: { id: string; name: string }[] }): Promise<FakeEngine>;
+export function startFakeEngine(opts?: { port?: number; token?: string; statusEveryMs?: number; scenes?: { id: string; name: string }[]; tokens?: Record<string, string[]> }): Promise<FakeEngine>;

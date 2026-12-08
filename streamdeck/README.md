@@ -17,16 +17,19 @@ A Stream Deck plugin that drives a Castwright engine over the LAN — go live, c
 | **Next on the hit list** | Ticks the event it shows off the hit list (`stream-events.ack`), so the desk sees it too. Nothing left: the key flashes. | The oldest event nobody has ticked yet: name, what it was (`BITS 100`, `GIFT ×5`, `$5`, `RAID 42`) and how many are left. `ALL DONE` when the list is clear, `OFF AIR` with no stream. A gift's recipients fold under the gift, like on the desk. |
 | **Alert box** | Set to *Pause / resume*: holds the alert queue, and lets it go on the next press. Set to *Skip*: ends the alert on screen. | `ALERTS / ON`, `PLAYING`, or amber `PAUSED` with how many wait. The skip key names the alert on screen. |
 | **Data value** | Reads the value again. | A data channel value, big: `viewers.total`, `subs.twitch`, `session.bits`, a benchhud reading. Large numbers shorten (`12.3K`). Viewer counts show `—` off air. |
+| **Plugin action** | Calls a running plugin's action (`plugins.invoke`) with the params set on the key: duplexchat's *Clear chat*, or *Send to chat* with a canned `{"text": "BRB, swapping the board"}`. A failure flashes the key and says why for a few seconds (`NO ANSWER`, `BAD PARAMS`). | The action and the plugin, outlined blue. Amber `PLUGIN DOWN` while the plugin isn't running, and `NOT OFFERED` when it runs without that action. The inspector lists running plugins and their actions, with a field per param. |
 
 Page 2 is Stream Deck's own Next/Previous Page.
 
-**Offline means offline.** The engine sends a status heartbeat every second; if the plugin hears nothing for 3.5 s it drops the connection and every key goes to `OFFLINE`. A pulled cable doesn't close a TCP socket, so waiting for one would leave a stale `LIVE` on the deck — this doesn't. It reconnects on its own and takes the engine's word on what's live when it's back.
+**Offline means offline.** The engine sends a status heartbeat every second; if the plugin hears nothing for 3.5 s it drops the connection and every key goes to `OFFLINE`. A quiet connection gets a WebSocket ping, and the engine's pong counts as a heartbeat. A pulled cable doesn't close a TCP socket, so waiting for one would leave a stale `LIVE` on the deck — this doesn't. It reconnects on its own and takes the engine's word on what's live when it's back.
 
 ## Setup
 
 1. Install the plugin: download `com.castwright.streamdeck.streamDeckPlugin` from a `streamdeck-v*` release (or build it with `npm run pack`, into `dist/`) and double-click it. The **Castwright MK.2** profile comes with it.
 2. Select any Castwright key and fill in **Engine (all keys)**: the engine's host, port (`4466`), and API token. The token is the part after `#token=` in `castwright-engine control-url` on the engine machine.
 3. The engine has to listen on the LAN for this, not just loopback: `CASTWRIGHT_BIND=0.0.0.0:4466` (or the machine's LAN address).
+
+A deck that only uses plugin action keys doesn't need the API token. A token with just `actions:invoke` (`POST /tokens` on the engine, `{"id": "deck", "scopes": ["actions:invoke"]}`) is enough. It gets no status heartbeat, so the plugin pings it, and the other keys show nothing useful with it.
 
 The host and token live in the plugin's global settings — Stream Deck keeps those in the macOS keychain. They're never in the profile or the repo. The token goes in an `Authorization` header, never a URL, and never into a log line.
 

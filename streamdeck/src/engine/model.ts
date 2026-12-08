@@ -82,6 +82,24 @@ export interface EngineState {
   /** Data channel values the plugin watches (`data.watch`), by key. `null` is a real value
    * (a count with nothing to count, like viewers off air). */
   data: Record<string, unknown>;
+  /** Running plugins' actions (`plugins.actions`); `undefined` until the plugin asks. */
+  plugins?: PluginInfo[];
+}
+
+/** One action a running plugin offers. */
+export interface PluginAction {
+  id: string;
+  name: string;
+  description?: string;
+  /** Its params' JSON Schema; absent when it takes none. */
+  params?: Record<string, unknown>;
+}
+
+/** A running plugin and its actions, from `plugins.actions`. */
+export interface PluginInfo {
+  id: string;
+  name: string;
+  actions: PluginAction[];
 }
 
 /** One stream event, as much of it as a key shows. */
@@ -301,11 +319,15 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       alerts: alertQueue(obj(d.stream_events).alerts),
       // A fresh connection watches nothing yet; the data key asks (`data.watch`).
       data: {},
+      // Nor has it asked what plugins run; the plugin action key does.
+      plugins: undefined,
     };
   }
   // Nothing an offline engine says is trusted; events only arrive online anyway.
   if (s.conn !== "online") return s;
   switch (e.event) {
+    case "plugins.actions":
+      return { ...s, plugins: pluginList(d.plugins) };
     case "program.scene":
       return { ...s, program: str(d.scene) ?? s.program };
     case "live":
@@ -390,4 +412,25 @@ export function nextUp(s: EngineState): { next?: HitEvent; left: number } {
 
 export function sceneName(s: EngineState, id: string): string {
   return s.scenes.find((x) => x.id === id)?.name ?? id;
+}
+
+/** `plugins.actions`' `plugins`, dropping anything malformed. */
+export function pluginList(v: unknown): PluginInfo[] {
+  if (!Array.isArray(v)) return [];
+  const out: PluginInfo[] = [];
+  for (const p of v) {
+    const o = obj(p);
+    const id = str(o.id);
+    if (!id) continue;
+    const actions: PluginAction[] = [];
+    for (const a of Array.isArray(o.actions) ? o.actions : []) {
+      const ao = obj(a);
+      const aid = str(ao.id);
+      if (!aid) continue;
+      const params = ao.params && typeof ao.params === "object" && !Array.isArray(ao.params) ? (ao.params as Json) : undefined;
+      actions.push({ id: aid, name: str(ao.name) ?? aid, description: str(ao.description), params });
+    }
+    out.push({ id, name: str(o.name) ?? id, actions });
+  }
+  return out;
 }

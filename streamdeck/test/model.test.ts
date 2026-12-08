@@ -78,3 +78,36 @@ describe("engine model", () => {
     expect(troubled(s)).toEqual([{ id: "pixy", name: "PIXY", state: "offline", reason: "unplugged" }]);
   });
 });
+
+describe("plugin actions in the model", () => {
+  it("are unknown until asked, and kept from plugins.actions", () => {
+    let s = online();
+    expect(s.plugins).toBeUndefined();
+    s = reduce(s, {
+      event: "plugins.actions",
+      data: {
+        plugins: [
+          {
+            id: "duplexchat",
+            name: "duplexchat",
+            actions: [{ id: "chat.clear", name: "Clear chat" }, { id: "chat.send", name: "Send to chat", params: { type: "object" } }, { name: "no id" }],
+          },
+          { name: "no id either" },
+        ],
+      },
+    });
+    expect(s.plugins).toEqual([
+      {
+        id: "duplexchat",
+        name: "duplexchat",
+        actions: [
+          { id: "chat.clear", name: "Clear chat", description: undefined, params: undefined },
+          { id: "chat.send", name: "Send to chat", description: undefined, params: { type: "object" } },
+        ],
+      },
+    ]);
+    // A reconnect forgets them; so does going offline.
+    expect(reduce(s, { event: "hello", data: {} }).plugins).toBeUndefined();
+    expect(disconnected("offline").plugins).toBeUndefined();
+  });
+});
