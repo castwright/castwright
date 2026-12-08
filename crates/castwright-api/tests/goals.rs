@@ -307,6 +307,7 @@ async fn a_weighted_goal_counts_both_platforms_and_resets() {
                 ..User::default()
             },
             message_id: None,
+            event_id: None,
         })
         .unwrap();
     assert_eq!(progress(&s, &subs).await, 34);

@@ -227,6 +227,7 @@ async fn a_removed_users_queued_alert_never_shows() {
                 ..User::default()
             },
             message_id: None,
+            event_id: None,
         })
         .unwrap();
     let pulled = next(&mut ws, |v| {

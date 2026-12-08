@@ -218,6 +218,7 @@ fn a_stream(s: &Server) {
                 ..User::default()
             },
             message_id: None,
+            event_id: None,
         })
         .unwrap();
 }
