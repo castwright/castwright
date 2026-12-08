@@ -40,8 +40,8 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 castwright-relay = { path = "../castwright-relay" }
 
 [target.'cfg(unix)'.dependencies]
-# statvfs, for the free space preflight checks.
-rustix = { version = "1", features = ["fs"] }
+# statvfs, for the free space preflight checks; process groups and signals for plugins.
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 castwright-media = { workspace = true, features = ["gst"] }

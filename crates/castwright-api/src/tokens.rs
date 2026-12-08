@@ -56,6 +56,8 @@ pub(crate) struct Found {
 pub(crate) struct TokenStore {
     path: Option<PathBuf>,
     tokens: Mutex<Vec<Record>>,
+    /// Managed plugins' tokens, one per start (#235): memory only, never listed.
+    minted: Mutex<Vec<Record>>,
     changed: tokio::sync::watch::Sender<u64>,
 }
 
@@ -120,6 +122,7 @@ impl TokenStore {
         Self {
             path,
             tokens: Mutex::new(tokens),
+            minted: Mutex::default(),
             changed: tokio::sync::watch::channel(0).0,
         }
     }
@@ -128,22 +131,76 @@ impl TokenStore {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn minted(&self) -> std::sync::MutexGuard<'_, Vec<Record>> {
+        self.minted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The token `secret` is, if it's one of these.
     pub(crate) fn find(&self, secret: &str) -> Option<Found> {
         let h = hash(secret);
-        self.lock()
-            .iter()
-            .find(|r| crate::auth::same(&r.hash, &h))
-            .map(|r| Found {
-                id: Arc::from(r.id.as_str()),
-                hash: Arc::from(r.hash.as_str()),
-                scopes: Scopes::of(r.scopes.iter().cloned()),
-            })
+        let found = |tokens: &[Record]| {
+            tokens
+                .iter()
+                .find(|r| crate::auth::same(&r.hash, &h))
+                .map(|r| Found {
+                    id: Arc::from(r.id.as_str()),
+                    hash: Arc::from(r.hash.as_str()),
+                    scopes: Scopes::of(r.scopes.iter().cloned()),
+                })
+        };
+        found(&self.lock()).or_else(|| found(&self.minted()))
     }
 
     /// Whether the token `id` with hash `hash` still works.
     pub(crate) fn current(&self, id: &str, hash: &str) -> bool {
-        self.lock().iter().any(|r| r.id == id && r.hash == hash)
+        let is = |r: &Record| r.id == id && r.hash == hash;
+        self.lock().iter().any(is) || self.minted().iter().any(is)
+    }
+
+    /// A managed plugin's token for one start (#235): in memory only, replacing the one
+    /// before. Scopes that aren't scopes (or are `admin`) are dropped. Returns the secret.
+    pub(crate) fn mint(&self, id: &str, wanted: &[String]) -> Result<String, ApiError> {
+        if !valid_id(id) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("`{id}` isn't a token id"),
+            ));
+        }
+        let mut held: Vec<String> = wanted
+            .iter()
+            .filter(|s| *s != scopes::ADMIN && scopes::valid(s))
+            .cloned()
+            .collect();
+        held.sort();
+        held.dedup();
+        let secret = generate()?;
+        let record = Record {
+            id: id.to_string(),
+            scopes: held,
+            hash: hash(&secret),
+            created_ms: now_ms(),
+        };
+        {
+            let mut minted = self.minted();
+            minted.retain(|r| r.id != id);
+            minted.push(record);
+        }
+        // A replaced one's sockets hang up.
+        self.changed.send_modify(|n| *n += 1);
+        Ok(secret)
+    }
+
+    /// Revokes a managed plugin's token, if it has one.
+    pub(crate) fn unmint(&self, id: &str) {
+        let had = {
+            let mut minted = self.minted();
+            let before = minted.len();
+            minted.retain(|r| r.id != id);
+            minted.len() != before
+        };
+        if had {
+            self.changed.send_modify(|n| *n += 1);
+        }
     }
 
     /// Wakes when a token is made, replaced or revoked.
@@ -377,6 +434,28 @@ mod tests {
         store.create(params("x", &["state:read"])).unwrap();
         assert_eq!(code(store.create(params("x", &["state:read"]))), 409);
         assert_eq!(code(store.revoke("y")), 404);
+    }
+
+    #[test]
+    fn minted_tokens_stay_in_memory_and_out_of_the_list() {
+        let dir = std::env::temp_dir().join(format!("cw-minted-{}", std::process::id()));
+        let path = dir.join("tokens.json");
+        let store = TokenStore::open(Some(path.clone()));
+        let scopes = vec!["state:read".to_string(), "admin".into(), "nope".into()];
+        let a = store.mint("echo", &scopes).unwrap();
+        let found = store.find(&a).unwrap();
+        assert_eq!(&*found.id, "echo");
+        assert!(found.scopes.allow("state:read") && !found.scopes.is_admin());
+        assert!(store.current("echo", &found.hash));
+        assert!(!path.exists(), "never written down");
+        assert_eq!(store.list(), serde_json::json!({ "tokens": [] }));
+        // The next start's replaces it.
+        let b = store.mint("echo", &scopes).unwrap();
+        assert!(store.find(&a).is_none() && store.find(&b).is_some());
+        assert!(!store.current("echo", &found.hash));
+        store.unmint("echo");
+        assert!(store.find(&b).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

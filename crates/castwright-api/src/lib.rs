@@ -14,6 +14,7 @@ pub mod obs;
 mod obs_edit;
 pub mod overlay_token;
 pub mod overlays;
+pub mod plugin_links;
 mod plugins;
 mod preview;
 pub mod scene_still;
@@ -305,6 +306,9 @@ pub struct Event {
 pub struct ApiError {
     pub code: StatusCode,
     pub message: String,
+    /// More for a WebSocket caller to act on, as the error frame's `data` (a refused
+    /// `plugin.hello` lists the plugin API majors the engine speaks).
+    pub data: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -312,6 +316,7 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
     }
     fn not_found(message: impl Into<String>) -> Self {
@@ -385,6 +390,8 @@ pub(crate) struct AppState {
     stills: Arc<tokio::sync::Semaphore>,
     /// The plugins the engine found ([`plugins`]).
     plugins: Option<SharedPlugins>,
+    /// The plugins that said `plugin.hello` and are connected ([`plugin_links`]).
+    links: plugin_links::PluginLinks,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -1314,6 +1321,7 @@ impl Api {
                 started: std::time::Instant::now(),
                 stills: Arc::new(tokio::sync::Semaphore::new(1)),
                 plugins: controls.plugins,
+                links: plugin_links::PluginLinks::default(),
             },
         }
     }
@@ -1323,6 +1331,29 @@ impl Api {
     pub fn with_tokens_file(mut self, path: std::path::PathBuf) -> Self {
         self.state.tokens = Arc::new(tokens::TokenStore::open(Some(path)));
         self
+    }
+
+    /// The plugins connected over `/ws` (#235): who said `plugin.hello`, and the way to
+    /// send them `plugin.shutdown` or hang up.
+    pub fn plugin_links(&self) -> plugin_links::PluginLinks {
+        self.state.links.clone()
+    }
+
+    /// Makes a managed plugin's token for this start (#235): id `id`, holding `scopes`
+    /// (the grant; `admin` and unknown names are dropped). Kept in memory only, never on
+    /// disk or in `tokens.list`, and it replaces the previous start's. Returns the secret.
+    pub fn plugin_token(&self, id: &str, scopes: &[String]) -> Result<String, String> {
+        self.state.tokens.mint(id, scopes).map_err(|e| e.message)
+    }
+
+    /// Revokes a managed plugin's token: it stops working, and its sockets close.
+    pub fn revoke_plugin_token(&self, id: &str) {
+        self.state.tokens.unmint(id);
+    }
+
+    /// Announces a plugin's new state to `admin` connections as `plugin.state`.
+    pub fn plugin_state(&self, change: &castwright_core::plugins::Change) {
+        self.state.emit("plugin.state", change.to_json());
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.

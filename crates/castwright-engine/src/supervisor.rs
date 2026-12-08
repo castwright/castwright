@@ -33,6 +33,10 @@ pub enum UnitState {
         reason: String,
         retry_in_ms: u64,
     },
+    /// It crashed too often ([`Backoff::give_up`]) and stays down until [`Supervisor::restart`].
+    Failed {
+        reason: String,
+    },
     Stopped,
 }
 
@@ -45,6 +49,10 @@ pub struct Backoff {
     pub stable_after: Duration,
     /// A unit that's been stalled this long gets restarted.
     pub restart_stalled_after: Duration,
+    /// `(n, within)`: a unit that goes down `n` times within `within` stays down
+    /// ([`UnitState::Failed`]) until [`Supervisor::restart`]. `None`: always restart, which
+    /// is what sources and destinations want. Plugins give up (#235).
+    pub give_up: Option<(u32, Duration)>,
 }
 
 impl Default for Backoff {
@@ -54,6 +62,7 @@ impl Default for Backoff {
             max: Duration::from_secs(8),
             stable_after: Duration::from_secs(30),
             restart_stalled_after: Duration::from_secs(5),
+            give_up: None,
         }
     }
 }
@@ -88,6 +97,8 @@ struct Slot {
     /// The unit's metrics from its last poll.
     metrics: Vec<(&'static str, f64)>,
     labels: Vec<(&'static str, String)>,
+    /// When it went down lately, for [`Backoff::give_up`].
+    downs: std::collections::VecDeque<Instant>,
 }
 
 /// How long the supervisor waits for a start or stop before leaving it to finish on its own.
@@ -162,6 +173,10 @@ enum Phase {
         until: Instant,
         reason: String,
     },
+    /// Down too often: waits for [`Supervisor::restart`].
+    GaveUp {
+        reason: String,
+    },
     /// A start or stop is still running on the unit's thread.
     Busy {
         rx: Receiver<Done>,
@@ -197,6 +212,7 @@ impl Supervisor {
             down_since: None,
             metrics: Vec::new(),
             labels: Vec::new(),
+            downs: Default::default(),
         };
         begin(
             &mut slot,
@@ -241,6 +257,29 @@ impl Supervisor {
         }
     }
 
+    /// Start a unit again now, with its backoff and its count of crashes cleared: the way out
+    /// of [`UnitState::Failed`]. A running unit is stopped first. `false` when there's no
+    /// such unit, or it's mid start or stop.
+    pub fn restart(&mut self, id: &str, now: Instant) -> bool {
+        let Some(slot) = self.slots.get_mut(id) else {
+            return false;
+        };
+        if matches!(slot.phase, Phase::Busy { .. }) {
+            return false;
+        }
+        slot.downs.clear();
+        slot.backoff = self.policy.initial;
+        slot.restarts += 1;
+        let policy = self.policy.clone();
+        begin(slot, &policy, now, Op::Start { restarting: true }, None);
+        true
+    }
+
+    /// Whether the supervisor has a unit `id`.
+    pub fn contains(&self, id: &str) -> bool {
+        self.slots.contains_key(id)
+    }
+
     /// Stop every unit and wait for each — for shutting down.
     pub fn stop_all(&mut self) {
         for slot in self.slots.values_mut() {
@@ -261,7 +300,7 @@ impl Supervisor {
         let policy = self.policy.clone();
         for slot in self.slots.values_mut() {
             match &mut slot.phase {
-                Phase::Stopped => {}
+                Phase::Stopped | Phase::GaveUp { .. } => {}
                 Phase::Busy { rx, .. } => match rx.try_recv() {
                     Ok(done) => finish(slot, &policy, now, done),
                     Err(mpsc::TryRecvError::Empty) => {}
@@ -340,6 +379,9 @@ impl Supervisor {
                         retry_in_ms: 0,
                     },
                     Phase::Busy { .. } => UnitState::Starting,
+                    Phase::GaveUp { reason } => UnitState::Failed {
+                        reason: reason.clone(),
+                    },
                     Phase::Running { last, .. } => match last {
                         UnitHealth::Starting => UnitState::Starting,
                         UnitHealth::Live { fps } => UnitState::Live { fps: *fps },
@@ -418,6 +460,21 @@ fn fail(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
 
 fn wait(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
     slot.down_since.get_or_insert(now);
+    if let Some((n, within)) = policy.give_up {
+        slot.downs.push_back(now);
+        while slot
+            .downs
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > within)
+        {
+            slot.downs.pop_front();
+        }
+        if slot.downs.len() as u32 >= n {
+            tracing::warn!(unit = %slot.id, downs = n, ?within, "down too often; giving up");
+            slot.phase = Phase::GaveUp { reason };
+            return;
+        }
+    }
     slot.phase = Phase::Waiting {
         until: now + slot.backoff,
         reason,
@@ -770,6 +827,61 @@ mod tests {
         sup.stop_all();
         assert_eq!((u.starts(), u.stops()), (1, 1));
         assert_eq!(state(&sup, "mic", t0), UnitState::Stopped);
+    }
+
+    #[test]
+    fn a_unit_that_keeps_failing_gives_up_until_restarted() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff {
+            give_up: Some((3, secs(60))),
+            ..Backoff::default()
+        });
+        let p = Fake::default();
+        p.fail_start(true);
+        sup.add("plugin", Box::new(p.clone()), t0);
+        // Down once at t0; restarted (and down again) at t0+1 and t0+3: three in a minute.
+        for t in [1, 3, 7, 15] {
+            sup.tick(t0 + secs(t));
+        }
+        assert_eq!(p.starts(), 3, "no fourth start");
+        assert_eq!(
+            state(&sup, "plugin", t0 + secs(20)),
+            UnitState::Failed {
+                reason: "can't open device".into()
+            }
+        );
+        sup.tick(t0 + secs(100));
+        assert_eq!(p.starts(), 3, "it stays down");
+
+        p.fail_start(false);
+        assert!(sup.restart("plugin", t0 + secs(101)));
+        assert_eq!(p.starts(), 4);
+        assert_eq!(state(&sup, "plugin", t0 + secs(101)), UnitState::Starting);
+        assert!(!sup.restart("nope", t0));
+    }
+
+    #[test]
+    fn downs_spread_out_never_give_up() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff {
+            give_up: Some((3, secs(10))),
+            ..Backoff::default()
+        });
+        let p = Fake::default();
+        sup.add("plugin", Box::new(p.clone()), t0);
+        let mut t = t0;
+        for _ in 0..5 {
+            p.set(UnitHealth::Failed("exited".into()));
+            sup.tick(t);
+            // Back up after its backoff, and live for a while.
+            p.set(UnitHealth::Live { fps: None });
+            t += secs(9);
+            sup.tick(t);
+            sup.tick(t + secs(1));
+            t += secs(30);
+            sup.tick(t);
+        }
+        assert_eq!(state(&sup, "plugin", t), UnitState::Live { fps: None });
     }
 
     #[test]
