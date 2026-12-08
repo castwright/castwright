@@ -147,13 +147,14 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-      # A Castwright release publishes castwright-relay's image under its version. The tag was
-      # pushed with this token, which starts no workflows, so dispatch it on the tag.
+      # castwright-relay is its own release-please component (tags castwright-relay-vX.Y.Z), so a
+      # relay release publishes its image under the relay's version. The tag was pushed with this
+      # token, which starts no workflows, so dispatch it on the tag.
       - name: Build the relay image for the release
-        if: steps.rp.outputs.release_created == 'true' || steps.publish.outputs.release_created == 'true'
+        if: steps.rp.outputs['crates/castwright-relay--release_created'] == 'true' || steps.publish.outputs['crates/castwright-relay--release_created'] == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.publish.outputs.tag_name || steps.rp.outputs.tag_name }}
+          TAG: ${{ steps.publish.outputs['crates/castwright-relay--tag_name'] || steps.rp.outputs['crates/castwright-relay--tag_name'] }}
         run: gh workflow run relay-image.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
 
       # A Stream Deck plugin release carries the installable .streamDeckPlugin. Either run of

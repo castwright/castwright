@@ -4,8 +4,9 @@ name: relay image
 # ghcr.io/castwright/castwright-relay. Pull requests only build it.
 #
 # Tags: `main` and `sha-<short>` from main; `<version>`, `<major>.<minor>` and `latest` from a
-# release tag. release-please's tags are pushed with the workflow token, which starts no
-# workflows, so release-please.yml dispatches this one on the new tag.
+# relay release tag (`castwright-relay-vX.Y.Z`, its own release-please component). Those tags are
+# pushed with the workflow token, which starts no workflows, so release-please.yml dispatches
+# this one on the new tag. Engine releases (`vX.Y.Z`) don't build the relay.
 on:
   push:
     branches: [main]
@@ -54,9 +55,9 @@ jobs:
           tags: |
             type=ref,event=branch
             type=sha,enable=${{ github.ref == 'refs/heads/main' }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=match,pattern=castwright-relay-v(\d+\.\d+\.\d+),group=1
+            type=match,pattern=castwright-relay-v(\d+\.\d+)\.\d+,group=1
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/castwright-relay-v') }}
           labels: |
             org.opencontainers.image.title=castwright-relay
             org.opencontainers.image.description=Webhook relay for Castwright: Ko-fi tips in, the engine connects out.
