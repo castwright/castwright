@@ -1,0 +1,74 @@
+{
+  "_comment": "StreamElements Socket API frames, in the shapes SE publishes for realtime.streamelements.com (socket.io `event`, `event:test`, `event:update`). Names, ids and channel ids are made up; no real account was used.",
+  "tip": ["event", {
+    "_id": "6815a37391d582d238a40f11",
+    "channel": "5d1b97ed15d716160eb048ec",
+    "type": "tip",
+    "provider": "twitch",
+    "flagged": false,
+    "data": {
+      "tipId": "6815a373bab88c4c7230f6b3",
+      "username": "SaraRira",
+      "amount": 4.1,
+      "currency": "USD",
+      "message": "for the coffee fund",
+      "avatar": "https://cdn.streamelements.com/static/default-avatar.png"
+    },
+    "createdAt": "2026-12-07T05:02:43.949Z",
+    "updatedAt": "2026-12-07T05:02:43.949Z",
+    "activityId": "6815a37391d582d238a40f11",
+    "sessionEventsCount": 7
+  }],
+  "tip_again": ["event", {
+    "_id": "6815a37391d582d238a40f11",
+    "channel": "5d1b97ed15d716160eb048ec",
+    "type": "tip",
+    "provider": "twitch",
+    "data": {"tipId": "6815a373bab88c4c7230f6b3", "username": "SaraRira", "amount": 4.1, "currency": "USD"},
+    "createdAt": "2026-12-07T05:02:43.949Z"
+  }],
+  "tip_eur": ["event", {
+    "_id": "6815a40a91d582d238a40f2c",
+    "channel": "5d1b97ed15d716160eb048ec",
+    "type": "tip",
+    "provider": "twitch",
+    "data": {"tipId": "6815a40abab88c4c7230f6d1", "username": "know1", "amount": 20, "currency": "EUR", "message": ""},
+    "createdAt": "2026-12-07T05:05:10.120Z"
+  }],
+  "test_tip": ["event:test", {
+    "listener": "tip-latest",
+    "event": {"name": "Emulated", "amount": 25, "message": "Testing the alert box", "type": "tip", "isTest": true}
+  }],
+  "test_follow": ["event:test", {
+    "listener": "follower-latest",
+    "event": {"name": "Emulated", "type": "follower", "isTest": true}
+  }],
+  "twitch_follow": ["event", {
+    "_id": "6815a1d891d582d238a40e01",
+    "channel": "5d1b97ed15d716160eb048ec",
+    "type": "follow",
+    "provider": "twitch",
+    "data": {"username": "02_theusxw", "displayName": "02_theusxw", "providerId": "123456789", "avatar": "https://cdn.streamelements.com/static/default-avatar.png"},
+    "createdAt": "2026-12-07T05:00:00.000Z"
+  }],
+  "twitch_sub": ["event", {
+    "_id": "6815a1e291d582d238a40e02",
+    "channel": "5d1b97ed15d716160eb048ec",
+    "type": "subscriber",
+    "provider": "twitch",
+    "data": {"username": "subber", "amount": 3, "tier": "1000", "streak": 2, "message": "3 months"},
+    "createdAt": "2026-12-07T05:00:01.000Z"
+  }],
+  "twitch_cheer": ["event", {
+    "_id": "6815a1ec91d582d238a40e03",
+    "channel": "5d1b97ed15d716160eb048ec",
+    "type": "cheer",
+    "provider": "twitch",
+    "data": {"username": "cheerer", "amount": 100, "message": "cheer100 hi"},
+    "createdAt": "2026-12-07T05:00:02.000Z"
+  }],
+  "session_update": ["event:update", {
+    "name": "tip-latest",
+    "data": {"name": "SaraRira", "amount": 4.1}
+  }]
+}

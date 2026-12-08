@@ -407,7 +407,7 @@ fn looks_like_rfc3339(s: &str) -> bool {
 
 /// An RFC 3339 time (as [`looks_like_rfc3339`] takes it) as seconds since the Unix epoch, with
 /// any offset applied and fractions dropped.
-fn parse_rfc3339(s: &str) -> Option<i64> {
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
     if !looks_like_rfc3339(s) {
         return None;
     }
