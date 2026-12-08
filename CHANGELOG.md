@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.26](https://github.com/castwright/castwright/compare/v0.1.25...v0.1.26) (2026-12-08)
+
+
+### Features
+
+* **core:** a chat stream in the engine, filled by a provider ([7e16d8c](https://github.com/castwright/castwright/commit/7e16d8cb5936ec610ff83b049824904a7fca0f5b))
+* **plugins:** castwright-plugin-fake conformance suite and the echo reference plugin ([e8a1e08](https://github.com/castwright/castwright/commit/e8a1e08eef5f62e0891355853b57e20055953269))
+* **plugins:** echo, the reference plugin, passing the suite under cargo test ([92ecd78](https://github.com/castwright/castwright/commit/92ecd787ba93908df308b538f7c57ae3faa3836d))
+
 ## [0.1.25](https://github.com/castwright/castwright/compare/v0.1.24...v0.1.25) (2026-12-08)
 
 
