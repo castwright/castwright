@@ -264,6 +264,10 @@ pub struct StreamEvent {
     /// Its message was deleted by a [`Removal`] (and `message` is gone). Set by the store only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub message_removed: bool,
+    /// A donation provider's refund, or a cancelled membership (#244): a note on the hit list,
+    /// never counted, alerted, credited or shown in a ticker. The original stays counted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refund: bool,
 }
 
 impl StreamEvent {
@@ -693,10 +697,10 @@ impl Session {
         true
     }
 
-    /// Adds an event to the totals and the leaderboard: never a test or a gifted sub (its gift
-    /// is counted), and a hidden one only to the totals.
+    /// Adds an event to the totals and the leaderboard: never a test, a refund or a gifted sub
+    /// (its gift is counted), and a hidden one only to the totals.
     fn count(&mut self, e: &StreamEvent) {
-        if !e.test && !e.gifted {
+        if !e.test && !e.gifted && !e.refund {
             self.totals.add(e);
             if e.kind.is_gift() && !e.hidden {
                 self.add_gift(e);
@@ -1328,6 +1332,7 @@ mod tests {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
         }
     }
 
@@ -2118,6 +2123,46 @@ mod tests {
             Recorded::New(e) => *e,
             Recorded::Duplicate => panic!("not a duplicate"),
         }
+    }
+
+    #[test]
+    fn a_refund_is_on_the_list_but_never_counted() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let tip = |pid: &str| StreamEvent {
+            amount: Some(Amount::Money {
+                micros: 15_000_000,
+                currency: "USD".into(),
+            }),
+            usd_cents: Some(1500),
+            ..ev(Platform::External, Kind::Donation, pid, user("Alex"))
+        };
+        rec(&mut s, tip("bmac:donation.created:1"));
+        let refund = rec(
+            &mut s,
+            StreamEvent {
+                refund: true,
+                message: Some("Refunded".into()),
+                ..tip("bmac:donation.refunded:1")
+            },
+        );
+        assert!(refund.refund);
+        let session = s.session().unwrap();
+        assert_eq!(session.events.len(), 2, "both are on the hit list");
+        let t = &session.totals;
+        assert_eq!(t.counts.get(&Kind::Donation), Some(&1));
+        assert_eq!(
+            t.usd_cents, 1500,
+            "the original stays counted, the refund adds nothing"
+        );
+        assert_eq!(t.money.get("USD"), Some(&15_000_000));
+        // A restart counts it the same way.
+        drop(s);
+        let s = Store::open(&d.0).unwrap();
+        assert_eq!(s.session().unwrap().totals.usd_cents, 1500);
+        // Nor does it earn a name in the credits.
+        let credits = serde_json::to_string(&s.credits()).unwrap();
+        assert_eq!(credits.matches("Alex").count(), 1, "{credits}");
     }
 
     #[test]

@@ -1,9 +1,8 @@
-# Ko-fi tips through castwright-relay
+# Ko-fi and Buy Me a Coffee tips through castwright-relay
 
-Ko-fi only talks webhooks: it posts each tip to a public URL. The engine never listens on the
-internet, so a small relay sits in between. Ko-fi posts to the relay, the relay holds the tip
-on disk, and the engine connects out to the relay and picks it up. Buy Me a Coffee will use the
-same relay (#244).
+Ko-fi and Buy Me a Coffee only talk webhooks: they post each tip to a public URL. The engine
+never listens on the internet, so a small relay sits in between. The site posts to the relay,
+the relay holds the tip on disk, and the engine connects out to the relay and picks it up.
 
 Tips become stream events like StreamElements tips do: `platform: external`, with the name,
 amount, currency and message. The message stays off air unless an overlay opts in, like every
@@ -17,6 +16,28 @@ other viewer message.
 A private tip (`is_public: false`) shows as "Anonymous" with no message. The relay drops the
 name and message before it writes anything to disk. The relay also never keeps the e-mail
 address, the shipping address or the shop items.
+
+### Buy Me a Coffee (#244)
+
+| BMAC event | Stream event |
+| --- | --- |
+| `donation.created` | `kind: donation`, the amount and currency, the supporter's note as the message |
+| `membership.started` | `kind: member`, with the membership level's name (a US dollar membership also counts toward the dollar total) |
+| `donation.refunded` | `kind: donation` with `refund: true` and the message "Refunded" |
+| `membership.cancelled` | `kind: member` with `refund: true` and the message "Membership cancelled" |
+
+- **Refunds and cancellations** are notes on the hit list. They're never counted, alerted,
+  credited or shown in a ticker, and the original tip or membership stays in the totals.
+- **Private supporters** show as "Anonymous" with no message. That covers a hidden note
+  (`note_hidden`), and a name BMAC marks as anything but the supporter's own
+  (`supporter_name_type` other than `default`). The relay drops the name and note before it
+  writes anything to disk.
+- **Dropped at the relay:** the e-mail address, the supporter id, the Stripe ids and the fees.
+- **Other event types** (extras, commissions, wishlist, `membership.updated`, monthly
+  support) are answered `200` and dropped. A failure would count toward BMAC switching the
+  webhook off.
+- **Dashboard tests:** BMAC's **Send test** button sends `live_mode: false`. It reaches the hit
+  list as a test event: shown, never counted.
 
 ## The image
 
@@ -50,13 +71,14 @@ Secret and tunnel route all live there. What that deployment needs to give the r
 | --- | --- |
 | `CASTWRIGHT_RELAY_ENGINE_TOKEN_FILE` | path to the engine token, mounted from a Secret. Required, 24+ characters. Make one with `openssl rand -hex 32`. |
 | `CASTWRIGHT_RELAY_KOFI_TOKEN_FILE` | path to Ko-fi's verification token, mounted from the same Secret. Without it, `/hooks/kofi` returns 404. Ko-fi shows the token under **Settings → More → API → Webhooks → Advanced → Verification Token**. |
+| `CASTWRIGHT_RELAY_BMAC_SECRET_FILE` | path to Buy Me a Coffee's webhook signing secret, mounted from the same Secret. Without it, `/hooks/bmac` returns 404. BMAC shows it on the webhook's page under **Integrations → Webhooks**. |
 | `CASTWRIGHT_RELAY_LISTEN` | `0.0.0.0:8790` (the image's default) |
 | `CASTWRIGHT_RELAY_DATA` | `/data` (the image's default). Mount a small volume there so held tips survive a restart. Without one, a restart loses tips the engine hasn't picked up yet. |
 
-- **Secrets:** both tokens live only in the Kubernetes Secret, never in the image or a manifest.
+- **Secrets:** the tokens and the BMAC secret live only in the Kubernetes Secret, never in the image or a manifest.
   - Mount them as files and use the `_FILE` variables.
-  - `CASTWRIGHT_RELAY_ENGINE_TOKEN` and `CASTWRIGHT_RELAY_KOFI_TOKEN` also work as plain environment variables, filled from the Secret.
-  - The relay never logs either token.
+  - `CASTWRIGHT_RELAY_ENGINE_TOKEN`, `CASTWRIGHT_RELAY_KOFI_TOKEN` and `CASTWRIGHT_RELAY_BMAC_SECRET` also work as plain environment variables, filled from the Secret.
+  - The relay never logs any of them.
 - **Replicas:** one. The queue is a file on that volume, not shared between pods, so use a `Recreate` rollout rather than a rolling one.
 - **Health:** `GET /healthz` answers `ok`, for liveness and readiness probes.
 
@@ -67,6 +89,9 @@ Cloudflare Tunnel route points it at the relay's Service on port 8790.
 
 - `POST https://relay.example.com/hooks/kofi`: Ko-fi's webhooks. Put this URL in Ko-fi's
   webhook settings.
+- `POST https://relay.example.com/hooks/bmac`: Buy Me a Coffee's webhooks. Add a webhook with
+  this URL under **Integrations → Webhooks** and pick at least `donation.created`,
+  `donation.refunded`, `membership.started` and `membership.cancelled`.
 - `wss://relay.example.com/engine`: the engine's WebSocket. The engine connects out to it and
   authenticates with `Authorization: Bearer <engine token>`.
 
@@ -74,8 +99,8 @@ Cloudflare carries WebSockets through a tunnel without extra settings. Cloudflar
 connection that has been idle for about 100 s, so the relay pings the engine every 30 s to
 keep it open.
 
-If Cloudflare Access protects the hostname, exempt `/hooks/kofi` and `/engine`. Ko-fi can't
-sign in, and the engine authenticates with its own token. The relay refuses anything without
+If Cloudflare Access protects the hostname, exempt `/hooks/kofi`, `/hooks/bmac` and `/engine`.
+Ko-fi and BMAC can't sign in, and the engine authenticates with its own token. The relay refuses anything without
 the right token.
 
 ## Point the engine at it
@@ -104,12 +129,18 @@ Ko-fi's **Send Single Donation Test** button posts a made-up donation. Point it 
 relay (a second deployment with its own hostname and tokens), never at the live one: a test from Ko-fi looks like a real tip and counts toward the
 totals.
 
+BMAC's **Send test** button is safe on the live relay: its events carry `live_mode: false`
+and land on the hit list as test events, which never count.
+
 ## How delivery works
 
-- The relay answers Ko-fi `200` once the tip is on disk. A wrong verification token gets
-  `401`, and the relay's log says only `kofi: refused`.
-- Ko-fi retries a post it didn't hear back about. The relay takes each `kofi_transaction_id`
-  once, and the engine de-dups by it too.
+- The relay answers `200` once the tip is on disk. A wrong Ko-fi verification token, or a
+  missing or wrong BMAC signature (`x-signature-sha256`, the HMAC-SHA256 of the raw body),
+  gets `401`, and the relay's log says only `kofi: refused` or `bmac: refused`.
+- Both sites retry a post they didn't hear back about. The relay takes each
+  `kofi_transaction_id` once, and each BMAC event type and payment or membership id once.
+  BMAC's `event_id` changes from one delivery attempt to the next, so it can't de-dup.
+  The engine de-dups by the same ids.
 - The engine acks each tip once it's on the hit list. The relay holds a tip until then, for up
   to 24 hours, through restarts of either side.
 - A tip that arrives while the engine is off air isn't acked. The engine tries it again every

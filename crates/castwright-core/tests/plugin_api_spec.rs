@@ -467,6 +467,7 @@ fn rust_stream_events_fit_the_schema() {
     full.ack = true;
     full.hidden = true;
     full.message_removed = true;
+    full.refund = true;
     events.push(full);
 
     for e in &events {

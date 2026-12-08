@@ -391,7 +391,7 @@ impl Goal {
             .session()
             .into_iter()
             .flat_map(|s| &s.events)
-            .filter(|e| !e.test && e.id > self.since)
+            .filter(|e| !e.test && !e.refund && e.id > self.since)
         {
             let (n, missing) = worth(&self.spec, e, rates);
             total = total.saturating_add(n);
@@ -854,6 +854,7 @@ mod tests {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
         }
     }
 

@@ -9,6 +9,7 @@
 //! | `CASTWRIGHT_RELAY_DATA` | the queue's folder, default `$STATE_DIRECTORY` or `./relay-data` |
 //! | `CASTWRIGHT_RELAY_ENGINE_TOKEN` | the engine's token (required, 24+ characters) |
 //! | `CASTWRIGHT_RELAY_KOFI_TOKEN` | Ko-fi's verification token (optional) |
+//! | `CASTWRIGHT_RELAY_BMAC_SECRET` | Buy Me a Coffee's webhook signing secret (optional) |
 //!
 //! Each token can instead be read from a file named by the same variable with `_FILE` added
 //! (for systemd credentials or Docker secrets).
@@ -57,6 +58,7 @@ fn config() -> Result<(SocketAddr, Config), String> {
     }
     let mut cfg = Config::new(data, engine);
     cfg.kofi_token = secret("CASTWRIGHT_RELAY_KOFI_TOKEN")?;
+    cfg.bmac_secret = secret("CASTWRIGHT_RELAY_BMAC_SECRET")?;
     Ok((listen, cfg))
 }
 
@@ -77,13 +79,14 @@ async fn main() {
 async fn run() -> Result<(), String> {
     let (listen, cfg) = config()?;
     let kofi = cfg.kofi_token.is_some();
+    let bmac = cfg.bmac_secret.is_some();
     let data = cfg.data_dir.clone();
     let relay = Relay::open(cfg)
         .map_err(|e| format!("couldn't open the queue in {}: {e}", data.display()))?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("couldn't listen on {listen}: {e}"))?;
-    info!(%listen, data = %data.display(), kofi, held = relay.held(), "castwright-relay up");
+    info!(%listen, data = %data.display(), kofi, bmac, held = relay.held(), "castwright-relay up");
     axum::serve(listener, relay.router())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

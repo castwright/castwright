@@ -404,6 +404,7 @@ async fn the_engines_own_clients_keep_their_platform() {
             ack: false,
             hidden: false,
             message_removed: false,
+            refund: false,
         })
         .unwrap();
     assert_eq!(r["event"]["platform"], "twitch");

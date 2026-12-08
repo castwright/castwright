@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tips from `castwright-relay` as stream events (Phase 2d, #243).
 //!
-//! Ko-fi (and, with #244, Buy Me a Coffee) only talk webhooks, and the engine never listens on
-//! the internet. So they post to a small relay on a public host, and the engine connects out
+//! Ko-fi and Buy Me a Coffee only talk webhooks, and the engine never listens on the
+//! internet. So they post to a small relay on a public host, and the engine connects out
 //! to it over a WebSocket, the same direction as everything else. See `docs/relay.md`.
 //!
 //! - **Sign-in:** the relay's engine token lives in the keyring as `<service>/relay`, stored
@@ -15,6 +15,11 @@
 //! - **Ko-fi:** donations, commissions and shop orders become `platform: external, kind:
 //!   donation`; subscriptions become `member`. A private one shows as "Anonymous", with no
 //!   message (the relay already dropped both).
+//! - **Buy Me a Coffee** (#244): `donation.created` becomes `kind: donation`,
+//!   `membership.started` `member`. `donation.refunded` and `membership.cancelled` come in as a
+//!   `refund`: a note on the hit list that's never counted (the original stays in the totals).
+//!   A private supporter shows as "Anonymous" with no message, and a dashboard test (`live_mode:
+//!   false`) is a test event: shown, never counted.
 //! - **Drops:** a new socket after a backoff (1 s, doubling to a minute). A refused token
 //!   waits for a new one.
 //!
@@ -73,6 +78,7 @@ pub fn to_event(
 ) -> Result<StreamEvent, String> {
     match source {
         "kofi" => kofi_event(id, data, received_at),
+        "bmac" => bmac_event(id, data, received_at),
         other => Err(format!("unknown source `{}`", clip(other, 20))),
     }
 }
@@ -125,6 +131,77 @@ pub fn kofi_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, 
         ack: false,
         hidden: false,
         message_removed: false,
+        refund: false,
+    })
+}
+
+/// A Buy Me a Coffee webhook's fields (as the relay kept them) as a stream event.
+pub fn bmac_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, String> {
+    let ty = d["type"].as_str().unwrap_or_default();
+    let (kind, refund, note, when) = match ty {
+        "donation.created" => (Kind::Donation, false, None, "created_at"),
+        "donation.refunded" => (Kind::Donation, true, Some("Refunded"), "refunded_at"),
+        "membership.started" => (Kind::Member, false, None, "started_at"),
+        "membership.cancelled" => (
+            Kind::Member,
+            true,
+            Some("Membership cancelled"),
+            "canceled_at",
+        ),
+        other => return Err(format!("unknown BMAC type `{}`", clip(other, 40))),
+    };
+    let public = d["is_public"].as_bool().unwrap_or(false);
+    let name = public
+        .then(|| text(&d["supporter_name"]))
+        .flatten()
+        .map(|s| clip(&s, MAX_NAME));
+    let message = match note {
+        Some(n) => Some(n.to_string()),
+        None => public
+            .then(|| text(&d["support_note"]))
+            .flatten()
+            .map(|s| clip(&s, MAX_MESSAGE)),
+    };
+    let secs = d[when]
+        .as_u64()
+        .or_else(|| d["created"].as_u64())
+        .filter(|s| *s > 0)
+        .unwrap_or(received_at);
+    let money = micros(&d["amount"]).zip(currency(&d["currency"]));
+    let usd_cents = money
+        .as_ref()
+        .and_then(|(m, c)| (c == "USD").then_some(m / 10_000));
+    let amount = if kind == Kind::Member {
+        let tier = text(&d["membership_level_name"]).map(|s| clip(&s, 40));
+        Amount::Subs { count: 1, tier }
+    } else {
+        let (micros, currency) = money.ok_or("no amount or currency")?;
+        Amount::Money { micros, currency }
+    };
+    Ok(StreamEvent {
+        id: 0,
+        platform_id: Some(clip(&format!("bmac:{id}"), MAX_PLATFORM_ID)),
+        at: rfc3339(secs),
+        platform: Platform::External,
+        kind,
+        user: User {
+            id: None,
+            login: None,
+            anonymous: name.is_none(),
+            display: name.unwrap_or_else(|| "Anonymous".into()),
+        },
+        amount: Some(amount),
+        usd_cents,
+        message,
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        test: d["live_mode"].as_bool() == Some(false),
+        ack: false,
+        hidden: false,
+        message_removed: false,
+        refund,
     })
 }
 
@@ -659,6 +736,116 @@ mod tests {
         d["amount"] = "free".into();
         assert!(kofi_event("tx", &d, 0).is_err());
         assert!(to_event("paypal", "x", &d, 0).is_err());
+    }
+
+    const BMAC_SECRET: &str = "made-up-bmac-signing-secret";
+
+    /// A BMAC fixture as the relay passes it on: signed, checked and trimmed.
+    fn bmac(name: &str) -> (String, Value) {
+        let all: Value = serde_json::from_str(include_str!(
+            "../../castwright-relay/tests/fixtures/bmac.json"
+        ))
+        .unwrap();
+        let body = serde_json::to_vec(&all[name]).unwrap();
+        let sig = castwright_relay::bmac::sign(&body, BMAC_SECRET);
+        match castwright_relay::bmac::check(&body, Some(&sig), BMAC_SECRET) {
+            castwright_relay::bmac::Checked::Kept { id, data } => (id, data),
+            other => panic!("fixture {name}: {other:?}"),
+        }
+    }
+
+    fn bmac_of(name: &str) -> StreamEvent {
+        let (id, d) = bmac(name);
+        let e = to_event("bmac", &id, &d, 0).unwrap();
+        e.validate().unwrap();
+        e
+    }
+
+    #[test]
+    fn a_bmac_donation_is_an_external_donation() {
+        let e = bmac_of("donation");
+        assert_eq!((e.platform, e.kind), (Platform::External, Kind::Donation));
+        assert_eq!(
+            e.platform_id.as_deref(),
+            Some("bmac:donation.created:98765")
+        );
+        assert_eq!(e.user.display, "Alex");
+        assert_eq!(
+            e.amount,
+            Some(Amount::Money {
+                micros: 15_000_000,
+                currency: "USD".into()
+            })
+        );
+        assert_eq!(e.usd_cents, Some(1500));
+        assert_eq!(e.message.as_deref(), Some("Keep up the great work!"));
+        assert_eq!(e.at, "2026-12-07T20:00:00Z");
+        assert!(!e.test && !e.refund);
+    }
+
+    #[test]
+    fn a_private_bmac_supporter_is_anonymous_with_no_message() {
+        let e = bmac_of("private");
+        assert!(e.user.anonymous);
+        assert_eq!(e.user.display, "Anonymous");
+        assert_eq!(e.message, None);
+        assert_eq!(e.usd_cents, None, "EUR isn't counted as dollars");
+        // Even if a name and note got through, a private one shows neither.
+        let (id, mut d) = bmac("private");
+        d["supporter_name"] = "Quiet Supporter".into();
+        d["support_note"] = "secret".into();
+        let e = bmac_event(&id, &d, 0).unwrap();
+        assert!(e.user.anonymous);
+        assert_eq!(e.message, None);
+    }
+
+    #[test]
+    fn a_bmac_membership_is_a_member_and_its_undoing_a_refund_note() {
+        let m = bmac_of("membership");
+        assert_eq!(m.kind, Kind::Member);
+        assert_eq!(
+            m.amount,
+            Some(Amount::Subs {
+                count: 1,
+                tier: Some("Gold supporter".into())
+            })
+        );
+        assert_eq!(m.usd_cents, Some(1000));
+        assert!(!m.refund);
+
+        let r = bmac_of("refund");
+        assert_eq!(r.kind, Kind::Donation);
+        assert!(r.refund);
+        assert_eq!(
+            r.platform_id.as_deref(),
+            Some("bmac:donation.refunded:98765")
+        );
+        assert_eq!(r.message.as_deref(), Some("Refunded"));
+        assert_eq!(r.user.display, "Alex");
+
+        let c = bmac_of("cancelled");
+        assert_eq!(c.kind, Kind::Member);
+        assert!(c.refund);
+        assert_eq!(c.message.as_deref(), Some("Membership cancelled"));
+    }
+
+    #[test]
+    fn a_bmac_dashboard_test_is_a_test_event() {
+        let e = bmac_of("test_donation");
+        assert!(e.test);
+        assert_eq!(
+            e.platform_id.as_deref(),
+            Some("bmac:test:1796673600:donation.created:1")
+        );
+    }
+
+    #[test]
+    fn a_bmac_donation_without_an_amount_is_refused() {
+        let (id, mut d) = bmac("donation");
+        d.as_object_mut().unwrap().remove("amount");
+        assert!(bmac_event(&id, &d, 0).is_err());
+        d["type"] = "wishlist_payment.created".into();
+        assert!(bmac_event(&id, &d, 0).is_err());
     }
 
     #[test]
