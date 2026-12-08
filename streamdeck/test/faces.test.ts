@@ -194,3 +194,38 @@ describe("drawing helpers", () => {
     expect(decodeURIComponent(url)).toContain("&lt;b&gt;&amp;");
   });
 });
+
+describe("plugin action keys", () => {
+  const running = (over = {}) =>
+    reduce(online(), {
+      event: "plugins.actions",
+      data: { plugins: [{ id: "duplexchat", name: "duplexchat", actions: [{ id: "chat.clear", name: "Clear chat" }] }], ...over },
+    });
+
+  it("name the action and the plugin while it runs", () => {
+    const f = faces.pluginAction(running(), "duplexchat", "chat.clear");
+    expect(f.lines).toEqual(["Clear chat", "duplexchat"]);
+    expect(f.border).toBe(C.blue);
+    expect(faces.pluginAction(running(), "duplexchat", "chat.clear", "CLEAR").lines[0]).toBe("CLEAR");
+  });
+
+  it("show a fault while the plugin is down or doesn't offer the action", () => {
+    const down = faces.pluginAction(running({ plugins: [] }), "duplexchat", "chat.clear", "Clear");
+    expect(down.lines).toEqual(["Clear", "PLUGIN DOWN", "duplexchat"]);
+    expect(down.border).toBe(C.amber);
+    expect(faces.pluginAction(running(), "duplexchat", "chat.send").lines.slice(0, 2)).toEqual(["chat.send", "NOT OFFERED"]);
+  });
+
+  it("say nothing about the plugin before it's asked, or while the engine's away", () => {
+    expect(faces.pluginAction(online(), "duplexchat", "chat.clear").lines).toEqual(["chat.clear", "…"]);
+    expect(faces.pluginAction(disconnected("offline"), "duplexchat", "chat.clear", "Clear").lines).toEqual(["Clear", "OFFLINE"]);
+    expect(faces.pluginAction(running(), "", "").lines).toEqual(["PLUGIN", "PICK AN ACTION"]);
+  });
+
+  it("show a call in flight and a failure", () => {
+    expect(faces.pluginAction(running(), "duplexchat", "chat.clear", undefined, { pending: true }).lines[1]).toBe("…");
+    const f = faces.pluginAction(running(), "duplexchat", "chat.clear", undefined, { error: "NO ANSWER" });
+    expect(f.lines[1]).toBe("NO ANSWER");
+    expect(f.bg).toBe(C.redDark);
+  });
+});

@@ -26,6 +26,10 @@ class FakeSocket implements Socket {
   terminate() {
     this.terminated = true;
   }
+  pings = 0;
+  ping() {
+    this.pings++;
+  }
   say(event: string, data: unknown) {
     this.emit("message", JSON.stringify({ event, data }));
   }
@@ -171,5 +175,24 @@ describe("EngineClient", () => {
   it("normalizes hosts", () => {
     expect(normalizeHost(" ws://10.0.0.5:4466/ws ")).toBe("10.0.0.5");
     expect(normalizeHost("g11.local")).toBe("g11.local");
+  });
+
+  it("pings a quiet connection and stays online while the engine pongs", () => {
+    // An `actions:invoke`-only token gets a hello and then no `status`.
+    const { client, last } = setup();
+    client.configure({ host: "g11", port: 4466, token: TOKEN });
+    last().say("hello", { version: "1.2.3" });
+    expect(client.state.conn).toBe("online");
+    for (let i = 0; i < 20; i++) {
+      vi.advanceTimersByTime(500);
+      if (last().pings > 0) last().emit("pong");
+    }
+    expect(last().pings).toBeGreaterThan(0);
+    expect(client.state.conn).toBe("online");
+    // No pong: it goes offline like any silent connection.
+    const pings = last().pings;
+    vi.advanceTimersByTime(3500);
+    expect(last().pings).toBeGreaterThan(pings);
+    expect(client.state.conn).toBe("offline");
   });
 });

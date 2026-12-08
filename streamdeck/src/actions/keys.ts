@@ -2,11 +2,17 @@
 // The Castwright keys. Each is thin: the look comes from `keys/faces.ts`, the engine from
 // `EngineClient`.
 
-import streamDeck, { action, type DidReceiveSettingsEvent, type KeyDownEvent, type KeyUpEvent } from "@elgato/streamdeck";
+import streamDeck, {
+  action,
+  type DidReceiveSettingsEvent,
+  type KeyDownEvent,
+  type KeyUpEvent,
+  type SendToPluginEvent,
+} from "@elgato/streamdeck";
 
-import type { JsonObject } from "../json.js";
+import type { JsonObject, JsonValue } from "../json.js";
 
-import type { EngineClient } from "../engine/client.js";
+import { CallError, type EngineClient } from "../engine/client.js";
 import { type EngineState, nextUp } from "../engine/model.js";
 import type { Face } from "../keys/face.js";
 import { stepVolume } from "../keys/face.js";
@@ -426,6 +432,139 @@ export class DataValue extends EngineAction<DataSettings> {
     await this.act(ev.action.id, `read ${key}`, async () => {
       const r = await this.engine.call("data.get", { keys: [key] });
       this.engine.inject({ event: "data.values", data: r });
+    });
+  }
+}
+
+type PluginActionSettings = { plugin?: string; action?: string; params?: string; label?: string };
+
+const PLUGINS_EVERY_MS = 3_000;
+const PLUGIN_ERROR_SHOWN_MS = 4_000;
+
+/** Parse a key's fixed params: a JSON object, or nothing. */
+export function keyParams(text: string | undefined): Record<string, unknown> {
+  const t = text?.trim();
+  if (!t) return {};
+  const v = JSON.parse(t) as unknown;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("params must be a JSON object");
+  return v as Record<string, unknown>;
+}
+
+/** A plugin's action (#241): duplexchat's Clear chat, a canned Send to chat. The key calls
+ * `plugins.invoke` with the params set in its property inspector, and shows a fault while the
+ * plugin is down. It needs only `actions:invoke`: what runs comes from `plugins.actions`, asked
+ * every few seconds while a plugin key is on a page. */
+@action({ UUID: "com.castwright.streamdeck.plugin-action" })
+export class PluginAction extends EngineAction<PluginActionSettings> {
+  private view = new Map<string, faces.PluginActionView>();
+  private asking = false;
+  private poller?: ReturnType<typeof setInterval>;
+  private wasOnline = false;
+
+  constructor(engine: EngineClient) {
+    super(engine);
+    engine.onChange((s) => {
+      const online = s.conn === "online";
+      if (online && !this.wasOnline) void this.refresh();
+      this.wasOnline = online;
+    });
+  }
+
+  protected override appeared(): void {
+    this.poller ??= setInterval(() => void this.refresh(), PLUGINS_EVERY_MS);
+    void this.refresh();
+  }
+
+  protected override disappeared(id: string): void {
+    this.view.delete(id);
+    if (this.visible.size === 0) {
+      clearInterval(this.poller);
+      this.poller = undefined;
+    }
+  }
+
+  /** Ask which plugins run and what they offer. */
+  private async refresh(): Promise<void> {
+    if (this.asking || this.engine.state.conn !== "online") return;
+    this.asking = true;
+    try {
+      const r = await this.engine.call("plugins.actions");
+      this.engine.inject({ event: "plugins.actions", data: r });
+    } catch (e) {
+      streamDeck.logger.warn(`plugins.actions: ${(e as Error).message}`);
+    } finally {
+      this.asking = false;
+    }
+  }
+
+  protected face(s: EngineState, settings: PluginActionSettings, id: string): Face {
+    return faces.pluginAction(s, settings.plugin ?? "", settings.action ?? "", settings.label, this.view.get(id));
+  }
+
+  private show(id: string, v: faces.PluginActionView, forMs?: number): void {
+    this.view.set(id, v);
+    this.draw(id);
+    if (forMs) {
+      setTimeout(() => {
+        if (this.view.get(id) === v) {
+          this.view.delete(id);
+          this.draw(id);
+        }
+      }, forMs);
+    }
+  }
+
+  override async onKeyDown(ev: KeyDownEvent<PluginActionSettings>): Promise<void> {
+    const id = ev.action.id;
+    const { plugin, action: act } = ev.payload.settings;
+    const s = this.engine.state;
+    if (!plugin || !act || s.conn !== "online") return void ev.action.showAlert();
+    if (this.view.get(id)?.pending) return;
+    let params: Record<string, unknown>;
+    try {
+      params = keyParams(ev.payload.settings.params);
+    } catch (e) {
+      streamDeck.logger.warn(`${plugin}/${act}: bad params: ${(e as Error).message}`);
+      this.show(id, { error: "BAD PARAMS" }, PLUGIN_ERROR_SHOWN_MS);
+      return void ev.action.showAlert();
+    }
+    this.show(id, { pending: true });
+    try {
+      await this.engine.call("plugins.invoke", { plugin, action: act, params });
+      this.view.delete(id);
+      this.draw(id);
+      void ev.action.showOk().catch(() => {});
+    } catch (e) {
+      const code = e instanceof CallError ? e.code : 500;
+      streamDeck.logger.warn(`${plugin}/${act} failed (${code}): ${(e as Error).message}`);
+      const why = code === 503 ? "PLUGIN DOWN" : code === 504 ? "NO ANSWER" : code === 400 ? "BAD PARAMS" : code === 404 ? "NOT OFFERED" : `FAILED ${code}`;
+      this.show(id, { error: why }, PLUGIN_ERROR_SHOWN_MS);
+      void ev.action.showAlert().catch(() => {});
+      // The plugin may have gone or come back: look again.
+      if (code === 503 || code === 404) void this.refresh();
+    }
+  }
+
+  /** The property inspector asks for the engine (as every key's does) and the running plugins. */
+  override async onSendToPlugin(ev: SendToPluginEvent<JsonValue, PluginActionSettings>): Promise<void> {
+    const p = ev.payload as { event?: string } | null;
+    if (p?.event === "engine") await super.onSendToPlugin(ev);
+    if (p?.event !== "engine" && p?.event !== "plugins") return;
+    if (p.event === "plugins") await this.refresh();
+    const s = this.engine.state;
+    await streamDeck.ui.sendToPropertyInspector({
+      event: "plugins",
+      known: s.conn === "online" && s.plugins !== undefined,
+      plugins: (s.plugins ?? []).map((x) => ({
+        id: x.id,
+        name: x.name,
+        actions: x.actions.map((a) => ({
+          id: a.id,
+          name: a.name,
+          ...(a.description ? { description: a.description } : {}),
+          ...(a.params ? { params: a.params as JsonObject } : {}),
+        })),
+      })),
     });
   }
 }

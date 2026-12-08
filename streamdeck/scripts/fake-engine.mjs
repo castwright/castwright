@@ -6,11 +6,29 @@
 //   node scripts/fake-engine.mjs            # 127.0.0.1:4466, token from CASTWRIGHT_API_TOKEN
 //
 // `pause()` stops it answering without closing anything, like a pulled network cable.
+//
+// Plugins (#236): one running plugin, `duplexchat`, with `chat.clear` and `chat.send`, behind
+// `plugins.actions` and `plugins.invoke`. `tokens` adds scoped tokens ({secret: [scopes]}): a
+// scoped connection gets the engine's scoped `hello`, only the events its scopes cover, and a
+// 403 for methods outside them, like crates/castwright-api's.
 
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 
-export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs = 1000, scenes } = {}) {
+/** The scope each method the fake answers needs; anything else is `admin` here. */
+const METHOD_SCOPES = {
+  "status.get": "state:read",
+  "program.get": "state:read",
+  "live.get": "state:read",
+  "audio.get": "state:read",
+  "data.get": "data:read",
+  "data.watch": "data:read",
+  "plugins.invoke": "actions:invoke",
+  "plugins.actions": "actions:invoke",
+};
+const STATE_EVENTS = new Set(["status", "program.scene", "live", "record", "audio.strip", "preflight"]);
+
+export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs = 1000, scenes, tokens = {} } = {}) {
   const st = {
     scenes: scenes ?? [
       { id: "starting-soon", name: "Starting Soon" },
@@ -37,9 +55,29 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     alerts: { paused: false, waiting: [], current: null },
     // The data channel: key → value. `viewers.*` is null off air, like the engine's.
     data: { "viewers.total": null, "viewers.twitch": null, "subs.twitch": 1234 },
+    // Plugins (#236): what runs, and every action call that reached a plugin.
+    plugins: [
+      {
+        id: "duplexchat",
+        name: "duplexchat",
+        running: true,
+        actions: [
+          { id: "chat.clear", name: "Clear chat" },
+          {
+            id: "chat.send",
+            name: "Send to chat",
+            params: { type: "object", required: ["text"], properties: { text: { type: "string", maxLength: 500 } } },
+          },
+        ],
+      },
+    ],
+    invoked: [],
   };
   let paused = false;
   const clients = new Set();
+  /** Each connection's scopes. */
+  const scopesOf = new Map();
+  const may = (scopes, need) => scopes.includes("admin") || scopes.includes(need);
   /** Each connection's `data.watch` list. */
   const watches = new Map();
 
@@ -54,6 +92,7 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     return { problems: st.problems, refuse: st.refuse, ok: st.problems.length === 0, clear: !st.refuse || !fatal };
   };
   const status = () => ({ units: st.units, stats: {} });
+  const scopedHello = (scopes) => (may(scopes, "state:read") ? hello() : { version: "0.0.0-fake" });
   const hello = () => ({
     version: "0.0.0-fake",
     catalog: { scenes: st.scenes, units: [{ id: "program", name: "Program", role: "core" }, { id: "mic", name: "Mic", role: "source" }] },
@@ -109,8 +148,26 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
   const emit = (event, data) => {
     if (paused) return;
     const text = JSON.stringify({ event, data });
-    for (const c of clients) c.send(text);
+    const need = STATE_EVENTS.has(event) ? "state:read" : "admin";
+    for (const c of clients) if (may(scopesOf.get(c) ?? [], need)) c.send(text);
   };
+  /** Just enough JSON Schema for the fake's actions: required keys, string types, maxLength. */
+  function fits(schema, params) {
+    if (!schema) return true;
+    if (!params || typeof params !== "object" || Array.isArray(params)) return false;
+    for (const k of schema.required ?? []) if (!(k in params)) return false;
+    for (const [k, p] of Object.entries(schema.properties ?? {})) {
+      if (!(k in params)) continue;
+      if (p.type === "string" && typeof params[k] !== "string") return false;
+      if (p.maxLength !== undefined && String(params[k]).length > p.maxLength) return false;
+    }
+    return true;
+  }
+  const pluginActions = () => ({
+    plugins: st.plugins
+      .filter((p) => p.running && p.actions.length)
+      .map((p) => ({ id: p.id, name: p.name, actions: p.actions })),
+  });
   const now = () => Math.floor(Date.now() / 1000);
   class Err extends Error {
     constructor(code, message) {
@@ -201,6 +258,19 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         alertsChanged();
         return alertState();
       }
+      case "plugins.actions":
+        return pluginActions();
+      case "plugins.invoke": {
+        const plugin = st.plugins.find((x) => x.id === p.plugin);
+        if (!plugin) throw new Err(404, `no plugin \`${p.plugin}\``);
+        if (!plugin.running) throw new Err(503, `\`${p.plugin}\` isn't running`);
+        const a = plugin.actions.find((x) => x.id === p.action);
+        if (!a) throw new Err(404, `\`${p.plugin}\` doesn't offer \`${p.action}\` right now`);
+        const params = p.params ?? {};
+        if (!fits(a.params, params)) throw new Err(400, `params don't fit \`${p.action}\``);
+        st.invoked.push({ plugin: p.plugin, action: p.action, params });
+        return { result: a.id === "chat.send" ? { sent: 2 } : {} };
+      }
       case "data.get":
         return dataValues(p.keys ?? []);
       case "data.set":
@@ -211,11 +281,12 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     }
   }
 
+  /** The request's scopes, or `null` for no good token. */
   const authed = (req) => {
     const h = req.headers.authorization;
-    if (h === `Bearer ${token}`) return true;
-    const q = new URL(req.url, "http://x").searchParams.get("token");
-    return q === token;
+    const secret = h?.startsWith("Bearer ") ? h.slice(7) : new URL(req.url, "http://x").searchParams.get("token");
+    if (secret === token) return ["admin"];
+    return tokens[secret] ?? null;
   };
 
   const server = createServer((req, res) => {
@@ -226,7 +297,7 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     };
     if (req.url === "/health") return json(200, { status: "ok" });
     if (!authed(req)) return json(401, { error: "missing or wrong API token" });
-    // Test controls, for driving keys by hand: /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers}.
+    // Test controls, for driving keys by hand: /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers,plugin-down,plugin-up}.
     if (req.method === "POST" && req.url.startsWith("/_fake/")) {
       const what = req.url.slice(7);
       if (what === "live") dispatch("live.set", { live: st.liveSince === null, force: true });
@@ -237,6 +308,8 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
       else if (what === "event") streamEvent({ kind: "cheer", platform: "twitch", user: `Viewer ${st.nextId}`, amount: { bits: 100 } });
       else if (what === "viewers") setData("viewers.total", Math.floor(Math.random() * 500));
       else if (what === "kick") for (const c of clients) c.terminate();
+      else if (what === "plugin-down") st.plugins[0].running = false;
+      else if (what === "plugin-up") st.plugins[0].running = true;
       else if (what === "pause") {
         json(200, { paused: true });
         paused = true;
@@ -253,20 +326,27 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     }
     json(404, { error: "not found" });
   });
-  const wss = new WebSocketServer({ noServer: true });
+  // Pongs by hand, so a paused engine stops answering pings too.
+  const wss = new WebSocketServer({ noServer: true, autoPong: false });
   server.on("upgrade", (req, socket, head) => {
     if (paused) return;
-    if (!authed(req)) {
+    const scopes = authed(req);
+    if (!scopes) {
       socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
       clients.add(ws);
+      scopesOf.set(ws, scopes);
       ws.on("close", () => {
         clients.delete(ws);
         watches.delete(ws);
+        scopesOf.delete(ws);
       });
-      ws.send(JSON.stringify({ event: "hello", data: hello() }));
+      ws.on("ping", (d) => {
+        if (!paused) ws.pong(d);
+      });
+      ws.send(JSON.stringify({ event: "hello", data: scopedHello(scopes) }));
       ws.on("message", (raw) => {
         if (paused) return;
         let call;
@@ -274,6 +354,9 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
           call = JSON.parse(String(raw));
         } catch {
           return ws.send(JSON.stringify({ id: null, error: { code: 400, message: "bad JSON" } }));
+        }
+        if (!may(scopes, METHOD_SCOPES[call.method] ?? "admin")) {
+          return ws.send(JSON.stringify({ id: call.id, error: { code: 403, message: `\`${call.method}\` needs a scope this token doesn't hold` } }));
         }
         if (call.method === "data.watch") watches.set(ws, call.params?.keys ?? []);
         try {
@@ -286,6 +369,10 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     });
   });
   const ticker = setInterval(() => emit("status", status()), statusEveryMs);
+  const setPluginRunning = (id, running) => {
+    const p = st.plugins.find((x) => x.id === id);
+    if (p) p.running = running;
+  };
 
   return new Promise((resolve) => {
     server.listen(port, "127.0.0.1", () => {
@@ -299,6 +386,8 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         /** Stop answering without closing sockets, like a pulled network cable. */
         pause: () => (paused = true),
         resume: () => (paused = false),
+        /** Start or stop a plugin. */
+        setPluginRunning,
         /** Drop every connection (the engine restarting). */
         kick: () => {
           for (const c of clients) c.terminate();
@@ -327,5 +416,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const names = ["Starting Soon", "Overhead Camera", "Scope Camera", "Logic Analyzer", "Board View", "Chip Programmer", "Browser", "Terminal", "Ending", "Overhead Background", "BRB"];
   const scenes = names.map((name) => ({ id: name.toLowerCase().replace(/ /g, "-"), name }));
   const e = await startFakeEngine({ port, token, scenes });
-  console.log(`fake engine on 127.0.0.1:${e.port}; POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers} with the token`);
+  console.log(`fake engine on 127.0.0.1:${e.port}; POST /_fake/{live,fatal,clear,pause,resume,kick,unit-down,unit-up,event,viewers,plugin-down,plugin-up} with the token`);
 }

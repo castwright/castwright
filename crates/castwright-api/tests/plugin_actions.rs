@@ -623,3 +623,26 @@ async fn restarting_an_attached_plugin_hangs_it_up() {
     assert!(closed.is_ok());
     assert!(e.control.restarts.lock().unwrap().is_empty());
 }
+
+/// A Stream Deck key with only `actions:invoke` hears no `status`, so it pings a quiet
+/// connection (#241): the engine has to pong.
+#[tokio::test]
+async fn a_quiet_scoped_socket_answers_pings() {
+    let e = engine("ping", true).await;
+    let (mut d, _) = deck(e.addr).await;
+    d.send(Message::Ping(b"deck".to_vec().into()))
+        .await
+        .unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match d.next().await {
+                Some(Ok(Message::Pong(p))) => return p,
+                Some(Ok(_)) => continue,
+                other => panic!("socket ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("no pong");
+    assert_eq!(&pong[..], b"deck");
+}

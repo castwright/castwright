@@ -262,3 +262,159 @@ describe.skipIf(!existsSync(bundle))("the built plugin", () => {
     }
   });
 }, 60000);
+
+// ---------------------------------------------------------------------------------------------
+// Plugin action keys (#241), on a deck whose token holds only `actions:invoke`.
+
+const SCOPED = "deck-actions-only-token";
+
+/** A second run of the built plugin, with its own stand-in Stream Deck. */
+async function startDeck(globals: Record<string, unknown>) {
+  const drawn = new Map<string, string>();
+  const shown = { alerts: [] as string[], oks: [] as string[] };
+  let log = "";
+  let g = globals;
+  let ws!: WebSocket;
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await new Promise((r) => server.once("listening", r));
+  const port = (server.address() as { port: number }).port;
+  const toPI: Record<string, unknown>[] = [];
+  const registered = new Promise<void>((resolve) => {
+    server.on("connection", (s) => {
+      ws = s;
+      s.on("message", (raw) => {
+        const m = JSON.parse(String(raw));
+        if (m.event === "registerPlugin") resolve();
+        if (m.event === "setImage") drawn.set(m.context, text(m.payload.image));
+        if (m.event === "showAlert") shown.alerts.push(m.context);
+        if (m.event === "showOk") shown.oks.push(m.context);
+        if (m.event === "sendToPropertyInspector") toPI.push(m.payload);
+        if (m.event === "getGlobalSettings") s.send(JSON.stringify({ event: "didReceiveGlobalSettings", payload: { settings: g } }));
+        if (m.event === "setGlobalSettings") g = m.payload;
+      });
+    });
+  });
+  const info = {
+    application: { font: "", language: "en", platform: "mac", platformVersion: "15.0", version: "7.6.1.23033" },
+    colors: {},
+    devicePixelRatio: 2,
+    devices: [{ id: "dev1", name: "Stream Deck", size: { columns: 5, rows: 3 }, type: 0 }],
+    plugin: { uuid: PLUGIN, version: "0.1.0.0" },
+  };
+  const child = spawn(process.execPath, [bundle, "-port", String(port), "-pluginUUID", "def", "-registerEvent", "registerPlugin", "-info", JSON.stringify(info)], {
+    cwd: dir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout?.on("data", (d) => (log += d));
+  child.stderr?.on("data", (d) => (log += d));
+  await registered;
+  const keyEvent = (ev: string, ctx: string, settings: Record<string, unknown>, payload: Record<string, unknown> = {}) =>
+    ws.send(
+      JSON.stringify({
+        event: ev,
+        action: `${PLUGIN}.plugin-action`,
+        context: ctx,
+        device: "dev1",
+        payload: { settings, coordinates: { column: 0, row: 0 }, controller: "Keypad", isInMultiAction: false, state: 0, ...payload },
+      }),
+    );
+  return {
+    face: (ctx: string) => drawn.get(ctx) ?? "",
+    drawn,
+    shown,
+    toPI,
+    keyEvent,
+    raw: (m: Record<string, unknown>) => ws.send(JSON.stringify(m)),
+    output: () => log,
+    close: () => {
+      child.kill();
+      server.close();
+    },
+  };
+}
+
+describe.skipIf(!existsSync(bundle))("plugin action keys with an actions:invoke token", () => {
+  let fake: FakeEngine;
+  let deck: Awaited<ReturnType<typeof startDeck>>;
+  const clear = { plugin: "duplexchat", action: "chat.clear", label: "Clear chat" };
+  const brb = { plugin: "duplexchat", action: "chat.send", params: JSON.stringify({ text: "BRB, swapping the board" }), label: "BRB msg" };
+  const broken = { plugin: "duplexchat", action: "chat.send", params: "{not json" };
+
+  beforeAll(async () => {
+    fake = await startFakeEngine({ token: TOKEN, statusEveryMs: 200, tokens: { [SCOPED]: ["actions:invoke"] } });
+    deck = await startDeck({ host: "127.0.0.1", port: fake.port, token: SCOPED });
+    deck.keyEvent("willAppear", "clear", clear);
+    deck.keyEvent("willAppear", "brb", brb);
+    deck.keyEvent("willAppear", "broken", broken);
+  }, 15000);
+
+  afterAll(async () => {
+    deck?.close();
+    await fake?.close();
+  });
+
+  const invoked = () => fake.state.invoked as { plugin: string; action: string; params: unknown }[];
+  const wait = async (f: () => boolean, ms: number, what: string) => {
+    const t0 = Date.now();
+    while (!f()) {
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}; faces: ${JSON.stringify(Object.fromEntries(deck.drawn))}`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  it("finds the running plugin's actions without admin", async () => {
+    await wait(() => deck.face("clear") === "Clear chat / duplexchat", 5000, "clear key ready");
+    expect(deck.face("brb")).toBe("BRB msg / duplexchat");
+  });
+
+  it("stays online on a token that hears no status", async () => {
+    // Several stale windows (3.5 s) with nothing but pongs and polls.
+    await new Promise((r) => setTimeout(r, 5000));
+    expect(deck.face("clear")).toBe("Clear chat / duplexchat");
+  }, 10000);
+
+  it("a press calls the action with the key's fixed params", async () => {
+    deck.keyEvent("keyDown", "brb", brb);
+    await wait(() => invoked().length === 1, 3000, "chat.send reached the plugin");
+    expect(invoked()[0]).toEqual({ plugin: "duplexchat", action: "chat.send", params: { text: "BRB, swapping the board" } });
+    await wait(() => deck.shown.oks.includes("brb"), 3000, "ok on brb");
+    deck.keyEvent("keyDown", "clear", clear);
+    await wait(() => invoked().length === 2, 3000, "chat.clear reached the plugin");
+    expect(invoked()[1]).toEqual({ plugin: "duplexchat", action: "chat.clear", params: {} });
+  });
+
+  it("bad params never leave the deck", async () => {
+    deck.keyEvent("keyDown", "broken", broken);
+    await wait(() => deck.shown.alerts.includes("broken"), 3000, "alert on broken");
+    expect(deck.face("broken")).toBe("Send to chat / BAD PARAMS");
+    expect(invoked()).toHaveLength(2);
+  });
+
+  it("shows the fault while the plugin is down, and a press says no", async () => {
+    fake.setPluginRunning("duplexchat", false);
+    await wait(() => deck.face("clear") === "Clear chat / PLUGIN DOWN / duplexchat", 5000, "fault");
+    const before = deck.shown.alerts.length;
+    deck.keyEvent("keyDown", "clear", clear);
+    await wait(() => deck.shown.alerts.length > before, 3000, "alert while down");
+    expect(invoked()).toHaveLength(2);
+    fake.setPluginRunning("duplexchat", true);
+    await wait(() => deck.face("clear") === "Clear chat / duplexchat", 5000, "back up");
+  });
+
+  it("tells the property inspector what runs", async () => {
+    // The SDK only talks to an inspector that's open.
+    deck.raw({ event: "propertyInspectorDidAppear", action: `${PLUGIN}.plugin-action`, context: "clear", device: "dev1" });
+    await new Promise((r) => setTimeout(r, 100));
+    deck.raw({ event: "sendToPlugin", action: `${PLUGIN}.plugin-action`, context: "clear", payload: { event: "plugins" } });
+    await wait(() => deck.toPI.some((m) => m.event === "plugins"), 3000, "plugins to the inspector");
+    const m = deck.toPI.find((x) => x.event === "plugins") as { known: boolean; plugins: { id: string; actions: { id: string; params?: unknown }[] }[] };
+    expect(m.known).toBe(true);
+    expect(m.plugins[0].id).toBe("duplexchat");
+    expect(m.plugins[0].actions.map((a) => a.id)).toEqual(["chat.clear", "chat.send"]);
+    expect(m.plugins[0].actions[1].params).toMatchObject({ required: ["text"] });
+  });
+
+  it("never logs the token", () => {
+    expect(deck.output()).not.toContain(SCOPED);
+  });
+}, 60000);

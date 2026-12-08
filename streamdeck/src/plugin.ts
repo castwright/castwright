@@ -5,7 +5,7 @@
 
 import streamDeck from "@elgato/streamdeck";
 
-import { Alerts, DataValue, GoLive, HitList, Mute, Profile, Rec, Scene, Slate, Status, Volume } from "./actions/keys.js";
+import { Alerts, DataValue, GoLive, HitList, Mute, PluginAction, Profile, Rec, Scene, Slate, Status, Volume } from "./actions/keys.js";
 import { EngineClient, type EngineTarget } from "./engine/client.js";
 
 type GlobalSettings = { host?: string; port?: number | string; token?: string };
@@ -24,7 +24,7 @@ function apply(g: GlobalSettings): void {
   engine.configure(target);
 }
 
-for (const a of [GoLive, Scene, Slate, Mute, Volume, Rec, Status, Profile, HitList, Alerts, DataValue]) {
+for (const a of [GoLive, Scene, Slate, Mute, Volume, Rec, Status, Profile, HitList, Alerts, DataValue, PluginAction]) {
   streamDeck.actions.registerAction(new a(engine));
 }
 

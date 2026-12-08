@@ -277,3 +277,26 @@ export function dataValue(s: EngineState, key: string, label?: string): Face {
   if (!(key in s.data)) return { bg: C.off, fg: C.dim, lines: [name, "—"] };
   return { bg: C.off, fg: C.text, lines: [shortValue(s.data[key]), name] };
 }
+
+export interface PluginActionView {
+  /** A call is in flight. */
+  pending?: boolean;
+  /** A failure to show for a few seconds. */
+  error?: string;
+}
+
+/** A plugin action key: what it calls, or why it can't. The fault state while the plugin's down. */
+export function pluginAction(s: EngineState, plugin: string, action: string, label?: string, v: PluginActionView = {}): Face {
+  const p = s.plugins?.find((x) => x.id === plugin);
+  const a = p?.actions.find((x) => x.id === action);
+  const name = clip(label || a?.name || action || "PLUGIN");
+  if (s.conn !== "online") return notOnline(s, name);
+  if (!plugin || !action) return { bg: C.off, fg: C.dim, lines: ["PLUGIN", "PICK AN ACTION"], border: C.grey };
+  // Not asked yet: say nothing about the plugin rather than guess.
+  if (!s.plugins) return { bg: C.off, fg: C.dim, lines: [name, "…"] };
+  if (!p) return { bg: C.off, fg: C.amberText, lines: [name, "PLUGIN DOWN", clip(plugin)], border: C.amber };
+  if (!a) return { bg: C.off, fg: C.amberText, lines: [name, "NOT OFFERED", clip(p.name)], border: C.amber };
+  if (v.pending) return { bg: C.grey, fg: C.text, lines: [name, "…"] };
+  if (v.error) return { bg: C.redDark, fg: C.text, lines: [name, clip(v.error)], border: C.red };
+  return { bg: C.off, fg: C.text, lines: [name, clip(p.name)], border: C.blue };
+}
