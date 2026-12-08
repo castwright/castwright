@@ -27,6 +27,8 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# Workspace members too, or cargo can't load the workspace.
+COPY examples examples
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=relay-target-$TARGETARCH,sharing=locked \
     cargo build --release --locked -p castwright-relay --target "$(cat /target)" \

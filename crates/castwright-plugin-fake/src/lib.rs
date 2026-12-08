@@ -265,7 +265,9 @@ impl Fake {
         }
         let m = &s.manifest;
         let (program, args) = match (&self.opts.command, &m.run) {
-            (Some(cmd), _) if !cmd.is_empty() => (PathBuf::from(&cmd[0]), cmd[1..].to_vec()),
+            // A path after `--` is the caller's, relative to where they ran the fake; the
+            // plugin runs in its own folder, so make it absolute first.
+            (Some(cmd), _) if !cmd.is_empty() => (caller_path(&cmd[0]), cmd[1..].to_vec()),
             (_, Some(run)) => (m.resolve_command(&run.command), run.args.clone()),
             _ => {
                 s.fail(
@@ -538,6 +540,16 @@ async fn exited(plugin: &mut Option<Plugin>) -> process::Status {
         Some(p) => p.exited().await,
         None => std::future::pending().await,
     }
+}
+
+/// A command given after `--`: a path is made absolute against the current directory, and a
+/// bare name is left for the OS to find on `PATH`.
+fn caller_path(cmd: &str) -> PathBuf {
+    let p = PathBuf::from(cmd);
+    if p.is_absolute() || !(cmd.contains('/') || cmd.contains('\\')) {
+        return p;
+    }
+    std::path::absolute(&p).unwrap_or(p)
 }
 
 /// A fresh token: 32 random bytes, hex.
