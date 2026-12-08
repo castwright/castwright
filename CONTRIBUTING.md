@@ -1,12 +1,12 @@
 # Contributing to Castwright
 
-Castwright is pre-alpha — Phase 0 is research spikes, not features. The best contributions right now are findings on the [`spike` issues](https://github.com/castwright/castwright/issues?q=label%3Aspike): measurements, prior art, "I tried this and it broke."
+Castwright is pre-1.0 and in use on a real stream. The most useful things right now are bug reports from real rigs — what you ran, on what hardware, and what broke — and fixes for them. Measurements, prior art and "I tried this and it broke" on the [`spike` issues](https://github.com/castwright/castwright/issues?q=label%3Aspike) still help too.
 
 ## Ground rules
 
 - **Issue first.** Open or pick an issue before starting work, and reference it in the PR (`Closes #N`).
 - **The stream stays up.** A change that lets one source, destination or plugin take down program output is a bug, however good the feature is.
-- **No code without a plan.** Until Phase 0 exits, code lands as spikes, not engine features.
+- **Talk before you build something big.** A new source, destination or platform starts as an issue, so the scope gets settled before the code.
 
 ## Commits
 
@@ -33,4 +33,4 @@ Keep commits to a single line. Context goes in the PR description.
 
 ## License
 
-Contributions are licensed under [AGPL-3.0-or-later](LICENSE) with the [NDI additional permission](LICENSE-NDI-EXCEPTION.md). The plugin SDK, once it exists, is MIT OR Apache-2.0.
+Contributions are licensed under [AGPL-3.0-or-later](LICENSE) with the [NDI additional permission](LICENSE-NDI-EXCEPTION.md). The [plugin API spec](docs/plugin-api.md) and its [JSON Schemas](schemas/plugin/v1/) are MIT OR Apache-2.0, and so will the plugin SDK be.
