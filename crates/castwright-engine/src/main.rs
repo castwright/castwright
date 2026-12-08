@@ -156,6 +156,18 @@ fn overlay_token_path() -> std::path::PathBuf {
         .unwrap_or_else(|| "overlay-token".into())
 }
 
+/// Where extra tokens with their own scopes live (#233): `CASTWRIGHT_TOKENS_FILE`, or
+/// `tokens.json` beside the API token. Ids, scopes and hashes only, never a secret.
+fn tokens_path() -> std::path::PathBuf {
+    std::env::var_os("CASTWRIGHT_TOKENS_FILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            castwright_engine::api_token::default_path()
+                .and_then(|p| p.parent().map(|d| d.join("tokens.json")))
+        })
+        .unwrap_or_else(|| "tokens.json".into())
+}
+
 /// `castwright-engine overlay-token`: print the read-only token overlay pages and browser
 /// sources use (`?token=…`). It reads stream events and on-air data, nothing else.
 fn overlay_token() -> Result<(), Box<dyn std::error::Error>> {
@@ -780,7 +792,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
             obs_dirs: None,
         },
-    );
+    )
+    .with_tokens_file(tokens_path());
     let _ = events_api.set(api.clone());
     // Twitch events into the store: a task of its own that waits for a sign-in with the event
     // scopes, and whose drops and crashes never reach program output.

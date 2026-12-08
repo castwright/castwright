@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Scopes (#233, Phase 2e #231 §3): what a token may do. Every HTTP route and WebSocket
+//! method needs exactly one scope, from the tables below. A token carries a set of scopes;
+//! anything outside it is a 403. `admin` holds them all.
+//!
+//! | Scope | Allows |
+//! |---|---|
+//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview and scene stills: read only |
+//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
+//! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
+//! | `chat:publish` / `chat:read` | publish to / read the chat stream (#237; no routes yet) |
+//! | `events:publish:<platform>` | publish stream events for that platform: today only `external`, through `POST /stream-events` |
+//! | `events:read` | read stream events, goals, credits; overlay pages and the active theme's stylesheet |
+//! | `actions:provide` / `actions:invoke` | offer actions / call other plugins' actions (#236; no routes yet) |
+//! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
+//! | `scenes:switch` | `program.switch`, `stream-type.set` |
+//! | `scenes:edit` | the scene editor: `edit.*` |
+//! | `live:control` | `live.set`, `live.preflight` |
+//! | `record:control` | `POST /record` |
+//! | `stream-info:write` | `stream-info.set` |
+//! | `audio:write` | `audio.set` |
+//! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, imports, profiles, shared memory |
+//!
+//! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
+//! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
+//!
+//! The API token is `admin`. The overlay token is `events:read` + `data:read`. Extra tokens
+//! ([`crate::tokens`]) carry what they were made with, never `admin`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// No token needed.
+pub const OPEN: &str = "open";
+/// Any good token.
+pub const ANY: &str = "token";
+
+pub const ADMIN: &str = "admin";
+pub(crate) const STATE_READ: &str = "state:read";
+pub(crate) const DATA_READ: &str = "data:read";
+pub(crate) const DATA_WRITE_OWN: &str = "data:write:own";
+pub(crate) const EVENTS_READ: &str = "events:read";
+const EVENTS_PUBLISH_EXTERNAL: &str = "events:publish:external";
+const SCENES_SWITCH: &str = "scenes:switch";
+const SCENES_EDIT: &str = "scenes:edit";
+const LIVE: &str = "live:control";
+const RECORD: &str = "record:control";
+const STREAM_INFO_WRITE: &str = "stream-info:write";
+const AUDIO_WRITE: &str = "audio:write";
+const THEMES_WRITE: &str = "themes:write";
+
+/// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
+pub const SCOPES: &[&str] = &[
+    STATE_READ,
+    DATA_READ,
+    DATA_WRITE_OWN,
+    "chat:publish",
+    "chat:read",
+    EVENTS_READ,
+    "actions:provide",
+    "actions:invoke",
+    "sources:provide",
+    "docks:provide",
+    SCENES_SWITCH,
+    SCENES_EDIT,
+    LIVE,
+    RECORD,
+    STREAM_INFO_WRITE,
+    AUDIO_WRITE,
+    THEMES_WRITE,
+    ADMIN,
+];
+
+const EVENTS_PUBLISH: &str = "events:publish:";
+
+/// Whether `s` is a scope a token may carry.
+pub fn valid(s: &str) -> bool {
+    SCOPES.contains(&s)
+        || s.strip_prefix(EVENTS_PUBLISH).is_some_and(|p| {
+            !p.is_empty()
+                && p.len() <= 32
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// The HTTP routes: (method, path as the router has it, scope). `HEAD` counts as `GET`.
+pub const ROUTES: &[(&str, &str, &str)] = &[
+    ("GET", "/", OPEN),
+    ("GET", "/health", OPEN),
+    ("GET", "/filters", STATE_READ),
+    ("GET", "/status", STATE_READ),
+    ("GET", "/stats", STATE_READ),
+    ("POST", "/stats/reset", ADMIN),
+    ("GET", "/program", STATE_READ),
+    ("POST", "/program/scene", SCENES_SWITCH),
+    ("GET", "/audio", STATE_READ),
+    ("POST", "/audio/{source}", AUDIO_WRITE),
+    ("GET", "/live", STATE_READ),
+    ("POST", "/live", LIVE),
+    ("GET", "/live/preflight", LIVE),
+    ("GET", "/stream-info", STATE_READ),
+    ("POST", "/stream-info", STREAM_INFO_WRITE),
+    ("POST", "/record", RECORD),
+    ("GET", "/edit", SCENES_EDIT),
+    ("POST", "/edit", SCENES_EDIT),
+    ("GET", "/edit/config", SCENES_EDIT),
+    ("POST", "/edit/undo", SCENES_EDIT),
+    ("POST", "/edit/redo", SCENES_EDIT),
+    ("GET", "/data", DATA_READ),
+    ("POST", "/data", DATA_WRITE_OWN),
+    ("GET", "/data/{key}", DATA_READ),
+    ("GET", "/stream-events", EVENTS_READ),
+    ("POST", "/stream-events", EVENTS_PUBLISH_EXTERNAL),
+    ("GET", "/stream-events/totals", EVENTS_READ),
+    ("GET", "/stream-events/alerts", STATE_READ),
+    ("POST", "/stream-events/alerts", ADMIN),
+    ("POST", "/stream-events/replay", ADMIN),
+    ("GET", "/profiles", STATE_READ),
+    ("POST", "/profiles/switch", ADMIN),
+    ("GET", "/profiles/{profile}/layout", STATE_READ),
+    ("PUT", "/profiles/{profile}/layout", ADMIN),
+    ("GET", "/stream-type", STATE_READ),
+    ("POST", "/stream-type", SCENES_SWITCH),
+    ("GET", "/themes", STATE_READ),
+    ("POST", "/themes/check", THEMES_WRITE),
+    ("POST", "/themes/install", THEMES_WRITE),
+    ("GET", "/themes/{id}/{folder}/{file}", OPEN),
+    ("GET", "/themes/active", STATE_READ),
+    ("POST", "/themes/active", THEMES_WRITE),
+    ("GET", "/themes/active.css", EVENTS_READ),
+    ("GET", "/themes/{file}", STATE_READ),
+    ("GET", "/preview", STATE_READ),
+    ("POST", "/program/shm", ADMIN),
+    ("DELETE", "/program/shm", ADMIN),
+    ("GET", "/ws", ANY),
+    ("POST", "/accounts/{platform}/sign-in", ADMIN),
+    ("POST", "/accounts/{platform}/cancel", ADMIN),
+    ("GET", "/overlays", EVENTS_READ),
+    ("GET", "/overlays/{name}", EVENTS_READ),
+    ("GET", "/overlays/assets/{file}", OPEN),
+    ("GET", "/overlays/sounds/{kind}", EVENTS_READ),
+    ("GET", "/overlay-token", ADMIN),
+    ("POST", "/overlay-token/rotate", ADMIN),
+    ("GET", "/goals", EVENTS_READ),
+    ("POST", "/goals", ADMIN),
+    ("POST", "/goals/{id}/reset", ADMIN),
+    ("DELETE", "/goals/{id}", ADMIN),
+    ("GET", "/credits", EVENTS_READ),
+    ("POST", "/credits/roll", ADMIN),
+    ("GET", "/import/obs/collections", ADMIN),
+    ("POST", "/import/obs/preview", ADMIN),
+    ("POST", "/import/obs/apply", ADMIN),
+    ("GET", "/scenes/{id}/still", STATE_READ),
+    ("GET", "/tokens", ADMIN),
+    ("POST", "/tokens", ADMIN),
+    ("DELETE", "/tokens/{id}", ADMIN),
+];
+
+/// The WebSocket methods at `/ws`: (method, scope).
+pub const METHODS: &[(&str, &str)] = &[
+    ("status.get", STATE_READ),
+    ("stats.get", STATE_READ),
+    ("stats.reset", ADMIN),
+    ("filters.list", STATE_READ),
+    ("catalog.get", STATE_READ),
+    ("program.get", STATE_READ),
+    ("program.switch", SCENES_SWITCH),
+    ("live.get", STATE_READ),
+    ("live.set", LIVE),
+    ("live.preflight", LIVE),
+    ("stream-info.get", STATE_READ),
+    ("stream-info.set", STREAM_INFO_WRITE),
+    ("accounts.sign-in", ADMIN),
+    ("accounts.cancel", ADMIN),
+    ("edit.get", SCENES_EDIT),
+    ("edit.config", SCENES_EDIT),
+    ("edit.apply", SCENES_EDIT),
+    ("edit.undo", SCENES_EDIT),
+    ("edit.redo", SCENES_EDIT),
+    ("profiles.get", STATE_READ),
+    ("stream-type.get", STATE_READ),
+    ("stream-type.set", SCENES_SWITCH),
+    ("profiles.switch", ADMIN),
+    ("profiles.layout.get", STATE_READ),
+    ("profiles.layout.set", ADMIN),
+    ("data.get", DATA_READ),
+    ("data.set", DATA_WRITE_OWN),
+    ("data.watch", DATA_READ),
+    ("audio.get", STATE_READ),
+    ("audio.devices", STATE_READ),
+    ("audio.set", AUDIO_WRITE),
+    ("themes.list", STATE_READ),
+    ("themes.get", STATE_READ),
+    ("themes.check", THEMES_WRITE),
+    ("themes.install", THEMES_WRITE),
+    ("themes.active", STATE_READ),
+    ("themes.use", THEMES_WRITE),
+    ("program.shm", ADMIN),
+    ("program.shm.release", ADMIN),
+    ("stream-events.get", EVENTS_READ),
+    ("stream-events.ack", ADMIN),
+    ("stream-events.test", ADMIN),
+    ("stream-events.alerts", ADMIN),
+    ("stream-events.replay", ADMIN),
+    ("goals.get", EVENTS_READ),
+    ("goals.set", ADMIN),
+    ("goals.reset", ADMIN),
+    ("goals.delete", ADMIN),
+    ("credits.get", EVENTS_READ),
+    ("credits.roll", ADMIN),
+    ("import.obs.collections", ADMIN),
+    ("import.obs.preview", ADMIN),
+    ("import.obs.apply", ADMIN),
+    ("scene.still", STATE_READ),
+    ("tokens.list", ADMIN),
+    ("tokens.revoke", ADMIN),
+];
+
+/// The scope `method path` needs, if the table has it.
+pub(crate) fn route(method: &str, path: &str) -> Option<&'static str> {
+    let method = if method == "HEAD" { "GET" } else { method };
+    ROUTES
+        .iter()
+        .find(|(m, p, _)| *m == method && *p == path)
+        .map(|(_, _, s)| *s)
+}
+
+/// The scope a WebSocket method needs, if the table has it.
+pub(crate) fn method(name: &str) -> Option<&'static str> {
+    METHODS.iter().find(|(m, _)| *m == name).map(|(_, s)| *s)
+}
+
+/// The scope a connection needs to hear a WebSocket event; `None`: `admin` only.
+/// `data.changed` also needs the key to be one the token may read.
+pub(crate) fn event(name: &str) -> Option<&'static str> {
+    match name {
+        "program.scene" | "live" | "preflight" | "stream-info" | "audio.strip" | "status"
+        | "stats" | "audio.meters" => Some(STATE_READ),
+        "goals" | "goals.test" | "credits" | "themes.active" => Some(EVENTS_READ),
+        n if n.starts_with("stream.") => Some(EVENTS_READ),
+        "data.changed" => Some(DATA_READ),
+        _ => None,
+    }
+}
+
+/// A token's scopes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Scopes(Arc<BTreeSet<String>>);
+
+impl Scopes {
+    pub(crate) fn admin() -> Self {
+        Self::of([ADMIN])
+    }
+
+    pub(crate) fn of<S: Into<String>>(scopes: impl IntoIterator<Item = S>) -> Self {
+        Self(Arc::new(scopes.into_iter().map(Into::into).collect()))
+    }
+
+    pub(crate) fn is_admin(&self) -> bool {
+        self.0.contains(ADMIN)
+    }
+
+    /// Whether these scopes reach something that needs `need` ([`ANY`] and [`OPEN`] always).
+    pub(crate) fn allow(&self, need: &str) -> bool {
+        need == ANY || need == OPEN || self.is_admin() || self.0.contains(need)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `.route("path", get(…).post(…))` in this crate's native router, as (method, path).
+    /// Methods are the `get(`/`post(`/… calls directly inside `.route(…)`'s parentheses.
+    fn routed() -> Vec<(String, String)> {
+        let sources = [
+            include_str!("lib.rs"),
+            include_str!("accounts.rs"),
+            include_str!("overlays.rs"),
+            include_str!("overlay_token.rs"),
+            include_str!("goals.rs"),
+            include_str!("credits.rs"),
+            include_str!("import_obs.rs"),
+            include_str!("scene_still.rs"),
+            include_str!("tokens.rs"),
+        ];
+        let mut out = Vec::new();
+        for src in sources {
+            let mut rest = src;
+            while let Some(at) = rest.find(".route(") {
+                let args = balanced(&rest[at + ".route".len()..]);
+                rest = &rest[at + 1..];
+                // `.route(` then a string literal, maybe on the next line.
+                let Some(path) = args[1..]
+                    .trim_start()
+                    .strip_prefix('"')
+                    .and_then(|p| p.split('"').next())
+                else {
+                    continue;
+                };
+                for m in depth_one_calls(args) {
+                    out.push((m.to_uppercase(), path.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The text from an opening `(` to its match, strings skipped.
+    fn balanced(s: &str) -> &str {
+        let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+        for (i, c) in s.char_indices() {
+            if in_str {
+                match (esc, c) {
+                    (true, _) => esc = false,
+                    (false, '\\') => esc = true,
+                    (false, '"') => in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &s[..=i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// `get`, `post`, … called at the top level of `(…)`.
+    fn depth_one_calls(args: &str) -> Vec<&str> {
+        let verbs = ["get", "post", "put", "delete", "patch"];
+        let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+        let mut out = Vec::new();
+        for (i, c) in args.char_indices() {
+            if in_str {
+                match (esc, c) {
+                    (true, _) => esc = false,
+                    (false, '\\') => esc = true,
+                    (false, '"') => in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '(' => {
+                    if depth == 1 {
+                        let start = args[..i]
+                            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                            .map_or(0, |j| j + 1);
+                        let word = &args[start..i];
+                        if verbs.contains(&word) {
+                            out.push(word);
+                        }
+                    }
+                    depth += 1;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_route_has_a_scope() {
+        let routed = routed();
+        assert!(routed.len() > 50, "found only {routed:?}");
+        for (m, p) in &routed {
+            assert!(
+                route(m, p).is_some(),
+                "`{m} {p}` has no entry in scopes::ROUTES"
+            );
+        }
+        for (m, p, _) in ROUTES {
+            assert!(
+                routed.iter().any(|(rm, rp)| rm == m && rp == p),
+                "scopes::ROUTES has `{m} {p}`, which isn't routed"
+            );
+        }
+    }
+
+    /// The `"name" =>` arms of `ws.rs`'s dispatch, plus `data.watch`, which the session
+    /// answers itself.
+    fn dispatched() -> Vec<&'static str> {
+        let src = include_str!("ws.rs");
+        let body = &src[src.find("match method {").expect("dispatch's match")..];
+        let body = &body[..body.find("other =>").expect("dispatch's fallback")];
+        let mut out: Vec<&str> = body
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start().strip_prefix('"')?;
+                let (name, after) = l.split_once('"')?;
+                after.trim_start().starts_with("=>").then_some(name)
+            })
+            .collect();
+        out.push("data.watch");
+        out
+    }
+
+    #[test]
+    fn every_method_has_a_scope() {
+        let methods = dispatched();
+        assert!(methods.len() > 40, "found only {methods:?}");
+        for m in &methods {
+            assert!(method(m).is_some(), "`{m}` has no entry in scopes::METHODS");
+        }
+        for (m, _) in METHODS {
+            assert!(
+                methods.contains(m),
+                "scopes::METHODS has `{m}`, which isn't dispatched"
+            );
+        }
+    }
+
+    #[test]
+    fn every_scope_in_the_tables_is_a_scope() {
+        for (m, p, s) in ROUTES {
+            assert!(*s == OPEN || *s == ANY || valid(s), "`{m} {p}` needs `{s}`");
+        }
+        for (m, s) in METHODS {
+            assert!(valid(s), "`{m}` needs `{s}`");
+        }
+    }
+
+    #[test]
+    fn open_routes_are_the_ones_auth_lets_through() {
+        for (_, p, s) in ROUTES {
+            let concrete = p
+                .replace("{id}", "dark")
+                .replace("{folder}", "fonts")
+                .replace('{', "x")
+                .replace('}', "");
+            assert_eq!(
+                *s == OPEN,
+                crate::auth::is_open(&concrete),
+                "`{p}` (as `{concrete}`)"
+            );
+        }
+    }
+
+    #[test]
+    fn scopes_parse() {
+        assert!(valid("state:read"));
+        assert!(valid("events:publish:youtube"));
+        assert!(!valid("events:publish:"));
+        assert!(!valid("events:publish:You Tube"));
+        assert!(!valid("state:write"));
+        assert!(!valid(OPEN));
+        assert!(!valid(ANY));
+    }
+
+    #[test]
+    fn admin_allows_everything_and_others_only_theirs() {
+        assert!(Scopes::admin().allow(LIVE));
+        let s = Scopes::of([STATE_READ]);
+        assert!(s.allow(STATE_READ) && s.allow(ANY) && s.allow(OPEN));
+        assert!(!s.allow(LIVE) && !s.allow(ADMIN));
+        assert_eq!(route("HEAD", "/status"), Some(STATE_READ));
+        assert_eq!(method("live.set"), Some(LIVE));
+        assert_eq!(method("nope"), None);
+    }
+}

@@ -16,10 +16,12 @@ pub mod overlay_token;
 pub mod overlays;
 mod preview;
 pub mod scene_still;
+pub mod scopes;
 pub mod shm;
 pub mod stats;
 mod stream_events;
 mod stream_type;
+mod tokens;
 pub mod ws;
 
 use std::sync::Arc;
@@ -358,6 +360,8 @@ pub(crate) struct AppState {
     token: Option<Arc<str>>,
     /// The read-only token for overlays ([`auth`]); a rotate swaps it ([`overlay_token`]).
     overlay_token: overlay_token::OverlayToken,
+    /// Extra tokens with their own scopes ([`tokens`]).
+    tokens: Arc<tokens::TokenStore>,
     stream_events: Option<stream_events::SharedStore>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
@@ -870,18 +874,29 @@ impl AppState {
             "live": self.get_live().ok(),
             "audio": self.get_audio().ok(),
             "status": self.status(),
-            "stream_events": self.stream_snapshot(auth::Role::Full),
+            "stream_events": self.stream_snapshot(&auth::Role::admin()),
             "goals": self.goals_get().ok(),
         })
     }
 
-    /// What an overlay gets on connecting: stream events and on-air data, nothing else.
-    fn overlay_snapshot(&self, role: auth::Role) -> serde_json::Value {
-        serde_json::json!({
-            "version": castwright_core::VERSION,
-            "stream_events": self.stream_snapshot(role),
-            "goals": self.goals_get().ok(),
-        })
+    /// What a token less than `admin` gets on connecting: the parts its scopes cover. The
+    /// overlay token's (`events:read`) is `version`, `stream_events` and `goals`.
+    fn snapshot_for(&self, role: &auth::Role) -> serde_json::Value {
+        let mut v = serde_json::json!({ "version": castwright_core::VERSION });
+        if role.allow(scopes::EVENTS_READ) {
+            v["stream_events"] = self.stream_snapshot(role).into();
+            v["goals"] = self.goals_get().ok().into();
+        }
+        if role.allow(scopes::STATE_READ) {
+            v["catalog"] = serde_json::to_value(self.get_catalog()).unwrap_or_default();
+            v["profiles"] = self.get_profiles().ok().into();
+            v["stream_type"] = self.get_stream_type().ok().into();
+            v["program"] = self.get_program().ok().into();
+            v["live"] = self.get_live().ok().into();
+            v["audio"] = self.get_audio().ok().into();
+            v["status"] = self.status();
+        }
+        v
     }
 
     fn data_store(&self) -> Result<&Arc<DataStore>, ApiError> {
@@ -890,9 +905,9 @@ impl AppState {
             .ok_or_else(|| ApiError::not_found("no data channel"))
     }
 
-    /// Values for keys matching `keys` (every key when empty), as `role` may see them: an
-    /// overlay only sees keys that may go on air.
-    fn get_data_as(&self, keys: &[String], role: auth::Role) -> Reply {
+    /// Values for keys matching `keys` (every key when empty), as `role` may see them: any
+    /// token but the API token sees on-air keys and its own ([`auth::Role::may_read_key`]).
+    fn get_data_as(&self, keys: &[String], role: &auth::Role) -> Reply {
         let d = self.data_store()?;
         let values = if keys.is_empty() {
             d.all()
@@ -901,28 +916,40 @@ impl AppState {
         };
         let values: serde_json::Map<String, serde_json::Value> = values
             .iter()
-            .filter(|(_, e)| e.on_air || !role.is_overlay())
+            .filter(|(k, e)| role.may_read_key(k, e.on_air))
             .map(|(k, e)| (k.clone(), entry_json(e)))
             .collect();
         Ok(serde_json::json!({ "values": values }))
     }
 
     fn get_data_key(&self, key: &str) -> Reply {
-        self.get_data_key_as(key, auth::Role::Full)
+        self.get_data_key_as(key, &auth::Role::admin())
     }
 
-    fn get_data_key_as(&self, key: &str, role: auth::Role) -> Reply {
+    fn get_data_key_as(&self, key: &str, role: &auth::Role) -> Reply {
         let e = self
             .data_store()?
             .get(key)
-            .filter(|e| e.on_air || !role.is_overlay())
+            .filter(|e| role.may_read_key(key, e.on_air))
             .ok_or_else(|| ApiError::not_found(format!("no value for `{key}`")))?;
         Ok(data_json(key, &e))
     }
 
-    fn set_data(&self, req: DataSet) -> Reply {
+    /// `data.set` / `POST /data`. A token with `data:write:own` writes only under
+    /// `plugin.<its id>.`, and the value is marked as by `plugin:<id>`.
+    fn set_data_as(&self, req: DataSet, role: &auth::Role) -> Reply {
+        if !role.may_write_key(&req.key) {
+            let prefix = role.own_prefix().unwrap_or_else(|| "plugin.<id>.".into());
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("this token can only write data keys under `{prefix}`"),
+            ));
+        }
+        let by = role
+            .owner()
+            .map_or_else(|| "api".to_string(), |id| format!("plugin:{id}"));
         let d = self.data_store()?;
-        d.set(&req.key, req.value, "api")
+        d.set(&req.key, req.value, &by)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         self.get_data_key(&req.key)
     }
@@ -1254,6 +1281,7 @@ impl Api {
                     controls.overlay_token,
                     controls.rotate_overlay_token,
                 ),
+                tokens: Arc::new(tokens::TokenStore::open(None)),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
@@ -1279,6 +1307,13 @@ impl Api {
                 stills: Arc::new(tokio::sync::Semaphore::new(1)),
             },
         }
+    }
+
+    /// Keeps extra tokens ([`tokens`]) in `path` (ids, scopes and hashes, mode 0600), reading
+    /// the ones already there. Without it they live in memory and are gone at the next start.
+    pub fn with_tokens_file(mut self, path: std::path::PathBuf) -> Self {
+        self.state.tokens = Arc::new(tokens::TokenStore::open(Some(path)));
+        self
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.
@@ -1418,12 +1453,14 @@ fn native_router(state: AppState) -> Router {
             "/data",
             get(
                 |State(s): State<AppState>, ext: axum::http::Extensions| async move {
-                    s.get_data_as(&[], auth::Role::of(&ext)).map(Json)
+                    s.get_data_as(&[], &auth::Role::of(&ext)).map(Json)
                 },
             )
             .post(
-                |State(s): State<AppState>, Json(req): Json<DataSet>| async move {
-                    s.set_data(req).map(Json)
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(req): Json<DataSet>| async move {
+                    s.set_data_as(req, &auth::Role::of(&ext)).map(Json)
                 },
             ),
         )
@@ -1433,7 +1470,7 @@ fn native_router(state: AppState) -> Router {
                 |State(s): State<AppState>,
                  ext: axum::http::Extensions,
                  axum::extract::Path(key): axum::extract::Path<String>| async move {
-                    s.get_data_key_as(&key, auth::Role::of(&ext)).map(Json)
+                    s.get_data_key_as(&key, &auth::Role::of(&ext)).map(Json)
                 },
             ),
         )
@@ -1446,7 +1483,7 @@ fn native_router(state: AppState) -> Router {
                     std::collections::HashMap<String, String>,
                 >| async move {
                     let p = stream_events::GetParams::from_query(&q)?;
-                    s.stream_events(p, auth::Role::of(&ext)).map(Json)
+                    s.stream_events(p, &auth::Role::of(&ext)).map(Json)
                 },
             )
             .post(
@@ -1463,7 +1500,7 @@ fn native_router(state: AppState) -> Router {
             "/stream-events/alerts",
             get(
                 |State(s): State<AppState>, ext: axum::http::Extensions| async move {
-                    Json(s.alerts_state(auth::Role::of(&ext)))
+                    Json(s.alerts_state(&auth::Role::of(&ext)))
                 },
             )
             .post(
@@ -1557,6 +1594,11 @@ fn native_router(state: AppState) -> Router {
                 },
             ),
         )
+        // Its own route, so it can have its own scope: overlays (`events:read`) wear it.
+        .route(
+            "/themes/active.css",
+            get(|State(s): State<AppState>| async move { s.theme_file("active.css") }),
+        )
         .route(
             "/themes/{file}",
             get(
@@ -1590,6 +1632,7 @@ fn native_router(state: AppState) -> Router {
         .merge(credits::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())
+        .merge(tokens::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
