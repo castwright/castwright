@@ -191,17 +191,20 @@ a plugin can offer less than its manifest says, never more.
 ## 3. Scopes and tokens
 
 Every WebSocket method and HTTP route needs one scope. A token carries a set of scopes,
-and a call outside the set gets 403. **The tables below are normative.** #233 makes the
-code match them, and a test there fails for any method or route without an entry. A new
-method or route adds its row here in the same PR.
+and a call outside the set gets 403. **The tables below are normative.** The code's copy
+is `crates/castwright-api/src/scopes.rs` (#233), and a test there fails for any route or
+method without an entry. A new method or route adds its row in both places, in the same
+PR. Rows for methods that aren't built yet (`plugin.*`, `plugins.*`, `providers.*`,
+`chat.*`, `stream-events.publish`/`remove`) go into the code with the issue that builds them
+(#235–#238).
 
 ### The scopes
 
 | Scope | Allows |
 |---|---|
-| `state:read` | Reading the engine's state: status, program, live, stream info, audio, profiles, themes. |
-| `data:read` | Reading data keys, and watching them. |
-| `data:write:own` | Writing keys under `plugin.<id>.*`, plus the count keys of the slots it provides (section 10). Nothing else. |
+| `state:read` | Reading the engine's state: status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview and scene stills. |
+| `data:read` | Reading and watching on-air data keys, and the token's own `plugin.<id>.*`. Only `admin` reads off-air keys. |
+| `data:write:own` | Writing keys under `plugin.<id>.*`. From #238, also the count keys of the slots it provides (section 10). Nothing else. |
 | `chat:publish` | Publishing to the chat stream, for platforms where it's the chat provider. |
 | `chat:read` | Reading the chat stream. |
 | `events:publish:twitch`, `events:publish:youtube`, `events:publish:external` | Publishing stream events for that platform. Twitch and YouTube also need the events slot (section 10). |
@@ -209,14 +212,14 @@ method or route adds its row here in the same PR.
 | `actions:provide` | Offering actions and answering `plugin.action`. |
 | `actions:invoke` | Calling any running plugin's actions. |
 | `sources:provide`, `docks:provide` | Offering browser sources and desk docks in `plugin.hello`. |
-| `scenes:switch` | Switching the program scene. |
+| `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config. |
-| `live:control` | Going live and ending the stream. The plugin manager shows it in red. |
+| `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
 | `record:control` | Starting and stopping recording. |
 | `stream-info:write` | Setting the title, category and tags. |
 | `audio:write` | Volume, mute and sync offset. |
 | `themes:write` | Checking, installing and switching themes. |
-| `admin` | Everything. Never grantable to a plugin. |
+| `admin` | Everything, including what no other scope reaches. Never grantable to a plugin, or to any token but the API token. |
 
 **Never grantable, by anyone: a stream key, a destination URL, or a platform token.** No
 method or route returns one, and none ever will. `admin` holds every scope and still can't
@@ -227,47 +230,48 @@ read them. They stay in the keyring.
 | Scope | WebSocket methods |
 |---|---|
 | none: a plugin token | `plugin.hello` |
-| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `live.preflight`, `stream-info.get`, `audio.get`, `audio.devices`, `profiles.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active` |
+| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still` |
 | `data:read` | `data.get`, `data.watch` |
-| `data:write:own` | `data.set` (inside its prefix and slots; `admin` writes any key) |
+| `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
 | `chat:read` | `chat.get` |
 | `events:publish:<platform>` | `stream-events.publish`, `stream-events.remove` (for the platform in the params) |
 | `events:read` | `stream-events.get`, `goals.get`, `credits.get` |
 | `actions:provide` | `plugin.action.result` |
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
-| `scenes:switch` | `program.switch` |
+| `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set` |
+| `live:control` | `live.set`, `live.preflight` |
 | `stream-info:write` | `stream-info.set` |
 | `audio:write` | `audio.set` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.get`, `profiles.layout.set`, `stream-type.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `goals.set`, `goals.reset`, `goals.delete`, `credits.roll`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `scene.still`, `program.shm`, `program.shm.release`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set`, and #233's token methods |
+| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `goals.set`, `goals.reset`, `goals.delete`, `credits.roll`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
 
 `edit.get` is under `scenes:edit` and not `state:read` because the scene config is the whole
 config file. A plugin that wants the scene list reads `catalog.get` or `status.get`.
+`live.preflight` is under `live:control` because it's the first half of going live.
 
 ### HTTP routes
 
 | Scope | Routes |
 |---|---|
-| open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/*`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
+| open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
-| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /live/preflight`, `GET /stream-info`, `GET /audio`, `GET /profiles`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}` (except `active.css`) |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still` |
 | `data:read` | `GET /data`, `GET /data/{key}` |
-| `data:write:own` | `POST /data` (inside its prefix and slots) |
+| `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
-| `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
-| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /stream-events/alerts`, `GET /goals`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
+| `events:publish:<platform>` | `POST /stream-events` (for the event's platform; until #238, `external` only) |
+| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
-| `scenes:switch` | `POST /program/scene` |
+| `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo` |
-| `live:control` | `POST /live` |
+| `live:control` | `POST /live`, `GET /live/preflight` |
 | `record:control` | `POST /record` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
-| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `GET /profiles/{profile}/layout`, `PUT /profiles/{profile}/layout`, `POST /stream-type`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /credits/roll`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `GET /scenes/{id}/still`, `GET /preview`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, and #233's token routes |
+| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /credits/roll`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers` |
 
 obs-websocket is separate. It keeps its own password and stays on loopback by default.
 
@@ -277,31 +281,34 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `preflight`, `stream-info`, `status`, `stats`, `audio.strip`, `audio.meters`, `themes.changed`, `themes.active` |
-| `data:read` | `data.changed` (for keys it watches) |
+| `state:read` | `program.scene`, `live`, `preflight`, `stream-info`, `status`, `stats`, `audio.strip`, `audio.meters` |
+| `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
-| `events:read` | `stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `goals`, `goals.test`, `credits` |
+| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`), `goals`, `goals.test`, `credits`, `themes.active` |
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
-| `admin` | `hello`, `plugin.state`, `providers`, `scene.edited`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
+| `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.edited`, `themes.changed`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
 
 A plugin connection doesn't get the `hello` snapshot the desk gets. After `plugin.hello` it
-reads what it needs with the `*.get` calls. A plugin with `events:read` gets viewers'
-message text. The overlay token doesn't, unless the page asks with `messages=1`.
+reads what it needs with the `*.get` calls. **Viewers' message text** (a stream event's
+`message`) reaches a non-`admin` token only when it asks with `messages=1` on its
+connection or request. Chat is the exception: `chat:read` is a request for chat text.
 
 ### Tokens
 
-- **The API token** the desk, tablet page and Stream Deck use today is an `admin` token.
-  Nothing about them changes.
-- **The overlay token** (#215) is a token with `events:read` and `data:read`, plus two limits
-  only it carries: it reads on-air data keys only, and viewers' message text only with
-  `messages=1`.
-- **A plugin token** is bound to one plugin id and holds that plugin's grant. A managed
-  plugin gets a fresh one each start (section 1). An attached plugin's token is made in the
-  plugin manager, shown once, and kept by the person in the plugin's own config. Changing
-  the grant changes what the token can do, at once.
-- **Other tokens** (a Stream Deck key with only `actions:invoke`, say) are made, listed and
-  revoked by an `admin` token through #233's token API. All of them are stored hashed and
-  never returned after creation.
+- **The API token** the desk, tablet page and Stream Deck use today is the `admin` token.
+  Nothing about them changed.
+- **The overlay token** (#215) is a token with `events:read` and `data:read`.
+- **A plugin token** is bound to one plugin id and holds that plugin's grant; its `<id>` is
+  the one in `plugin.<id>.*`. A managed plugin gets a fresh one each start (section 1),
+  revoked when it stops. An attached plugin's token is made in the plugin manager, shown
+  once, and kept by the person in the plugin's own config. Changing the grant changes what
+  the token can do, at once.
+- **Other tokens** (a Stream Deck key with only `actions:invoke`, say) are made with
+  `POST /tokens` `{id, scopes, replace?}`, which returns the secret once. They're listed
+  with `GET /tokens` or `tokens.list` and revoked with `DELETE /tokens/{id}` or
+  `tokens.revoke`. All are `admin`. Making one is HTTP only, so a secret never travels in
+  a WebSocket frame. They're stored as SHA-256 hashes, can never be `admin`, and revoking
+  one closes its sockets.
 
 ## 4. Connecting: `plugin.hello`
 
