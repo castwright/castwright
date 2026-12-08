@@ -255,10 +255,125 @@ pub const PAGES: &[Page] = &[
         ],
         html: include_str!("../ui/overlays/credits.html"),
     },
+    Page {
+        name: "ticker",
+        title: "Ticker",
+        description: "One line of the latest follower, sub, gifter, cheer, Super Chat and raid \
+                      across both platforms, rotating one at a time or scrolling (#225).",
+        options: &[
+            PageOption {
+                name: "kinds",
+                kind: OptionKind::Many {
+                    choices: TICKER_SLOTS,
+                },
+                default: "follow,sub,gift,cheer,super_chat,raid",
+                label: "Slots",
+                help: "Which latests to show, in this order: follow, sub (subs and members), \
+                       gift (gifted subs and memberships), cheer, super_chat (Super Chats and \
+                       Stickers), raid, tip (donations and charity).",
+            },
+            PageOption {
+                name: "mode",
+                kind: OptionKind::Choice {
+                    choices: &["rotate", "scroll"],
+                },
+                default: "rotate",
+                label: "Motion",
+                help: "Show one at a time and rotate, or scroll the whole line.",
+            },
+            PageOption {
+                name: "every",
+                kind: OptionKind::Int { min: 2, max: 60 },
+                default: "6",
+                label: "Rotate every",
+                help: "Rotate only: seconds each one shows.",
+            },
+            PageOption {
+                name: "speed",
+                kind: OptionKind::Int { min: 10, max: 600 },
+                default: "80",
+                label: "Scroll speed",
+                help: "Scroll only: pixels a second.",
+            },
+            PageOption {
+                name: "labels",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Labels",
+                help: "\"Latest follower\" and the like before each name.",
+            },
+            PageOption {
+                name: "badges",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Platform badges",
+                help: "A Twitch or YouTube badge beside each name.",
+            },
+        ],
+        html: include_str!("../ui/overlays/ticker.html"),
+    },
+    Page {
+        name: "counters",
+        title: "Counter strip",
+        description: "Viewers on Twitch and YouTube and the total, with platform badges, on \
+                      one strip. It reads viewers.*, which stays off air until it's named in \
+                      [data] on_air; a platform that isn't live drops off (#225).",
+        options: &[
+            PageOption {
+                name: "platforms",
+                kind: OptionKind::Many {
+                    choices: &["twitch", "youtube"],
+                },
+                default: "twitch,youtube",
+                label: "Platforms",
+                help: "Which platforms' viewers to show, in this order.",
+            },
+            PageOption {
+                name: "total",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Total",
+                help: "The total after the platforms.",
+            },
+            PageOption {
+                name: "badges",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Platform badges",
+                help: "A Twitch or YouTube badge on each count.",
+            },
+            PageOption {
+                name: "labels",
+                kind: OptionKind::Flag,
+                default: "off",
+                label: "Platform names",
+                help: "The platform's name beside its badge.",
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 40 },
+                default: "",
+                label: "Heading",
+                help: "Text before the counts, such as \"Watching\". Empty hides it.",
+            },
+        ],
+        html: include_str!("../ui/overlays/counters.html"),
+    },
 ];
 
 /// The credits page's groups, as `?kinds=` names them ([`castwright_core::credits::Group`]).
 const CREDIT_GROUPS: &[&str] = &["gifts", "subs", "cheers", "super_chats", "tips", "raids"];
+
+/// The ticker's slots, as `?kinds=` names them (the page's `SLOTS`).
+const TICKER_SLOTS: &[&str] = &[
+    "follow",
+    "sub",
+    "gift",
+    "cheer",
+    "super_chat",
+    "raid",
+    "tip",
+];
 
 /// The pages' shared and per-page files.
 const ASSETS: &[(&str, &str, &str)] = &[
@@ -311,6 +426,26 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "credits.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/credits.css"),
+    ),
+    (
+        "ticker.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/ticker.js"),
+    ),
+    (
+        "ticker.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/ticker.css"),
+    ),
+    (
+        "counters.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/counters.js"),
+    ),
+    (
+        "counters.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/counters.css"),
     ),
 ];
 
@@ -547,6 +682,76 @@ mod tests {
                 .is_ok()
         );
         assert!(p.check(&q(&[("end", "bounce")])).is_err());
+    }
+
+    #[test]
+    fn ticker_and_counter_options_are_checked() {
+        let t = page("ticker").unwrap();
+        assert!(t.check(&q(&[("kinds", "raid,tip,follow")])).is_ok());
+        assert!(t.check(&q(&[("kinds", "follow,hype_train")])).is_err());
+        assert!(t.check(&q(&[("mode", "scroll"), ("speed", "120")])).is_ok());
+        assert!(t.check(&q(&[("mode", "bounce")])).is_err());
+        assert!(t.check(&q(&[("every", "1")])).is_err());
+        assert!(t.check(&q(&[("speed", "601")])).is_err());
+
+        let c = page("counters").unwrap();
+        assert!(c.check(&q(&[("platforms", "youtube")])).is_ok());
+        assert!(c.check(&q(&[("platforms", "kick")])).is_err());
+        assert!(c.check(&q(&[("total", "off"), ("labels", "on")])).is_ok());
+        assert!(c.check(&q(&[("title", &"x".repeat(41))])).is_err());
+    }
+
+    /// The ticker's slots, and the event kinds each one reads, as `ticker.js` writes them:
+    /// `name: { kinds: ["a", "b"], … }`.
+    fn ticker_slots() -> Vec<(String, Vec<String>)> {
+        let js = ASSETS.iter().find(|(n, _, _)| *n == "ticker.js").unwrap().2;
+        js.lines()
+            .filter_map(|l| {
+                let (name, rest) = l.trim().split_once(": { kinds: [")?;
+                let kinds = rest.split(']').next()?;
+                Some((
+                    name.to_string(),
+                    kinds
+                        .split(',')
+                        .map(|k| k.trim().trim_matches('"').to_string())
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_ticker_slots_match_the_page_and_read_real_kinds() {
+        let slots = ticker_slots();
+        let names: Vec<&str> = slots.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, TICKER_SLOTS, "the option and the page agree");
+        let mut seen = std::collections::HashSet::new();
+        for (slot, kinds) in &slots {
+            for k in kinds {
+                let kind: castwright_core::stream_events::Kind =
+                    serde_json::from_value(serde_json::json!(k))
+                        .unwrap_or_else(|e| panic!("{slot}: `{k}` isn't a kind: {e}"));
+                assert!(seen.insert(kind), "{slot}: `{k}` is in two slots");
+            }
+        }
+    }
+
+    #[test]
+    fn the_counter_strip_reads_the_viewer_keys() {
+        use castwright_core::stream_events::keys;
+        let js = ASSETS
+            .iter()
+            .find(|(n, _, _)| *n == "counters.js")
+            .unwrap()
+            .2;
+        assert!(js.contains("keys: [\"viewers.*\"]"));
+        assert!(js.contains("count(\"viewers.total\")"));
+        for p in ["twitch", "youtube"] {
+            let key = format!("viewers.{p}");
+            assert!([keys::VIEWERS_TWITCH, keys::VIEWERS_YOUTUBE].contains(&key.as_str()));
+            assert!(js.contains(&format!("{p}: ")), "counters.js names {p}");
+        }
+        assert_eq!(keys::VIEWERS_TOTAL, "viewers.total");
     }
 
     #[test]

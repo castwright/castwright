@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The ticker. A theme's own css may restyle any .cw-ticker* class here. */
+.cw-ticker {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 0.35em 0.8em;
+  border-radius: 0.5em;
+  background: var(--cw-overlay-bg);
+  white-space: nowrap;
+}
+
+.cw-ticker-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+}
+
+.cw-ticker-label {
+  font-size: 0.75em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-ticker-name {
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 16em;
+}
+
+.cw-ticker-detail {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.cw-badge {
+  width: 1em;
+  height: 1em;
+  flex: none;
+}
+.cw-badge-twitch { fill: var(--cw-twitch); }
+.cw-badge-youtube { fill: var(--cw-youtube); }
+
+/* Rotate: every item in the same spot, one showing at a time. */
+.cw-ticker-rotate .cw-ticker-track {
+  display: grid;
+}
+.cw-ticker-rotate .cw-ticker-item {
+  grid-area: 1 / 1;
+  opacity: 0;
+  transform: translateY(0.4em);
+  transition: opacity 400ms ease, transform 400ms ease;
+}
+.cw-ticker-rotate .cw-ticker-item.cw-on {
+  opacity: 1;
+  transform: none;
+}
+
+/* Scroll: the line twice, sliding left by one copy and round again. */
+.cw-ticker-scroll .cw-ticker-track {
+  display: inline-flex;
+  will-change: transform;
+}
+.cw-ticker-run {
+  display: inline-flex;
+  flex: none;
+}
+.cw-ticker-scroll .cw-ticker-item {
+  padding-right: 2.5em;
+}
+.cw-ticker-moving {
+  animation: cw-ticker-scroll linear infinite;
+}
+
+@keyframes cw-ticker-scroll {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}

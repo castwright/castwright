@@ -46,21 +46,42 @@
   /// back after a drop, a second later at first and at most every ten seconds.
   /// `opts.messages`: ask for viewers' message text (the overlay token leaves it out
   /// otherwise).
+  /// `opts.open(call)`: runs each time the connection comes up. `call(method, params)` sends a
+  /// request and resolves with its `result` (rejects with its `error`); a page uses it for
+  /// what `hello` doesn't carry, such as `data.watch`.
   function connect(on, opts) {
     let wait = 1000;
     const extra = opts && opts.messages ? { messages: "1" } : null;
     const open = () => {
       const scheme = location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${scheme}//${location.host}${withToken("/ws", extra)}`);
-      ws.addEventListener("open", () => { wait = 1000; });
+      const pending = new Map();
+      let nextId = 1;
+      const call = (method, params) => new Promise((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        ws.send(JSON.stringify({ id, method, params: params || {} }));
+      });
+      ws.addEventListener("open", () => {
+        wait = 1000;
+        if (opts && opts.open) opts.open(call);
+      });
       ws.addEventListener("message", (m) => {
         let msg;
         try { msg = JSON.parse(m.data); } catch (_) { return; }
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) p.reject(msg.error); else p.resolve(msg.result);
+          return;
+        }
         if (msg.event === "themes.active") loadTheme();
         const f = msg.event && on[msg.event];
         if (f) f(msg.data || {});
       });
       ws.addEventListener("close", () => {
+        for (const p of pending.values()) p.reject({ message: "connection closed" });
+        pending.clear();
         setTimeout(open, wait);
         wait = Math.min(wait * 2, 10000);
       });
@@ -93,6 +114,24 @@
     };
   }
 
-  window.Castwright = { option, connect, flip, url: (path) => withToken(path) };
+  /// A small Twitch or YouTube badge (svg), coloured by `.cw-badge-<platform>`.
+  function badge(platform) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("cw-badge", `cw-badge-${platform}`);
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", platform === "youtube"
+      // A rounded screen with a play mark.
+      ? "M4 5h16a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3zm6 4v6l5-3z"
+      // A speech bubble with two bars.
+      : "M4 2h17v12l-5 5h-4l-3 3H7v-3H2V5zm6 5v6h2V7zm5 0v6h2V7z");
+    path.setAttribute("fill-rule", "evenodd");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  window.Castwright = { option, connect, flip, badge, url: (path) => withToken(path) };
   loadTheme();
 })();
