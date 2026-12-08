@@ -8,6 +8,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use castwright_core::frame_shm::FrameWriter;
+use castwright_core::plugin_url::BaseUrls;
 use castwright_core::unit::{Unit, UnitHealth};
 use castwright_media::browser::{BrowserHost, BrowserUnit};
 
@@ -36,6 +37,11 @@ fn fake_helper_entry() {
                         cmd["height"].as_u64().unwrap() as u32,
                     );
                     let path = std::path::PathBuf::from(cmd["shm"].as_str().unwrap());
+                    // What it was told to open, for the plugin URL tests.
+                    let _ = std::fs::write(
+                        format!("{}.url", path.display()),
+                        cmd["url"].as_str().unwrap_or_default(),
+                    );
                     views.push((
                         cmd["id"].as_str().unwrap().into(),
                         FrameWriter::create(&path, w, h).unwrap(),
@@ -168,4 +174,169 @@ fn a_missing_helper_fails_to_start() {
             .unwrap_err()
             .contains("can't start the browser helper")
     );
+}
+
+/// A plugin's `base_url` the test moves around: `None` is a plugin that's down.
+#[derive(Default)]
+struct Plugin(std::sync::Mutex<Option<String>>);
+
+impl Plugin {
+    fn set(&self, base: Option<&str>) {
+        *self.0.lock().unwrap() = base.map(String::from);
+    }
+}
+
+impl BaseUrls for Plugin {
+    fn base_url(&self, plugin: &str) -> Result<String, String> {
+        if plugin != "duplexchat" {
+            return Err(format!("no plugin `{plugin}` is installed"));
+        }
+        self.0
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "plugin `duplexchat` isn't running (backoff)".into())
+    }
+}
+
+fn opened(u: &BrowserUnit) -> String {
+    std::fs::read_to_string(format!("{}.url", u.frame_path().display())).unwrap_or_default()
+}
+
+fn plugin_unit(id: &str, host: &Arc<BrowserHost>, urls: &Arc<Plugin>) -> BrowserUnit {
+    BrowserUnit::new(
+        id,
+        "plugin://duplexchat/overlay?size=22",
+        32,
+        32,
+        30,
+        host.clone(),
+    )
+    .with_plugin_urls(Some(urls.clone() as Arc<dyn BaseUrls>))
+}
+
+#[test]
+fn a_plugin_url_opens_the_plugins_base_url() {
+    let host = host();
+    let urls = Arc::new(Plugin::default());
+    urls.set(Some("http://127.0.0.1:3131"));
+    let mut u = plugin_unit("plugin-resolve", &host, &urls);
+    u.start().unwrap();
+    assert_eq!(
+        u.opened_url(),
+        Some("http://127.0.0.1:3131/overlay?size=22")
+    );
+    assert!(matches!(
+        settle(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    assert_eq!(opened(&u), "http://127.0.0.1:3131/overlay?size=22");
+}
+
+#[test]
+fn a_plugin_back_on_another_port_reloads_the_source() {
+    let host = host();
+    let urls = Arc::new(Plugin::default());
+    urls.set(Some("http://127.0.0.1:3131"));
+    let mut u = plugin_unit("plugin-move", &host, &urls);
+    u.start().unwrap();
+    assert!(matches!(
+        settle(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    urls.set(Some("http://127.0.0.1:3132/"));
+    let h = settle(&mut u, 2, |h| matches!(h, UnitHealth::Failed(_)));
+    let UnitHealth::Failed(why) = h else {
+        panic!("{h:?}")
+    };
+    assert!(
+        why.contains("moved to http://127.0.0.1:3132/overlay"),
+        "{why}"
+    );
+    // The supervisor's restart opens the new address.
+    u.stop();
+    u.start().unwrap();
+    assert!(matches!(
+        settle(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    assert_eq!(opened(&u), "http://127.0.0.1:3132/overlay?size=22");
+}
+
+#[test]
+fn an_unknown_plugin_fails_to_start() {
+    let host = host();
+    let urls = Arc::new(Plugin::default());
+    let mut u = BrowserUnit::new(
+        "plugin-unknown",
+        "plugin://echo/card",
+        8,
+        8,
+        30,
+        host.clone(),
+    )
+    .with_plugin_urls(Some(urls as Arc<dyn BaseUrls>));
+    assert_eq!(u.start().unwrap_err(), "no plugin `echo` is installed");
+    // Without plugins at all, too.
+    let mut u = BrowserUnit::new("plugin-none", "plugin://echo/card", 8, 8, 30, host);
+    assert!(u.start().unwrap_err().contains("isn't running"));
+}
+
+/// Crash isolation (#239): a plugin dying fails its own source and nothing else. The other
+/// view on the same helper keeps painting, the helper isn't restarted, and the source comes
+/// back once the plugin does.
+#[test]
+fn a_plugin_going_down_fails_only_its_own_source() {
+    let host = host();
+    let urls = Arc::new(Plugin::default());
+    urls.set(Some("http://127.0.0.1:3131"));
+    let mut chat = plugin_unit("plugin-down-chat", &host, &urls);
+    let mut cam = BrowserUnit::new(
+        "plugin-down-other",
+        "http://127.0.0.1:8780/panel/meter",
+        32,
+        32,
+        30,
+        host.clone(),
+    );
+    chat.start().unwrap();
+    cam.start().unwrap();
+    for u in [&mut chat, &mut cam] {
+        assert!(matches!(
+            settle(u, 10, |h| matches!(h, UnitHealth::Live { .. })),
+            UnitHealth::Live { .. }
+        ));
+    }
+    let pid = host.pid();
+
+    urls.set(None);
+    let h = settle(&mut chat, 2, |h| matches!(h, UnitHealth::Failed(_)));
+    assert_eq!(
+        h,
+        UnitHealth::Failed("plugin `duplexchat` isn't running (backoff)".into())
+    );
+    // What the supervisor does: stop, then retries that fail while the plugin is down.
+    chat.stop();
+    assert!(chat.start().is_err());
+    assert!(chat.start().is_err());
+
+    // Meanwhile the other source never stopped painting, on the same helper.
+    let before = settle(&mut cam, 1, |_| false);
+    assert!(
+        matches!(before, UnitHealth::Live { fps: Some(f) } if f > 10.0),
+        "{before:?}"
+    );
+    assert_eq!(host.pid(), pid, "the helper wasn't touched");
+
+    // The plugin comes back (same port): the retry loads it.
+    urls.set(Some("http://127.0.0.1:3131"));
+    chat.start().unwrap();
+    assert!(matches!(
+        settle(&mut chat, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    assert!(matches!(
+        settle(&mut cam, 1, |_| false),
+        UnitHealth::Live { .. }
+    ));
 }

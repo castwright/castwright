@@ -428,6 +428,8 @@ pub struct Context {
     pub on_frame: Option<frames::FrameHook>,
     /// The data channel, for data-bound text and images.
     pub data: Option<std::sync::Arc<castwright_core::data::DataStore>>,
+    /// Running plugins' `base_url`s, for browser sources at `plugin://` URLs (#239).
+    pub plugin_urls: Option<std::sync::Arc<dyn castwright_core::plugin_url::BaseUrls>>,
 }
 
 #[cfg(feature = "gst")]
@@ -444,6 +446,7 @@ impl Context {
             program: Default::default(),
             on_frame: None,
             data: None,
+            plugin_urls: None,
         }
     }
 }
@@ -547,7 +550,8 @@ pub fn source_unit_in(
                 *height,
                 *fps,
                 ctx.browser.clone(),
-            );
+            )
+            .with_plugin_urls(ctx.plugin_urls.clone());
             ctx.frames.insert(
                 source.id.as_str(),
                 frames::FrameSource::Shm(unit.frame_path().into()),

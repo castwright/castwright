@@ -22,6 +22,7 @@ async fn serve(sent: Arc<AtomicU64>) -> std::net::SocketAddr {
     };
     let controls = Controls {
         catalog: Catalog {
+            plugin_sources: Vec::new(),
             scenes: vec![],
             units: vec![
                 unit("program", "Program", "core"),

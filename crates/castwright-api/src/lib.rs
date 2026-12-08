@@ -486,6 +486,10 @@ fn data_json(key: &str, e: &castwright_core::data::Entry) -> serde_json::Value {
 pub struct Catalog {
     pub scenes: Vec<Named>,
     pub units: Vec<CatalogUnit>,
+    /// Sources running plugins offer, for the add-source menu (#239). Filled in by the API
+    /// from the hello'd plugins; absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_sources: Vec<plugin_links::PluginSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -881,10 +885,13 @@ impl AppState {
 
     /// Names for what's running now: the editor's, when edits can change them.
     pub(crate) fn get_catalog(&self) -> Catalog {
-        self.editor
+        let mut c = self
+            .editor
             .as_ref()
             .and_then(|e| e.catalog())
-            .unwrap_or_else(|| (*self.catalog).clone())
+            .unwrap_or_else(|| (*self.catalog).clone());
+        c.plugin_sources = plugin_links::running_sources(self.plugins.as_ref(), &self.links);
+        c
     }
 
     /// Everything a client needs to draw itself, sent when it connects.
@@ -1373,6 +1380,14 @@ impl Api {
     /// send them `plugin.shutdown` or hang up.
     pub fn plugin_links(&self) -> plugin_links::PluginLinks {
         self.state.links.clone()
+    }
+
+    /// Running plugins' `base_url`s, for browser sources at `plugin://` URLs (#239).
+    pub fn plugin_urls(&self) -> plugin_links::PluginUrls {
+        plugin_links::PluginUrls {
+            plugins: self.state.plugins.clone(),
+            links: self.state.links.clone(),
+        }
     }
 
     /// Makes a managed plugin's token for this start (#235): id `id`, holding `scopes`

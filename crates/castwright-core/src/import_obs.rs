@@ -808,6 +808,67 @@ pub fn filter_label(f: &Filter) -> &'static str {
     }
 }
 
+/// Where plugins serve by default, for [`map_plugin_urls`]: duplexchat's overlay and dock
+/// were at `http://127.0.0.1:3131` under OBS.
+pub const PLUGIN_ORIGINS: &[(&str, &str)] = &[
+    ("duplexchat", "http://127.0.0.1:3131"),
+    ("duplexchat", "http://localhost:3131"),
+];
+
+/// The origins [`map_plugin_urls`] maps for these installed plugins: each one's defaults
+/// from [`PLUGIN_ORIGINS`], and the `base_url` it runs on now, if it's running.
+pub fn plugin_origins<'a>(
+    installed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (id, base_url) in installed {
+        for (plugin, origin) in PLUGIN_ORIGINS {
+            if *plugin == id {
+                out.push((id.to_string(), origin.to_string()));
+            }
+        }
+        if let Some(b) = base_url {
+            out.push((id.to_string(), b.trim_end_matches('/').to_string()));
+        }
+    }
+    out
+}
+
+/// Points browser sources at installed plugins instead of their ports (#239): a source at
+/// `<origin>/<rest>` for some `(plugin, origin)` in `origins` becomes
+/// `plugin://<plugin>/<rest>`, so it follows the plugin wherever it runs. The caller passes
+/// only installed plugins (from [`PLUGIN_ORIGINS`] and running plugins' `base_url`s); this is
+/// opt-in (`--plugin-urls`, `plugin_urls: true`). Returns a note per source changed, naming
+/// the source and plugin, never the URL.
+pub fn map_plugin_urls(config: &mut Config, origins: &[(String, String)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for source in &mut config.sources {
+        let SourceKind::Browser { url, .. } = &mut source.kind else {
+            continue;
+        };
+        let found = origins.iter().find_map(|(plugin, origin)| {
+            let origin = origin.trim_end_matches('/');
+            let head = url.get(..origin.len())?;
+            let rest = &url[origin.len()..];
+            (head.eq_ignore_ascii_case(origin)
+                && (rest.is_empty() || rest.starts_with(['/', '?', '#'])))
+            .then(|| (plugin.clone(), rest.to_string()))
+        });
+        if let Some((plugin, rest)) = found {
+            *url = format!(
+                "{}{plugin}{}{rest}",
+                crate::plugin_url::SCHEME,
+                if rest.starts_with('/') { "" } else { "/" }
+            );
+            notes.push(format!(
+                "`{}`: now loads from the {plugin} plugin (`plugin://{plugin}/…`), so it follows {plugin}'s port",
+                source.name
+            ));
+        }
+    }
+    notes
+}
+
 fn abgr_hex(c: u32, alpha: bool) -> String {
     let (r, g, b, a) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, c >> 24);
     if alpha && a != 0xFF {
@@ -943,5 +1004,56 @@ mod tests {
         );
         let common = ini.replace("FPSType=2", "FPSType=0");
         assert_eq!(canvas_from_basic_ini(&common).unwrap().fps, 60);
+    }
+
+    #[test]
+    fn maps_plugin_ports_to_plugin_urls() {
+        let browser = |id: &str, url: &str| -> crate::model::Source {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id.to_uppercase(), "kind": "browser",
+                "url": url, "width": 450, "height": 700, "fps": 30,
+            }))
+            .unwrap()
+        };
+        let mut config = Config {
+            sources: vec![
+                browser("chat", "http://127.0.0.1:3131/overlay?size=22"),
+                browser("dock", "http://localhost:3131"),
+                browser("other", "http://127.0.0.1:31310/overlay"),
+                browser("alerts", "https://example.com/alerts"),
+            ],
+            ..Config::default()
+        };
+        let origins: Vec<(String, String)> = PLUGIN_ORIGINS
+            .iter()
+            .map(|(p, o)| (p.to_string(), o.to_string()))
+            .collect();
+        let notes = map_plugin_urls(&mut config, &origins);
+        let urls: Vec<_> = config
+            .sources
+            .iter()
+            .map(|s| match &s.kind {
+                SourceKind::Browser { url, .. } => url.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "plugin://duplexchat/overlay?size=22",
+                "plugin://duplexchat/",
+                "http://127.0.0.1:31310/overlay",
+                "https://example.com/alerts",
+            ]
+        );
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("`CHAT`"), "{}", notes[0]);
+        assert!(!notes[0].contains("3131"), "notes never carry the URL");
+        // Not installed: nothing to map.
+        let mut config2 = Config {
+            sources: vec![browser("chat", "http://127.0.0.1:3131/overlay")],
+            ..Config::default()
+        };
+        assert!(map_plugin_urls(&mut config2, &[]).is_empty());
     }
 }

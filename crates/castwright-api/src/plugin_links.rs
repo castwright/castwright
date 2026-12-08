@@ -171,6 +171,73 @@ impl PluginLinks {
     }
 }
 
+/// Running plugins' `base_url`s for `plugin://` URLs (#239), read live from the hello'd
+/// connections: a source that loads after the plugin came back gets its new address.
+#[derive(Clone)]
+pub struct PluginUrls {
+    pub(crate) plugins: Option<crate::SharedPlugins>,
+    pub(crate) links: PluginLinks,
+}
+
+impl castwright_core::plugin_url::BaseUrls for PluginUrls {
+    fn base_url(&self, plugin: &str) -> Result<String, String> {
+        if let Some(c) = self.links.connected(plugin) {
+            return c.base_url.ok_or_else(|| {
+                format!("plugin `{plugin}` serves no pages (its hello has no `base_url`)")
+            });
+        }
+        let state = self.plugins.as_ref().and_then(|r| {
+            let r = r.lock().unwrap_or_else(|e| e.into_inner());
+            r.get(plugin).map(|p| p.state)
+        });
+        Err(match state {
+            None => format!("no plugin `{plugin}` is installed"),
+            Some(s) => format!("plugin `{plugin}` isn't running ({})", s.as_str()),
+        })
+    }
+}
+
+/// A source a running plugin offers, for `catalog.get`'s add-source menu (#239).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PluginSource {
+    pub plugin: String,
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<[u32; 2]>,
+    /// `plugin://<plugin>/<path>`: what a browser source stores.
+    pub url: String,
+}
+
+/// Every connected plugin's sources: the ones its hello offers, in manifest order.
+pub(crate) fn running_sources(
+    plugins: Option<&crate::SharedPlugins>,
+    links: &PluginLinks,
+) -> Vec<PluginSource> {
+    let Some(plugins) = plugins else {
+        return Vec::new();
+    };
+    let r = plugins.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for p in r.plugins() {
+        let (Some(m), Some(c)) = (&p.manifest, links.connected(&p.id)) else {
+            continue;
+        };
+        for s in &m.provides.sources {
+            if c.provides.sources.iter().any(|id| id == &s.id) {
+                out.push(PluginSource {
+                    plugin: p.id.clone(),
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    size: s.size,
+                    url: castwright_core::plugin_url::url(&p.id, &s.path),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// `http://127.0.0.1:<port>`, `http://[::1]:<port>` or `http://localhost:<port>`, with an
 /// optional trailing `/`: the only base URLs v1 takes.
 fn loopback_url(url: &str) -> bool {
@@ -414,5 +481,109 @@ mod tests {
         let (b, _rx) = links.attach("echo", info).unwrap();
         assert!(b > a);
         assert_eq!(links.hellos("echo"), 2);
+    }
+
+    fn echo_registry() -> (crate::SharedPlugins, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "cw-plugin-urls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let echo = dir.join("echo");
+        std::fs::create_dir_all(&echo).unwrap();
+        std::fs::write(
+            echo.join(castwright_core::plugins::MANIFEST),
+            r#"id = "echo"
+name = "Echo"
+version = "0.1.0"
+api = "1"
+permissions = ["sources:provide"]
+[provides]
+sources = [
+  { id = "card", name = "Echo card", path = "/card", size = [480, 120] },
+  { id = "other", name = "Not offered this run", path = "/other" },
+]
+"#,
+        )
+        .unwrap();
+        let reg = castwright_core::plugins::Registry::new(
+            Some(dir.clone()),
+            Default::default(),
+            Default::default(),
+        );
+        (Arc::new(Mutex::new(reg)), dir)
+    }
+
+    fn hello(base_url: &str) -> Connected {
+        Connected {
+            conn: 0,
+            version: "0.1.0".into(),
+            api: "1".into(),
+            base_url: Some(base_url.into()),
+            provides: HelloProvides {
+                sources: vec!["card".into()],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn plugin_urls_follow_the_hello() {
+        use castwright_core::plugin_url::{BaseUrls, resolve};
+        let (reg, dir) = echo_registry();
+        let links = PluginLinks::default();
+        let urls = PluginUrls {
+            plugins: Some(reg),
+            links: links.clone(),
+        };
+        // Installed, not running.
+        let e = resolve("plugin://echo/card", Some(&urls)).unwrap_err();
+        assert!(e.contains("isn't running (found)"), "{e}");
+        // Unknown plugin.
+        let e = urls.base_url("duplexchat").unwrap_err();
+        assert_eq!(e, "no plugin `duplexchat` is installed");
+        // Running on one port, then back on another.
+        let (a, _rx) = links
+            .attach("echo", hello("http://127.0.0.1:3131"))
+            .unwrap();
+        assert_eq!(
+            resolve("plugin://echo/card?x=1", Some(&urls)).unwrap(),
+            "http://127.0.0.1:3131/card?x=1"
+        );
+        links.detach("echo", a);
+        assert!(resolve("plugin://echo/card", Some(&urls)).is_err());
+        let (_b, _rx) = links
+            .attach("echo", hello("http://127.0.0.1:3132/"))
+            .unwrap();
+        assert_eq!(
+            resolve("plugin://echo/card", Some(&urls)).unwrap(),
+            "http://127.0.0.1:3132/card"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn running_sources_are_what_the_hello_offers() {
+        let (reg, dir) = echo_registry();
+        let links = PluginLinks::default();
+        assert!(running_sources(Some(&reg), &links).is_empty());
+        let (_a, _rx) = links
+            .attach("echo", hello("http://127.0.0.1:3131"))
+            .unwrap();
+        assert_eq!(
+            running_sources(Some(&reg), &links),
+            vec![PluginSource {
+                plugin: "echo".into(),
+                id: "card".into(),
+                name: "Echo card".into(),
+                size: Some([480, 120]),
+                url: "plugin://echo/card".into(),
+            }]
+        );
+        assert!(running_sources(None, &links).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
