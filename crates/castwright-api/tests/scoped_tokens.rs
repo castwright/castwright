@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use castwright_api::Controls;
-use castwright_api::scopes::{ADMIN, ANY, METHODS, OPEN, ROUTES, SCOPES};
+use castwright_api::scopes::{ADMIN, ANY, METHODS, OPEN, PER_PLATFORM, ROUTES, SCOPES};
 use castwright_core::data::{DataStore, Whitelist};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -191,11 +191,21 @@ fn concrete(path: &str) -> String {
 }
 
 /// Every scope a table names, without `admin` and the markers.
+/// A scope a token can carry for a table entry: `events:publish:<platform>` stands for any
+/// platform's, so `external`'s.
+fn real(s: &'static str) -> &'static str {
+    if s == PER_PLATFORM {
+        "events:publish:external"
+    } else {
+        s
+    }
+}
+
 fn table_scopes() -> Vec<&'static str> {
     let mut s: Vec<&str> = ROUTES
         .iter()
-        .map(|(_, _, s)| *s)
-        .chain(METHODS.iter().map(|(_, s)| *s))
+        .map(|(_, _, s)| real(s))
+        .chain(METHODS.iter().map(|(_, s)| real(s)))
         .filter(|s| *s != ADMIN && *s != OPEN && *s != ANY)
         .collect();
     s.sort();
@@ -256,6 +266,7 @@ async fn every_route_needs_its_scope() {
                 );
             }
             s => {
+                let s = real(s);
                 let (code, r) = call(addr, method, &p, Some(&only[s]), body.clone()).await;
                 assert!(
                     !refused(code, &r),
@@ -293,6 +304,7 @@ async fn every_method_needs_its_scope() {
             assert!(refused(code(&r), &r), "`{method}` is admin only: {r}");
             continue;
         }
+        let scope = real(scope);
         let id = format!("m{n}");
         let (mut only, _) = ws(addr, &make(addr, &format!("{id}-only"), &[scope]).await).await;
         n += 1;
