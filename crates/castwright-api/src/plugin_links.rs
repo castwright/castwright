@@ -634,6 +634,7 @@ sources = [
                 sources: vec!["card".into()],
                 ..Default::default()
             },
+            actions: Vec::new(),
         }
     }
 
