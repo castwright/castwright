@@ -658,6 +658,25 @@ impl Providers {
         &self.0
     }
 
+    /// Whether `from` is the selected provider for `slot`. `off` takes no one, and nothing
+    /// falls back to another producer (#238).
+    pub fn accepts(&self, slot: &str, from: Producer) -> bool {
+        match (self.get(slot), from) {
+            (Some(v), Producer::Engine) => v == ENGINE,
+            (Some(v), Producer::Plugin(id)) => v == id,
+            (None, _) => false,
+        }
+    }
+
+    /// The slot a data key is the count for: `viewers.<platform>` and `subs.<platform>` are
+    /// their own slots. `None` for any other key.
+    pub fn count_slot(key: &str) -> Option<&'static str> {
+        SLOTS
+            .iter()
+            .find(|s| (s.starts_with("viewers.") || s.starts_with("subs.")) && **s == key)
+            .copied()
+    }
+
     /// The slots plugin `id` is selected for.
     pub fn providing(&self, id: &str) -> Vec<&str> {
         self.0
@@ -666,6 +685,15 @@ impl Providers {
             .map(|(k, _)| k.as_str())
             .collect()
     }
+}
+
+/// Who produced a chat message, a stream event or a count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Producer<'a> {
+    /// The engine's own clients (EventSub, YouTube's API, the count pollers).
+    Engine,
+    /// A plugin, by id.
+    Plugin(&'a str),
 }
 
 /// A plugin's lifecycle state (`docs/plugin-api.md` §5).
@@ -1012,6 +1040,11 @@ impl Registry {
 
     pub fn providers(&self) -> &Providers {
         &self.providers
+    }
+
+    /// Replaces the provider slots (`providers.set`, #238).
+    pub fn set_providers(&mut self, providers: Providers) {
+        self.providers = providers;
     }
 
     pub fn config(&self, id: &str) -> Option<&PluginConfig> {
@@ -1440,6 +1473,18 @@ actions = [{ id = "chat.send", name = "Send to chat", params = "schemas/chat-sen
     fn providers_default_and_parse() {
         let (p, problems) = Providers::from_config(&toml::Table::new());
         assert!(problems.is_empty());
+        assert!(p.accepts("events.twitch", Producer::Engine));
+        assert!(!p.accepts("events.twitch", Producer::Plugin("duplexchat")));
+        assert!(p.accepts("chat.youtube", Producer::Plugin("duplexchat")));
+        assert!(!p.accepts("chat.youtube", Producer::Engine));
+        assert!(!p.accepts("nope", Producer::Engine));
+        assert_eq!(
+            Providers::count_slot("viewers.youtube"),
+            Some("viewers.youtube")
+        );
+        assert_eq!(Providers::count_slot("subs.twitch"), Some("subs.twitch"));
+        assert_eq!(Providers::count_slot("viewers.total"), None);
+        assert_eq!(Providers::count_slot("chat.twitch"), None);
         assert_eq!(p.get("chat.twitch"), Some("duplexchat"));
         assert_eq!(p.get("events.youtube"), Some(ENGINE));
         assert_eq!(p.slots().len(), SLOTS.len());

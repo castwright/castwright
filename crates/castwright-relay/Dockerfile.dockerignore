@@ -1,6 +1,9 @@
-# Only the workspace manifests and the crates go into the build.
+# Only the workspace manifests, the crates and the example plugins (workspace members) go into
+# the build.
 *
 !Cargo.toml
 !Cargo.lock
 !crates/
+!examples/
 crates/**/target
+examples/**/target

@@ -1,0 +1,112 @@
+name: plugin fake release
+
+# castwright-plugin-fake's binaries (#240), for a plugin's own CI: Linux, macOS and Windows,
+# attached to the `castwright-plugin-fake-vX.Y.Z` release (its own release-please component).
+# That tag is pushed with the workflow token, which starts no workflows, so release-please.yml
+# dispatches this one on it. Pull requests that touch the fake build every target and run the
+# reference plugin against it, without publishing anything.
+on:
+  pull_request:
+    paths:
+      - crates/castwright-plugin-fake/**
+      - examples/plugins/**
+      - schemas/plugin/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/plugin-fake-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-fake-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, run: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, run: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, run: true }
+          # Cross-built on the arm64 runner, so it isn't run there.
+          - { os: macos-latest, target: x86_64-apple-darwin, run: false }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, run: true }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-fake-${{ matrix.target }}
+      # Neither crate touches GStreamer or the GPU, so a bare runner builds them.
+      - name: Build
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p castwright-plugin-fake -p castwright-plugin-echo
+      - name: Run the reference plugin against it
+        if: matrix.run
+        run: |
+          ext=""
+          [[ "$RUNNER_OS" == Windows ]] && ext=.exe
+          d="target/${{ matrix.target }}/release"
+          "$d/castwright-plugin-fake$ext" examples/plugins/echo \
+            --expect chat.publish --expect stream-events.publish \
+            -- "$d/castwright-plugin-echo$ext"
+      - name: Package
+        run: |
+          name="castwright-plugin-fake-${{ matrix.target }}"
+          d="target/${{ matrix.target }}/release"
+          mkdir -p dist/stage
+          cp crates/castwright-plugin-fake/LICENSE crates/castwright-plugin-fake/README.md dist/stage/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "$d/castwright-plugin-fake.exe" dist/stage/
+            asset="$name.zip"
+            (cd dist/stage && 7z a -tzip "../$asset" . >/dev/null)
+          else
+            cp "$d/castwright-plugin-fake" dist/stage/
+            asset="$name.tar.gz"
+            tar -czf "dist/$asset" -C dist/stage .
+          fi
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
+          cat "$asset.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: castwright-plugin-fake-${{ matrix.target }}
+          path: |
+            dist/castwright-plugin-fake-*.tar.gz
+            dist/castwright-plugin-fake-*.zip
+            dist/castwright-plugin-fake-*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: attach to the release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/castwright-plugin-fake-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload the binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --clobber

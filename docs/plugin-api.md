@@ -203,9 +203,8 @@ Every WebSocket method and HTTP route needs one scope. A token carries a set of 
 and a call outside the set gets 403. **The tables below are normative.** The code's copy
 is `crates/castwright-api/src/scopes.rs` (#233), and a test there fails for any route or
 method without an entry. A new method or route adds its row in both places, in the same
-PR. Rows for methods that aren't built yet (`plugin.*`, `plugins.*`, `providers.*`,
-`stream-events.publish`/`remove`) go into the code with the issue that builds them
-(#235–#238).
+PR. Rows for methods that aren't built yet (`plugin.*`, `plugins.*`) go into the code with
+the issue that builds them (#235, #236).
 
 ### The scopes
 
@@ -270,7 +269,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `data:read` | `GET /data`, `GET /data/{key}` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
-| `events:publish:<platform>` | `POST /stream-events` (for the event's platform; until #238, `external` only) |
+| `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
 | `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
@@ -888,6 +887,10 @@ change.
 
 `providers.set` refuses `engine` for a chat slot, and a plugin id the engine doesn't know,
 with a 400. A slot set to a plugin that's disabled is allowed. It's just quiet.
+
+`providers.set` keeps its changes in `providers.json`, beside the engine's `tokens.json`,
+and the engine reads that file over `[providers]` at start. So the config holds the
+defaults and the file holds what someone chose since.
 
 ## 11. `plugin://` URLs
 

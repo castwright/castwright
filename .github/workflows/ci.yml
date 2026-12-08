@@ -69,6 +69,15 @@ jobs:
           kill -INT "$pid"
           wait "$pid"
 
+      # The reference plugin against the fake engine, through the CLI a plugin's own CI uses
+      # (#240). `cargo test` above runs the same suite from examples/plugins/echo/tests.
+      - name: Plugin conformance (echo against castwright-plugin-fake)
+        run: |
+          cargo build -p castwright-plugin-fake -p castwright-plugin-echo --locked
+          ./target/debug/castwright-plugin-fake examples/plugins/echo \
+            --expect chat.publish --expect stream-events.publish \
+            -- ./target/debug/castwright-plugin-echo
+
   streamdeck:
     name: Stream Deck plugin
     runs-on: ubuntu-latest

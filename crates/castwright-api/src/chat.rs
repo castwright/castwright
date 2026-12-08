@@ -30,15 +30,6 @@ pub(crate) struct GetParams {
 }
 
 impl AppState {
-    /// Whether plugin `id` is the selected provider for `slot` (`docs/plugin-api.md` §10).
-    /// Without a registry the defaults apply.
-    pub(crate) fn provides(&self, id: &str, slot: &str) -> bool {
-        match &self.plugins {
-            Some(r) => r.lock().unwrap().providers().get(slot) == Some(id),
-            None => castwright_core::plugins::Providers::default().get(slot) == Some(id),
-        }
-    }
-
     /// Counts one dropped publish from plugin `id` in `plugin.<id>.dropped`.
     pub(crate) fn count_drop(&self, id: &str) {
         let n = {

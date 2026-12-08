@@ -168,6 +168,11 @@ fn tokens_path() -> std::path::PathBuf {
         .unwrap_or_else(|| "tokens.json".into())
 }
 
+/// Where `providers.set` keeps its slots (#238): beside `tokens.json`.
+fn providers_path() -> std::path::PathBuf {
+    tokens_path().with_file_name("providers.json")
+}
+
 /// `castwright-engine overlay-token`: print the read-only token overlay pages and browser
 /// sources use (`?token=…`). It reads stream events and on-air data, nothing else.
 fn overlay_token() -> Result<(), Box<dyn std::error::Error>> {
@@ -789,7 +794,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
     let report = status.clone();
-    let api = castwright_api::Api::new(
+    let (api, problems) = castwright_api::Api::new(
         Arc::new(move || report.lock().unwrap().clone()),
         castwright_api::Controls {
             program,
@@ -822,7 +827,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             plugins: Some(plugins.clone()),
         },
     )
-    .with_tokens_file(tokens_path());
+    .with_tokens_file(tokens_path())
+    .with_providers_file(providers_path());
+    for p in problems {
+        warn!("providers: {p}");
+    }
     let _ = events_api.set(api.clone());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
