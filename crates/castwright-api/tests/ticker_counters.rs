@@ -254,6 +254,7 @@ async fn test_events_reach_the_ticker_and_a_removal_sends_it_back_a_step() {
                 ..User::default()
             },
             message_id: None,
+            event_id: None,
         })
         .unwrap();
     let gone = next(&mut overlay, |v| v["event"] == "stream.removed").await;
