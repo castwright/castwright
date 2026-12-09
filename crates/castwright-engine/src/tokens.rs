@@ -4,7 +4,7 @@
 //! source id. Written atomically after every token change (tokens are single-use).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub struct FileTokenStore {
@@ -25,12 +25,10 @@ impl FileTokenStore {
         }
     }
 
-    /// The default location: `$XDG_STATE_HOME/castwright/restore-tokens.toml`.
+    /// The default location: `restore-tokens.toml` in the state folder
+    /// (`$XDG_STATE_HOME/castwright` on Linux, see [`castwright_core::paths`]).
     pub fn default_path() -> Option<PathBuf> {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/state")))?;
-        Some(state.join("castwright").join("restore-tokens.toml"))
+        Some(castwright_core::paths::state_dir()?.join("restore-tokens.toml"))
     }
 
     pub fn load(&self, key: &str) -> Option<String> {

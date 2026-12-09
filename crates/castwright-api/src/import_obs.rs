@@ -75,31 +75,15 @@ pub(crate) struct ImportParams {
 
 /// OBS's scene collection folders on this machine, the usual install first.
 pub fn default_obs_dirs() -> Vec<PathBuf> {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let mut dirs = Vec::new();
-    if cfg!(target_os = "macos") {
-        if let Some(home) = env("HOME") {
-            dirs.push(home.join("Library/Application Support/obs-studio/basic/scenes"));
-        }
-    } else if cfg!(windows) {
-        if let Some(appdata) = env("APPDATA") {
-            dirs.push(appdata.join("obs-studio").join("basic").join("scenes"));
-        }
-    } else {
-        let home = env("HOME");
-        if let Some(config) =
-            env("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")))
-        {
-            dirs.push(config.join("obs-studio/basic/scenes"));
-        }
-        if let Some(home) = home {
-            // The Flatpak build keeps its own.
-            dirs.push(home.join(".var/app/com.obsproject.Studio/config/obs-studio/basic/scenes"));
-        }
+    use castwright_core::paths;
+    let scenes = |config: PathBuf| config.join("obs-studio").join("basic").join("scenes");
+    // `~/.config` (or `$XDG_CONFIG_HOME`), `~/Library/Application Support`, `%APPDATA%`.
+    let mut dirs: Vec<PathBuf> = paths::os_config_dir().map(scenes).into_iter().collect();
+    if paths::Os::CURRENT == paths::Os::Linux
+        && let Some(home) = paths::home_dir()
+    {
+        // The Flatpak build keeps its own.
+        dirs.push(scenes(home.join(".var/app/com.obsproject.Studio/config")));
     }
     dirs
 }
