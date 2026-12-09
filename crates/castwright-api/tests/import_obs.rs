@@ -82,7 +82,12 @@ impl Server {
         self.dir.0.join("bench.toml")
     }
     fn obs_path(&self) -> String {
-        self.dir.0.join("scenes").join("BENCH.json").display().to_string()
+        self.dir
+            .0
+            .join("scenes")
+            .join("BENCH.json")
+            .display()
+            .to_string()
     }
     /// The config as saved.
     fn saved(&self) -> Config {
