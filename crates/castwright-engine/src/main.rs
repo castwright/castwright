@@ -1937,7 +1937,7 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
         .iter()
         .filter(|s| s.audio == AudioPolicy::Use)
         .filter(|s| match &s.kind {
-            SourceKind::PipewireAudio { .. } => true,
+            SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. } => true,
             SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
             _ => false,
         })

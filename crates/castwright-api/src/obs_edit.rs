@@ -315,6 +315,9 @@ fn input_kind(k: &SourceKind) -> String {
         SourceKind::Color { .. } => "color_source_v3".into(),
         SourceKind::V4l2 { .. } => "v4l2_input".into(),
         SourceKind::PipewireAudio { .. } => "pulse_input_capture".into(),
+        SourceKind::Camera { .. } => "av_capture_input".into(),
+        SourceKind::Screen { .. } => "screen_capture".into(),
+        SourceKind::AudioInput { .. } => "coreaudio_input_capture".into(),
         SourceKind::WindowCapture { .. } => "pipewire-window-capture-source".into(),
         SourceKind::Text { .. } => "text_ft2_source_v2".into(),
         other => serde_json::to_value(other)

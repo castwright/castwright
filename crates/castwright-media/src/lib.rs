@@ -298,6 +298,58 @@ fn raw_caps(width: Option<u32>, height: Option<u32>, fps: Option<u32>) -> String
     c
 }
 
+/// A `camera` source's capture element and caps on `os` (#356). Linux cameras are `v4l2`
+/// sources, so there's none there.
+fn camera_src(
+    os: elements::Os,
+    device_index: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+) -> Option<String> {
+    let t = elements::table(os);
+    match os {
+        elements::Os::MacOs | elements::Os::Windows => Some(format!(
+            "{} device-index={} do-timestamp=true ! video/x-raw{}",
+            t.camera,
+            device_index.unwrap_or(0),
+            raw_caps(width, height, fps)
+        )),
+        elements::Os::Linux => None,
+    }
+}
+
+/// A `screen` source's capture element on `os` (#357): AVFoundation's screen capture on
+/// macOS. Linux screens are `window-capture` (the portal); Windows' comes with Phase 4.
+fn screen_src(os: elements::Os, display: Option<u32>, fps: u32, cursor: bool) -> Option<String> {
+    match os {
+        elements::Os::MacOs => Some(format!(
+            "{} capture-screen=true capture-screen-cursor={cursor} device-index={} \
+             do-timestamp=true ! video/x-raw,framerate={fps}/1",
+            elements::MACOS.screen,
+            display.unwrap_or(0)
+        )),
+        elements::Os::Linux | elements::Os::Windows => None,
+    }
+}
+
+/// An `audio-input` source's element on `os` (#358): CoreAudio on macOS, by the device's
+/// persistent unique ID, or the default input. Linux audio is `pipewire-audio`; Windows'
+/// comes with Phase 4.
+fn audio_input_src(os: elements::Os, device: Option<&str>) -> Option<String> {
+    match os {
+        elements::Os::MacOs => Some(match device {
+            Some(id) => format!(
+                "{} unique-id={} do-timestamp=true",
+                elements::MACOS.audio_in,
+                quoted(id)
+            ),
+            None => format!("{} do-timestamp=true", elements::MACOS.audio_in),
+        }),
+        elements::Os::Linux | elements::Os::Windows => None,
+    }
+}
+
 /// The GStreamer pipeline description for a source, if this build can run it yet.
 /// Every description ends in a tap named `cw-tap` that the unit counts frames at.
 pub fn source_pipeline(source: &Source, caps: MediaCaps) -> Option<String> {
@@ -400,6 +452,30 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
         SourceKind::PipewireAudio { node } => Some(format!(
             "{} ! audio/x-raw ! {}",
             pipewire_audio_src(node),
+            audio_tail(source, true, hosted)
+        )),
+        SourceKind::Camera {
+            device_index,
+            width,
+            height,
+            fps,
+        } => Some(format!(
+            "{} ! queue max-size-buffers=2 leaky=downstream ! {}",
+            camera_src(elements::Os::CURRENT, *device_index, *width, *height, *fps)?,
+            tail(SYSTEM)
+        )),
+        SourceKind::Screen {
+            display,
+            fps,
+            cursor,
+        } => Some(format!(
+            "{} ! queue max-size-buffers=2 leaky=downstream ! {}",
+            screen_src(elements::Os::CURRENT, *display, *fps, *cursor)?,
+            tail(SYSTEM)
+        )),
+        SourceKind::AudioInput { device } => Some(format!(
+            "{} ! audio/x-raw ! {}",
+            audio_input_src(elements::Os::CURRENT, device.as_deref())?,
             audio_tail(source, true, hosted)
         )),
         SourceKind::Color { color } => Some(format!(
@@ -625,6 +701,36 @@ mod tests {
         va_jpeg: false,
         dmabuf: false,
     };
+
+    #[test]
+    fn mac_cameras_screens_and_mics_use_avfoundation_and_coreaudio() {
+        use elements::Os;
+        assert_eq!(
+            camera_src(Os::MacOs, None, Some(1280), Some(720), Some(30)).unwrap(),
+            "avfvideosrc device-index=0 do-timestamp=true ! video/x-raw,width=1280,height=720,framerate=30/1"
+        );
+        assert_eq!(
+            camera_src(Os::Windows, Some(2), None, None, None).unwrap(),
+            "mfvideosrc device-index=2 do-timestamp=true ! video/x-raw"
+        );
+        assert_eq!(camera_src(Os::Linux, None, None, None, None), None);
+        let s = screen_src(Os::MacOs, Some(1), 60, false).unwrap();
+        assert!(
+            s.starts_with("avfvideosrc capture-screen=true capture-screen-cursor=false device-index=1")
+                && s.ends_with("video/x-raw,framerate=60/1"),
+            "{s}"
+        );
+        assert_eq!(screen_src(Os::Linux, None, 30, true), None);
+        assert_eq!(
+            audio_input_src(Os::MacOs, Some("AppleUSBAudioEngine:RODE:1")).unwrap(),
+            r#"osxaudiosrc unique-id="AppleUSBAudioEngine:RODE:1" do-timestamp=true"#
+        );
+        assert_eq!(
+            audio_input_src(Os::MacOs, None).unwrap(),
+            "osxaudiosrc do-timestamp=true"
+        );
+        assert_eq!(audio_input_src(Os::Windows, None), None);
+    }
 
     #[test]
     fn va_sources_hand_over_linear_nv12_dmabufs_for_the_wgpu_compositor() {
