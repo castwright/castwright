@@ -752,8 +752,9 @@ mod tests {
         assert_eq!(camera_src(Os::Linux, None, None, None, None), None);
         let s = screen_src(Os::MacOs, Some(1), 60, false).unwrap();
         assert!(
-            s.starts_with("avfvideosrc capture-screen=true capture-screen-cursor=false device-index=1")
-                && s.ends_with("video/x-raw,framerate=60/1"),
+            s.starts_with(
+                "avfvideosrc capture-screen=true capture-screen-cursor=false device-index=1"
+            ) && s.ends_with("video/x-raw,framerate=60/1"),
             "{s}"
         );
         assert_eq!(screen_src(Os::Linux, None, 30, true), None);
