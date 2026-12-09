@@ -335,7 +335,12 @@ async fn offline_from_the_start_is_null_not_zero() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_sign_in_says_sign_in_again_and_recovers() {
     let r = rig(quick());
-    wait_for(&r.counts, "live", |s| s.state == "live").await;
+    // Live and the subscriber total read too: on a slow runner (Windows, #350) "live" can come
+    // before the first subscriber read, and then there's no last value to keep.
+    wait_for(&r.counts, "live with subs", |s| {
+        s.state == "live" && s.subs == Some(7)
+    })
+    .await;
 
     r.world.lock().unwrap().fail = Some(401);
     let s = wait_for(&r.counts, "signed out", |s| s.state == "signed_out").await;
