@@ -99,7 +99,8 @@
 //! anything less, `hello` has `version`, plus `stream_events` and `goals` with
 //! `events:read`, plus the state (`catalog`, `profiles`, `stream_type`, `program`, `live`,
 //! `audio`, `status`) with `state:read`; `status`, `stats` and `audio.meters` come only with
-//! `state:read`; `data.changed` only for keys it may read (on air, or its own).
+//! `state:read`, as do `stream-type`, `record`, `profile.*` and `themes.changed`;
+//! `scene.edited` needs `scenes:edit`; `data.changed` only for keys it may read (on air, or its own).
 //!
 //! **The overlay token** ([`crate::auth`]) is `events:read` + `data:read`: it may call
 //! `stream-events.get`, `goals.get`, `credits.get`, `data.get` and `data.watch` (on-air keys

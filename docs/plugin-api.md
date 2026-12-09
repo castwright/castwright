@@ -289,12 +289,13 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `preflight`, `stream-info`, `status`, `stats`, `audio.strip`, `audio.meters` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.meters` |
+| `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
 | `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`), `goals`, `goals.test`, `credits`, `themes.active` |
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
-| `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.edited`, `themes.changed`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
+| `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.item`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
 
 A plugin connection doesn't get the `hello` snapshot the desk gets. After `plugin.hello` it
 reads what it needs with the `*.get` calls. **Viewers' message text** (a stream event's
