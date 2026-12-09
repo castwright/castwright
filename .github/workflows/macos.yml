@@ -36,4 +36,5 @@ jobs:
       - name: Media layer with GStreamer
         env:
           RUSTFLAGS: ""
-        run: cargo test -p castwright-media --features gst --locked
+        # Two at a time: the runner VMs are small and shared, and these tests measure frame rates.
+        run: cargo test -p castwright-media --features gst --locked -- --test-threads=2
