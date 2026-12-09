@@ -2,7 +2,7 @@
 name = "castwright-relay"
 description = "A small public webhook relay: Ko-fi and Buy Me a Coffee in, the engine connects out for them."
 # Versioned on its own by release-please (component castwright-relay, tags castwright-relay-vX.Y.Z).
-version = "0.1.25"
+version = "0.1.26"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

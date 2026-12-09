@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.26](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.25...castwright-relay-v0.1.26) (2026-12-09)
+
+
+### Features
+
+* **plugins:** castwright-plugin-fake conformance suite and the echo reference plugin ([e8a1e08](https://github.com/castwright/castwright/commit/e8a1e08eef5f62e0891355853b57e20055953269))
+
+
+### Bug Fixes
+
+* **plugins:** resolve the fake's command against the caller's directory, and copy examples into the relay image build ([0249984](https://github.com/castwright/castwright/commit/024998423db8c3cd54039a4a4b0cf186b33d9314))
+
 ## [0.1.25](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.24...castwright-relay-v0.1.25) (2026-12-08)
 
 
