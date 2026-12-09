@@ -78,7 +78,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 
 ## Install
 
-Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a universal macOS tarball (Apple silicon and Intel) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
+Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a control-API-only macOS tarball (universal: Apple silicon and Intel) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
 
 ### Ubuntu
 
@@ -101,14 +101,14 @@ journalctl --user -u castwright-engine -f
 ### macOS
 
 ```bash
-gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal.tar.gz' --pattern SHA256SUMS
+gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal-control-only.tar.gz' --pattern SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
-tar -xzf castwright-engine-*-macos-universal.tar.gz
-sudo install -m 0755 castwright-engine-*-macos-universal/castwright-engine /usr/local/bin/
+tar -xzf castwright-engine-*-macos-universal-control-only.tar.gz
+sudo install -m 0755 castwright-engine-*-macos-universal-control-only/castwright-engine /usr/local/bin/
 castwright-engine --version
 ```
 
-The binary is signed with a Developer ID and notarized. The macOS engine runs the control API, platforms, plugins and overlay pages; sources and outputs (GStreamer) are Linux-only so far.
+**The macOS engine is control-API-only for now.** It runs the control API, platforms, plugins and overlay pages, so a desk or a Stream Deck can drive it. It can't capture cameras, screens or audio, mix, encode, stream, record or render browser sources: GStreamer and the CEF helper are Linux-only so far. #347 lists what's missing for a working Mac engine. The binary is signed with a Developer ID and notarized.
 
 ## Build it
 
