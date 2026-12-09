@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -21,6 +21,7 @@ use gstreamer_allocators::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
+use super::transport::{Channel, Memory, SharedMemory, Socket};
 use super::wire::{self, Header, Kind, MAX_MESSAGE, Message};
 use crate::frames::{FrameHook, FrameSource, Mailbox};
 use crate::window_capture::TokenStore;
@@ -42,103 +43,7 @@ const SILENT_AFTER: Duration = Duration::from_secs(5);
 const MAX_IDS: usize = 64;
 
 // ---------------------------------------------------------------------------------------------
-// The socket
-
-fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut sv = [0; 2];
-    // SAFETY: `sv` has room for the two fds socketpair writes.
-    let r = unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            sv.as_mut_ptr(),
-        )
-    };
-    if r != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: socketpair succeeded, so both fds are open and ours alone.
-    Ok(unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) })
-}
-
-fn send(sock: BorrowedFd, m: &Message, fd: Option<BorrowedFd>) -> io::Result<()> {
-    let bytes = m.encode();
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut libc::c_void,
-        iov_len: bytes.len(),
-    };
-    let mut cbuf = [0u64; 4];
-    // SAFETY: a zeroed msghdr is a valid empty one; every pointer set below outlives the call.
-    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-    hdr.msg_iov = &mut iov;
-    hdr.msg_iovlen = 1;
-    if let Some(fd) = fd {
-        // SAFETY: `cbuf` (32 bytes, 8-aligned) holds one SCM_RIGHTS header and one fd.
-        unsafe {
-            hdr.msg_control = cbuf.as_mut_ptr().cast();
-            hdr.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as usize;
-            let c = libc::CMSG_FIRSTHDR(&hdr);
-            (*c).cmsg_level = libc::SOL_SOCKET;
-            (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd.as_raw_fd());
-        }
-    }
-    // SAFETY: `hdr` describes valid buffers for the duration of the call.
-    let r = unsafe { libc::sendmsg(sock.as_raw_fd(), &hdr, libc::MSG_NOSIGNAL) };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// One message and the fd that came with it; `Ok(None)` once the other side has gone.
-fn recv(sock: BorrowedFd, buf: &mut [u8]) -> io::Result<Option<(Message, Option<OwnedFd>)>> {
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast(),
-        iov_len: buf.len(),
-    };
-    let mut cbuf = [0u64; 4];
-    // SAFETY: as in `send`.
-    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-    hdr.msg_iov = &mut iov;
-    hdr.msg_iovlen = 1;
-    hdr.msg_control = cbuf.as_mut_ptr().cast();
-    hdr.msg_controllen = size_of_val(&cbuf);
-    let n = loop {
-        // SAFETY: `hdr` describes `buf` and `cbuf`, both live for the call.
-        let r = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
-        if r >= 0 {
-            break r as usize;
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    };
-    if n == 0 {
-        return Ok(None);
-    }
-    let mut fd = None;
-    // SAFETY: the kernel filled the control buffer; an SCM_RIGHTS entry holds an fd now ours.
-    unsafe {
-        let c = libc::CMSG_FIRSTHDR(&hdr);
-        if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS
-        {
-            let raw = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>());
-            fd = Some(OwnedFd::from_raw_fd(raw));
-        }
-    }
-    if hdr.msg_flags & libc::MSG_TRUNC != 0 {
-        return Err(io::Error::other(format!(
-            "a message longer than {} bytes",
-            buf.len()
-        )));
-    }
-    let m = Message::decode(&buf[..n]).map_err(io::Error::other)?;
-    Ok(Some((m, fd)))
-}
+// Helpers
 
 fn now_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -159,58 +64,12 @@ fn inode(fd: BorrowedFd) -> io::Result<u64> {
     Ok(st.st_ino)
 }
 
-/// A shared mapping of a memfd, unmapped on drop.
-struct Mapping {
-    base: *mut u8,
-    len: usize,
-}
-
-// SAFETY: the mapping is plain shared memory; who writes which slot when is the ring
-// protocol's business (the host writes only slots the engine has released).
-unsafe impl Send for Mapping {}
-unsafe impl Sync for Mapping {}
-
-impl Mapping {
-    fn new(fd: BorrowedFd, len: usize, writable: bool) -> io::Result<Self> {
-        let prot = if writable {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
-        // SAFETY: mapping `len` bytes of an fd we hold; the result is checked.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                prot,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            base: base.cast(),
-            len,
-        })
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: `base`/`len` are the mapping made in `new`, unmapped once.
-        unsafe { libc::munmap(self.base.cast(), self.len) };
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The host
 
 /// The host's ring: a memfd of `RING_SLOTS` slots, sent to the engine once.
 struct Ring {
-    map: Mapping,
+    map: Memory,
     slot: usize,
     generation: u64,
 }
@@ -232,7 +91,7 @@ struct Sending {
 }
 
 struct Sender {
-    sock: Arc<OwnedFd>,
+    sock: Arc<Socket>,
     st: Mutex<Sending>,
 }
 
@@ -248,7 +107,7 @@ impl Sender {
     }
 
     fn try_send(&self, sample: gst::Sample) -> io::Result<()> {
-        let sock = self.sock.as_fd();
+        let sock = &*self.sock;
         let (Some(buf), Some(caps)) = (sample.buffer(), sample.caps()) else {
             return Ok(());
         };
@@ -260,11 +119,7 @@ impl Sender {
         }
         let mut st = self.st.lock().unwrap();
         if st.caps.as_ref().is_none_or(|c| c.as_ref() != caps) {
-            send(
-                sock,
-                &Message::with_payload(Kind::Caps, caps.to_string()),
-                None,
-            )?;
+            sock.send(&Message::with_payload(Kind::Caps, caps.to_string()), None)?;
             st.caps = Some(caps.to_owned());
         }
         st.seq += 1;
@@ -293,7 +148,7 @@ impl Sender {
     }
 
     /// Sound in the mixer's format, cut to fit a message.
-    fn send_audio(&self, sock: BorrowedFd, buf: &gst::BufferRef) -> io::Result<()> {
+    fn send_audio(&self, sock: &Socket, buf: &gst::BufferRef) -> io::Result<()> {
         let map = buf
             .map_readable()
             .map_err(|_| io::Error::other("couldn't map a sound buffer"))?;
@@ -303,14 +158,14 @@ impl Sender {
         for chunk in map.chunks(most) {
             let mut m = Message::with_payload(Kind::Audio, chunk);
             m.header.t_ready = t_ready;
-            send(sock, &m, None)?;
+            sock.send(&m, None)?;
         }
         Ok(())
     }
 
     fn send_dmabuf(
         &self,
-        sock: BorrowedFd,
+        sock: &Socket,
         st: &mut Sending,
         sample: &gst::Sample,
         buf: &gst::BufferRef,
@@ -349,14 +204,14 @@ impl Sender {
         };
         h.id = id;
         h.size = mem.size() as u64;
-        send(sock, &Message::new(h), new.then_some(fd))?;
+        sock.send(&Message::new(h), new.then_some(fd))?;
         st.held.insert(id, sample.clone());
         Ok(())
     }
 
     fn send_slot(
         &self,
-        sock: BorrowedFd,
+        sock: &Socket,
         st: &mut Sending,
         buf: &gst::BufferRef,
         caps: &gst::CapsRef,
@@ -393,7 +248,7 @@ impl Sender {
         unsafe {
             std::ptr::copy_nonoverlapping(
                 map.as_ptr(),
-                ring.map.base.add(slot as usize * ring.slot),
+                ring.map.as_ptr().add(slot as usize * ring.slot),
                 n,
             );
         }
@@ -401,30 +256,19 @@ impl Sender {
         h.id = slot;
         h.seq = ring.generation;
         h.size = n as u64;
-        send(sock, &Message::new(h), None)?;
+        sock.send(&Message::new(h), None)?;
         st.slots.insert(slot);
         Ok(())
     }
 
-    fn new_ring(&self, sock: BorrowedFd, slot: usize, generation: u64) -> io::Result<Ring> {
-        // SAFETY: a nul-terminated name; the result is checked.
-        let fd = unsafe { libc::memfd_create(c"castwright-frames".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: memfd_create returned a fresh fd.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    fn new_ring(&self, sock: &Socket, slot: usize, generation: u64) -> io::Result<Ring> {
         let len = slot * RING_SLOTS as usize;
-        // SAFETY: sizing a memfd we own.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let map = Mapping::new(fd.as_fd(), len, true)?;
+        let (fd, map) = Memory::create(len)?;
         let mut h = Header::new(Kind::Ring);
         h.id = RING_SLOTS;
         h.seq = generation;
         h.size = slot as u64;
-        send(sock, &Message::new(h), Some(fd.as_fd()))?;
+        sock.send(&Message::new(h), Some(fd.as_fd()))?;
         Ok(Ring {
             map,
             slot,
@@ -456,22 +300,18 @@ impl Sender {
 /// engine goes, 2 when the host couldn't start at all.
 pub fn serve() -> i32 {
     // SAFETY: the engine starts hosts with the socket on fd 3, and nothing else here owns it.
-    let sock = Arc::new(unsafe { OwnedFd::from_raw_fd(HOST_FD) });
+    let sock = Arc::new(unsafe { Socket::from_raw_fd(HOST_FD) });
     // Not PR_SET_PDEATHSIG: that fires when the engine *thread* that started us ends, and the
     // supervisor starts units from threads that come and go.
     // SAFETY: getppid can't fail.
     let engine = unsafe { libc::getppid() };
     let fail = |why: String| {
-        let _ = send(
-            sock.as_fd(),
-            &wire::status(&UnitHealth::Failed(why.clone())),
-            None,
-        );
+        let _ = sock.send(&wire::status(&UnitHealth::Failed(why.clone())), None);
         eprintln!("source host: {why}");
         2
     };
     let mut buf = vec![0; MAX_MESSAGE];
-    let cfg = match recv(sock.as_fd(), &mut buf) {
+    let cfg = match sock.recv(&mut buf) {
         Ok(Some((m, _))) if m.header.kind == Kind::Config => m,
         Ok(Some(_)) => return fail("the engine's first message wasn't the source".into()),
         Ok(None) => return 0,
@@ -522,7 +362,7 @@ pub fn serve() -> i32 {
             .spawn(move || {
                 let mut buf = vec![0; MAX_MESSAGE];
                 loop {
-                    match recv(sock.as_fd(), &mut buf) {
+                    match sock.recv(&mut buf) {
                         Ok(Some((m, _))) => sender.release(&m),
                         Ok(None) | Err(_) => std::process::exit(0),
                     }
@@ -531,7 +371,7 @@ pub fn serve() -> i32 {
             .expect("spawn the release thread");
     }
     let report = |h: &UnitHealth| {
-        if send(sock.as_fd(), &wire::status(h), None).is_err() {
+        if sock.send(&wire::status(h), None).is_err() {
             std::process::exit(0);
         }
     };
@@ -588,7 +428,7 @@ fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec
 /// A window capture's restore token in a host: the engine's saved one to start with, and any
 /// new one sent back for the engine to keep.
 struct HostTokens {
-    sock: Arc<OwnedFd>,
+    sock: Arc<Socket>,
     token: Mutex<Option<String>>,
 }
 
@@ -598,11 +438,9 @@ impl crate::window_capture::TokenStore for HostTokens {
     }
     fn save(&self, _key: &str, token: &str) {
         *self.token.lock().unwrap() = Some(token.into());
-        let _ = send(
-            self.sock.as_fd(),
-            &Message::with_payload(Kind::Token, token),
-            None,
-        );
+        let _ = self
+            .sock
+            .send(&Message::with_payload(Kind::Token, token), None);
     }
 }
 
@@ -611,7 +449,7 @@ impl crate::window_capture::TokenStore for HostTokens {
 
 /// Lets a frame go when the last thing holding it does.
 struct Release {
-    sock: Arc<OwnedFd>,
+    sock: Arc<Socket>,
     kind: Kind,
     id: u32,
     generation: u64,
@@ -623,7 +461,7 @@ impl Drop for Release {
         h.id = self.id;
         h.seq = self.generation;
         // A host that has gone has nothing to release.
-        let _ = send(self.sock.as_fd(), &Message::new(h), None);
+        let _ = self.sock.send(&Message::new(h), None);
     }
 }
 
@@ -641,7 +479,7 @@ impl AsRef<[u8]> for Token {
 
 /// One slot of the host's ring, as a buffer's memory. Releases the slot when dropped.
 struct SlotView {
-    map: Arc<Mapping>,
+    map: Arc<Memory>,
     at: usize,
     len: usize,
     _release: Release,
@@ -651,7 +489,7 @@ impl AsRef<[u8]> for SlotView {
     fn as_ref(&self) -> &[u8] {
         // SAFETY: `at..at + len` lies inside the mapping (checked when the slot arrived), which
         // `map` keeps alive, and the host doesn't write the slot until we release it.
-        unsafe { std::slice::from_raw_parts(self.map.base.add(self.at), self.len) }
+        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.at), self.len) }
     }
 }
 
@@ -673,7 +511,7 @@ pub struct HostUnit {
     mailbox: Mailbox,
     tokens: Arc<dyn TokenStore>,
     child: Option<Child>,
-    sock: Option<Arc<OwnedFd>>,
+    sock: Option<Arc<Socket>>,
     reader: Option<JoinHandle<()>>,
     /// Feeds the source's sound into the mixer's channel for it.
     audio: Option<gst::Pipeline>,
@@ -735,7 +573,7 @@ impl HostUnit {
     }
 
     fn spawn(&mut self) -> Result<(), String> {
-        let (ours, theirs) = socketpair().map_err(|e| format!("socket: {e}"))?;
+        let (ours, theirs) = Socket::pair().map_err(|e| format!("socket: {e}"))?;
         let theirs_raw = theirs.as_raw_fd();
         let mut cmd = Command::new(&self.program);
         // The source's id last, so `ps` says which source each host runs.
@@ -765,11 +603,7 @@ impl HostUnit {
             self.caps,
             self.tokens.load(self.source.id.as_str()),
         )?;
-        if let Err(e) = send(
-            sock.as_fd(),
-            &Message::with_payload(Kind::Config, payload),
-            None,
-        ) {
+        if let Err(e) = sock.send(&Message::with_payload(Kind::Config, payload), None) {
             let mut child = child;
             let _ = child.kill();
             let _ = child.wait();
@@ -858,8 +692,8 @@ impl Unit for HostUnit {
 
     fn stop(&mut self) {
         if let Some(sock) = self.sock.take() {
-            // SAFETY: shutting down a socket we hold; the host sees end-of-file and exits.
-            unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            // The host sees end-of-file and exits.
+            sock.shutdown();
         }
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -919,7 +753,7 @@ impl Drop for HostUnit {
 
 /// The engine's end of one host's socket: frames into the mailbox, status into `heard`.
 struct Reader {
-    sock: Arc<OwnedFd>,
+    sock: Arc<Socket>,
     mailbox: Mailbox,
     heard: Arc<Mutex<Heard>>,
     id: String,
@@ -932,11 +766,11 @@ impl Reader {
         let mut buf = vec![0; MAX_MESSAGE];
         let mut caps: Option<gst::Caps> = None;
         let mut buffers: HashMap<u32, OwnedFd> = HashMap::new();
-        let mut ring: Option<(Arc<Mapping>, usize, u64)> = None;
+        let mut ring: Option<(Arc<Memory>, usize, u64)> = None;
         let alloc = gst_alloc::DmaBufAllocator::new();
         let mut warned = false;
         loop {
-            let (m, fd) = match recv(self.sock.as_fd(), &mut buf) {
+            let (m, fd) = match self.sock.recv(&mut buf) {
                 Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(e) => {
@@ -976,7 +810,7 @@ impl Reader {
                     ring = fd.and_then(|fd| {
                         let slot = h.size as usize;
                         let len = slot.checked_mul(h.id as usize)?;
-                        Mapping::new(fd.as_fd(), len, false)
+                        Memory::map(fd.as_fd(), len, false)
                             .ok()
                             .map(|map| (Arc::new(map), slot, h.seq))
                     });
@@ -1051,13 +885,13 @@ impl Reader {
     fn slot_frame(
         &self,
         h: &Header,
-        ring: Option<&(Arc<Mapping>, usize, u64)>,
+        ring: Option<&(Arc<Memory>, usize, u64)>,
     ) -> Result<gst::Buffer, String> {
         let release = self.release(Kind::ReleaseSlot, h.id, h.seq);
         let (map, slot, generation) = ring.ok_or("a frame before its ring")?;
         let at = *slot * h.id as usize;
         let len = h.size as usize;
-        if *generation != h.seq || len > *slot || at + len > map.len {
+        if *generation != h.seq || len > *slot || at + len > map.len() {
             return Err("a frame outside its ring".into());
         }
         let mut buffer = gst::Buffer::from_slice(SlotView {
