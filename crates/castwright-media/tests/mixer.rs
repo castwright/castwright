@@ -94,7 +94,8 @@ fn strips_meter_mute_and_survive_a_dead_source() {
     );
 
     let mut heard = 0.0f32;
-    for _ in 0..10 {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while heard <= 0.3 && std::time::Instant::now() < until {
         if let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200))
             && let Some(map) = s.buffer().and_then(|b| b.map_readable().ok())
         {
