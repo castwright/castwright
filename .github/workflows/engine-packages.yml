@@ -1,0 +1,219 @@
+name: engine packages
+
+# Installable engine builds for a release (`vX.Y.Z`): a .deb for Ubuntu 26.04 amd64 and a
+# universal (arm64 + x86_64) macOS tarball, attached to the release with SHA256SUMS.
+# release-please.yml dispatches this on every engine release (its tag is pushed with the
+# workflow token, which starts no workflows). Run it by hand with a tag to build an older
+# release: the source comes from the tag, the packaging scripts from this workflow's commit.
+# Pull requests that touch packaging build both, sign nothing and publish nothing.
+on:
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/engine-packages.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Engine release tag to build and attach, e.g. v0.1.28"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-packages-${{ inputs.tag || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SRC_REF: ${{ inputs.tag || github.sha }}
+
+jobs:
+  deb:
+    name: .deb (Ubuntu 26.04 amd64)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SRC_REF }}
+      - uses: actions/checkout@v7
+        with:
+          path: .pkg
+      - name: Build and packaging dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential pkg-config cmake ninja-build dpkg-dev file \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 \
+            libxcomposite1 libxdamage1 libxrandr2 libxfixes3 libxext6 libx11-6 libxcb1 \
+            libxkbcommon0 libgbm1 libdrm2 libpango-1.0-0 libcairo2 libasound2t64 libdbus-1-3 \
+            libexpat1 libglib2.0-0t64
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: engine-deb
+      - name: Build the engine and the browser helper
+        run: cargo build --release --locked -p castwright-engine -p castwright-browser
+      - name: Build the .deb
+        env:
+          CASTWRIGHT_SRC: ${{ github.workspace }}
+        run: .pkg/packaging/linux/build-deb.sh target/release dist
+      - name: Install it and start the engine from /usr/bin
+        run: |
+          sudo apt-get install -y -q ./dist/castwright-engine_*.deb
+          dpkg -L castwright-engine | grep -E '^/usr/(bin|lib/systemd)'
+          test -L /usr/bin/castwright-engine
+          for b in castwright-engine castwright-browser; do
+            if ldd "/usr/lib/castwright/$b" | grep "not found"; then exit 1; fi
+          done
+          # --version arrived after v0.1.28.
+          if grep -q '"--version"' crates/castwright-engine/src/main.rs; then
+            /usr/bin/castwright-engine --version | tee version.txt
+            grep -qx "castwright-engine $(dpkg-query -W -f '${Version}' castwright-engine)" version.txt
+          fi
+          systemd-analyze verify --user /usr/lib/systemd/user/castwright-engine.service || true
+          CASTWRIGHT_PLATFORMS=off CASTWRIGHT_OBS_BIND=off CASTWRIGHT_BIND=127.0.0.1:4466 \
+            /usr/bin/castwright-engine > engine.log 2>&1 &
+          pid=$!
+          for _ in $(seq 1 50); do curl -sf localhost:4466/health && break; sleep 0.2; done
+          curl -sf localhost:4466/health | grep -q '"status":"ok"' || { cat engine.log; exit 1; }
+          kill -INT "$pid"
+          wait "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  macos:
+    name: macOS engine (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, arch: arm64 }
+          # Built and run on an Intel runner: never under Rosetta.
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SRC_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: engine-macos-${{ matrix.arch }}
+      - name: Build
+        run: cargo build --release --locked -p castwright-engine
+      - name: It runs here
+        run: |
+          bin=target/release/castwright-engine
+          file "$bin"
+          lipo "$bin" -verify_arch "${{ matrix.arch }}"
+          if grep -q '"--version"' crates/castwright-engine/src/main.rs; then "$bin" --version; fi
+          CASTWRIGHT_PLATFORMS=off CASTWRIGHT_OBS_BIND=off CASTWRIGHT_BIND=127.0.0.1:4466 "$bin" > engine.log 2>&1 &
+          pid=$!
+          for _ in $(seq 1 50); do curl -sf localhost:4466/health && break; sleep 0.2; done
+          curl -sf localhost:4466/health | grep -q '"status":"ok"' || { cat engine.log; exit 1; }
+          kill -INT "$pid"
+          wait "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-macos-${{ matrix.arch }}
+          path: target/release/castwright-engine
+          if-no-files-found: error
+
+  macos-universal:
+    name: macOS universal tarball
+    needs: macos
+    runs-on: macos-latest
+    env:
+      # Booleans as strings: a step's `if` can't read secrets. Never on a pull request, so a
+      # PR's code never runs with the certificate.
+      SIGNING: ${{ github.event_name != 'pull_request' && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SRC_REF }}
+      - uses: actions/checkout@v7
+        with:
+          path: .pkg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: engine-macos-*
+          path: bins
+      - name: Import the Developer ID certificate
+        id: cert
+        if: env.SIGNING == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass=$(uuidgen)
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          (umask 077 && printf '%s' "$APPLE_CERTIFICATE" | tr -d ' \r\n' | base64 --decode > "$RUNNER_TEMP/cert.p12")
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
+          # shellcheck disable=SC2046 # one keychain path per word
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$identity" ]; then echo "No Developer ID Application identity in APPLE_CERTIFICATE"; exit 1; fi
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+      - name: Universal binary, signed and notarized, in a tarball
+        env:
+          CASTWRIGHT_SRC: ${{ github.workspace }}
+          IDENTITY: ${{ steps.cert.outputs.identity }}
+          APPLE_API_KEY: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY_P8: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY_P8 || '' }}
+        run: |
+          .pkg/packaging/macos/build-tarball.sh bins/engine-macos-arm64/castwright-engine \
+            bins/engine-macos-x86_64/castwright-engine dist
+      - name: The arm64 slice runs (the Intel one ran on the Intel runner)
+        run: |
+          d=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$d"
+          bin=$(find "$d" -name castwright-engine -type f)
+          lipo -archs "$bin"
+          codesign -dv "$bin" 2>&1 | grep -E "^(Authority|TeamIdentifier|Signature)" || true
+          if grep -q '"--version"' crates/castwright-engine/src/main.rs; then "$bin" --version; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-macos-universal
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: attach to the release
+    needs: [deb, macos-universal]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-deb
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-macos-universal
+          path: dist
+      - name: Upload the packages and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cd dist
+          ls -l
+          files=(*.deb *.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" "${files[@]}" SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
