@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.28](https://github.com/castwright/castwright/compare/v0.1.27...v0.1.28) (2026-12-09)
+
+
+### Bug Fixes
+
+* **api:** let state:read tokens hear stream-type and the other state events ([9ac7028](https://github.com/castwright/castwright/commit/9ac7028a7719021d8abe6757d6ed3b9c95313089))
+* **api:** let state:read tokens hear stream-type and the other state events ([2590adc](https://github.com/castwright/castwright/commit/2590adc0bc958e606f7ddacecd434272fe9fcde8))
+
 ## [0.1.27](https://github.com/castwright/castwright/compare/v0.1.26...v0.1.27) (2026-12-09)
 
 
