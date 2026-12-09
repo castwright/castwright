@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.27](https://github.com/castwright/castwright/compare/v0.1.26...v0.1.27) (2026-12-09)
+
+
+### Features
+
+* **api:** plugins.* management, plugin.state, and plugin action calls ([589f685](https://github.com/castwright/castwright/commit/589f68577c62581c829c4de0830ede25462eb7b7))
+* **api:** plugins.* management, plugin.state, and plugin action calls ([69b2b2d](https://github.com/castwright/castwright/commit/69b2b2d4545db5b25d017b6debc2796304e57f5c))
+* **api:** run plugins.invoke beside the caller's socket ([22bb06a](https://github.com/castwright/castwright/commit/22bb06ad8b6c3357f453031326862bb12501e67a))
+* **deck:** Plugin action key, with an actions:invoke-only token ([30340fc](https://github.com/castwright/castwright/commit/30340fc097ecfd8b85c148547d177977695f6a7a))
+* **deck:** Plugin action key, with an actions:invoke-only token ([133b4f6](https://github.com/castwright/castwright/commit/133b4f6866d0ca0e851289d75d3bb40a55d727d0))
+* **engine:** plugin supervisor for managed and attached plugins, with plugin.hello and restart ([b245d0e](https://github.com/castwright/castwright/commit/b245d0ef3db3d4b823f083e820630e43d80a8732))
+* **media:** plugin:// URLs for browser sources and docks ([d2d0737](https://github.com/castwright/castwright/commit/d2d0737371202d8f542d6f879a6a7f2c66cc7ea3))
+* **media:** plugin:// URLs for browser sources, catalog plugin sources, OBS import mapping ([fa92e03](https://github.com/castwright/castwright/commit/fa92e03e5fe979f140fa756879cd19e0fa63c3f5))
+
+
+### Bug Fixes
+
+* **api:** give [#328](https://github.com/castwright/castwright/issues/328)'s test Connected the actions field from [#329](https://github.com/castwright/castwright/issues/329) ([8ec4c66](https://github.com/castwright/castwright/commit/8ec4c6641b32a768677f0235b05854b8a7741d17))
+* **engine:** look up a bare plugin command in the plugin's folder first ([0381bfd](https://github.com/castwright/castwright/commit/0381bfd2776609cf48a3e83cdc03ab7b860de9c4))
+* **engine:** look up a bare plugin command in the plugin's folder first ([ae7cab4](https://github.com/castwright/castwright/commit/ae7cab432f2a72e9ea4e7fc4778086a60975ba9a))
+
 ## [0.1.26](https://github.com/castwright/castwright/compare/v0.1.25...v0.1.26) (2026-12-08)
 
 
