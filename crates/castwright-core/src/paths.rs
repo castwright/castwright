@@ -212,12 +212,16 @@ mod tests {
 
     #[test]
     fn macos_honours_an_absolute_xdg_state_home() {
-        let env = |k: &str| (k == "XDG_STATE_HOME").then(|| p("/tmp/state"));
+        // Absolute on the host running the test: `/tmp` isn't, on Windows.
+        let root = if cfg!(windows) {
+            p(r"C:\tmp")
+        } else {
+            p("/tmp")
+        };
+        let state = root.join("state");
+        let env = |k: &str| (k == "XDG_STATE_HOME").then(|| state.clone());
         let b = Bases::for_os(Os::MacOs, env, mac_dirs());
-        assert_eq!(
-            b.state_dir_with(|_| false),
-            Some(p("/tmp/state/castwright"))
-        );
+        assert_eq!(b.state_dir_with(|_| false), Some(state.join("castwright")));
         let env = |k: &str| (k == "XDG_STATE_HOME").then(|| p("relative"));
         let b = Bases::for_os(Os::MacOs, env, mac_dirs());
         assert_eq!(
