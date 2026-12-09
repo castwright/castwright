@@ -1133,7 +1133,7 @@ name = "duplexchat"
 version = "1.4.0"
 api = "1"
 licence = "MIT"
-homepage = "https://github.com/IamMrCupp/duplexchat"
+homepage = "https://github.com/castwright/duplexchat"
 permissions = ["chat:publish", "events:publish:twitch", "state:read", "actions:provide",
                "sources:provide", "docks:provide"]
 
