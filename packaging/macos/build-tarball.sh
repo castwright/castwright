@@ -4,8 +4,9 @@
 #   packaging/macos/build-tarball.sh <arm64 castwright-engine> <x86_64 castwright-engine> [dist]
 #
 # IDENTITY: a Developer ID Application identity in the keychain, or unset for an ad-hoc
-# signature. The macOS engine has no GStreamer media yet (sources and outputs are Linux-only
-# for now): it runs the control API, platforms, plugins and the overlay pages.
+# signature. The macOS engine has no media plane yet: no GStreamer, no browser-source helper,
+# no capture, mixing, encoding or output. It runs the control API, platforms, plugins and the
+# overlay pages, so the tarball's name says "control-only" (castwright/castwright#347).
 set -euo pipefail
 
 arm=${1:?usage: build-tarball.sh ARM64_BIN X86_64_BIN [dist]}
@@ -16,7 +17,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 # there and runs these scripts from a newer commit.
 src=${CASTWRIGHT_SRC:-$repo}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$src/Cargo.toml" | head -1)
-name="castwright-engine-$version-macos-universal"
+name="castwright-engine-$version-macos-universal-control-only"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dir="$stage/$name"
@@ -67,6 +68,12 @@ fi
 cp "$src/LICENSE" "$src/LICENSE-NDI-EXCEPTION.md" "$dir/"
 cat > "$dir/README.txt" <<TXT
 Castwright engine $version for macOS (universal: Apple silicon and Intel)
+
+CONTROL API ONLY. This build can't capture cameras, screens or audio, mix, encode, stream,
+record or render browser sources: the media plane (GStreamer, CEF) is Linux-only so far.
+It runs the control API, the platform connections (Twitch, YouTube), plugins and the
+overlay pages, so a desk or Stream Deck can talk to it. A working macOS engine is
+tracked in https://github.com/castwright/castwright/issues/347.
 
   sudo install -m 0755 castwright-engine /usr/local/bin/
   castwright-engine --version
