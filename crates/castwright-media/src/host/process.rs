@@ -569,6 +569,7 @@ fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps, Option<String>), S
             va: flag("va"),
             va_jpeg: flag("va_jpeg"),
             dmabuf: flag("dmabuf"),
+            videotoolbox: flag("videotoolbox"),
         },
         v["token"].as_str().map(String::from),
     ))
@@ -580,6 +581,7 @@ fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec
         "va": caps.va,
         "va_jpeg": caps.va_jpeg,
         "dmabuf": caps.dmabuf,
+        "videotoolbox": caps.videotoolbox,
         "token": token,
     }))
     .map_err(|e| e.to_string())
