@@ -355,6 +355,24 @@ async fn gone(pid: u64) {
     let _ = pid;
 }
 
+/// The `plugin.shutdown` data the plugin saved. Waits for the file: `gone` can't wait for the
+/// process on Windows, so the plugin may still be writing it.
+async fn shutdown_sent(dir: &Path) -> Value {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(s) = std::fs::read_to_string(dir.join("shutdown"))
+            && let Ok(v) = serde_json::from_str(&s)
+        {
+            return v;
+        }
+        assert!(
+            Instant::now() < end,
+            "the plugin never saved plugin.shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn exists(p: &Path) -> bool {
     std::fs::metadata(p).is_ok()
 }
@@ -400,9 +418,7 @@ async fn a_managed_plugin_starts_says_hello_and_stops_cleanly() {
 
     let took = e.stop_all().await;
     assert!(took < GRACE * 2, "it left when asked: {took:?}");
-    let bye: Value =
-        serde_json::from_str(&std::fs::read_to_string(e.plugin_dir().join("shutdown")).unwrap())
-            .unwrap();
+    let bye = shutdown_sent(&e.plugin_dir()).await;
     assert_eq!(
         bye,
         json!({"reason": "engine-exit", "grace_ms": GRACE.as_millis() as u64})
@@ -509,9 +525,7 @@ async fn disabling_it_in_a_rescan_stops_it() {
     e.until("needs-approval", |s, _| s == State::NeedsApproval)
         .await;
     gone(pid).await;
-    let bye: Value =
-        serde_json::from_str(&std::fs::read_to_string(e.plugin_dir().join("shutdown")).unwrap())
-            .unwrap();
+    let bye = shutdown_sent(&e.plugin_dir()).await;
     assert_eq!(bye["reason"], "disabled");
     e.stop_all().await;
 }
