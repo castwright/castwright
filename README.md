@@ -76,15 +76,51 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 
 **Platforms:** Linux (KDE Plasma Wayland) first, then macOS (Apple Silicon and Intel). Windows comes later, as its own phase.
 
+## Install
+
+Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a universal macOS tarball (Apple silicon and Intel) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
+
+### Ubuntu
+
+```bash
+gh release download --repo castwright/castwright --pattern 'castwright-engine_*_amd64.deb' --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+sudo apt install ./castwright-engine_*_amd64.deb
+castwright-engine --version
+```
+
+apt pulls in the GStreamer plugins (VA-API is in `gstreamer1.0-plugins-extra` on 26.04), PipeWire and the Vulkan driver. The engine and the CEF browser-source helper live in `/usr/lib/castwright`, with `/usr/bin/castwright-engine` pointing there.
+
+To run the engine as a service, put your config at `~/.config/castwright/castwright.toml` and turn on the user unit. It isn't on after install. Extra variables (`CASTWRIGHT_BIND`, `CASTWRIGHT_PLATFORMS`, …) go in `~/.config/castwright/engine.env`, one `NAME=value` a line.
+
+```bash
+systemctl --user enable --now castwright-engine
+journalctl --user -u castwright-engine -f
+```
+
+### macOS
+
+```bash
+gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal.tar.gz' --pattern SHA256SUMS
+shasum -a 256 --check --ignore-missing SHA256SUMS
+tar -xzf castwright-engine-*-macos-universal.tar.gz
+sudo install -m 0755 castwright-engine-*-macos-universal/castwright-engine /usr/local/bin/
+castwright-engine --version
+```
+
+The binary is signed with a Developer ID and notarized. The macOS engine runs the control API, platforms, plugins and overlay pages; sources and outputs (GStreamer) are Linux-only so far.
+
 ## Build it
 
-The booth has installers — a `.dmg` for macOS and a `.deb` for Ubuntu — on its [releases page](https://github.com/castwright/booth/releases). There are no prebuilt engine binaries yet, so build the engine from source. You need Rust (stable) and GStreamer's development packages. On Debian or Ubuntu:
+You need Rust (stable) and GStreamer's development packages. On Debian or Ubuntu:
 
 ```bash
 sudo apt install pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 cargo build --release -p castwright-engine
 ```
+
+`packaging/linux/build-deb.sh` and `packaging/macos/build-tarball.sh` make the release packages from a build; `.github/workflows/engine-packages.yml` runs them for each release.
 
 Hardware encode wants your GPU's VA-API (Linux) or VideoToolbox (macOS) plugins. The compositor needs a Vulkan or Metal driver. If a config has scenes to draw and there is no driver, the engine refuses to start and tells you which one to install.
 
