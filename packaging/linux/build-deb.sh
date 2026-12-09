@@ -53,15 +53,23 @@ fi
 echo "CEF runtime from $cefdir"
 shopt -s nullglob
 cef=0
-for f in "$cefdir"/libcef.so "$cefdir"/libEGL.so "$cefdir"/libGLESv2.so \
-  "$cefdir"/libvk_swiftshader.so "$cefdir"/libvulkan.so.1 "$cefdir"/vk_swiftshader_icd.json \
-  "$cefdir"/*.pak "$cefdir"/icudtl.dat "$cefdir"/*snapshot*.bin; do
-  install -m 0644 "$f" "$lib/"
+# Whatever this CEF build ships (158 has no libEGL/libGLESv2; others do), minus
+# archive.json, which describes the download.
+for f in "$cefdir"/*.so "$cefdir"/*.so.* "$cefdir"/*.pak "$cefdir"/*.dat "$cefdir"/*.bin \
+  "$cefdir"/vk_swiftshader_icd.json "$cefdir"/chrome_crashpad_handler; do
+  [[ -f "$f" ]] || continue
+  case $(basename "$f") in libcastwright*) continue ;; esac
+  mode=0644
+  [[ $(basename "$f") == chrome_crashpad_handler ]] && mode=0755
+  install -m "$mode" "$f" "$lib/"
   cef=$((cef + 1))
 done
 for f in "$cefdir"/locales/*.pak; do install -m 0644 "$f" "$lib/locales/"; done
 [[ -f "$lib/libcef.so" ]] || { echo "no libcef.so in $release: build castwright-browser first"; exit 1; }
-[[ -f "$lib/icudtl.dat" ]] || { echo "no icudtl.dat in $release"; exit 1; }
+for need in libcef.so icudtl.dat resources.pak; do
+  [[ -f "$lib/$need" ]] || { echo "no $need in $cefdir"; exit 1; }
+done
+ls -l "$lib"
 chmod 0755 "$lib"/*.so*
 strip --strip-unneeded "$lib/libcef.so"
 echo "CEF runtime: $cef files, $(ls "$lib/locales" | wc -l) locales"
