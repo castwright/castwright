@@ -23,6 +23,8 @@ dir="$stage/$name"
 mkdir -p "$dir" "$dist"
 
 lipo -create "$arm" "$intel" -output "$dir/castwright-engine"
+# Artifacts passed between CI jobs lose the exec bit.
+chmod 0755 "$dir/castwright-engine"
 lipo -archs "$dir/castwright-engine"
 lipo "$dir/castwright-engine" -verify_arch arm64 x86_64
 strip -x "$dir/castwright-engine" 2>/dev/null || true
