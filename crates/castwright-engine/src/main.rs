@@ -31,6 +31,11 @@ fn main() {
 }
 
 fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything reads the environment or a keyring: packaging checks run this.
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("castwright-engine {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // Where platform sign-ins live (#276), settled before anything reads one.
     castwright_engine::secrets::use_sign_ins(castwright_engine::secrets::SignIns::from_env()?);
     let args: Vec<String> = std::env::args().skip(1).collect();
