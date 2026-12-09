@@ -120,42 +120,47 @@ impl EncodeLag {
     }
 }
 
-/// The encoder element an encode uses, and whether it runs on the GPU's encode block.
+/// The encoder element an encode uses: this OS's hardware encoder when [`MediaCaps`] found
+/// its encode block, else software ([`crate::elements`]).
 pub fn encoder_element(codec: Codec, caps: MediaCaps) -> &'static str {
-    match (codec, caps.va) {
-        (Codec::H264, true) => "vah264enc",
-        (Codec::H264, false) => "x264enc",
-        (Codec::Hevc, true) => "vah265enc",
-        (Codec::Hevc, false) => "x265enc",
-    }
+    crate::elements::video_encoder(codec, caps).0
 }
 
 fn program_audio() -> String {
     format!(
         "interaudiosrc channel={PROGRAM_AUDIO_CHANNEL} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
-         ! avenc_aac bitrate=160000 ! aacparse ! queue max-size-time=1000000000"
+         ! {} bitrate=160000 ! aacparse ! queue max-size-time=1000000000",
+        crate::elements::current().aac
     )
 }
 
 fn video_encoder(spec: &EncoderSpec, caps: MediaCaps) -> String {
+    use crate::elements::Accel;
     let gop = spec.fps * 2; // 2 s keyframes: what Twitch and YouTube ask for
-    match (spec.codec, caps.va) {
+    let kbps = spec.bitrate_kbps;
+    let (enc, accel) = crate::elements::video_encoder(spec.codec, caps);
+    let parse = match spec.codec {
+        Codec::H264 => "h264parse",
+        Codec::Hevc => "h265parse",
+    };
+    match (accel, spec.codec) {
         // b-frames=0: Phase 0 R5a measured 720p60 at ~100 fps on Vega 8 without them.
-        (Codec::H264, true) => format!(
-            "vah264enc bitrate={} rate-control=cbr key-int-max={gop} b-frames=0 ! h264parse",
-            spec.bitrate_kbps
+        (Some(Accel::Va), Codec::H264) => {
+            format!("{enc} bitrate={kbps} rate-control=cbr key-int-max={gop} b-frames=0 ! {parse}")
+        }
+        (Some(Accel::Va), Codec::Hevc) => {
+            format!("{enc} bitrate={kbps} rate-control=cbr key-int-max={gop} ! {parse}")
+        }
+        // Real-time, no B-frames (live ingest), keyframes on the same 2 s.
+        (Some(Accel::VideoToolbox), _) => format!(
+            "videoconvert ! {enc} bitrate={kbps} realtime=true allow-frame-reordering=false \
+             max-keyframe-interval={gop} ! {parse}"
         ),
-        (Codec::H264, false) => format!(
-            "videoconvert ! x264enc bitrate={} tune=zerolatency speed-preset=veryfast key-int-max={gop} ! h264parse",
-            spec.bitrate_kbps
+        (None, Codec::H264) => format!(
+            "videoconvert ! {enc} bitrate={kbps} tune=zerolatency speed-preset=veryfast key-int-max={gop} ! {parse}"
         ),
-        (Codec::Hevc, true) => format!(
-            "vah265enc bitrate={} rate-control=cbr key-int-max={gop} ! h265parse",
-            spec.bitrate_kbps
-        ),
-        (Codec::Hevc, false) => format!(
-            "videoconvert ! x265enc bitrate={} speed-preset=veryfast key-int-max={gop} ! h265parse",
-            spec.bitrate_kbps
+        (None, Codec::Hevc) => format!(
+            "videoconvert ! {enc} bitrate={kbps} speed-preset=veryfast key-int-max={gop} ! {parse}"
         ),
     }
 }
@@ -1216,6 +1221,7 @@ mod tests {
         va: true,
         va_jpeg: false,
         dmabuf: false,
+        videotoolbox: false,
     };
 
     #[test]
