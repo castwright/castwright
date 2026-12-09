@@ -149,6 +149,22 @@ fn managed(health: bool) -> String {
     )
 }
 
+/// A bare command name, which has to be found in the plugin's own folder (#332).
+const BARE: &str = if cfg!(windows) {
+    "cw-test-plugin.exe"
+} else {
+    "cw-test-plugin"
+};
+
+/// [`managed`], with the command given as a bare name.
+fn managed_bare() -> String {
+    let exe = std::env::current_exe().unwrap();
+    managed(false).replace(
+        &format!("{:?}", exe.to_string_lossy()),
+        &format!("'{BARE}'"),
+    )
+}
+
 const ATTACHED: &str = "id = 'echo'\nname = 'Echo'\nversion = '0.1.0'\napi = '1'\n\
                         permissions = ['state:read']\n";
 
@@ -159,6 +175,14 @@ async fn engine(name: &str, manifest: &str, mode: &str, extra: &str) -> Engine {
     std::fs::create_dir_all(plugins.join("echo")).unwrap();
     std::fs::write(plugins.join("echo").join(MANIFEST), manifest).unwrap();
     std::fs::write(plugins.join("echo").join("mode"), mode).unwrap();
+    if manifest.contains(&format!("command = '{BARE}'")) {
+        // The plugin's own copy of this test binary, beside its manifest (#332).
+        let exe = std::env::current_exe().unwrap();
+        let to = plugins.join("echo").join(BARE);
+        if std::fs::hard_link(&exe, &to).is_err() {
+            std::fs::copy(&exe, &to).unwrap();
+        }
+    }
     let extra: toml::Table = toml::from_str(&format!(
         "[plugins.echo]\nenabled = true\ngranted = ['state:read', 'data:write:own']\n{extra}"
     ))
@@ -236,9 +260,19 @@ impl Engine {
         }
     }
 
+    /// What the child wrote about its environment. It may still be writing, so wait for a
+    /// whole file.
     fn env(&self) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(self.plugin_dir().join("env.json")).unwrap())
-            .unwrap()
+        let path = self.plugin_dir().join("env.json");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            match serde_json::from_str(&text) {
+                Ok(v) => return v,
+                Err(e) if std::time::Instant::now() > until => panic!("env.json: {e}: {text:?}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
     }
 
     async fn stop_all(&self) -> Duration {
@@ -377,6 +411,18 @@ async fn a_managed_plugin_starts_says_hello_and_stops_cleanly() {
     assert_eq!(e.status_with(&token).await, 401, "and the token revoked");
     assert_eq!(e.state().0, State::Stopped);
     gone(env["pid"].as_u64().unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_command_runs_the_program_in_the_plugin_folder() {
+    let manifest = managed_bare();
+    assert!(
+        manifest.contains(&format!("command = '{BARE}'")),
+        "{manifest}"
+    );
+    let e = engine("bare", &manifest, "hello", "").await;
+    e.until("running", |s, _| s == State::Running).await;
+    e.stop_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
