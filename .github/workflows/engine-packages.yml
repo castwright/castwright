@@ -1,7 +1,9 @@
 name: engine packages
 
 # Installable engine builds for a release (`vX.Y.Z`): a .deb for Ubuntu 26.04 amd64 and a
-# universal (arm64 + x86_64) macOS tarball, attached to the release with SHA256SUMS.
+# universal (arm64 + x86_64) macOS tarball, attached to the release with SHA256SUMS. The macOS
+# engine has no media plane yet, so its tarball is named `-control-only` and the release notes
+# say so (#347).
 # release-please.yml dispatches this on every engine release (its tag is pushed with the
 # workflow token, which starts no workflows). Run it by hand with a tag to build an older
 # release: the source comes from the tag, the packaging scripts from this workflow's commit.
@@ -217,3 +219,15 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" "${files[@]}" SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
+      - name: Say what the macOS tarball does in the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body)
+          if grep -q "macOS tarball is control-API-only" <<<"$notes"; then exit 0; fi
+          printf '%s\n\n%s\n' "$notes" "### Packages
+
+          - \`castwright-engine_*_amd64.deb\`: the full engine for Ubuntu 26.04, with the browser-source helper.
+          - \`castwright-engine-*-macos-universal-control-only.tar.gz\`: **the macOS tarball is control-API-only.** It runs the API, platforms, plugins and overlay pages, but can't capture, mix, encode, stream, record or render browser sources yet. A working macOS engine is tracked in #347." > notes.md
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md

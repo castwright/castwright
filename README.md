@@ -78,7 +78,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 
 ## Install
 
-Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a universal macOS tarball (Apple silicon and Intel) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
+Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a control-API-only macOS tarball (universal: Apple silicon and Intel) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
 
 ### Ubuntu
 
@@ -101,14 +101,14 @@ journalctl --user -u castwright-engine -f
 ### macOS
 
 ```bash
-gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal.tar.gz' --pattern SHA256SUMS
+gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal-control-only.tar.gz' --pattern SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
-tar -xzf castwright-engine-*-macos-universal.tar.gz
-sudo install -m 0755 castwright-engine-*-macos-universal/castwright-engine /usr/local/bin/
+tar -xzf castwright-engine-*-macos-universal-control-only.tar.gz
+sudo install -m 0755 castwright-engine-*-macos-universal-control-only/castwright-engine /usr/local/bin/
 castwright-engine --version
 ```
 
-The binary is signed with a Developer ID and notarized. The macOS engine runs the control API, platforms, plugins and overlay pages; sources and outputs (GStreamer) are Linux-only so far.
+**The macOS engine is control-API-only for now.** It runs the control API, platforms, plugins and overlay pages, so a desk or a Stream Deck can drive it. It can't capture cameras, screens or audio, mix, encode, stream, record or render browser sources: GStreamer and the CEF helper are Linux-only so far. #347 lists what's missing for a working Mac engine. The binary is signed with a Developer ID and notarized.
 
 ## Build it
 
@@ -131,6 +131,7 @@ Twitch and YouTube sign-ins live in the system keyring, under the service `castw
 - `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
 - `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube, StreamElements and the Ko-fi relay ([docs/relay.md](docs/relay.md)) out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
 - `CASTWRIGHT_COMPOSITOR_VA=off` keeps the compositor off VA-API. It reads the program back to system memory instead of rendering into VA frames. Without it, the compositor uses VA frames only when the encoders are VA too. With software encoders (`x264enc`, `x265enc`) it always reads back. Use it on a machine where VA is suspect (castwright/castwright#186). It doesn't change `CASTWRIGHT_VA_JPEG` or `CASTWRIGHT_VA_DMABUF`.
+- `CASTWRIGHT_SOURCE_VA=off` keeps the sources off VA-API. SRT cameras decode on the CPU (`avdec_h265`, `avdec_h264`), and window captures convert with `videoconvert`, so no source host opens a VA context. The encoders and the compositor still use VA. Use it on a machine where VA is suspect (castwright/castwright#186).
 
 ```bash
 CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off castwright-engine

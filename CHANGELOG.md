@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.29](https://github.com/castwright/castwright/compare/v0.1.28...v0.1.29) (2026-12-09)
+
+
+### Features
+
+* **engine:** castwright-engine --version ([efec1fd](https://github.com/castwright/castwright/commit/efec1fd82d611cf83300c0369f088da09c04556d))
+
+
+### Bug Fixes
+
+* **media:** CASTWRIGHT_SOURCE_VA=off keeps sources off VA-API ([42d7ebc](https://github.com/castwright/castwright/commit/42d7ebc33682234abbb16ae8b603ca6b2e369151))
+* **media:** CASTWRIGHT_SOURCE_VA=off keeps sources off VA-API ([356ddab](https://github.com/castwright/castwright/commit/356ddabd7c5bc8e90ed26a24f4b37a101c86bdba))
+
 ## [0.1.28](https://github.com/castwright/castwright/compare/v0.1.27...v0.1.28) (2026-12-09)
 
 

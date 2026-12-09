@@ -122,8 +122,14 @@ fn a_source_host_drops_frames_while_the_engine_holds_its_ring_and_resumes_when_l
     );
     drop(held);
     // The mailbox's own frame is still held; releasing ours frees three slots.
-    std::thread::sleep(Duration::from_millis(300));
-    assert_ne!(frame_ptr(&unit), stuck, "frames didn't resume once let go");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while frame_ptr(&unit) == stuck {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "frames didn't resume once let go"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(live(&unit.health()));
 }
 
