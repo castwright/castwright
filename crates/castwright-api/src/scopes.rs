@@ -271,8 +271,10 @@ pub(crate) fn method(name: &str) -> Option<&'static str> {
 /// `data.changed` also needs the key to be one the token may read.
 pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
-        "program.scene" | "live" | "preflight" | "stream-info" | "audio.strip" | "status"
+        "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
+        | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip" | "status"
         | "stats" | "audio.meters" => Some(STATE_READ),
+        "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
@@ -521,5 +523,108 @@ mod tests {
         assert!(yt.allow(PER_PLATFORM) && yt.allow("events:publish:youtube"));
         assert!(!yt.allow("events:publish:twitch"));
         assert!(!s.allow(PER_PLATFORM));
+    }
+
+    /// Every `emit("…", …)` event name in this crate's sources.
+    fn emitted() -> Vec<&'static str> {
+        let sources = [
+            include_str!("lib.rs"),
+            include_str!("alerts.rs"),
+            include_str!("credits.rs"),
+            include_str!("goals.rs"),
+            include_str!("import_obs.rs"),
+            include_str!("overlay_token.rs"),
+            include_str!("plugins.rs"),
+            include_str!("providers.rs"),
+            include_str!("stats.rs"),
+            include_str!("stream_events.rs"),
+            include_str!("stream_type.rs"),
+            include_str!("tokens.rs"),
+        ];
+        let mut out = Vec::new();
+        for src in sources {
+            let mut rest = src;
+            while let Some(at) = rest.find("emit(") {
+                rest = &rest[at + "emit(".len()..];
+                if let Some(name) = rest
+                    .trim_start()
+                    .strip_prefix('"')
+                    .and_then(|n| n.split('"').next())
+                {
+                    out.push(name);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Events only `admin` hears, on purpose: what they tell is read with `admin` too.
+    const ADMIN_EVENTS: &[&str] = &[
+        "import.obs.applied",
+        "overlay-token.rotated",
+        "plugin.providers",
+        "plugin.state",
+        "providers",
+        "scene.item",
+        "tokens",
+    ];
+
+    #[test]
+    fn every_emitted_event_has_a_scope_or_is_admin_on_purpose() {
+        let names = emitted();
+        assert!(names.contains(&"stream-type"), "{names:?}");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|n| event(n).is_none() && !ADMIN_EVENTS.contains(n))
+            .collect();
+        assert!(missing.is_empty(), "events with no scope: {missing:?}");
+        for n in ADMIN_EVENTS {
+            assert_eq!(event(n), None, "{n}");
+        }
+    }
+
+    #[test]
+    fn events_need_the_scope_that_reads_the_same_state() {
+        for (event_name, read) in [
+            ("stream-type", "stream-type.get"),
+            ("record", "live.get"),
+            ("live", "live.get"),
+            ("profile.switched", "profiles.get"),
+            ("profile.layout", "profiles.layout.get"),
+            ("themes.changed", "themes.list"),
+            ("scene.edited", "edit.get"),
+            ("program.scene", "program.get"),
+            ("stream-info", "stream-info.get"),
+        ] {
+            assert_eq!(event(event_name), method(read), "{event_name} vs {read}");
+        }
+    }
+
+    #[test]
+    fn state_read_hears_stream_type_and_others_do_not() {
+        let role = |scopes: &[&str]| {
+            crate::auth::Role::token(
+                crate::tokens::Found {
+                    id: "p".into(),
+                    hash: "h".into(),
+                    scopes: Scopes::of(scopes.iter().copied()),
+                },
+                false,
+            )
+        };
+        let e = crate::Event {
+            event: "stream-type",
+            data: serde_json::json!({ "active": "BENCH", "layout": null }),
+        };
+        assert_eq!(
+            crate::ws::for_role(&e, &role(&[STATE_READ])),
+            Some(e.data.clone())
+        );
+        assert_eq!(
+            crate::ws::for_role(&e, &role(&[EVENTS_READ, SCENES_SWITCH])),
+            None
+        );
     }
 }
