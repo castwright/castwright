@@ -319,6 +319,7 @@ mod tests {
                 va: true,
                 va_jpeg: false,
                 dmabuf: false,
+                videotoolbox: false,
             },
         );
         let d = u.pipeline(42, 172);
