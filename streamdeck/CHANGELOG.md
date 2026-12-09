@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/castwright/castwright/compare/streamdeck-v0.1.2...streamdeck-v0.1.3) (2026-12-09)
+
+
+### Features
+
+* **deck:** Plugin action key, with an actions:invoke-only token ([30340fc](https://github.com/castwright/castwright/commit/30340fc097ecfd8b85c148547d177977695f6a7a))
+* **deck:** Plugin action key, with an actions:invoke-only token ([133b4f6](https://github.com/castwright/castwright/commit/133b4f6866d0ca0e851289d75d3bb40a55d727d0))
+
 ## [0.1.2](https://github.com/castwright/castwright/compare/streamdeck-v0.1.1...streamdeck-v0.1.2) (2026-12-08)
 
 
