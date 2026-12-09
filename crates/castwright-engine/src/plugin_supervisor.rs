@@ -368,6 +368,27 @@ fn write_token(dir: &Path, id: &str, secret: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// What `[run].command` runs (spec §2): an absolute path as given; a relative path with a
+/// separator, relative to the plugin's folder; a bare name, the file of that name in the
+/// folder if there is one (`<name>.exe` too on Windows), otherwise the name, for `PATH`.
+/// `Command::new` alone would only search `PATH`, whatever the working dir (#332).
+fn program(dir: &Path, command: &str) -> PathBuf {
+    let p = Path::new(command);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if p.components().count() > 1 {
+        return dir.join(p);
+    }
+    let mut here = vec![dir.join(p)];
+    if cfg!(windows) && p.extension().is_none() {
+        here.push(dir.join(format!("{command}.exe")));
+    }
+    here.into_iter()
+        .find(|f| f.is_file())
+        .unwrap_or_else(|| p.to_path_buf())
+}
+
 /// Spawns `cmd`. On Linux the child gets SIGKILL when its parent *thread* dies, so every
 /// plugin is spawned from one thread that lives as long as the engine.
 #[cfg(target_os = "linux")]
@@ -497,13 +518,7 @@ impl PluginUnit {
     }
 
     fn command(&self) -> Command {
-        let program = Path::new(&self.run.command);
-        let program = if program.is_relative() && program.components().count() > 1 {
-            self.dir.join(program)
-        } else {
-            program.to_path_buf()
-        };
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::new(program(&self.dir, &self.run.command));
         cmd.args(&self.run.args).current_dir(&self.dir);
         // Plugins are other people's code: none of the engine's own settings or secrets.
         for (k, _) in std::env::vars_os() {
@@ -1081,6 +1096,30 @@ impl castwright_api::plugins::PluginControl for Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_command_is_looked_up_in_the_plugin_folder_first() {
+        let dir = std::env::temp_dir().join(format!("cw-plugin-program-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("duplexchat"), "").unwrap();
+        assert_eq!(program(&dir, "duplexchat"), dir.join("duplexchat"));
+        assert_eq!(
+            program(&dir, "not-here"),
+            PathBuf::from("not-here"),
+            "left for PATH"
+        );
+        std::fs::create_dir_all(dir.join("sh")).unwrap();
+        assert_eq!(
+            program(&dir, "sh"),
+            PathBuf::from("sh"),
+            "a folder isn't a program"
+        );
+        assert_eq!(program(&dir, "bin/x"), dir.join("bin/x"));
+        let abs = std::env::temp_dir().join("elsewhere");
+        assert_eq!(program(&dir, abs.to_str().unwrap()), abs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn logs_read_back_from_the_tail() {
