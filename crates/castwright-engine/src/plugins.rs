@@ -11,5 +11,5 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("CASTWRIGHT_PLUGINS_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    Some(dirs::config_dir()?.join("castwright").join("plugins"))
+    Some(castwright_core::paths::config_dir()?.join("plugins"))
 }

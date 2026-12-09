@@ -1053,11 +1053,12 @@ fn source_unit(
     // VA-decoded frames reach the compositor in system memory (`vapostproc` downloads them)
     // unless CASTWRIGHT_VA_DMABUF=1: importing them as DMA-BUFs (458c3d0) is the one change
     // in common to three VCN hangs on the G11 that needed a reboot (castwright/castwright#186).
+    // CASTWRIGHT_SOURCE_VA=off takes the sources off VA altogether.
     let ctx = castwright_media::Context {
-        caps: castwright_media::MediaCaps {
+        caps: castwright_media::source_caps(castwright_media::MediaCaps {
             dmabuf: va_dmabuf(ctx.caps),
             ..ctx.caps
-        },
+        }),
         data: DATA.get().cloned(),
         plugin_urls: Some(Arc::new(LatePluginUrls)),
         ..ctx.clone()
@@ -1151,7 +1152,7 @@ fn media_context() -> &'static castwright_media::Context {
             .unwrap_or_else(|| "restore-tokens.toml".into());
         info!(path = %path.display(), "window-capture restore tokens");
         let ctx = castwright_media::Context::detect();
-        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), compositor_va = castwright_media::compositor_va(ctx.caps), "media");
+        info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), source_va = castwright_media::source_caps(ctx.caps).va, compositor_va = castwright_media::compositor_va(ctx.caps), "media");
         castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
     })
 }

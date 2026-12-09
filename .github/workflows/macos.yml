@@ -1,0 +1,40 @@
+name: macos
+
+# Phase 3 (#350): the workspace and the GStreamer media layer on Apple silicon, against
+# Homebrew's GStreamer. Packaging the macOS engine is engine-packages.yml's job, not this one.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  rust:
+    name: test, media (gst)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: GStreamer (Homebrew)
+        run: brew install gstreamer pkgconf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --exclude castwright-browser --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude castwright-browser --locked
+      # Tests only for now: the media layer's non-Linux branches still have clippy warnings,
+      # which the Metal compositor work (#360) clears and then turns clippy on here.
+      - name: Media layer with GStreamer
+        env:
+          RUSTFLAGS: ""
+        # Two at a time: the runner VMs are small and shared, and these tests measure frame rates.
+        run: cargo test -p castwright-media --features gst --locked -- --test-threads=2

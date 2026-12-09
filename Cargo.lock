@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-api"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-browser"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "castwright-core",
  "cef",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-compositor"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "libc",
  "pollster",
@@ -561,9 +561,10 @@ dependencies = [
 
 [[package]]
 name = "castwright-core"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "boon",
+ "dirs",
  "flate2",
  "memmap2",
  "pretty_assertions",
@@ -578,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-engine"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -608,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-media"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "ashpd",
  "castwright-compositor",

@@ -432,7 +432,9 @@ async fn a_removal_revocation_and_a_missed_keepalive() {
     client.spawn(
         Config {
             ws_url: format!("ws://{addr}/ws"),
-            backoff: Duration::from_millis(100),
+            // Long enough that the drop's message is still showing when it's polled, even on
+            // a slow runner (#350): the new socket clears it.
+            backoff: Duration::from_millis(1000),
             keepalive_grace: Duration::from_millis(500),
             ..Config::default()
         },
@@ -462,14 +464,12 @@ async fn a_removal_revocation_and_a_missed_keepalive() {
     );
 
     // Silence past keepalive + grace: dropped, then a new socket, subscribed again.
-    let s = wait_for(&client, "the drop", |s| s.restarts >= 1);
-    assert!(
-        s.message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("keepalive"),
-        "{s:#?}"
-    );
+    wait_for(&client, "the drop, for the missed keepalive", |s| {
+        s.restarts >= 1
+            && s.message
+                .as_deref()
+                .is_some_and(|m| m.contains("keepalive"))
+    });
     let s = wait_for(&client, "the second socket", |s| {
         s.state == "live" && s.subscribed.contains(&"channel.follow")
     });

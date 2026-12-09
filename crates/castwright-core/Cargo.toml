@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 memmap2 = "0.9.12"
+# The OS folders for config and state (#351): XDG on Linux, Application Support, AppData.
+dirs = "6"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

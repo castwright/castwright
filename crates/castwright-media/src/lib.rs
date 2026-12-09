@@ -12,6 +12,7 @@ pub mod audio_devices;
 pub mod browser;
 #[cfg(feature = "gst")]
 pub mod compositor;
+pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
 pub mod host;
@@ -51,6 +52,8 @@ pub struct MediaCaps {
     /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
     /// for the wgpu compositor to import.
     pub dmabuf: bool,
+    /// VideoToolbox's hardware encoders (`vtenc_h264_hw`, …) are available: Macs.
+    pub videotoolbox: bool,
 }
 
 impl MediaCaps {
@@ -58,12 +61,18 @@ impl MediaCaps {
     #[cfg(feature = "gst")]
     pub fn detect() -> Self {
         let _ = gstreamer::init();
-        let has = |name| gstreamer::ElementFactory::find(name).is_some();
-        let va = has("vapostproc") && has("vajpegdec");
+        let has = |name: &str| gstreamer::ElementFactory::find(name).is_some();
+        // This OS's encode block, by its table's probe elements (#352): VA on Linux,
+        // VideoToolbox on macOS, none yet on Windows.
+        let t = elements::current();
+        let found = !t.accel_probe.is_empty() && t.accel_probe.iter().all(|e| has(e));
+        let on = |a| found && t.accel == Some(a);
+        let va = on(elements::Accel::Va);
         Self {
             va,
             va_jpeg: va && env_opt_in("CASTWRIGHT_VA_JPEG"),
             dmabuf: false,
+            videotoolbox: on(elements::Accel::VideoToolbox),
         }
     }
 }
@@ -109,6 +118,31 @@ pub fn compositor_va(caps: MediaCaps) -> bool {
 
 fn compositor_va_with(caps: MediaCaps, switch: Option<&str>) -> bool {
     caps.va && !opted_out(switch)
+}
+
+/// Takes the sources off VA-API: `CASTWRIGHT_SOURCE_VA=off`.
+pub const SOURCE_VA_ENV: &str = "CASTWRIGHT_SOURCE_VA";
+
+/// The caps sources are built with. `CASTWRIGHT_SOURCE_VA=off` keeps every source off VA-API:
+/// SRT cameras decode with libav (`avdec_h265`, `avdec_h264`) and window captures and camera
+/// frames convert with `videoconvert`, so no source host opens a VA context. The encoders and
+/// the compositor keep VA ([`compositor_va`] reads the engine's own caps). On the G11 (Raven)
+/// a source host's VA context hung the gfx ring on 2026-12-09 (castwright/castwright#186).
+pub fn source_caps(caps: MediaCaps) -> MediaCaps {
+    source_caps_with(caps, std::env::var(SOURCE_VA_ENV).ok().as_deref())
+}
+
+fn source_caps_with(caps: MediaCaps, switch: Option<&str>) -> MediaCaps {
+    if opted_out(switch) {
+        MediaCaps {
+            va: false,
+            va_jpeg: false,
+            dmabuf: false,
+            ..caps
+        }
+    } else {
+        caps
+    }
 }
 
 /// The inter-pipeline channel a source's audio goes out on. The mixer reads it with
@@ -691,6 +725,7 @@ mod tests {
         va: true,
         va_jpeg: false,
         dmabuf: false,
+        videotoolbox: false,
     };
     const VA_JPEG: MediaCaps = MediaCaps {
         va_jpeg: true,
@@ -700,6 +735,7 @@ mod tests {
         va: false,
         va_jpeg: false,
         dmabuf: false,
+        videotoolbox: false,
     };
 
     #[test]
@@ -842,6 +878,22 @@ mod tests {
             ..VA
         };
         assert!(compositor_va_with(va_all, None));
+    }
+
+    #[test]
+    fn sources_can_be_switched_off_va() {
+        let va_all = MediaCaps {
+            va_jpeg: true,
+            dmabuf: true,
+            ..VA
+        };
+        for switch in [None, Some(""), Some("1"), Some("on")] {
+            assert_eq!(source_caps_with(va_all, switch), va_all, "{switch:?}");
+        }
+        for off in ["off", "OFF", " 0 ", "false", "no"] {
+            assert_eq!(source_caps_with(va_all, Some(off)), SW, "{off}");
+        }
+        assert_eq!(source_caps_with(SW, None), SW);
     }
 
     #[cfg(feature = "gst")]

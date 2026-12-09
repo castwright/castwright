@@ -506,8 +506,13 @@ async fn a_plugin_that_ignores_shutdown_gets_sigterm_after_the_grace_period() {
 async fn missed_health_checks_degrade_then_crash_it() {
     let e = engine("health", &managed(true), "health", "").await;
     e.until("degraded", |s, _| s == State::Degraded).await;
+    // Wait for the crash the missed checks cause, by its reason: on a slow runner (#350) the
+    // state can be seen in backoff with another reason first (or none yet).
     let (_, why) = e
-        .until("a crash", |s, _| s == State::Backoff || s == State::Crashed)
+        .until("a crash for missed health checks", |s, why| {
+            (s == State::Backoff || s == State::Crashed)
+                && why.is_some_and(|w| w.contains("missed 3 health checks"))
+        })
         .await;
     assert!(why.unwrap().contains("missed 3 health checks"));
     e.stop_all().await;
