@@ -1518,6 +1518,7 @@ mod tests {
             va: false,
             va_jpeg: false,
             dmabuf: false,
+            videotoolbox: false,
         };
         // The GPU could import DMA-BUFs, but the encoders are software: no VA rings, so the
         // program's caps are system-memory NV12 (castwright/castwright#294).
@@ -1549,6 +1550,7 @@ mod tests {
             va: true,
             va_jpeg: false,
             dmabuf: false,
+            videotoolbox: false,
         };
         assert!(wants_va_rings(true, crate::compositor_va_with(va, None)));
         assert!(!wants_va_rings(false, crate::compositor_va_with(va, None)));

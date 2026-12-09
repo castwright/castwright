@@ -12,6 +12,7 @@ pub mod audio_devices;
 pub mod browser;
 #[cfg(feature = "gst")]
 pub mod compositor;
+pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
 pub mod host;
@@ -51,6 +52,8 @@ pub struct MediaCaps {
     /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
     /// for the wgpu compositor to import.
     pub dmabuf: bool,
+    /// VideoToolbox's hardware encoders (`vtenc_h264_hw`, …) are available: Macs.
+    pub videotoolbox: bool,
 }
 
 impl MediaCaps {
@@ -58,12 +61,18 @@ impl MediaCaps {
     #[cfg(feature = "gst")]
     pub fn detect() -> Self {
         let _ = gstreamer::init();
-        let has = |name| gstreamer::ElementFactory::find(name).is_some();
-        let va = has("vapostproc") && has("vajpegdec");
+        let has = |name: &str| gstreamer::ElementFactory::find(name).is_some();
+        // This OS's encode block, by its table's probe elements (#352): VA on Linux,
+        // VideoToolbox on macOS, none yet on Windows.
+        let t = elements::current();
+        let found = !t.accel_probe.is_empty() && t.accel_probe.iter().all(|e| has(e));
+        let on = |a| found && t.accel == Some(a);
+        let va = on(elements::Accel::Va);
         Self {
             va,
             va_jpeg: va && env_opt_in("CASTWRIGHT_VA_JPEG"),
             dmabuf: false,
+            videotoolbox: on(elements::Accel::VideoToolbox),
         }
     }
 }
@@ -129,6 +138,7 @@ fn source_caps_with(caps: MediaCaps, switch: Option<&str>) -> MediaCaps {
             va: false,
             va_jpeg: false,
             dmabuf: false,
+            ..caps
         }
     } else {
         caps
@@ -639,6 +649,7 @@ mod tests {
         va: true,
         va_jpeg: false,
         dmabuf: false,
+        videotoolbox: false,
     };
     const VA_JPEG: MediaCaps = MediaCaps {
         va_jpeg: true,
@@ -648,6 +659,7 @@ mod tests {
         va: false,
         va_jpeg: false,
         dmabuf: false,
+        videotoolbox: false,
     };
 
     #[test]

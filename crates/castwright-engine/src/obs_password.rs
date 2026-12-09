@@ -4,23 +4,19 @@
 //! uses the same one: nothing to copy or configure. `CASTWRIGHT_OBS_PASSWORD_REF`
 //! (`keyring:…` or `env:…`) sets a different one.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Where OBS keeps its WebSocket server's settings on this machine.
+/// That's `obs-studio` in the OS's config folder: `$XDG_CONFIG_HOME` or `~/.config` on Linux,
+/// `~/Library/Application Support` on macOS, `%APPDATA%` on Windows.
 pub fn obs_config_path() -> Option<PathBuf> {
-    let tail = Path::new("obs-studio/plugin_config/obs-websocket/config.json");
-    if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME")?;
-        return Some(
-            Path::new(&home)
-                .join("Library/Application Support")
-                .join(tail),
-        );
-    }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))?;
-    Some(config.join(tail))
+    Some(
+        castwright_core::paths::os_config_dir()?
+            .join("obs-studio")
+            .join("plugin_config")
+            .join("obs-websocket")
+            .join("config.json"),
+    )
 }
 
 /// OBS's password from its settings file's text: `None` when it doesn't require one.

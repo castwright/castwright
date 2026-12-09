@@ -564,6 +564,7 @@ name = "castwright-core"
 version = "0.1.29"
 dependencies = [
  "boon",
+ "dirs",
  "flate2",
  "memmap2",
  "pretty_assertions",
