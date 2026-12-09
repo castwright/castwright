@@ -5,7 +5,7 @@ members = ["crates/*", "examples/plugins/*"]
 default-members = ["crates/castwright-core", "crates/castwright-compositor", "crates/castwright-media", "crates/castwright-api", "crates/castwright-engine", "crates/castwright-relay", "crates/castwright-plugin-fake", "examples/plugins/echo"]
 
 [workspace.package]
-version = "0.1.27"
+version = "0.1.28"
 edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-or-later"
