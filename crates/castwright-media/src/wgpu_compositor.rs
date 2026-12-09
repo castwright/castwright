@@ -416,8 +416,13 @@ impl Slot {
                 offset: off.get(i).copied().unwrap_or(0) as u64,
                 stride: st.get(i).copied().unwrap_or(0).max(0) as u64,
             };
+            use castwright_compositor::{GpuImport, SharedFrame};
+            let frame = SharedFrame::DmaBuf {
+                fd,
+                planes: [plane(0), plane(1)],
+            };
             let tex = comp
-                .import_nv12_dmabuf(fd, w, h, [plane(0), plane(1)], matrix(&drm))
+                .import_nv12(frame, w, h, matrix(&drm))
                 .map_err(|e| e.to_string())?;
             self.imported.insert(key, tex);
         }
@@ -766,8 +771,13 @@ fn va_ring(
                 offset: f.offsets[i] as u64,
                 stride: f.strides[i].max(0) as u64,
             };
+            use castwright_compositor::{GpuImport, SharedFrame};
+            let frame = SharedFrame::DmaBuf {
+                fd,
+                planes: [plane(0), plane(1)],
+            };
             let target = comp
-                .import_nv12_target_dmabuf(fd, w, h, [plane(0), plane(1)])
+                .import_nv12_target(frame, w, h)
                 .map_err(|e| e.to_string())?;
             Ok(VaSlot {
                 target,
@@ -913,7 +923,11 @@ fn render_loop(r: &Render) -> Result<(), String> {
     let gpu = Gpu::new().map_err(|e| e.to_string())?;
     let mut comp =
         Compositor::new(&gpu, r.canvas.width, r.canvas.height).map_err(|e| e.to_string())?;
-    let mut outs = outputs(&comp, r, gpu.can_import_dmabuf())?;
+    let mut outs = outputs(
+        &comp,
+        r,
+        gpu.can_import(castwright_compositor::ImportKind::DmaBuf),
+    )?;
     // Stills and the preview read a canvas-size frame back a few times a second (a readback
     // ring hands them its own frame).
     let tap_target = if matches!(outs[0].ring, Ring::Readback(_)) {
