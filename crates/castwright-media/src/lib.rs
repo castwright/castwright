@@ -138,6 +138,7 @@ fn source_caps_with(caps: MediaCaps, switch: Option<&str>) -> MediaCaps {
             va: false,
             va_jpeg: false,
             dmabuf: false,
+            ..caps
         }
     } else {
         caps
