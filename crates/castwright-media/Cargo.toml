@@ -31,12 +31,11 @@ cosmic-text = { version = "0.19", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
+# Sockets, fd passing and shared memory between the engine and its source hosts.
+libc = "0.2"
 # statvfs, for a recording's free disk space.
 rustix = { version = "1", features = ["fs"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Sockets, fd passing and shared memory between the engine and its source hosts.
-libc = "0.2"
 
 # Only the GStreamer-backed tests use it, and those only build with the `gst` feature (Linux).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
