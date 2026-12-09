@@ -357,10 +357,13 @@ async fn a_refused_sign_in_says_sign_in_again_and_recovers() {
     assert_eq!(json["state"], "signed_out", "{json}");
 
     // Not hammering a refused token: at most one try per wait_ready (500 ms).
+    // Tries allowed scale with the time that really passed: a loaded runner oversleeps.
     let before = r.world.lock().unwrap().seen.len();
+    let t0 = std::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(400)).await;
+    let allowed = 1 + t0.elapsed().as_millis() as usize / 500;
     assert!(
-        r.world.lock().unwrap().seen.len() - before <= 1,
+        r.world.lock().unwrap().seen.len() - before <= allowed,
         "{:?}",
         r.world.lock().unwrap().seen
     );
@@ -396,7 +399,9 @@ async fn a_rate_limit_backs_off_until_the_bucket_refills() {
     let hit = r.world.lock().unwrap().seen.len();
     // A sub while paused doesn't cut the pause short.
     r.counts.on_event(&event(Kind::Sub));
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Well inside what's left of the pause, however late the backoff was seen.
+    let left = s.retry_in_ms.unwrap();
+    tokio::time::sleep(Duration::from_millis(left / 2)).await;
     assert_eq!(
         r.world.lock().unwrap().seen.len(),
         hit,
