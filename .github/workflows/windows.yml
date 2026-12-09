@@ -1,11 +1,12 @@
 name: windows
 
-# R18 (#198): how far a native Windows build gets today. Not a required check: it runs on
-# spike branches and by hand, and each step runs even when an earlier one fails so one run
-# lists everything that breaks.
+# R18 (#198): the control plane on Windows. Since Phase 3 (#350) it runs on every PR and push
+# to main, so the platform seams stay green here. Each step runs even when an earlier one
+# fails so one run lists everything that breaks.
 on:
+  pull_request:
   push:
-    branches: ["spike/**"]
+    branches: [main, "spike/**"]
   workflow_dispatch:
 
 permissions:

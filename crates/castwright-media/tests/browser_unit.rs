@@ -81,6 +81,11 @@ fn host() -> Arc<BrowserHost> {
     )
 }
 
+/// The least a view of the 30 fps fake should report. GitHub's macOS runners (3 vCPUs, no GPU,
+/// timer coalescing) measured 9–13 fps where Linux runners and a real Mac see ~30 (#350), and
+/// these tests are about sharing and isolating the helper, not its frame rate.
+const MIN_FPS: f32 = if cfg!(target_os = "macos") { 5.0 } else { 20.0 };
+
 fn settle(u: &mut dyn Unit, secs: u64, want: impl Fn(&UnitHealth) -> bool) -> UnitHealth {
     let t0 = Instant::now();
     loop {
@@ -120,7 +125,7 @@ fn views_share_one_helper_and_go_live() {
         let UnitHealth::Live { fps: Some(f) } = h else {
             panic!("{h:?}")
         };
-        assert!((20.0..=35.0).contains(&f), "fps {f}");
+        assert!((MIN_FPS..=35.0).contains(&f), "fps {f}");
     }
 }
 
@@ -323,7 +328,7 @@ fn a_plugin_going_down_fails_only_its_own_source() {
     // Meanwhile the other source never stopped painting, on the same helper.
     let before = settle(&mut cam, 1, |_| false);
     assert!(
-        matches!(before, UnitHealth::Live { fps: Some(f) } if f > 10.0),
+        matches!(before, UnitHealth::Live { fps: Some(f) } if f > MIN_FPS / 2.0),
         "{before:?}"
     );
     assert_eq!(host.pid(), pid, "the helper wasn't touched");
