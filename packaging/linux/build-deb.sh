@@ -34,15 +34,32 @@ strip --strip-unneeded "$lib/castwright-engine" "$lib/castwright-browser"
 # CEF's runtime files, as cef-dll-sys copied them next to the binaries. chrome-sandbox is
 # left out: the helper runs CEF with no_sandbox, so it would only be an unused setuid
 # candidate.
+# cef-dll-sys copies them to OUT_DIR/../../.., which is target/release only with cargo's old
+# build layout, so look for CEF's own directory (libcef.so beside locales/) instead.
+# CEF_DIR overrides.
+cefdir=${CEF_DIR:-}
+if [[ -z "$cefdir" ]]; then
+  if [[ -f "$release/libcef.so" && -d "$release/locales" ]]; then
+    cefdir=$release
+  else
+    targetdir=$(cd "$release/.." && pwd)
+    while IFS= read -r f; do
+      d=$(dirname "$f")
+      if [[ -d "$d/locales" && -f "$d/icudtl.dat" ]]; then cefdir=$d; break; fi
+    done < <(find "$targetdir" -name libcef.so -type f 2>/dev/null)
+  fi
+fi
+[[ -n "$cefdir" ]] || { echo "no CEF runtime (libcef.so beside locales/) under $release/..: build castwright-browser first"; exit 1; }
+echo "CEF runtime from $cefdir"
 shopt -s nullglob
 cef=0
-for f in "$release"/libcef.so "$release"/libEGL.so "$release"/libGLESv2.so \
-  "$release"/libvk_swiftshader.so "$release"/libvulkan.so.1 "$release"/vk_swiftshader_icd.json \
-  "$release"/*.pak "$release"/icudtl.dat "$release"/*snapshot*.bin; do
+for f in "$cefdir"/libcef.so "$cefdir"/libEGL.so "$cefdir"/libGLESv2.so \
+  "$cefdir"/libvk_swiftshader.so "$cefdir"/libvulkan.so.1 "$cefdir"/vk_swiftshader_icd.json \
+  "$cefdir"/*.pak "$cefdir"/icudtl.dat "$cefdir"/*snapshot*.bin; do
   install -m 0644 "$f" "$lib/"
   cef=$((cef + 1))
 done
-for f in "$release"/locales/*.pak; do install -m 0644 "$f" "$lib/locales/"; done
+for f in "$cefdir"/locales/*.pak; do install -m 0644 "$f" "$lib/locales/"; done
 [[ -f "$lib/libcef.so" ]] || { echo "no libcef.so in $release: build castwright-browser first"; exit 1; }
 [[ -f "$lib/icudtl.dat" ]] || { echo "no icudtl.dat in $release"; exit 1; }
 chmod 0755 "$lib"/*.so*
@@ -66,7 +83,7 @@ doc="$root/usr/share/doc/$pkg"
 } > "$doc/copyright"
 install -m 0644 "$src/LICENSE" "$doc/LICENSE"
 [[ -f "$src/LICENSE-NDI-EXCEPTION.md" ]] && install -m 0644 "$src/LICENSE-NDI-EXCEPTION.md" "$doc/"
-for f in "$release"/LICENSE.txt "$release"/CREDITS.html; do
+for f in "$cefdir"/LICENSE.txt "$cefdir"/CREDITS.html; do
   [[ -f "$f" ]] || continue
   install -m 0644 "$f" "$doc/CEF-$(basename "$f")"
 done
