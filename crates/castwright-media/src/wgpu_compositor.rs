@@ -13,6 +13,13 @@
 //! without it they're read back to system memory. A small output pipeline keeps stills and the
 //! preview from a canvas-size frame a few times a second.
 
+// Without VA (every OS but Linux) output rings are readback only and nothing is imported, so
+// the VA-only parts sit unused there.
+#![cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, unused_mut, irrefutable_let_patterns)
+)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

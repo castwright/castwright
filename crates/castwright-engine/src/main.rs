@@ -472,15 +472,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         info!(profile = %p.id, name = %p.name, "rig profile");
     }
     // Going live is offered when any profile has destinations, so a switch can bring them.
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let any_outputs = !doc.config().outputs.is_empty();
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     check_compositor(&config)?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(media))]
     drop(doc);
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let current: Current = Arc::new(std::sync::RwLock::new(Arc::new(config.clone())));
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let mut program_control: Option<Arc<castwright_media::compositor::ProgramControl>> = None;
 
     let catalog = catalog(&config);
@@ -505,9 +505,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut program_shm: Option<Arc<castwright_core::program_shm::ProgramShm>> = None;
     #[allow(unused_mut, unused_assignments)] // set unconditionally on Linux
     let mut audio: Option<Arc<dyn castwright_api::Audio>> = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let mut program_frames: Option<castwright_media::frames::Mailbox> = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let mix_control: Arc<castwright_media::mixer::MixerControl>;
     #[allow(unused_mut)] // only the Linux build has a compositor to show and hide items in
     let mut scene_items: Option<Arc<dyn castwright_api::SceneItems>> = None;
@@ -522,7 +522,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(media)]
         let mix = {
             let (unit, api, mix) = mixer_unit(&config);
             sup.add("mixer", unit, now);
@@ -530,7 +530,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             mix_control = mix.clone();
             mix
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(media)]
         if let Some(scene) = config.starting_scene() {
             info!(scene = %scene.id, layers = config.layers(&scene.id).len(), "program scene");
             match program_unit(&config, &scene.id) {
@@ -575,7 +575,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     castwright_engine::youtube_counts::keep_viewers_total(&data);
     // Where the engine's own platform clients record stream events, once the API is up.
     let events_api: Arc<std::sync::OnceLock<castwright_api::Api>> = Arc::default();
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let live_control: Option<Arc<LiveControl>> = any_outputs.then(|| {
         Arc::new(LiveControl {
             supervisor: supervisor.clone(),
@@ -593,25 +593,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             data: data.clone(),
         })
     });
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let live: Option<Arc<dyn castwright_api::Live>> = live_control
         .clone()
         .map(|l| l as Arc<dyn castwright_api::Live>);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(media))]
     let live: Option<Arc<dyn castwright_api::Live>> = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = Some(Arc::new(Stills {
         program: program_frames,
         current: current.clone(),
         control: program_control.clone(),
         scenes: castwright_media::scene_still::StillRenderer::new(),
     }));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(media))]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = None;
     // The compositor shows fallbacks for the sources the supervisor has as offline.
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
-    #[cfg(target_os = "linux")]
+    #[cfg(media)]
     let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
         doc: Mutex::new(doc),
         current,
@@ -621,7 +621,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         mix: mix_control,
         platforms: platforms.clone(),
     }));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(media))]
     let editor: Option<Arc<dyn castwright_api::Editor>> = None;
 
     // Sign in to Twitch now (off the async workers), so `status` says early whether stream
@@ -666,7 +666,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sup.snapshot(now)
                 };
                 // Sources that aren't live: the compositor shows their fallbacks.
-                #[cfg(target_os = "linux")]
+                #[cfg(media)]
                 if let Some(control) = &fallback_control {
                     let config = fallback_config.read().unwrap().clone();
                     control.set_offline(
@@ -1016,7 +1016,7 @@ async fn obs_websocket(
 
 /// Whether VA-decoded frames go to the compositor as DMA-BUFs: only with VA and
 /// `CASTWRIGHT_VA_DMABUF=1` (castwright/castwright#186).
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn va_dmabuf(caps: castwright_media::MediaCaps) -> bool {
     caps.va && castwright_media::env_opt_in("CASTWRIGHT_VA_DMABUF")
 }
@@ -1031,7 +1031,7 @@ static DATA: std::sync::OnceLock<Arc<castwright_core::data::DataStore>> =
 static PLUGIN_URLS: std::sync::OnceLock<castwright_api::plugin_links::PluginUrls> =
     std::sync::OnceLock::new();
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(media), allow(dead_code))]
 struct LatePluginUrls;
 
 impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
@@ -1045,7 +1045,7 @@ impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn source_unit(
     source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
@@ -1062,6 +1062,9 @@ fn source_unit(
         plugin_urls: Some(Arc::new(LatePluginUrls)),
         ..ctx.clone()
     };
+    // Source hosts need a frame transport (#353); only Linux has one so far. Elsewhere sources
+    // run inside the engine, as with CASTWRIGHT_SOURCE_HOSTS=0.
+    #[cfg(target_os = "linux")]
     if source_hosts() && castwright_media::host::hostable(source) {
         match std::env::current_exe() {
             Ok(exe) => {
@@ -1097,7 +1100,7 @@ fn source_hosts() -> bool {
 
 /// The program is drawn with wgpu, which needs a GPU adapter. With scenes to draw and no
 /// adapter, the engine refuses to start: running with no program would only fail later, on air.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn check_compositor(config: &Config) -> Result<(), String> {
     if config.scenes.is_empty() {
         return Ok(());
@@ -1120,7 +1123,7 @@ fn check_compositor(config: &Config) -> Result<(), String> {
 }
 
 /// The engine's one media context: capabilities, restore tokens, browser host, frame registry.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn media_context() -> &'static castwright_media::Context {
     use std::sync::OnceLock;
 
@@ -1157,7 +1160,7 @@ fn media_context() -> &'static castwright_media::Context {
 }
 
 /// `#rrggbb` as 0–1 RGB.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn rgb(hex: &str) -> Option<[f32; 3]> {
     castwright_core::model::parse_color(hex).map(|argb| {
         let ch = |shift: u32| ((argb >> shift) & 0xFF) as f32 / 255.0;
@@ -1166,7 +1169,7 @@ fn rgb(hex: &str) -> Option<[f32; 3]> {
 }
 
 /// The filters only the wgpu compositor draws. With several of one kind, the first counts.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn effects(filters: &[castwright_core::model::Filter]) -> castwright_media::compositor::Effects {
     use castwright_core::model::Filter;
     use castwright_media::compositor::{Effects, KeySettings};
@@ -1198,7 +1201,7 @@ fn effects(filters: &[castwright_core::model::Filter]) -> castwright_media::comp
 
 /// A scene's layers for the compositor, hidden items included (dark until shown), each
 /// tagged with the scene item it belongs to.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn scene_layers(
     config: &Config,
     scene: &castwright_core::model::Id,
@@ -1308,7 +1311,7 @@ fn scene_layers(
 
 /// What a layer shows while its source is offline: the item's fallback (or the source's), then
 /// the fallbacks of fallback sources, in turn.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn layer_fallback(
     config: &Config,
     source: &castwright_core::model::Id,
@@ -1344,7 +1347,7 @@ fn layer_fallback(
 /// rest once a second. Also sets which sources the mixer hears. Both follow items shown or
 /// hidden while running. Sends on every change, and everything every few seconds so a restarted
 /// helper (whose pages open active) catches up.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 async fn follow_program(
     current: Current,
     control: Arc<castwright_media::compositor::ProgramControl>,
@@ -1397,7 +1400,7 @@ async fn follow_program(
 }
 
 /// The program compositor, and the handle the API switches scenes with.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 type ProgramParts = (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Program>,
@@ -1408,7 +1411,7 @@ type ProgramParts = (
 
 /// Stills for obs-websocket's `GetSourceScreenshot`: a source's latest frame from the frame
 /// registry, or the program's. And stills of any scene (#284), drawn apart from the program.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 struct Stills {
     program: Option<castwright_media::frames::Mailbox>,
     current: Current,
@@ -1416,7 +1419,7 @@ struct Stills {
     scenes: castwright_media::scene_still::StillRenderer,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl castwright_api::Screenshots for Stills {
     fn screenshot(
         &self,
@@ -1525,18 +1528,18 @@ impl castwright_api::Screenshots for Stills {
 }
 
 /// The config the engine is running now: edits swap in a new one.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 type Current = Arc<std::sync::RwLock<Arc<Config>>>;
 
 /// Scene items for the API: each scene's own items from the current config, shown or hidden
 /// on the running compositor.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 struct Items {
     current: Current,
     control: Arc<castwright_media::compositor::ProgramControl>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl Items {
     /// A scene's items: index, source or nested scene id, name, and whether it's a scene.
     fn of(&self, scene: &str) -> Option<Vec<(usize, String, String, bool)>> {
@@ -1563,7 +1566,7 @@ impl Items {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl castwright_api::SceneItems for Items {
     fn items(&self, scene: &str) -> Option<Vec<castwright_api::SceneItemInfo>> {
         let items = self.of(scene)?;
@@ -1599,7 +1602,7 @@ impl castwright_api::SceneItems for Items {
 
 /// Live editing: the config document, and everything running from it. Each edit is tried on
 /// the running engine before the document keeps it.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 struct Editor {
     doc: Mutex<castwright_core::edit::Document>,
     current: Current,
@@ -1613,7 +1616,7 @@ struct Editor {
     platforms: Arc<castwright_engine::stream_info::Platforms>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl Editor {
     /// Bring the running engine in line with `next`: the compositor's scenes first (the one
     /// step that can refuse), then sources started, restarted or stopped.
@@ -1728,7 +1731,7 @@ impl Editor {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl castwright_api::Editor for Editor {
     fn config(&self) -> Config {
         self.doc.lock().unwrap().config().clone()
@@ -1762,7 +1765,7 @@ impl castwright_api::Editor for Editor {
 }
 
 /// The program compositor holding every scene, `start` on program, and its switch for the API.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn program_unit(
     config: &Config,
     start: &castwright_core::model::Id,
@@ -1851,7 +1854,7 @@ fn program_unit(
     Ok((unit, switch, control, still, shm))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(media))]
 fn source_unit(
     _source: &castwright_core::model::Source,
 ) -> Option<Box<dyn castwright_core::unit::Unit>> {
@@ -1860,7 +1863,7 @@ fn source_unit(
 
 /// The audio mixer: a strip for every source whose audio is used (mics, music, …), and its
 /// control for the API.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn mixer_unit(
     config: &Config,
 ) -> (
@@ -1929,7 +1932,7 @@ fn mixer_unit(
 }
 
 /// A strip for every source whose audio is used: mics, music, audio-only files.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
     use castwright_core::model::{AudioPolicy, SourceKind};
     config
@@ -1947,7 +1950,7 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
 
 /// Going live and back: starts the encoders, destinations and recordings, and removes them
 /// again. Nothing streams just because the engine started.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 struct LiveControl {
     supervisor: Arc<Mutex<Supervisor>>,
     /// The running config, as edited and switched since: sources, destinations and keys.
@@ -1979,7 +1982,7 @@ struct LiveControl {
 /// What going live and recording each started: their output units, and the encoders they use.
 /// An encoder runs while anything uses it, so a recording of the stream and the stream itself
 /// share one encode whichever starts first.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 #[derive(Default)]
 struct Running {
     encoders: std::collections::BTreeMap<castwright_core::model::Id, SharedEncoder>,
@@ -1987,7 +1990,7 @@ struct Running {
     record: Option<Recording>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 struct SharedEncoder {
     hub: Arc<castwright_media::output::FlvHub>,
     tap: castwright_media::output::StreamTap,
@@ -1995,14 +1998,14 @@ struct SharedEncoder {
 }
 
 /// One use's units and the encoders it holds.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 #[derive(Default)]
 struct Started {
     units: Vec<String>,
     encoders: Vec<castwright_core::model::Id>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 struct Recording {
     started: Started,
     since: std::time::SystemTime,
@@ -2010,7 +2013,7 @@ struct Recording {
     with_live: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 #[derive(Clone, Copy, PartialEq)]
 enum Use {
     Live,
@@ -2018,7 +2021,7 @@ enum Use {
 }
 
 /// A destination's YouTube broadcast, as `/live` reports it.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 #[derive(Debug, Clone, serde::Serialize)]
 struct YouTubeLive {
     output: String,
@@ -2035,7 +2038,7 @@ struct YouTubeLive {
 /// earlier go-live. It runs on its own thread: a failure there costs the events, not the
 /// stream. `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets the shortest reopen gap (20 s; 10 s at
 /// the least).
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn start_youtube_chat(
     broadcast: &str,
     events_api: &std::sync::OnceLock<castwright_api::Api>,
@@ -2086,7 +2089,7 @@ fn start_youtube_chat(
 
 /// Start reading YouTube viewers and subscribers for `broadcast` (#220) into the data channel,
 /// replacing any reader from an earlier go-live. Its own thread, like the chat reader.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 fn start_youtube_counts(
     broadcast: &str,
     data: &Arc<castwright_core::data::DataStore>,
@@ -2112,10 +2115,10 @@ fn start_youtube_counts(
 }
 
 /// How long after going live the broadcast may take to go on air.
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl LiveControl {
     /// Going live: for each `[output.youtube]` destination, a broadcast bound to its key, put
     /// on air once the video arrives. Runs beside the go-live, never in front of it: the other
@@ -2498,7 +2501,7 @@ impl LiveControl {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(media)]
 impl castwright_api::Live for LiveControl {
     fn live_since(&self) -> Option<std::time::SystemTime> {
         *self.since.lock().unwrap()
