@@ -18,12 +18,12 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
-- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md) and [Ko-fi](docs/relay.md) — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics. Buy Me a Coffee tips are on the way, through the same relay as Ko-fi ([#244](https://github.com/castwright/castwright/issues/244)).
+- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Ko-fi and Buy Me a Coffee](docs/relay.md) — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
 - **Themes you can share.** A theme is data — design tokens and a little CSS, never script — and the engine checks every one before it serves it. A `.cwtheme` package brings its own fonts and images along. See [themes/README.md](themes/README.md).
-- **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
+- **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, call a plugin's action, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
 - **Imports from OBS.** `castwright-engine import-obs` (or the API) turns an OBS scene collection into a Castwright config, and the import notes tell you what didn't carry over.
-- **Plugins, out of process — in progress.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The [v1 spec](docs/plugin-api.md) and its schemas are merged; the engine side is being built now ([#234](https://github.com/castwright/castwright/issues/234)–[#238](https://github.com/castwright/castwright/issues/238)), with [duplexchat](https://github.com/castwright/duplexchat) as the first plugin.
+- **Plugins, out of process.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The engine supervises them, restarts them, and serves their pages as `plugin://` browser sources and docks; the booth's plugin manager shows what each one asks for before anything's granted. The contract is the [v1 spec](docs/plugin-api.md). The first ones are [duplexchat](https://github.com/castwright/duplexchat) (Twitch and YouTube chat, with replies) and [announcer](https://github.com/castwright/announcer) (one go-live post to Discord, Bluesky, Twitch and YouTube).
 
 <p align="center">
   <img src="docs/screenshots/overlay-alert-gift.png" alt="Alert box: Gifty gifted 20 subs" width="420">
@@ -45,21 +45,21 @@ What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ
 | [`crates/castwright-compositor`](crates/castwright-compositor) | The wgpu program compositor — every layer of the program in one render pass |
 | [`crates/castwright-browser`](crates/castwright-browser) | The browser-source helper: renders pages off screen into shared memory, in its own process |
 | [`crates/castwright-api`](crates/castwright-api) | The HTTP/WebSocket control API, obs-websocket shim and overlay pages |
-| [`crates/castwright-relay`](crates/castwright-relay) | A small public webhook relay for Ko-fi — published as `ghcr.io/castwright/castwright-relay` |
+| [`crates/castwright-relay`](crates/castwright-relay) | A small public webhook relay for Ko-fi and Buy Me a Coffee — published as `ghcr.io/castwright/castwright-relay` |
 | [`crates/castwright-plugin-fake`](crates/castwright-plugin-fake) | A fake engine that runs the plugin API conformance suite against a plugin, for a plugin's own CI — its own `castwright-plugin-fake-v*` release |
 | [`examples/plugins/echo`](examples/plugins/echo) | The reference plugin: publishes test chat and answers an `echo` action |
 | [`streamdeck/`](streamdeck/) | The Stream Deck plugin (TypeScript) |
 | [`themes/`](themes/) | The built-in `dark` and `light` themes, and how to make your own |
 | [`schemas/plugin/v1/`](schemas/plugin/v1/) | JSON Schemas for the plugin API |
 
-The booth — the desktop app you run the show from — is its own repo: [castwright/booth](https://github.com/castwright/booth).
+The booth — the desktop app you run the show from — is its own repo: [castwright/booth](https://github.com/castwright/booth). So are the plugins: [duplexchat](https://github.com/castwright/duplexchat) and [announcer](https://github.com/castwright/announcer).
 
 ## Docs
 
 - [Plugin API, v1](docs/plugin-api.md) — the contract between the engine, plugins and the clients that manage them
 - [Signing in to YouTube](docs/youtube-sign-in.md)
 - [StreamElements tips](docs/streamelements.md)
-- [Ko-fi tips through castwright-relay](docs/relay.md)
+- [Ko-fi and Buy Me a Coffee tips through castwright-relay](docs/relay.md)
 - [Themes](themes/README.md)
 - [Stream Deck plugin](streamdeck/README.md)
 - [Contributing](CONTRIBUTING.md)
