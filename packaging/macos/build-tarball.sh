@@ -7,6 +7,8 @@
 # signature. The macOS engine has no media plane yet: no GStreamer, no browser-source helper,
 # no capture, mixing, encoding or output. It runs the control API, platforms, plugins and the
 # overlay pages, so the tarball's name says "control-only" (castwright/castwright#347).
+# When the media plane lands, drop "-control-only" from the name: the booth's macOS build
+# bundles castwright-engine-<ver>-macos-universal.tar.gz into the app (castwright/booth#87).
 set -euo pipefail
 
 arm=${1:?usage: build-tarball.sh ARM64_BIN X86_64_BIN [dist]}
