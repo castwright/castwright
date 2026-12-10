@@ -150,9 +150,13 @@ fn video_encoder_on(spec: &EncoderSpec, caps: MediaCaps, host: crate::elements::
     };
     match (accel, spec.codec) {
         // b-frames=0: Phase 0 R5a measured 720p60 at ~100 fps on Vega 8 without them.
-        (Some(Accel::Va), Codec::H264) => {
-            format!("{enc} bitrate={kbps} rate-control=cbr key-int-max={gop} b-frames=0 ! {parse}")
-        }
+        // target-usage=2: vah264enc always sends a quality level, and Mesa's radeonsi reads
+        // it as bits. The default, 4, turns on a pre-encode pass that doubles VCN time:
+        // 12.95 → 7.20 ms a frame for 720p30 on the G11, with SSIM 0.9949 → 0.9954
+        // (castwright/castwright#405, scripts/bench/enc/). HEVC doesn't change with it.
+        (Some(Accel::Va), Codec::H264) => format!(
+            "{enc} bitrate={kbps} rate-control=cbr key-int-max={gop} b-frames=0 target-usage=2 ! {parse}"
+        ),
         (Some(Accel::Va), Codec::Hevc) => {
             format!("{enc} bitrate={kbps} rate-control=cbr key-int-max={gop} ! {parse}")
         }
@@ -1257,7 +1261,9 @@ mod tests {
         );
         assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
         assert!(
-            d.contains("vah264enc bitrate=4500 rate-control=cbr key-int-max=120 b-frames=0"),
+            d.contains(
+                "vah264enc bitrate=4500 rate-control=cbr key-int-max=120 b-frames=0 target-usage=2 "
+            ),
             "{d}"
         );
         assert!(
