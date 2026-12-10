@@ -35,3 +35,5 @@ The results land in `~/obs-ab-runs/<stamp>/`: `report.md`, `summary.json`, and e
 - Before `StartStream`, the driver asks OBS for its stream server and refuses unless the server is `rtmp://127.0.0.1`.
 - Castwright runs a scratch `bench.toml` with only the loopback output and no `[relay]`. It also gets `CASTWRIGHT_PLATFORMS=off`, `CASTWRIGHT_KEYRING_SERVICE=castwright-test`, and its own API and obs-websocket ports.
 - Sources stay off VA-API (`CASTWRIGHT_SOURCE_VA=off`), as in `start-engine.sh`. A kernel-log watchdog stops whichever app is under test if amdgpu reports a ring timeout or a reset.
+
+The first run, with what it found: [docs/benchmarks/obs-vs-castwright.md](../../../docs/benchmarks/obs-vs-castwright.md).

@@ -35,6 +35,10 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 
 What it isn't: an OBS clone. Scope comes from one real rig — a repair bench — and the answer to everything else is no until it isn't.
 
+## Against OBS
+
+We ran OBS and Castwright head to head on the bench, with the same scenes, the same encode and the same measurements. Castwright delivered every camera frame in both of its rounds. OBS had one clean round and one where it fell behind for the whole round, repeating a fifth of its camera frames while its stream still showed 30 fps. Castwright currently uses more CPU and video-encoder time, and the reasons are known and tracked. Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
+
 ## What's in here
 
 | Path | What it is |
