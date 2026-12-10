@@ -1,9 +1,10 @@
 name: engine packages
 
 # Installable engine builds for a release (`vX.Y.Z`): a .deb for Ubuntu 26.04 amd64 and a
-# universal (arm64 + x86_64) macOS tarball, attached to the release with SHA256SUMS. The macOS
-# engine has no media plane yet, so its tarball is named `-control-only` and the release notes
-# say so (#347).
+# universal (arm64 + x86_64) macOS bundle, attached to the release with SHA256SUMS. The macOS
+# bundle is the full engine (`--features media`) with the official GStreamer.framework's
+# plugins and libraries inside it, signed and notarized; booth's .dmg ships it (#347,
+# castwright/booth#87). Each slice is built and run on its own runner, never under Rosetta.
 # release-please.yml dispatches this on every engine release (its tag is pushed with the
 # workflow token, which starts no workflows). Run it by hand with a tag to build an older
 # release: the source comes from the tag, the packaging scripts from this workflow's commit.
@@ -102,18 +103,48 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.SRC_REF }}
+      - uses: actions/checkout@v7
+        with:
+          path: .pkg
+      - uses: actions/cache/restore@v4
+        id: gst-cache
+        with:
+          path: ~/gst-pkgs
+          key: gstreamer-framework-${{ hashFiles('.pkg/packaging/macos/install-gstreamer.sh') }}
+      - name: GStreamer.framework (official, universal)
+        run: .pkg/packaging/macos/install-gstreamer.sh runtime devel
+      # Saved now, not at the end: a failed build shouldn't mean another 1 GB download.
+      - uses: actions/cache/save@v4
+        if: steps.gst-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/gst-pkgs
+          key: gstreamer-framework-${{ hashFiles('.pkg/packaging/macos/install-gstreamer.sh') }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: engine-macos-${{ matrix.arch }}
+          key: engine-macos-media-${{ matrix.arch }}
       - name: Build
-        run: cargo build --release --locked -p castwright-engine
+        env:
+          PKG_CONFIG_PATH: /Library/Frameworks/GStreamer.framework/Versions/1.0/lib/pkgconfig
+          # Room for bundle-gstreamer.py's install_name_tool edits; the rpath lets this build
+          # run against the framework before it's bundled.
+          RUSTFLAGS: -C link-arg=-Wl,-headerpad_max_install_names -C link-arg=-Wl,-rpath,/Library/Frameworks/GStreamer.framework/Versions/1.0/lib -C link-arg=-Wl,-rpath,/Library/Frameworks/GStreamer.framework/Versions/1.0
+        run: |
+          export PATH="/Library/Frameworks/GStreamer.framework/Versions/1.0/bin:$PATH"
+          pkg-config --modversion gstreamer-1.0
+          # Tags from before the macOS media plane (v0.1.32) build without it.
+          features=()
+          if grep -q '^media = ' crates/castwright-engine/Cargo.toml; then features=(--features media); fi
+          cargo build --release --locked -p castwright-engine "${features[@]}"
       - name: It runs here
         run: |
           bin=target/release/castwright-engine
           file "$bin"
           lipo "$bin" -verify_arch "${{ matrix.arch }}"
-          if grep -q '"--version"' crates/castwright-engine/src/main.rs; then "$bin" --version; fi
+          otool -L "$bin" | grep -i gstreamer
+          otool -s __TEXT __info_plist -V "$bin" | grep -q NSCameraUsageDescription
+          "$bin" --version
           CASTWRIGHT_PLATFORMS=off CASTWRIGHT_OBS_BIND=off CASTWRIGHT_BIND=127.0.0.1:4466 "$bin" > engine.log 2>&1 &
           pid=$!
           for _ in $(seq 1 50); do curl -sf localhost:4466/health && break; sleep 0.2; done
@@ -145,6 +176,12 @@ jobs:
         with:
           pattern: engine-macos-*
           path: bins
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/gst-pkgs
+          key: gstreamer-framework-${{ hashFiles('.pkg/packaging/macos/install-gstreamer.sh') }}
+      - name: GStreamer.framework (the libraries and plugins to bundle)
+        run: .pkg/packaging/macos/install-gstreamer.sh runtime
       - name: Import the Developer ID certificate
         id: cert
         if: env.SIGNING == 'true'
@@ -178,23 +215,45 @@ jobs:
         run: |
           .pkg/packaging/macos/build-tarball.sh bins/engine-macos-arm64/castwright-engine \
             bins/engine-macos-x86_64/castwright-engine dist
-      - name: The arm64 slice runs (the Intel one ran on the Intel runner)
+      - name: The arm64 slice runs from the bundle alone
         run: |
           d=$(mktemp -d)
           tar -xzf dist/*.tar.gz -C "$d"
-          bin=$(find "$d" -name castwright-engine -type f)
-          lipo -archs "$bin"
-          codesign -dv "$bin" 2>&1 | grep -E "^(Authority|TeamIdentifier|Signature)" || true
-          if grep -q '"--version"' crates/castwright-engine/src/main.rs; then "$bin" --version; fi
+          top=$(find "$d" -mindepth 1 -maxdepth 1 -type d)
+          lipo -archs "$top/castwright-engine"
+          codesign -dv "$top/castwright-engine" 2>&1 | grep -E "^(Authority|TeamIdentifier|Signature)" || true
+          du -sh "$top"
+          # Nothing outside the bundle to fall back on.
+          sudo mv /Library/Frameworks/GStreamer.framework "$RUNNER_TEMP/GStreamer.framework.aside"
+          .pkg/packaging/macos/smoke-test.sh "$top"
       - uses: actions/upload-artifact@v4
         with:
           name: engine-macos-universal
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  macos-intel-smoke:
+    name: macOS bundle runs on Intel
+    needs: macos-universal
+    # A clean Intel runner: no GStreamer installed, never Rosetta.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-macos-universal
+          path: dist
+      - name: The x86_64 slice runs from the bundle alone
+        run: |
+          d=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$d"
+          top=$(find "$d" -mindepth 1 -maxdepth 1 -type d)
+          test ! -e /Library/Frameworks/GStreamer.framework
+          packaging/macos/smoke-test.sh "$top"
+
   publish:
     name: attach to the release
-    needs: [deb, macos-universal]
+    needs: [deb, macos-universal, macos-intel-smoke]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -219,15 +278,15 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" "${files[@]}" SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
-      - name: Say what the macOS tarball does in the release notes
+      - name: Say what the packages are in the release notes
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body)
-          if grep -q "macOS tarball is control-API-only" <<<"$notes"; then exit 0; fi
+          if grep -q "^### Packages" <<<"$notes"; then exit 0; fi
           printf '%s\n\n%s\n' "$notes" "### Packages
 
           - \`castwright-engine_*_amd64.deb\`: the full engine for Ubuntu 26.04, with the browser-source helper.
-          - \`castwright-engine-*-macos-universal-control-only.tar.gz\`: **the macOS tarball is control-API-only.** It runs the API, platforms, plugins and overlay pages, but can't capture, mix, encode, stream, record or render browser sources yet. A working macOS engine is tracked in #347." > notes.md
+          - \`castwright-engine-*-macos-universal.tar.gz\`: the full engine for macOS 15 or later (Apple silicon and Intel), signed and notarized, with GStreamer inside. Browser sources aren't on macOS yet (#367)." > notes.md
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md
