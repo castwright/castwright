@@ -173,7 +173,7 @@ impl WgpuCompositorUnit {
     pub fn description(&self) -> String {
         let Canvas { width, height, fps } = self.canvas;
         let mut d = format!(
-            "appsrc name=out0 is-live=true format=time do-timestamp=true max-buffers=2 \
+            "appsrc name=out0 is-live=true format=time do-timestamp=true max-buffers=2 max-bytes=0 \
              leaky-type=downstream block=false \
              caps=video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1,colorimetry=bt709 \
              ! identity name=cw-tap silent=true ! tee name=program \
