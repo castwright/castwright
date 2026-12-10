@@ -844,9 +844,14 @@ impl Drop for DestinationUnit {
 
 // ---- SRT out -------------------------------------------------------------------------------
 
-/// How long an SRT output may stay unconnected before it's failed with the reason (and the
-/// supervisor starts it again). Shorter drops are `srtsink`'s own auto-reconnect.
-const SRT_CONNECT_GRACE: Duration = Duration::from_secs(5);
+/// How long one connection attempt gets before the SRT branch is torn down and built again:
+/// longer than SRT's own 3 s connect timeout, so a slow handshake to a far relay finishes.
+const SRT_ATTEMPT: Duration = Duration::from_secs(4);
+/// How long the byte count may stand still before the link counts as gone. A program
+/// always has bytes to send (audio alone is ~25 packets a second), so a second is plenty.
+const SRT_IDLE: Duration = Duration::from_secs(2);
+/// The longest wait between rebuilds while the relay stays away.
+const SRT_ATTEMPT_MAX: Duration = Duration::from_secs(15);
 /// The SRT latency a URI that doesn't set one gets: room for retransmits over a home uplink.
 pub const SRT_DEFAULT_LATENCY_MS: i32 = 1000;
 
@@ -864,9 +869,14 @@ pub fn srt_caller_uri(uri: &str) -> String {
 /// MPEG-TS as they are (no second encode) and sent by an SRT caller.
 ///
 /// The program never waits on it: the encoder's hubs drop what a slow output doesn't take,
-/// and a backlog queue in front of `srtsink` leaks. `srtsink` reconnects by itself after a
-/// short drop. An output that stays unconnected for [`SRT_CONNECT_GRACE`] is failed with the
-/// reason, and the supervisor starts it again with its backoff.
+/// and a backlog queue in front of `srtsink` leaks.
+///
+/// Reconnecting is this unit's job, not `srtsink`'s: its `auto-reconnect` only retries after a
+/// write fails, and on GStreamer 1.24 (Ubuntu 24.04) a caller whose first connect was refused
+/// never tried again. While there's no link, the unit tears the SRT branch down and builds it
+/// again, [`SRT_ATTEMPT`] after the last attempt, doubling to [`SRT_ATTEMPT_MAX`], for as long
+/// as the show runs. It says why in its `waiting` label, and stays `Starting` (not failed) so
+/// the supervisor never gives up on the relay. Pipeline errors still fail it.
 pub struct SrtOutputUnit {
     uri: String,
     passphrase: Option<String>,
@@ -875,9 +885,15 @@ pub struct SrtOutputUnit {
     codec: Codec,
     inner: Option<PipelineUnit>,
     feeder: Option<Feeder>,
-    /// When the current attempt started, and when it was last connected.
-    started: Option<Instant>,
-    connected_at: Option<Instant>,
+    /// When the current attempt started, how long until the next, and since when there's
+    /// been no link (None while connected).
+    attempt_at: Option<Instant>,
+    attempt_wait: Duration,
+    down_since: Option<Instant>,
+    /// When the byte count last grew.
+    moved_at: Option<Instant>,
+    reconnects: u64,
+    waiting: Option<String>,
     window: Option<(u64, Instant)>,
     kbps: Option<f64>,
     rtt_ms: Option<f64>,
@@ -897,8 +913,12 @@ impl SrtOutputUnit {
             codec: tap.codec,
             inner: None,
             feeder: None,
-            started: None,
-            connected_at: None,
+            attempt_at: None,
+            attempt_wait: SRT_ATTEMPT,
+            down_since: None,
+            moved_at: None,
+            reconnects: 0,
+            waiting: None,
             window: None,
             kbps: None,
             rtt_ms: None,
@@ -926,14 +946,14 @@ impl SrtOutputUnit {
     }
 
     /// (connected, bytes sent, round trip ms) from `srtsink`'s stats.
-    fn stats(&self) -> (bool, u64, Option<f64>) {
+    fn stats(&self) -> (u64, Option<f64>) {
         let Some(st) = self
             .inner
             .as_ref()
             .and_then(|i| i.element("sink"))
             .and_then(|s| s.property::<Option<gst::Structure>>("stats"))
         else {
-            return (false, 0, None);
+            return (0, None);
         };
         let num = |k: &str| {
             st.get::<u64>(k)
@@ -944,17 +964,13 @@ impl SrtOutputUnit {
             .or_else(|| num("bytes-sent"))
             .unwrap_or(0);
         let rtt = st.get::<f64>("rtt-ms").ok();
-        // A caller's stats carry the link's numbers only while there is a link. Older
-        // `srtsink`s (GStreamer 1.24) name fewer of them: bytes going out count too.
-        let connected = st.has_field("rtt-ms")
-            || st.has_field("negotiated-latency-ms")
-            || bytes > self.bytes_now;
-        (connected, bytes, rtt)
+        (bytes, rtt)
     }
 }
 
-impl Unit for SrtOutputUnit {
-    fn start(&mut self) -> Result<(), String> {
+impl SrtOutputUnit {
+    /// Build and play the SRT branch: a fresh `srtsink`, so a fresh connect.
+    fn build(&mut self) -> Result<(), String> {
         let (uri, passphrase) = (self.uri.clone(), self.passphrase.clone());
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(5)).with_setup(
             Box::new(move |p: &gst::Pipeline| {
@@ -983,19 +999,33 @@ impl Unit for SrtOutputUnit {
         )?);
         self.inner = Some(inner);
         self.bytes_before += std::mem::take(&mut self.bytes_now);
-        self.started = Some(Instant::now());
-        self.connected_at = None;
+        self.attempt_at = Some(Instant::now());
+        self.moved_at = None;
         self.window = None;
         self.kbps = None;
         self.rtt_ms = None;
         Ok(())
     }
 
-    fn stop(&mut self) {
+    fn teardown(&mut self) {
         stop_feeder(&mut self.feeder);
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
         }
+    }
+}
+
+impl Unit for SrtOutputUnit {
+    fn start(&mut self) -> Result<(), String> {
+        self.teardown();
+        self.attempt_wait = SRT_ATTEMPT;
+        self.down_since = Some(Instant::now());
+        self.waiting = None;
+        self.build()
+    }
+
+    fn stop(&mut self) {
+        self.teardown();
     }
 
     fn health(&mut self) -> UnitHealth {
@@ -1006,13 +1036,19 @@ impl Unit for SrtOutputUnit {
         if let UnitHealth::Failed(_) = h {
             return h;
         }
-        let (connected, bytes, rtt) = self.stats();
+        // Linked means bytes are leaving: which stats fields a caller reports, and when,
+        // differs between GStreamer releases (1.24 and 1.28 disagree), but the byte count
+        // only grows while the peer takes them.
+        let (bytes, rtt) = self.stats();
         let now = Instant::now();
+        if bytes > self.bytes_now {
+            self.moved_at = Some(now);
+        }
+        let connected = self
+            .moved_at
+            .is_some_and(|at| now.duration_since(at) < SRT_IDLE);
         self.bytes_now = self.bytes_now.max(bytes);
         self.rtt_ms = rtt;
-        if connected {
-            self.connected_at = Some(now);
-        }
         match self.window {
             Some((b, at)) if now.duration_since(at) >= RATE_WINDOW => {
                 let secs = now.duration_since(at).as_secs_f64();
@@ -1022,25 +1058,41 @@ impl Unit for SrtOutputUnit {
             Some(_) => {}
             None => self.window = Some((self.bytes_now, now)),
         }
-        let last = self.connected_at.or(self.started).unwrap_or(now);
-        if !connected {
-            if now.duration_since(last) >= SRT_CONNECT_GRACE {
-                let to = crate::srt::host_port(&self.uri)
-                    .map_or_else(|| "the relay".to_string(), |(h, p)| format!("{h}:{p}"));
-                return UnitHealth::Failed(format!(
-                    "not connected to {to} for {} s (is the relay up, and the port open?)",
-                    now.duration_since(last).as_secs()
-                ));
-            }
-            return UnitHealth::Starting;
+        if connected {
+            self.down_since = None;
+            self.waiting = None;
+            self.attempt_wait = SRT_ATTEMPT;
+            return h;
         }
-        h
+        let down = *self.down_since.get_or_insert(now);
+        let to = crate::srt::host_port(&self.uri)
+            .map_or_else(|| "the relay".to_string(), |(h, p)| format!("{h}:{p}"));
+        self.waiting = Some(format!(
+            "not connected to {to} for {} s (is the relay up, and the port open?)",
+            now.duration_since(down).as_secs()
+        ));
+        if self
+            .attempt_at
+            .is_none_or(|at| now.duration_since(at) >= self.attempt_wait)
+        {
+            // A fresh srtsink, so a fresh connect.
+            self.teardown();
+            if let Err(e) = self.build() {
+                return UnitHealth::Failed(e);
+            }
+            self.reconnects += 1;
+            self.attempt_wait = (self.attempt_wait * 2).min(SRT_ATTEMPT_MAX);
+        }
+        UnitHealth::Starting
     }
 
-    /// `kbps` over the last second, `rtt_ms` while connected, and `bytes_sent` from the
-    /// unit's creation, across reconnects.
+    /// `kbps` over the last second, `rtt_ms` while connected, and `bytes_sent` and
+    /// `reconnects` from the unit's creation.
     fn metrics(&self) -> Vec<(&'static str, f64)> {
-        let mut m = vec![("bytes_sent", (self.bytes_before + self.bytes_now) as f64)];
+        let mut m = vec![
+            ("bytes_sent", (self.bytes_before + self.bytes_now) as f64),
+            ("reconnects", self.reconnects as f64),
+        ];
         if let Some(k) = self.kbps {
             m.push(("kbps", k.round()));
         }
@@ -1048,6 +1100,14 @@ impl Unit for SrtOutputUnit {
             m.push(("rtt_ms", (r * 10.0).round() / 10.0));
         }
         m
+    }
+
+    /// `waiting`: why there's no link, while there isn't one.
+    fn labels(&self) -> Vec<(&'static str, String)> {
+        self.waiting
+            .iter()
+            .map(|w| ("waiting", w.clone()))
+            .collect()
     }
 }
 
@@ -1625,71 +1685,108 @@ mod tests {
         }
         enc.set_state(gst::State::Playing).unwrap();
 
-        // What the SRT elements did, in the log, if this fails somewhere new.
-        gst::log::set_threshold_from_string("srtobject:5,srtsink:5,srtsrc:5", false);
         let port = free_udp_port();
         let mut out =
             SrtOutputUnit::new(&format!("srt://127.0.0.1:{port}?latency=120"), None, &tap);
         out.start().unwrap();
-        // Nothing listening: it says so, and never blocks the encoder.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let reason = loop {
-            match out.health() {
-                UnitHealth::Failed(r) => break r,
-                UnitHealth::Live { .. } => panic!("live with nothing listening"),
-                _ => {}
-            }
-            assert!(Instant::now() < deadline, "never said it wasn't connected");
-            std::thread::sleep(Duration::from_millis(100));
+        let waiting = |out: &SrtOutputUnit| {
+            out.labels()
+                .into_iter()
+                .find(|(k, _)| *k == "waiting")
+                .map(|(_, v)| v)
         };
-        assert!(reason.contains(&format!("127.0.0.1:{port}")), "{reason}");
-
-        // The relay comes up; the supervisor starts the output again.
-        let relay = gst::parse::launch(&format!(
-            "srtsrc uri=srt://127.0.0.1:{port}?mode=listener latency=120 ! tsdemux name=d \
-             d. ! h264parse ! identity name=got silent=true ! fakesink sync=false"
-        ))
-        .unwrap()
-        .downcast::<gst::Pipeline>()
-        .unwrap();
-        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let f = frames.clone();
-        relay
-            .by_name("got")
-            .unwrap()
-            .static_pad("src")
-            .unwrap()
-            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                gst::PadProbeReturn::Ok
-            });
-        relay.set_state(gst::State::Playing).unwrap();
-        out.stop();
-        out.start().unwrap();
+        let reconnects = |out: &SrtOutputUnit| {
+            out.metrics()
+                .into_iter()
+                .find(|(k, _)| *k == "reconnects")
+                .map_or(0.0, |(_, v)| v)
+        };
+        // Nothing listening: it says why, keeps trying, and never fails or blocks the encoder.
         let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let live = matches!(out.health(), UnitHealth::Live { .. });
-            if live && frames.load(std::sync::atomic::Ordering::Relaxed) >= 30 {
-                break;
+        while reconnects(&out) < 1.0 {
+            let h = out.health();
+            assert!(matches!(h, UnitHealth::Starting), "{h:?}");
+            assert!(Instant::now() < deadline, "never tried again");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let why = waiting(&out).expect("says why it's waiting");
+        assert!(why.contains(&format!("127.0.0.1:{port}")), "{why}");
+
+        // A relay comes up (late), goes away mid-stream, and comes back: each time the
+        // output finds it again by itself.
+        let relay = |port: u16| {
+            let p = gst::parse::launch(&format!(
+                "srtsrc uri=srt://127.0.0.1:{port}?mode=listener latency=120 ! tsdemux name=d \
+                 d. ! video/x-h264 ! queue ! h264parse ! identity name=got silent=true \
+                    ! fakesink sync=false async=false \
+                 d. ! audio/mpeg ! queue ! fakesink sync=false async=false"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let f = frames.clone();
+            p.by_name("got")
+                .unwrap()
+                .static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+            p.set_state(gst::State::Playing).unwrap();
+            (p, frames)
+        };
+        let until_frames = |out: &mut SrtOutputUnit,
+                            relay: &gst::Pipeline,
+                            frames: &std::sync::atomic::AtomicU64,
+                            what: &str| {
+            // Rebuild waits double to 15 s; a minute covers several.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let live = matches!(out.health(), UnitHealth::Live { .. });
+                let n = frames.load(std::sync::atomic::Ordering::Relaxed);
+                if live && n >= 30 {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: relay got {n} frames, health {:?}, waiting {:?}, \
+                         srtsink stats {:?}, relay {:?}",
+                    out.health(),
+                    waiting(out),
+                    out.inner
+                        .as_ref()
+                        .and_then(|i| i.element("sink"))
+                        .and_then(|s| s.property::<Option<gst::Structure>>("stats")),
+                    relay.state(gst::ClockTime::ZERO),
+                );
+                std::thread::sleep(Duration::from_millis(100));
             }
+        };
+        let (first, frames) = relay(port);
+        until_frames(&mut out, &first, &frames, "relay up late");
+        assert_eq!(waiting(&out), None);
+
+        first.set_state(gst::State::Null).unwrap();
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while waiting(&out).is_none() {
+            out.health();
             assert!(
                 Instant::now() < deadline,
-                "relay got {} frames, health {:?}, srtsink stats {:?}, relay {:?}",
-                frames.load(std::sync::atomic::Ordering::Relaxed),
-                out.health(),
-                out.inner
-                    .as_ref()
-                    .and_then(|i| i.element("sink"))
-                    .and_then(|s| s.property::<Option<gst::Structure>>("stats")),
-                relay.state(gst::ClockTime::ZERO),
+                "never noticed the relay went away"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        let (second, frames) = relay(port);
+        until_frames(&mut out, &second, &frames, "relay back");
+
         let m = out.metrics();
         let sent = m.iter().find(|(k, _)| *k == "bytes_sent").unwrap().1;
         assert!(sent > 0.0, "{m:?}");
         out.stop();
-        relay.set_state(gst::State::Null).unwrap();
+        second.set_state(gst::State::Null).unwrap();
         enc.set_state(gst::State::Null).unwrap();
     }
 
