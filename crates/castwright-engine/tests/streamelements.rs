@@ -377,13 +377,12 @@ async fn the_token_follows_the_keyring_service_and_a_refused_one_waits_for_a_new
 
     // A token SE refuses: tried once, then left alone until a new one is stored.
     store_token(&Token::new(Some("jwt"), "refused").unwrap()).unwrap();
-    until("the refusal", || {
-        client
-            .status()
-            .message
-            .is_some_and(|m| m.contains("refused"))
+    until("the refusal, and waiting", || {
+        let s = client.status();
+        s.state == "waiting" && s.message.is_some_and(|m| m.contains("refused"))
     })
     .await;
+    // Then left alone: no second try.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(fake.seen.connections.load(Ordering::SeqCst), 1);
     assert_eq!(client.status().state, "waiting");
