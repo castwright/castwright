@@ -121,7 +121,12 @@ fn views_share_one_helper_and_go_live() {
     b.start().unwrap();
     assert_eq!(host.pid(), pid, "the second view reuses the running helper");
     for u in [&mut a, &mut b] {
-        let h = settle(u, 10, |h| matches!(h, UnitHealth::Live { fps: Some(_) }));
+        // The rate is measured over a window: wait for it to settle in range, not just for live.
+        let h = settle(
+            u,
+            10,
+            |h| matches!(h, UnitHealth::Live { fps: Some(f) } if (MIN_FPS..=35.0).contains(f)),
+        );
         let UnitHealth::Live { fps: Some(f) } = h else {
             panic!("{h:?}")
         };
@@ -326,7 +331,11 @@ fn a_plugin_going_down_fails_only_its_own_source() {
     assert!(chat.start().is_err());
 
     // Meanwhile the other source never stopped painting, on the same helper.
-    let before = settle(&mut cam, 1, |_| false);
+    let before = settle(
+        &mut cam,
+        10,
+        |h| matches!(h, UnitHealth::Live { fps: Some(f) } if *f > MIN_FPS / 2.0),
+    );
     assert!(
         matches!(before, UnitHealth::Live { fps: Some(f) } if f > MIN_FPS / 2.0),
         "{before:?}"
