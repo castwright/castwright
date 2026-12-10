@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.33](https://github.com/castwright/castwright/compare/v0.1.32...v0.1.33) (2026-12-10)
+
+
+### Features
+
+* **engine:** run sources in source hosts on macOS ([abb6812](https://github.com/castwright/castwright/commit/abb6812dd78182ddb1d6eade949b66b6b5d7d050))
+* **media:** compensate clock drift on CoreAudio inputs ([d8d9f7e](https://github.com/castwright/castwright/commit/d8d9f7e1008e42f6246847cc95e20ead8f9f5625))
+* **media:** compensate clock drift on CoreAudio inputs ([c32636c](https://github.com/castwright/castwright/commit/c32636cc467df4810eae91091f22c1d0aa8100bb))
+
 ## [0.1.32](https://github.com/castwright/castwright/compare/v0.1.31...v0.1.32) (2026-12-10)
 
 
