@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.39](https://github.com/castwright/castwright/compare/v0.1.38...v0.1.39) (2026-12-10)
+
+
+### Features
+
+* **engine:** native auto scene switching off the scope arm and window focus ([a186529](https://github.com/castwright/castwright/commit/a1865296b93cfea84e264dc7251472866b0332f7))
+* **engine:** native auto scene switching off the scope arm and window focus ([8107c0d](https://github.com/castwright/castwright/commit/8107c0d19de8239ca684e3aa1da84a197d03f0ab))
+
+
+### Performance Improvements
+
+* **media:** VA H.264 at target-usage=2, half the VCN time ([16c4c4d](https://github.com/castwright/castwright/commit/16c4c4d92a26c400f9264f96e480dd8c96694272))
+
 ## [0.1.38](https://github.com/castwright/castwright/compare/v0.1.37...v0.1.38) (2026-12-10)
 
 
