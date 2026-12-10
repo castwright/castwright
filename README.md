@@ -4,7 +4,7 @@
 
 # Castwright
 
-A live streaming and production app for streamers, DJs and VJs — built around one rule: **the stream stays up.**
+A live streaming and production app — built around one rule: **the stream stays up.**
 
 It started as "OBS crashed mid-set again" and turned into an actual project. A source dies, a browser overlay hangs, a plugin falls over — the program output keeps rolling and the dead piece shows as offline. Crash isolation beats features.
 
@@ -12,8 +12,8 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 
 ## What it's for
 
-- **Crash isolation.** Sources — browser, camera, screen capture, Syphon, NDI — run as isolated child processes. One dies, the program doesn't.
-- **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube, NDI and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
+- **Crash isolation.** Sources — browser pages, cameras and capture cards, screen and window capture, SRT network cameras — run as isolated child processes. One dies, the program doesn't.
+- **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube (or any RTMP(S) platform) and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
@@ -23,7 +23,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, call a plugin's action, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
 - **Imports from OBS.** `castwright-engine import-obs` (or the API) turns an OBS scene collection into a Castwright config, and the import notes tell you what didn't carry over.
-- **Plugins, out of process.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The engine supervises them, restarts them, and serves their pages as `plugin://` browser sources and docks; the booth's plugin manager shows what each one asks for before anything's granted. The contract is the [v1 spec](docs/plugin-api.md). The first ones are [duplexchat](https://github.com/castwright/duplexchat) (Twitch and YouTube chat, with replies) and [announcer](https://github.com/castwright/announcer) (one go-live post to Discord, Bluesky, Twitch and YouTube).
+- **Plugins, out of process.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The engine supervises them, restarts them, and serves their pages as `plugin://` browser sources and docks; the booth's plugin manager shows what each one asks for before anything's granted. The contract is the [v1 spec](docs/plugin-api.md). The first ones are [duplexchat](https://github.com/castwright/duplexchat) (Twitch and YouTube chat, with replies) and [announcer](https://github.com/castwright/announcer) (one go-live post to Discord, Bluesky, Threads, Facebook, Instagram, Twitch and YouTube).
 
 <p align="center">
   <img src="docs/screenshots/overlay-alert-gift.png" alt="Alert box: Gifty gifted 20 subs" width="420">
@@ -74,11 +74,11 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 | Control API | tokio + axum over WebSocket |
 | Booth | Qt (PySide6), in [castwright/booth](https://github.com/castwright/booth) |
 
-**Platforms:** Linux (KDE Plasma Wayland) first, then macOS (Apple Silicon and Intel). Windows comes later, as its own phase.
+**Platforms:** Linux (KDE Plasma on Wayland, Ubuntu 26.04) is the one that runs the show. The macOS engine builds and ships, but Mac work is paused at what's merged ([#349](https://github.com/castwright/castwright/issues/349)), so it gets far less use. Windows isn't started ([#206](https://github.com/castwright/castwright/issues/206)).
 
 ## Install
 
-Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a control-API-only macOS tarball (universal: Apple silicon and Intel) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
+Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a macOS bundle (universal: Apple silicon and Intel, macOS 15 or later) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
 
 ### Ubuntu
 
@@ -101,14 +101,16 @@ journalctl --user -u castwright-engine -f
 ### macOS
 
 ```bash
-gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal-control-only.tar.gz' --pattern SHA256SUMS
+gh release download --repo castwright/castwright --pattern 'castwright-engine-*-macos-universal.tar.gz' --pattern SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
-tar -xzf castwright-engine-*-macos-universal-control-only.tar.gz
-sudo install -m 0755 castwright-engine-*-macos-universal-control-only/castwright-engine /usr/local/bin/
+tar -xzf castwright-engine-*-macos-universal.tar.gz
+sudo mkdir -p /usr/local/lib/castwright
+sudo ditto castwright-engine-*-macos-universal /usr/local/lib/castwright
+sudo ln -sf /usr/local/lib/castwright/castwright-engine /usr/local/bin/castwright-engine
 castwright-engine --version
 ```
 
-**The macOS engine is control-API-only for now.** It runs the control API, platforms, plugins and overlay pages, so a desk or a Stream Deck can drive it. It can't capture cameras, screens or audio, mix, encode, stream, record or render browser sources: GStreamer and the CEF helper are Linux-only so far. #347 lists what's missing for a working Mac engine. The binary is signed with a Developer ID and notarized.
+It's the full engine — cameras and capture cards, screens, CoreAudio inputs, the Metal compositor, VideoToolbox H.264/HEVC, RTMP, SRT cameras and recordings — with GStreamer inside the folder, so keep the folder together. It's signed with a Developer ID and notarized. Browser sources aren't on macOS, and Mac work is paused, so expect rough edges. The first camera or microphone source asks for permission; screen sources need Screen Recording in System Settings → Privacy & Security. The booth's macOS app can carry this bundle and start it for you.
 
 ## Build it
 
@@ -126,7 +128,7 @@ Hardware encode wants your GPU's VA-API (Linux) or VideoToolbox (macOS) plugins.
 
 ### A second engine for testing
 
-Twitch and YouTube sign-ins live in the system keyring, under the service `castwright`. Twitch rotates its refresh token on every sign-in, and the engine writes the new one back. So a test engine on the same machine as your show engine would rewrite the show's sign-in. Two variables keep it out:
+Twitch and YouTube sign-ins live in the system keyring, under the service `castwright`. Twitch rotates its refresh token on every sign-in, and the engine writes the new one back. So a test engine on the same machine as your show engine would rewrite the show's sign-in. Two variables keep it out, and two more keep an engine off VA-API on a machine where it's suspect:
 
 - `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
 - `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube, StreamElements and the Ko-fi relay ([docs/relay.md](docs/relay.md)) out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
@@ -145,6 +147,6 @@ Contributions need a DCO sign-off (`git commit -s`). There's no CLA.
 
 ## NDI
 
-NDI support uses the NDI runtime, which Castwright doesn't bundle — install it from [ndi.video](https://ndi.video) if you want NDI sources or output. Without it, Castwright runs normally with NDI hidden.
+There's no NDI support. The licence carries an [additional permission](LICENSE-NDI-EXCEPTION.md) for the NDI® runtime so it could be added later without relicensing.
 
 NDI® is a registered trademark of Vizrt NDI AB.
