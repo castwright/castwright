@@ -205,6 +205,20 @@ impl Rig {
         self.data.get(key).map(|e| e.value)
     }
 
+    /// Waits for `key` to hold `want`: the status changes before the data store is written,
+    /// so a value read straight after a status wait can still be the old one.
+    fn expect_value(&self, key: &str, want: Option<Value>) {
+        let t = Instant::now();
+        loop {
+            let got = self.value(key);
+            if got == want {
+                return;
+            }
+            assert!(t.elapsed() < WAIT, "{key}: {got:?}, waited for {want:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn reads(&self, path: &str) -> usize {
         let p = format!("/youtube/v3/{path}?");
         self.world
@@ -237,37 +251,37 @@ fn live_then_ended_viewers_go_null_and_the_total_keeps_twitch() {
 
     // Not on air yet: null, never 0.
     rig.wait_for("waiting", |s| s.state == "waiting" && s.subs.is_some());
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(40)));
-    assert_eq!(
-        rig.value(keys::SUBS_YOUTUBE),
-        Some(json!({"value": 1230, "rounded": true}))
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(40)));
+    rig.expect_value(
+        keys::SUBS_YOUTUBE,
+        Some(json!({"value": 1230, "rounded": true})),
     );
 
     // On air.
     rig.world.lock().unwrap().video = Video::Live(123);
     rig.wait_for("live", |s| s.viewers == Some(123));
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(json!(123)));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(163)));
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(json!(123)));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(163)));
     assert_eq!(rig.data.get(keys::VIEWERS_YOUTUBE).unwrap().by, "youtube");
 
     // YouTube hides the count for a while: null, and the total is Twitch's alone.
     rig.world.lock().unwrap().video = Video::Hidden;
     rig.wait_for("hidden", |s| s.state == "live" && s.viewers.is_none());
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(40)));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(40)));
     rig.world.lock().unwrap().video = Video::Live(150);
     rig.wait_for("live again", |s| s.viewers == Some(150));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(190)));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(190)));
 
     // The broadcast ends.
     rig.world.lock().unwrap().video = Video::Ended;
     rig.wait_for("ended", |s| s.state == "ended");
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(40)));
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(40)));
     // Subscribers keep their last value.
-    assert_eq!(
-        rig.value(keys::SUBS_YOUTUBE),
-        Some(json!({"value": 1230, "rounded": true}))
+    rig.expect_value(
+        keys::SUBS_YOUTUBE,
+        Some(json!({"value": 1230, "rounded": true})),
     );
 
     // Once ended, it stops asking for viewers.
@@ -290,8 +304,8 @@ fn the_quota_cut_stops_every_read() {
     assert_eq!(st["quota"]["warning"], true);
     assert_eq!(rig.all_reads(), 2);
     // The viewers it read are no longer vouched for.
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(Value::Null));
 
     // Nothing more is asked while the cut holds.
     std::thread::sleep(Duration::from_millis(700));
@@ -311,7 +325,7 @@ fn youtube_saying_the_quota_is_used_up_pauses_and_recovers() {
     );
     let s = rig.wait_for("paused", |s| s.state == "paused");
     assert!(s.message.unwrap().contains("quota"));
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(Value::Null));
 
     rig.world.lock().unwrap().fail = None;
     rig.wait_for("live", |s| s.state == "live" && s.viewers == Some(123));
@@ -341,16 +355,16 @@ fn going_off_air_nulls_viewers_and_stops_reading() {
         .set(keys::VIEWERS_TWITCH, json!(40), "twitch")
         .unwrap();
     rig.wait_for("live", |s| s.viewers == Some(123));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(163)));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(163)));
 
     rig.reader.take(); // dropped, as going off air does
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
-    assert_eq!(rig.value(keys::VIEWERS_TOTAL), Some(json!(40)));
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_TOTAL, Some(json!(40)));
     let n = rig.all_reads();
     std::thread::sleep(Duration::from_millis(700));
     // At most one read already in flight when it stopped.
     assert!(rig.all_reads() <= n + 1);
-    assert_eq!(rig.value(keys::VIEWERS_YOUTUBE), Some(Value::Null));
+    rig.expect_value(keys::VIEWERS_YOUTUBE, Some(Value::Null));
 }
 
 /// #272: a reader that started before anyone signed in waits on its backoff, which is far
