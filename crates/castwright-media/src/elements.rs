@@ -123,6 +123,39 @@ pub const WINDOWS: Table = Table {
     accel: None,
 };
 
+/// The machine an encode runs on, where it changes the encoder settings (#364).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    /// An Intel Mac: the 2019 MacBook Pro is the Venue rig's stream machine and runs hot, so
+    /// encodes there get conservative settings and a smaller budget (R5b, #22).
+    IntelMac,
+    /// Apple silicon, Linux, Windows.
+    Other,
+}
+
+impl Host {
+    /// The build's own: a universal binary runs its x86_64 slice only on Intel Macs.
+    pub const CURRENT: Host = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Host::IntelMac
+    } else {
+        Host::Other
+    };
+
+    /// The most encode work, in pixels a second over every running encoder, this host keeps
+    /// up with all show long, on hardware (`true`) or software encoders. `None`: no budget
+    /// (the G11 and Apple silicon have measured headroom to spare).
+    pub fn encode_budget(self, hardware: bool) -> Option<u64> {
+        match (self, hardware) {
+            // 1080p60, or 1080p30 stream + 1080p30 recording, on Intel Quick Sync through
+            // VideoToolbox.
+            (Host::IntelMac, true) => Some(1920 * 1080 * 60),
+            // 720p30 x264 on a 6-core i7 that's also compositing and capturing.
+            (Host::IntelMac, false) => Some(1280 * 720 * 30),
+            (Host::Other, _) => None,
+        }
+    }
+}
+
 pub fn table(os: Os) -> &'static Table {
     match os {
         Os::Linux => &LINUX,
@@ -224,6 +257,24 @@ mod tests {
         assert_eq!(WINDOWS.audio_in, "wasapi2src");
         assert_eq!(WINDOWS.h264.hardware, None);
         assert!(WINDOWS.accel_probe.is_empty());
+    }
+
+    #[test]
+    fn only_intel_macs_have_an_encode_budget() {
+        assert_eq!(Host::Other.encode_budget(true), None);
+        assert_eq!(Host::Other.encode_budget(false), None);
+        let hw = Host::IntelMac.encode_budget(true).unwrap();
+        let sw = Host::IntelMac.encode_budget(false).unwrap();
+        assert!(sw < hw, "software gets the smaller budget");
+        assert!(1280 * 720 * 30 <= sw, "a 720p30 stream fits in software");
+        assert!(
+            2 * 1920 * 1080 * 30 <= hw,
+            "1080p30 stream + recording fit on hardware"
+        );
+        assert_eq!(
+            Host::CURRENT == Host::IntelMac,
+            cfg!(all(target_os = "macos", target_arch = "x86_64"))
+        );
     }
 
     #[test]
