@@ -32,6 +32,8 @@ pub mod screenshot;
 #[cfg(feature = "gst")]
 pub mod srt;
 #[cfg(feature = "gst")]
+pub mod still;
+#[cfg(feature = "gst")]
 pub mod text;
 #[cfg(all(feature = "gst", target_os = "linux"))]
 pub mod va;
@@ -703,6 +705,15 @@ pub fn source_unit_in(
                 *width,
                 *height,
             ));
+        }
+        // Decoded once in the engine and redrawn only when the file changes (#403).
+        SourceKind::Image { path } => {
+            let unit = still::StillUnit::new(source.id.as_str(), path);
+            ctx.frames.insert(
+                source.id.as_str(),
+                frames::FrameSource::Mailbox(unit.mailbox()),
+            );
+            return Some(Box::new(unit));
         }
         SourceKind::DataImage { key, width, height } => {
             let drawing = text::Drawing::Image { key: key.clone() };
