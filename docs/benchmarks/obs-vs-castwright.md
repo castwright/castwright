@@ -82,7 +82,7 @@ The "all scenes" row includes the Ending card, a still image, which repeats abou
 - **The Mevo decode back on the GPU**, without bringing back the hang ([#404](https://github.com/castwright/castwright/issues/404)).
 - **The encoder-time gap** ([#405](https://github.com/castwright/castwright/issues/405)): line up `vah264enc`'s defaults with OBS's encode, and fix `bench.toml`'s stream encoder, which is set to 60 fps on a 30 fps canvas.
 - **Still images re-sent 30 times a second** ([#403](https://github.com/castwright/castwright/issues/403)): the two logos cost about 7% of a core for pictures that never change.
-- **Castwright's short hitches:** find where the 67–100 ms gaps come from.
+- **Castwright's short hitches** ([#406](https://github.com/castwright/castwright/issues/406)): the engine counts these as skipped output frames itself, so they're dropped on purpose somewhere between the compositor and the stream.
 - **More rounds.** Two per app can't say how often OBS falls over. Six or more would.
 
 ## Running it yourself
