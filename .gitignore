@@ -30,3 +30,4 @@ dist/
 *.flv
 *.ts.capture
 /recordings/
+__pycache__/
