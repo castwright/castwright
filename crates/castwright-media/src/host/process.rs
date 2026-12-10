@@ -416,6 +416,7 @@ fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps, Option<String>), S
         MediaCaps {
             va: flag("va"),
             va_jpeg: flag("va_jpeg"),
+            va_decode: flag("va_decode"),
             dmabuf: flag("dmabuf"),
             videotoolbox: flag("videotoolbox"),
         },
@@ -428,6 +429,7 @@ fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec
         "source": source,
         "va": caps.va,
         "va_jpeg": caps.va_jpeg,
+        "va_decode": caps.va_decode,
         "dmabuf": caps.dmabuf,
         "videotoolbox": caps.videotoolbox,
         "token": token,

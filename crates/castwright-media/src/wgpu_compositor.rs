@@ -1524,6 +1524,7 @@ mod tests {
         let sw = crate::MediaCaps {
             va: false,
             va_jpeg: false,
+            va_decode: false,
             dmabuf: false,
             videotoolbox: false,
         };
@@ -1556,6 +1557,7 @@ mod tests {
         let va = crate::MediaCaps {
             va: true,
             va_jpeg: false,
+            va_decode: false,
             dmabuf: false,
             videotoolbox: false,
         };

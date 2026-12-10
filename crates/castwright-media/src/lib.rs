@@ -50,6 +50,12 @@ pub struct MediaCaps {
     /// G11 (Raven) the PIXY's MJPEG through `vajpegdec` hung the VCN twice, needing a power-off
     /// (castwright/castwright#186), so MJPEG decodes with libjpeg by default.
     pub va_jpeg: bool,
+    /// SRT cameras (the Mevo) decode on VA the way OBS does: the decoder hands frames over in
+    /// system memory and nothing else in the source host touches VA, so no `vapostproc` on the
+    /// gfx ring, where the 2026-12-09 hang was (castwright/castwright#404). Kept when
+    /// `CASTWRIGHT_SOURCE_VA=off` takes the rest of the sources off VA. Off unless
+    /// `CASTWRIGHT_SRT_VA_DECODE=1` until it has soaked on the bench with the real camera.
+    pub va_decode: bool,
     /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
     /// for the wgpu compositor to import.
     pub dmabuf: bool,
@@ -72,6 +78,7 @@ impl MediaCaps {
         Self {
             va,
             va_jpeg: va && env_opt_in("CASTWRIGHT_VA_JPEG"),
+            va_decode: va && env_opt_in(SRT_VA_DECODE_ENV),
             dmabuf: false,
             // The `_hw` elements exist on every Mac, but a Mac without an encode block for
             // VideoToolbox (some Intel Macs, VMs) fails them at the first frame: try one.
@@ -162,6 +169,9 @@ pub const SOURCE_VA_ENV: &str = "CASTWRIGHT_SOURCE_VA";
 /// frames convert with `videoconvert`, so no source host opens a VA context. The encoders and
 /// the compositor keep VA ([`compositor_va`] reads the engine's own caps). On the G11 (Raven)
 /// a source host's VA context hung the gfx ring on 2026-12-09 (castwright/castwright#186).
+/// Opts SRT cameras into VA decode with system-memory output ([`MediaCaps::va_decode`]).
+pub const SRT_VA_DECODE_ENV: &str = "CASTWRIGHT_SRT_VA_DECODE";
+
 pub fn source_caps(caps: MediaCaps) -> MediaCaps {
     source_caps_with(caps, std::env::var(SOURCE_VA_ENV).ok().as_deref())
 }
@@ -172,6 +182,8 @@ fn source_caps_with(caps: MediaCaps, switch: Option<&str>) -> MediaCaps {
             va: false,
             va_jpeg: false,
             dmabuf: false,
+            // VA decode to system memory isn't what hung (#404): it has its own switch.
+            va_decode: caps.va_decode,
             ..caps
         }
     } else {
@@ -475,7 +487,15 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
                 Codec::Hevc => ("h265parse", "vah265dec", "avdec_h265"),
                 Codec::H264 => ("h264parse", "vah264dec", "avdec_h264"),
             };
-            let dec = if caps.va { hw } else { sw };
+            // VA decode straight to system memory (`va_decode`, the OBS way), else VA surfaces
+            // downloaded by `vapostproc` in the tail, else libav on the CPU.
+            let (dec, tail) = if caps.va_decode {
+                (format!("{hw} ! video/x-raw"), SYSTEM)
+            } else if caps.va {
+                (hw.to_string(), FROM_VA)
+            } else {
+                (sw.to_string(), SYSTEM)
+            };
             // A `udp://` uri reads MPEG-TS from a local relay (the bench's mevo-watch copies the
             // camera's SRT feed to UDP for OBS); anything else is an SRT caller.
             // A 4 MiB socket buffer and a queue straight after it: with the 208 KiB default the
@@ -495,7 +515,7 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
             // mixer (castwright/castwright#40).
             Some(format!(
                 "{input} ! tsdemux name=demux demux. ! queue max-size-time=500000000 ! {parse} ! {dec} ! {}",
-                tail_for(if caps.va { FROM_VA } else { SYSTEM }, caps)
+                tail_for(tail, caps)
             ))
         }
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
@@ -779,6 +799,7 @@ mod tests {
     const VA: MediaCaps = MediaCaps {
         va: true,
         va_jpeg: false,
+        va_decode: false,
         dmabuf: false,
         videotoolbox: false,
     };
@@ -789,6 +810,7 @@ mod tests {
     const SW: MediaCaps = MediaCaps {
         va: false,
         va_jpeg: false,
+        va_decode: false,
         dmabuf: false,
         videotoolbox: false,
     };
@@ -1006,6 +1028,22 @@ mod tests {
         );
         let sw = source_pipeline(&mevo, SW).unwrap();
         assert!(sw.contains("avdec_h265"), "{sw}");
+        // VA decode to system memory, as OBS does it: no vapostproc anywhere (#404), even
+        // with the rest of the sources switched off VA.
+        let obs_way = MediaCaps {
+            va_decode: true,
+            ..VA
+        };
+        for caps in [obs_way, source_caps_with(obs_way, Some("off"))] {
+            let d = source_pipeline(&mevo, caps).unwrap();
+            assert!(
+                d.contains(
+                    "h265parse ! vah265dec ! video/x-raw ! videoconvert ! video/x-raw,format=NV12"
+                ) && !d.contains("vapostproc")
+                    && !d.contains("DMABuf"),
+                "{d}"
+            );
+        }
         let h264 = src(SourceKind::Srt {
             uri: "srt://h:1?streamid=x".into(),
             codec: Codec::H264,
