@@ -83,7 +83,7 @@ pub const LINUX: Table = Table {
     accel: Some(Accel::Va),
 };
 
-/// The Mac rigs': AVFoundation cameras and screens, CoreAudio, VideoToolbox encode
+/// macOS: AVFoundation cameras and screens, CoreAudio, VideoToolbox encode
 /// (the `_hw` variants refuse to fall back to Apple's software encoder).
 pub const MACOS: Table = Table {
     os: Os::MacOs,

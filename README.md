@@ -33,7 +33,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
   <img src="docs/screenshots/overlay-goal-subs.png" alt="Sub goal bar, 21 of 50" width="560">
 </p>
 
-What it isn't: an OBS clone. Scope comes from real rigs — a repair bench and a DJ booth — and the answer to everything else is no until it isn't.
+What it isn't: an OBS clone. Scope comes from one real rig — a repair bench — and the answer to everything else is no until it isn't.
 
 ## What's in here
 

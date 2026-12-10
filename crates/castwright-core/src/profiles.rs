@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Rig profiles: one config, several rigs. A `[[profile]]` names a rig (BENCH, DJ, a test
-//! rig), and sources, scenes and destinations say which profiles they belong to with
+//! Rig profiles: one config, several rigs. A `[[profile]]` names a rig (BENCH, a test rig),
+//! and sources, scenes and destinations say which profiles they belong to with
 //! `profiles = ["bench"]`. Anything without `profiles` is shared by all of them.
 //!
 //! The engine runs [`Config::running`]: the active profile's view of the config, with every
