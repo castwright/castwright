@@ -76,6 +76,12 @@ echo "CEF runtime: $cef files, $(ls "$lib/locales" | wc -l) locales"
 
 ln -s ../lib/castwright/castwright-engine "$root/usr/bin/castwright-engine"
 install -m 0644 "$repo/packaging/linux/castwright-engine.service" "$root/usr/lib/systemd/user/"
+# The KWin script that reports window focus to [auto_switch] (#415). Off until turned on in
+# System Settings → Window Management → KWin Scripts.
+kwin="$root/usr/share/kwin/scripts/castwright-focus"
+install -d "$kwin/contents/code"
+install -m 0644 "$repo/packaging/linux/kwin/castwright-focus/metadata.json" "$kwin/"
+install -m 0644 "$repo/packaging/linux/kwin/castwright-focus/contents/code/main.js" "$kwin/contents/code/"
 
 doc="$root/usr/share/doc/$pkg"
 {

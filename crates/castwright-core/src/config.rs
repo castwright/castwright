@@ -59,6 +59,10 @@ pub struct Config {
     /// The alert box ([`crate::alerts`]): per-kind switches, templates and sounds.
     #[serde(default, skip_serializing_if = "crate::alerts::AlertsConfig::is_empty")]
     pub alerts: crate::alerts::AlertsConfig,
+    /// Scene switching off the scope arm and window focus ([`crate::auto_switch`]). Absent:
+    /// off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_switch: Option<crate::auto_switch::AutoSwitchConfig>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -117,6 +121,8 @@ pub enum Problem {
     StreamType(String),
     /// Something wrong with `[alerts]`, said in full.
     Alerts(String),
+    /// Something wrong with `[auto_switch]`, said in full.
+    AutoSwitch(String),
     ZeroSize {
         what: String,
     },
@@ -217,7 +223,7 @@ impl fmt::Display for Problem {
             }
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
             Problem::StreamType(why) => f.write_str(why),
-            Problem::Alerts(why) => f.write_str(why),
+            Problem::Alerts(why) | Problem::AutoSwitch(why) => f.write_str(why),
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -358,6 +364,7 @@ impl Config {
             profiles: Vec::new(),
             stream_types: Vec::new(),
             alerts: Default::default(),
+            auto_switch: None,
             extra: toml::Table::new(),
         }
     }
@@ -615,6 +622,9 @@ impl Config {
                 .map(Problem::StreamType),
         );
         problems.extend(self.alerts.problems().into_iter().map(Problem::Alerts));
+        if let Some(a) = &self.auto_switch {
+            problems.extend(a.problems(self).into_iter().map(Problem::AutoSwitch));
+        }
         problems
     }
 

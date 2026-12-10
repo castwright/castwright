@@ -5,7 +5,7 @@
 //!
 //! | Scope | Allows |
 //! |---|---|
-//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview and scene stills: read only |
+//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills and auto switching: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
@@ -20,7 +20,7 @@
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set` |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, imports, profiles, shared memory |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -175,6 +175,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/chat", CHAT_READ),
     ("GET", "/providers", ADMIN),
     ("POST", "/providers", ADMIN),
+    ("GET", "/auto-switch", STATE_READ),
+    ("POST", "/auto-switch/calibrate", ADMIN),
+    ("POST", "/auto-switch/forget", ADMIN),
 ];
 
 /// The WebSocket methods at `/ws`: (method, scope).
@@ -332,6 +335,7 @@ mod tests {
             include_str!("actions.rs"),
             include_str!("chat.rs"),
             include_str!("providers.rs"),
+            include_str!("auto_switch.rs"),
         ];
         let mut out = Vec::new();
         for src in sources {

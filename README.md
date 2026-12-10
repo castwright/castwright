@@ -104,6 +104,8 @@ systemctl --user enable --now castwright-engine
 journalctl --user -u castwright-engine -f
 ```
 
+**Auto scene switching** is opt-in: an `[auto_switch]` table in the config (see `crates/castwright-core/src/auto_switch.rs` for the keys) watches a camera for the scope arm swinging in or parking, and follows window focus. Calibrate the arm on the running engine — `castwright-engine auto-switch calibrate in` with the arm over the work, `calibrate parked` with it parked, `auto-switch status` to see what it sees. Focus needs the `castwright-focus` KWin script the package installs: turn it on in System Settings → Window Management → KWin Scripts.
+
 ### macOS
 
 ```bash

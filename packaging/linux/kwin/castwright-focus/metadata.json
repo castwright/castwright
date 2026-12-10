@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Id": "castwright-focus",
+        "Name": "Castwright focus",
+        "Description": "Tell the Castwright engine which app has focus, for [auto_switch] scenes",
+        "Version": "1",
+        "License": "AGPL-3.0-or-later",
+        "EnabledByDefault": false
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

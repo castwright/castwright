@@ -61,13 +61,21 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["relay-login"] => return relay_login(),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
+        ["auto-switch", "status"] => return auto_switch_cli("status", None),
+        [
+            "auto-switch",
+            verb @ ("calibrate" | "forget"),
+            position @ ("in" | "parked"),
+        ] => {
+            return auto_switch_cli(verb, Some(position));
+        }
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         // Started by the engine itself, one per source: see castwright_media::host.
         #[cfg(all(media, any(target_os = "linux", target_os = "macos")))]
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | relay-login | control-url | overlay-token | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | relay-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -274,6 +282,52 @@ fn control_url() -> Result<(), Box<dyn std::error::Error>> {
         bind.ip().to_string()
     };
     println!("http://{host}:{}/#token={token}", bind.port());
+    Ok(())
+}
+
+/// `castwright-engine auto-switch status | calibrate in|parked | forget in|parked`: auto
+/// switching's calibration (#415), done by the running engine over its API. `calibrate`
+/// saves what the watched source shows now as the arm's `in` or `parked` reference.
+fn auto_switch_cli(verb: &str, position: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let token = castwright_engine::api_token::load_or_create(&api_token_path())?;
+    let bind: SocketAddr = std::env::var("CASTWRIGHT_BIND")
+        .unwrap_or_else(|_| DEFAULT_BIND.into())
+        .parse()?;
+    let port = bind.port();
+    let host = if bind.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        bind.ip().to_string()
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let auth = format!("Bearer {token}");
+    let resp = match position {
+        None => agent
+            .get(format!("http://{host}:{port}/auto-switch"))
+            .header("Authorization", &auth)
+            .call(),
+        Some(p) => agent
+            .post(format!("http://{host}:{port}/auto-switch/{verb}"))
+            .header("Authorization", &auth)
+            .send_json(serde_json::json!({ "position": p })),
+    };
+    let mut resp = resp.map_err(|e| format!("the engine isn't reachable at {host}:{port}: {e}"))?;
+    let ok = resp.status().is_success();
+    let body: serde_json::Value = resp.body_mut().read_json().unwrap_or_default();
+    if !ok {
+        return Err(body["error"]
+            .as_str()
+            .map_or_else(
+                || format!("the engine said {}", resp.status()),
+                str::to_string,
+            )
+            .into());
+    }
+    println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
@@ -986,6 +1040,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
+    if let Some(cfg) = config.auto_switch.clone() {
+        start_auto_switch(cfg, &api);
+    }
     // Ctrl-C and SIGTERM both stop the engine the same way: units stop, and the program's
     // shared-memory file goes with the compositor (castwright/castwright#207).
     let stop = castwright_engine::shutdown::signal()?;
@@ -1452,6 +1509,127 @@ async fn follow_program(
             last_full = now;
         }
         sent = pages;
+    }
+}
+
+/// Auto switching (#415): the arm watcher on a thread of its own, and on Linux the KWin focus
+/// script's D-Bus calls.
+#[cfg(media)]
+fn start_auto_switch(
+    cfg: castwright_core::auto_switch::AutoSwitchConfig,
+    api: &castwright_api::Api,
+) {
+    use castwright_engine::auto_switch::{Refs, Switcher};
+    let Some(dir) = Refs::default_dir() else {
+        warn!("auto switch: no state folder for its references; off");
+        return;
+    };
+    let stage = Arc::new(EngineStage {
+        source: cfg.source.to_string(),
+        api: api.clone(),
+    });
+    let interval = Duration::from_millis(u64::from(cfg.interval_ms));
+    let switcher = Arc::new(Switcher::new(cfg, Refs::new(dir.clone()), stage));
+    api.set_auto_switch(switcher.clone());
+    let c = switcher.config();
+    info!(
+        source = %c.source, scope = %c.scope_scene, overhead = %c.overhead_scene,
+        refs = %dir.display(), "auto switch: watching the arm"
+    );
+    if !switcher.calibrated() {
+        info!(
+            "auto switch: not calibrated yet (need `in` and `parked` references that differ): `castwright-engine auto-switch calibrate in|parked`"
+        );
+    }
+    let watcher = switcher.clone();
+    let spawned = std::thread::Builder::new()
+        .name("auto-switch".into())
+        .spawn(move || {
+            loop {
+                watcher.tick();
+                std::thread::sleep(interval);
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("auto switch: the arm watcher didn't start: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    tokio::spawn(focus_bus::serve(switcher));
+}
+
+#[cfg(not(media))]
+fn start_auto_switch(_: castwright_core::auto_switch::AutoSwitchConfig, _: &castwright_api::Api) {
+    warn!("auto switch: this build has no media plane to watch a source with; off");
+}
+
+/// What auto switching sees and switches: the watched source's frames, and program through
+/// the API, as `SetCurrentProgramScene` switches it.
+#[cfg(media)]
+struct EngineStage {
+    source: String,
+    api: castwright_api::Api,
+}
+
+#[cfg(media)]
+impl castwright_engine::auto_switch::Stage for EngineStage {
+    fn look(&self) -> Result<Vec<u8>, String> {
+        use castwright_engine::auto_switch::LOOK;
+        let src = media_context()
+            .frames
+            .get(&self.source)
+            .ok_or("the source isn't running")?;
+        castwright_media::screenshot::rgb(&src, LOOK.0, LOOK.1)
+    }
+
+    fn scene(&self) -> Option<String> {
+        self.api.program_scene()
+    }
+
+    fn switch(&self, scene: &str) -> Result<(), String> {
+        self.api.switch_program(scene).map_err(|e| e.message)
+    }
+}
+
+/// The KWin focus script's end (`packaging/linux/kwin/castwright-focus`): it calls
+/// `Focus(resourceClass, desktopFileName)` on each window activation.
+#[cfg(target_os = "linux")]
+mod focus_bus {
+    use std::sync::Arc;
+
+    use castwright_engine::auto_switch::Switcher;
+    use tracing::{info, warn};
+
+    /// The bus name, object path and interface the KWin script calls.
+    pub const NAME: &str = "io.github.castwright.AutoSwitch";
+    pub const PATH: &str = "/AutoSwitch";
+
+    struct Focus(Arc<Switcher>);
+
+    #[zbus::interface(name = "io.github.castwright.AutoSwitch")]
+    impl Focus {
+        async fn focus(&self, resource_class: String, desktop_file: String) {
+            let s = self.0.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || s.focus(&resource_class, &desktop_file)).await;
+        }
+    }
+
+    /// Owns [`NAME`] on the session bus for as long as the engine runs. No session bus, or
+    /// another engine holding the name: the arm still works, focus doesn't.
+    pub async fn serve(switcher: Arc<Switcher>) {
+        let conn = zbus::connection::Builder::session()
+            .name(NAME)
+            .serve_at(PATH, Focus(switcher))
+            .build()
+            .await;
+        match conn {
+            Ok(conn) => {
+                info!("auto switch: following window focus on D-Bus as {NAME}");
+                std::future::pending::<()>().await;
+                drop(conn);
+            }
+            Err(e) => warn!("auto switch: not following window focus: {e}"),
+        }
     }
 }
 
