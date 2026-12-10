@@ -94,7 +94,7 @@ def prep_obs(src, dst, server, ws_port, ws_password, mevo=None):
 
 
 def prep_cw(src, dst, url):
-    """A scratch copy of bench.toml: every [[output]] and [relay] dropped, one loopback RTMP
+    """A scratch copy of bench.toml: every [[output]], [relay] and [auto_switch] dropped, one loopback RTMP
     output added, and the stream encoder at 30 fps to match OBS (bench.toml has 60)."""
     text = open(src).read()
     blocks = re.split(r"(?m)^(?=\[)", text)
@@ -102,6 +102,9 @@ def prep_cw(src, dst, url):
     for b in blocks:
         head = b.split("\n", 1)[0].strip()
         if head in ("[[output]]", "[output.youtube]", "[relay]") or head.startswith("[relay."):
+            continue
+        # No native scene switching mid-round (#415): the harness drives the scenes.
+        if head == "[auto_switch]" or head.startswith("[auto_switch."):
             continue
         if head == "[[encoder]]":
             b = re.sub(r"(?m)^fps\s*=.*$", "fps = 30", b)
