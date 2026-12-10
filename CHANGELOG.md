@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.36](https://github.com/castwright/castwright/compare/v0.1.35...v0.1.36) (2026-12-10)
+
+
+### Reverts
+
+* **output:** drop the SRT relay output and the Venue profile ([4686b35](https://github.com/castwright/castwright/commit/4686b35d61eb4e267bd410e32a2e52b85d98d66b))
+* **rigs:** drop the Mac rig profiles ([4d7f84e](https://github.com/castwright/castwright/commit/4d7f84e365c8e88c92070a7412bd2315b0bcf218))
+* **rigs:** drop the SRT relay output and the Mac rig profiles ([c6308ee](https://github.com/castwright/castwright/commit/c6308ee27bfcd12c52669281aaf84f01313774a1))
+
 ## [0.1.35](https://github.com/castwright/castwright/compare/v0.1.34...v0.1.35) (2026-12-10)
 
 
