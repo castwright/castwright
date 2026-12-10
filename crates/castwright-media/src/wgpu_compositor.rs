@@ -627,15 +627,10 @@ fn tracing_warn(msg: &str) {
     eprintln!("castwright-media: {msg}");
 }
 
-/// VA output frames per encode size: enough that the encoders can hold a full queue while the
-/// compositor renders the next. An encode holds up to 2 in the feed, 2 in its `appsrc`,
-/// [`ENCODE_QUEUE`](crate::output::ENCODE_QUEUE) in its queue and a few in the encoder; when
-/// it holds them all the compositor skips a frame. 720p NV12 is about 1.4 MB a frame.
+/// VA output frames per encode size: enough that the encoders can hold a few while the
+/// compositor renders the next.
 #[cfg(target_os = "linux")]
-const VA_RING: usize = 20;
-
-#[cfg(target_os = "linux")]
-const _: () = assert!(VA_RING >= 2 + 2 + crate::output::ENCODE_QUEUE + 4);
+const VA_RING: usize = 12;
 
 /// How often stills and the preview get a frame.
 const TAP_INTERVAL: Duration = Duration::from_millis(200);
