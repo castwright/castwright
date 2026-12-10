@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a `pipewire-audio` source can capture, for the desks' pickers: what the system is
-//! playing, every input and every output, read from `pw-dump`.
+//! playing, every input and every output, read from `pw-dump`. On macOS, what an
+//! `audio-input` source can capture: CoreAudio's inputs, by unique ID (#358).
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -39,6 +40,9 @@ const PW_DUMP_TIMEOUT: Duration = Duration::from_secs(3);
 /// System audio first, then inputs, then outputs, each by name. Without PipeWire (or when
 /// `pw-dump` fails) only System audio is listed, on Linux, and nothing elsewhere.
 pub fn list() -> Vec<AudioDevice> {
+    #[cfg(all(feature = "gst", target_os = "macos"))]
+    return coreaudio::list();
+    #[allow(unreachable_code)]
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
@@ -270,5 +274,51 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].kind, DeviceKind::System);
         assert_eq!(l[0].following, None);
+    }
+}
+
+/// CoreAudio's inputs through GStreamer's device provider: no microphone permission needed to
+/// list them. `node` is the unique ID an `audio-input` source's `device` takes.
+#[cfg(all(feature = "gst", target_os = "macos"))]
+mod coreaudio {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+
+    use super::{AudioDevice, DeviceKind};
+
+    pub fn list() -> Vec<AudioDevice> {
+        if gst::init().is_err() {
+            return Vec::new();
+        }
+        let Some(provider) = gst::DeviceProviderFactory::by_name("osxaudiodeviceprovider") else {
+            return Vec::new();
+        };
+        let mut out: Vec<AudioDevice> = provider
+            .devices()
+            .iter()
+            .filter(|d| d.device_class() == "Audio/Source")
+            .filter_map(|d| {
+                let props = d.properties()?;
+                Some(AudioDevice {
+                    kind: DeviceKind::Input,
+                    node: props.get::<String>("unique-id").ok()?,
+                    name: d.display_name().to_string(),
+                    default: props.get::<bool>("is-default").unwrap_or(false),
+                    following: None,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn inputs_have_unique_ids_and_names() {
+            for d in super::list() {
+                assert!(!d.node.is_empty() && !d.name.is_empty(), "{d:?}");
+            }
+        }
     }
 }
