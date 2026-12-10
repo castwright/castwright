@@ -10,6 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The media plane on macOS (#355): GStreamer compositing, mixing, sources and outputs. Linux
+# always has it. Needs GStreamer (Homebrew's or GStreamer.framework) at build time; without it
+# a macOS build is the control plane only.
+media = ["castwright-media/gst"]
+
 [dependencies]
 castwright-core.workspace = true
 castwright-media.workspace = true

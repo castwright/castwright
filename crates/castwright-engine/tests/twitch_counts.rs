@@ -246,8 +246,14 @@ fn reads(world: &Shared, path: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_then_offline_with_a_follow_and_a_sub_between_polls() {
     let r = rig(quick());
-    let s = wait_for(&r.counts, "live", |s| {
-        s.state == "live" && s.subs.is_some() && s.followers.is_some()
+    // Status changes before the data store is written: wait for both.
+    let s = wait_for(&r.counts, "live, and in the store", |s| {
+        s.state == "live"
+            && s.subs.is_some()
+            && s.followers.is_some()
+            && value(&r.data, keys::VIEWERS_TWITCH).is_some()
+            && value(&r.data, keys::SUBS_TWITCH).is_some()
+            && value(&r.data, keys::FOLLOWERS_TWITCH).is_some()
     })
     .await;
     assert_eq!(
@@ -273,7 +279,10 @@ async fn live_then_offline_with_a_follow_and_a_sub_between_polls() {
     // A follow between polls adds one; no read for it.
     let follower_reads = reads(&r.world, "/helix/channels/followers");
     r.counts.on_event(&event(Kind::Follow));
-    wait_for(&r.counts, "a follow", |s| s.followers == Some(101)).await;
+    wait_for(&r.counts, "a follow", |s| {
+        s.followers == Some(101) && value(&r.data, keys::FOLLOWERS_TWITCH) == Some(json!(101))
+    })
+    .await;
     assert_eq!(value(&r.data, keys::FOLLOWERS_TWITCH), Some(json!(101)));
     assert_eq!(reads(&r.world, "/helix/channels/followers"), follower_reads);
 
@@ -285,18 +294,27 @@ async fn live_then_offline_with_a_follow_and_a_sub_between_polls() {
     // A gift reads the subscribers again right away (totals are otherwise 60 s apart here).
     r.world.lock().unwrap().subs = 12;
     r.counts.on_event(&event(Kind::Gift));
-    wait_for(&r.counts, "subs read again", |s| s.subs == Some(12)).await;
+    wait_for(&r.counts, "subs read again", |s| {
+        s.subs == Some(12) && value(&r.data, keys::SUBS_TWITCH) == Some(json!(12))
+    })
+    .await;
     assert_eq!(value(&r.data, keys::SUBS_TWITCH), Some(json!(12)));
     assert_eq!(r.counts.status().followers, Some(101));
 
     // Viewers follow the stream.
     r.world.lock().unwrap().live = Some(57);
-    wait_for(&r.counts, "57 viewers", |s| s.viewers == Some(57)).await;
+    wait_for(&r.counts, "57 viewers", |s| {
+        s.viewers == Some(57) && value(&r.data, keys::VIEWERS_TWITCH) == Some(json!(57))
+    })
+    .await;
     assert_eq!(value(&r.data, keys::VIEWERS_TWITCH), Some(json!(57)));
 
     // Offline: null, never 0. Subs and followers stay.
     r.world.lock().unwrap().live = None;
-    let s = wait_for(&r.counts, "offline", |s| s.state == "offline").await;
+    let s = wait_for(&r.counts, "offline", |s| {
+        s.state == "offline" && value(&r.data, keys::VIEWERS_TWITCH) == Some(Value::Null)
+    })
+    .await;
     assert_eq!(s.viewers, None);
     let entry = r
         .data
@@ -324,7 +342,10 @@ async fn offline_from_the_start_is_null_not_zero() {
         data.clone(),
         None,
     );
-    let s = wait_for(&counts, "offline", |s| s.state == "offline").await;
+    let s = wait_for(&counts, "offline", |s| {
+        s.state == "offline" && value(&data, keys::VIEWERS_TWITCH) == Some(Value::Null)
+    })
+    .await;
     assert_eq!(s.viewers, None);
     assert_eq!(value(&data, keys::VIEWERS_TWITCH), Some(Value::Null));
     assert_ne!(value(&data, keys::VIEWERS_TWITCH), Some(json!(0)));
@@ -343,7 +364,10 @@ async fn a_refused_sign_in_says_sign_in_again_and_recovers() {
     .await;
 
     r.world.lock().unwrap().fail = Some(401);
-    let s = wait_for(&r.counts, "signed out", |s| s.state == "signed_out").await;
+    let s = wait_for(&r.counts, "signed out", |s| {
+        s.state == "signed_out" && value(&r.data, keys::VIEWERS_TWITCH) == Some(Value::Null)
+    })
+    .await;
     let msg = s.message.unwrap();
     assert!(msg.contains("sign in again"), "{msg}");
     assert!(msg.contains("twitch-login"), "{msg}");
@@ -375,7 +399,9 @@ async fn a_refused_sign_in_says_sign_in_again_and_recovers() {
         w.subs = 8;
     }
     let s = wait_for(&r.counts, "live again", |s| {
-        s.state == "live" && s.subs == Some(8)
+        s.state == "live"
+            && s.subs == Some(8)
+            && value(&r.data, keys::VIEWERS_TWITCH) == Some(json!(42))
     })
     .await;
     assert_eq!(s.viewers, Some(42));
