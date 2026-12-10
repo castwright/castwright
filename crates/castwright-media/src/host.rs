@@ -11,9 +11,9 @@
 pub mod transport;
 pub mod wire;
 
-#[cfg(all(feature = "gst", target_os = "linux"))]
+#[cfg(all(feature = "gst", any(target_os = "linux", target_os = "macos")))]
 mod process;
-#[cfg(all(feature = "gst", target_os = "linux"))]
+#[cfg(all(feature = "gst", any(target_os = "linux", target_os = "macos")))]
 pub use process::{HostUnit, serve};
 
 use castwright_core::model::{Source, SourceKind};

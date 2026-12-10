@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Both ends of a source host: [`serve`] runs in the host process, [`HostUnit`] in the engine.
 #![allow(unsafe_code)]
+// DMA-BUF frames are Linux's: elsewhere their bookkeeping sits unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -16,6 +18,7 @@ use castwright_core::model::Source;
 use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::glib::translate::{FromGlib, IntoGlib};
+#[cfg(target_os = "linux")]
 use gstreamer_allocators as gst_alloc;
 use gstreamer_allocators::prelude::*;
 use gstreamer_app as gst_app;
@@ -140,11 +143,15 @@ impl Sender {
         let dmabuf = caps
             .features(0)
             .is_some_and(|f| f.contains("memory:DMABuf"));
+        #[cfg(target_os = "linux")]
         if dmabuf {
-            self.send_dmabuf(sock, &mut st, &sample, buf, h)
-        } else {
-            self.send_slot(sock, &mut st, buf, caps, h)
+            return self.send_dmabuf(sock, &mut st, &sample, buf, h);
         }
+        #[cfg(not(target_os = "linux"))]
+        if dmabuf {
+            return Err(io::Error::other("DMA-BUF frames exist only on Linux"));
+        }
+        self.send_slot(sock, &mut st, buf, caps, h)
     }
 
     /// Sound in the mixer's format, cut to fit a message.
@@ -163,6 +170,7 @@ impl Sender {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn send_dmabuf(
         &self,
         sock: &Socket,
@@ -769,6 +777,7 @@ impl Reader {
         let mut caps: Option<gst::Caps> = None;
         let mut buffers: HashMap<u32, OwnedFd> = HashMap::new();
         let mut ring: Option<(Arc<Memory>, usize, u64)> = None;
+        #[cfg(target_os = "linux")]
         let alloc = gst_alloc::DmaBufAllocator::new();
         let mut warned = false;
         loop {
@@ -822,7 +831,11 @@ impl Reader {
                     if let Some(fd) = fd {
                         buffers.insert(h.id, fd);
                     }
-                    self.dmabuf_frame(&h, buffers.get(&h.id), &alloc)
+                    #[cfg(target_os = "linux")]
+                    let made = self.dmabuf_frame(&h, buffers.get(&h.id), &alloc);
+                    #[cfg(not(target_os = "linux"))]
+                    let made = Err("DMA-BUF frames exist only on Linux".to_string());
+                    made
                 }
                 Kind::Slot => self.slot_frame(&h, ring.as_ref()),
                 _ => continue,
@@ -859,6 +872,7 @@ impl Reader {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn dmabuf_frame(
         &self,
         h: &Header,
