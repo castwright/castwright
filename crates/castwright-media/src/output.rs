@@ -1247,6 +1247,7 @@ mod tests {
     const VA: MediaCaps = MediaCaps {
         va: true,
         va_jpeg: false,
+        va_decode: false,
         dmabuf: false,
         videotoolbox: false,
     };

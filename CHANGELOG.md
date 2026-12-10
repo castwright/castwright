@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.38](https://github.com/castwright/castwright/compare/v0.1.37...v0.1.38) (2026-12-10)
+
+
+### Features
+
+* **media:** opt-in VA decode to system memory for SRT cameras ([b0ec3b5](https://github.com/castwright/castwright/commit/b0ec3b5af0cf89fb9e1aa7d21db2ecfd613fea71))
+* **media:** opt-in VA decode to system memory for SRT cameras ([f4a29c3](https://github.com/castwright/castwright/commit/f4a29c380487fc96d0a141c11e1b2cee6a2a7519))
+
 ## [0.1.37](https://github.com/castwright/castwright/compare/v0.1.36...v0.1.37) (2026-12-10)
 
 
