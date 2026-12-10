@@ -66,6 +66,8 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 - [Ko-fi and Buy Me a Coffee tips through castwright-relay](docs/relay.md)
 - [Themes](themes/README.md)
 - [Stream Deck plugin](streamdeck/README.md)
+- [OBS vs Castwright on the bench](docs/benchmarks/obs-vs-castwright.md) — the A/B run: method, numbers and how to rerun it
+- [Privacy policy](PRIVACY.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Stack
