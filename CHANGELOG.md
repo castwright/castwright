@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.32](https://github.com/castwright/castwright/compare/v0.1.31...v0.1.32) (2026-12-10)
+
+
+### Features
+
+* **media:** source hosts on macOS over a stream socket and POSIX shm ([5604ebf](https://github.com/castwright/castwright/commit/5604ebf3cab440b76ad4157e26f722c394a27a23))
+
 ## [0.1.31](https://github.com/castwright/castwright/compare/v0.1.30...v0.1.31) (2026-12-10)
 
 
