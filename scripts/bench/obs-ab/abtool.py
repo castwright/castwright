@@ -39,7 +39,7 @@ def norm(name):
 
 # ---------------------------------------------------------------- prep
 
-def prep_obs(src, dst, server, ws_port, ws_password):
+def prep_obs(src, dst, server, ws_port, ws_password, mevo=None):
     """A scratch copy of OBS's config: custom RTMP to the loopback listener, websocket on its
     own port (so obs-sceneswitch / obs-golive never find it), no Aitum Multistream outputs."""
     if os.path.exists(dst):
@@ -72,6 +72,21 @@ def prep_obs(src, dst, server, ws_port, ws_password):
                 "server_password": ws_password, "alerts_enabled": False, "first_load": False})
     json.dump(cfg, open(ws, "w"))
     shutil.rmtree(os.path.join(dst, "plugin_config", "aitum-multistream"), ignore_errors=True)
+    # The collection still reads the Mevo from the retired mevo-relay (udp://127.0.0.1:4202).
+    # Castwright pulls it straight over SRT; give OBS the same feed so both have the Mevo.
+    if mevo:
+        uri, latency_ms = mevo
+        url = f"{uri}?mode=caller&latency={int(latency_ms) * 1000}"
+        for scenes in glob.glob(os.path.join(dst, "basic", "scenes", "*.json")):
+            d = json.load(open(scenes))
+            hit = False
+            for s in d.get("sources", []):
+                st = s.get("settings", {})
+                if s.get("id") == "ffmpeg_source" and str(st.get("input", "")).startswith("udp://127.0.0.1:4202"):
+                    st["input"] = url
+                    hit = True
+            if hit:
+                json.dump(d, open(scenes, "w"))
 
 
 def prep_cw(src, dst, url):
@@ -287,13 +302,29 @@ async def drive(port, password, out, warmup, dwell, scenes):
 
 # ---------------------------------------------------------------- received
 
-def received(flv, out, nominal=30.0):
-    """Video timestamps as they arrived at the listener: what viewers would get."""
+def received(rd, nominal=30.0):
+    """What reached the listener, over the measured window only (after the warm-up): video
+    timestamps, plus repeated frames found by decoding (an app that lags can keep its
+    timestamps even by sending the same picture again)."""
+    flvs = sorted(glob.glob(os.path.join(rd, "received*.flv")), key=os.path.getsize)
+    if not flvs or os.path.getsize(flvs[-1]) == 0:
+        return None
+    flv = flvs[-1]
+    ev = jl(os.path.join(rd, "drive.jsonl"))
+    t_start = next((e["t"] for e in ev if e["ev"] == "start"), None)
+    t_meas = next((e["t"] for e in ev if e["ev"] == "measure"), None)
+    t_end = next((e["t"] for e in reversed(ev) if e["ev"] == "scene_end"), None)
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "packet=pts_time", "-of", "csv=p=0", flv], capture_output=True, text=True, check=True)
     ts = sorted(float(x) for x in r.stdout.split() if x and x != "N/A")
-    res = {"frames": len(ts)}
+    # The stream's first timestamp is close to the driver's "start"; cut to the measured window.
+    if ts and t_start and t_meas and t_end:
+        lo, hi = ts[0] + (t_meas - t_start), ts[0] + (t_end - t_start)
+        ts = [t for t in ts if lo <= t <= hi]
+    else:
+        lo = hi = None
+    res = {"file": os.path.basename(flv), "frames": len(ts)}
     if len(ts) > 2:
         span = ts[-1] - ts[0]
         gaps = [b - a for a, b in zip(ts, ts[1:])]
@@ -316,7 +347,17 @@ def received(flv, out, nominal=30.0):
             "gaps_over_1_5x": sum(1 for g in gaps if g > 1.5 / nominal),
             "longest_gap_ms": round(max(gaps) * 1000, 1),
         })
-    json.dump(res, open(out, "w"), indent=1)
+    if lo is not None and len(ts) > 2:
+        # mpdecimate at its defaults drops frames that look the same as the last kept one.
+        d = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-threads", "2", "-ss", f"{lo:.3f}",
+             "-copyts", "-i", flv, "-t", f"{hi - lo:.3f}", "-an", "-vf", "mpdecimate",
+             "-loglevel", "debug", "-f", "null", "-"], capture_output=True, text=True)
+        drops = len(re.findall(r"mpdecimate.* drop pts:", d.stderr))
+        keeps = len(re.findall(r"mpdecimate.* keep pts:", d.stderr))
+        if drops + keeps:
+            res["repeated_frames_pct"] = round(100 * drops / (drops + keeps), 1)
+    json.dump(res, open(os.path.join(rd, "received.json"), "w"), indent=1)
     return res
 
 
@@ -363,6 +404,7 @@ def summarise(rd):
         "recv_worst_3s": rec.get("worst_3s_fps"),
         "recv_gaps": rec.get("gaps_over_1_5x"),
         "recv_longest_gap_ms": rec.get("longest_gap_ms"),
+        "recv_repeated_pct": rec.get("repeated_frames_pct"),
         "app_cpu_core_pct": mean(col("cpu_core_pct")),
         "app_cpu_core_p95": pct(col("cpu_core_pct"), 95),
         "sys_cpu_pct": mean(col("sys_cpu_pct")),
@@ -387,10 +429,11 @@ ROWS = [
     ("Received fps (worst 3 s)", "recv_worst_3s", "higher"),
     ("Received gaps > 1.5 frames", "recv_gaps", "lower"),
     ("Longest gap (ms)", "recv_longest_gap_ms", "lower"),
+    ("Received frames that repeat the last (%)", "recv_repeated_pct", "lower"),
     ("App CPU, % of one core (mean)", "app_cpu_core_pct", "lower"),
     ("App CPU, % of one core (p95)", "app_cpu_core_p95", "lower"),
     ("System CPU, % of all cores", "sys_cpu_pct", "lower"),
-    ("GPU busy % (whole GPU, mean)", "gpu_busy_pct", "lower"),
+    ("GPU busy % (whole GPU incl. KWin, mean)", "gpu_busy_pct", "lower"),
     ("GPU busy % (p95)", "gpu_busy_p95", "lower"),
     ("App GFX time, % of wall", "app_gfx_pct", "lower"),
     ("App encode time, % of wall", "app_enc_pct", "lower"),
@@ -431,17 +474,24 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prep-obs"); [p.add_argument(x) for x in ("src", "dst", "server", "port", "password")]
+    p.add_argument("--mevo-from", help="a Castwright config: give OBS its srt source's uri and latency")
     p = sub.add_parser("prep-cw"); [p.add_argument(x) for x in ("src", "dst", "url")]
     p = sub.add_parser("sample"); [p.add_argument(x) for x in ("root", "out")]
     p = sub.add_parser("drive"); [p.add_argument(x) for x in ("port", "password", "out")]
     p.add_argument("--warmup", type=float, default=30)
     p.add_argument("--dwell", type=float, default=30)
     p.add_argument("--scenes", default=",".join(DEFAULT_SCENES))
-    p = sub.add_parser("received"); [p.add_argument(x) for x in ("flv", "out")]
+    p = sub.add_parser("received"); p.add_argument("rd")
     p = sub.add_parser("report"); p.add_argument("run")
     a = ap.parse_args()
     if a.cmd == "prep-obs":
-        prep_obs(a.src, a.dst, a.server, a.port, a.password)
+        mevo = None
+        if a.mevo_from:
+            import tomllib
+            srt = [x for x in tomllib.load(open(a.mevo_from, "rb")).get("source", []) if x.get("kind") == "srt"]
+            if srt:
+                mevo = (srt[0]["uri"], srt[0].get("latency_ms", 500))
+        prep_obs(a.src, a.dst, a.server, a.port, a.password, mevo)
     elif a.cmd == "prep-cw":
         prep_cw(a.src, a.dst, a.url)
     elif a.cmd == "sample":
@@ -450,7 +500,7 @@ def main():
         asyncio.run(drive(a.port, a.password, a.out, a.warmup, a.dwell,
                           [norm(s) for s in a.scenes.split(",") if s]))
     elif a.cmd == "received":
-        print(json.dumps(received(a.flv, a.out)))
+        print(json.dumps(received(a.rd)))
     elif a.cmd == "report":
         report(a.run)
 

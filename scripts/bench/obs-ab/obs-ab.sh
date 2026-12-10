@@ -84,7 +84,12 @@ stop_tree() {  # stop one PID and everything under it: TERM, then KILL after 10 
 cleanup() {
   stop_tree "$APP"; APP=
   [ -n "$SAMPLER" ] && { kill "$SAMPLER" 2>/dev/null || true; }; SAMPLER=
-  [ -n "$LISTEN" ] && { kill "$LISTEN" 2>/dev/null || true; }; LISTEN=
+  if [ -n "$LISTEN" ]; then  # stop the relisten loop, then let its ffmpeg finish the file
+    kill "$LISTEN" 2>/dev/null || true
+    pkill -INT -f "listen 1 -i rtmp://127.0.0.1:$RTMP_PORT/ab/ab" 2>/dev/null || true
+    for _ in $(seq 10); do pgrep -f "listen 1 -i rtmp://127.0.0.1:$RTMP_PORT/ab/ab" >/dev/null || break; sleep 0.5; done
+    pkill -KILL -f "listen 1 -i rtmp://127.0.0.1:$RTMP_PORT/ab/ab" 2>/dev/null || true
+  fi; LISTEN=
   if [ -n "$WATCH" ]; then pkill -P "$WATCH" 2>/dev/null || true; kill "$WATCH" 2>/dev/null || true; fi; WATCH=
 }
 trap 'cleanup; rm -rf "$SCRATCH"; echo "obs-ab: stopped"' EXIT
@@ -92,7 +97,7 @@ trap 'exit 130' INT TERM
 
 wait_port() {  # wait for 127.0.0.1:<port> to listen, up to <secs>
   for _ in $(seq $(( $2 * 2 ))); do
-    ss -ltn | grep -q "127.0.0.1:$1 " && return 0
+    ss -ltn | grep -qE "[:.]$1 " && return 0
     kill -0 "$APP" 2>/dev/null || return 1
     sleep 0.5
   done
@@ -104,15 +109,22 @@ one_round() {
   mkdir -p "$rd"
   echo "== $app, round $r ($(date +%T))"
 
-  ffmpeg -hide_banner -loglevel warning -listen 1 -i "rtmp://127.0.0.1:$RTMP_PORT/ab/ab" \
-    -c copy -f flv "$rd/received.flv" > "$rd/listener.log" 2>&1 &
+  # ffmpeg's listener takes one connection. Castwright's preflight opens a plain TCP connection
+  # to check the destination, which uses it up, so listen again after each one. The largest
+  # recording is the stream.
+  ( n=0; while :; do
+      n=$((n + 1))
+      ffmpeg -hide_banner -loglevel warning -listen 1 -i "rtmp://127.0.0.1:$RTMP_PORT/ab/ab" \
+        -c copy -f flv "$rd/received-$n.flv" >> "$rd/listener.log" 2>&1 || true
+      sleep 0.2
+    done ) &
   LISTEN=$!
   sleep 1
 
   local wsport
   if [ "$app" = obs ]; then
     rm -rf "$SCRATCH/xdg"; mkdir -p "$SCRATCH/xdg"
-    $TOOL prep-obs "$OBS_CONF" "$SCRATCH/xdg/obs-studio" "rtmp://127.0.0.1:$RTMP_PORT/ab" "$OBS_WS" "$PW"
+    $TOOL prep-obs "$OBS_CONF" "$SCRATCH/xdg/obs-studio" "rtmp://127.0.0.1:$RTMP_PORT/ab" "$OBS_WS" "$PW" --mevo-from "$CW_CONF"
     XDG_CONFIG_HOME="$SCRATCH/xdg" QT_QPA_PLATFORM=xcb \
       setsid obs --disable-shutdown-check --disable-missing-files-check \
       > "$rd/app.log" 2>&1 < /dev/null &
@@ -150,12 +162,9 @@ one_round() {
   sleep 2
   cleanup
   sleep 1
-  if [ -s "$rd/received.flv" ]; then
-    $TOOL received "$rd/received.flv" "$rd/received.json" || true
-  else
-    echo "obs-ab: nothing reached the listener for $app round $r" >&2
-  fi
-  rm -f "$rd/received.flv"  # the timings are in received.json; the video isn't needed
+  $TOOL received "$rd" || true
+  [ -s "$rd/received.json" ] || echo "obs-ab: nothing reached the listener for $app round $r" >&2
+  rm -f "$rd"/received-*.flv  # the results are in received.json; the video isn't kept
   if [ -s "$rd/watchdog.log" ]; then die "GPU watchdog fired during $app round $r; stopping the A/B"; fi
   sleep 15  # let the GPU and CPU settle between apps
 }
