@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.34](https://github.com/castwright/castwright/compare/v0.1.33...v0.1.34) (2026-12-10)
+
+
+### Features
+
+* **core:** DJ and Venue rig profiles for the Macs ([e6a5434](https://github.com/castwright/castwright/commit/e6a5434b89b848b548d0557082d6af8ebb37a307))
+
 ## [0.1.33](https://github.com/castwright/castwright/compare/v0.1.32...v0.1.33) (2026-12-10)
 
 
