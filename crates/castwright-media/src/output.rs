@@ -202,6 +202,8 @@ pub struct FlvHub {
     subscribers: Mutex<Vec<SyncSender<gst::Buffer>>>,
     /// The next video tag's number (see [`Self::publish_flv`]).
     video_seq: AtomicU64,
+    /// Video tags a destination's channel was too full to take (#406).
+    video_full: AtomicU64,
 }
 
 /// Whether an FLV buffer is a video tag (not the file header, an audio or a script tag).
@@ -232,7 +234,17 @@ impl FlvHub {
             .lock()
             .unwrap()
             .retain(|tx| match tx.try_send(buffer.clone()) {
-                Ok(()) | Err(TrySendError::Full(_)) => true,
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    if is_flv_video(&buffer) {
+                        let n = self.video_full.fetch_add(1, Ordering::Relaxed) + 1;
+                        eprintln!(
+                            "stream: a destination's channel is full; dropped video tag {} ({n} so far)",
+                            buffer.offset()
+                        );
+                    }
+                    true
+                }
                 Err(TrySendError::Disconnected(_)) => false,
             });
     }
@@ -754,6 +766,23 @@ impl Unit for DestinationUnit {
                     frames.lock().unwrap().saw(buf.offset());
                 }
                 gst::PadProbeReturn::Ok
+            });
+        }
+        // The backlog leaks its oldest tag when it's over 2 s: say so, with what it held (#406).
+        if let Some(q) = inner.element("backlog") {
+            let overruns = Arc::new(AtomicU64::new(0));
+            q.connect("overrun", false, move |args| {
+                let n = overruns.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(q) = args.first().and_then(|v| v.get::<gst::Element>().ok()) {
+                    let level = |k: &str| q.property::<u64>(k);
+                    eprintln!(
+                        "stream: the send backlog overran ({n} so far): {} ms, {} buffers, {} bytes",
+                        level("current-level-time") / 1_000_000,
+                        q.property::<u32>("current-level-buffers"),
+                        q.property::<u32>("current-level-bytes"),
+                    );
+                }
+                None
             });
         }
         self.feeder = Some(spawn_feeder(self.hub.clone(), src, "cw-destination")?);
