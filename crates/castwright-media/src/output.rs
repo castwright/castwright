@@ -51,10 +51,23 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 /// scaled on the GPU, and with VA the DMA-BUFs go into the VA encoder as they are. Caps come
 /// with the first frame. When the encoder falls behind, the `appsrc` and the queue drop
 /// frames; [`EncodeLag`] counts them.
-fn program_video() -> &'static str {
-    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
-     leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=2 leaky=downstream"
+///
+/// The queue holds [`ENCODE_QUEUE`] frames: the encoder keeps up on average (about a quarter
+/// busy on the G11) but stalls now and then for longer than two frames, sharing the GPU with
+/// the desktop and the Mevo's decode. Two frames dropped one frame at every such stall, 10–16
+/// per five minutes of stream (castwright/castwright#406). The queue is empty while the encoder
+/// keeps up, so it adds no delay then.
+fn program_video() -> String {
+    format!(
+        "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
+         leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers={ENCODE_QUEUE} \
+         max-size-bytes=0 max-size-time=0 leaky=downstream"
+    )
 }
+
+/// Frames the queue in front of an encoder holds through a stall: 8 is 267 ms at 30 fps. The
+/// compositor's VA ring (`VA_RING`) must stay larger than everything an encode can hold.
+pub(crate) const ENCODE_QUEUE: usize = 8;
 
 /// Frames skipped because an encoder fell behind, as OBS counts "encoding lag": the frames
 /// pushed toward the encoder that never reached it. Kept across restarts of the unit.
