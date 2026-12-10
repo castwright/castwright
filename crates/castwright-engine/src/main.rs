@@ -60,7 +60,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["overlay-token"] => return overlay_token(),
         ["import-obs", rest @ ..] => return castwright_engine::obs_import::run(rest),
         // Started by the engine itself, one per source: see castwright_media::host.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(media, any(target_os = "linux", target_os = "macos")))]
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
@@ -1063,9 +1063,9 @@ fn source_unit(
         plugin_urls: Some(Arc::new(LatePluginUrls)),
         ..ctx.clone()
     };
-    // Source hosts need a frame transport (#353); only Linux has one so far. Elsewhere sources
+    // Source hosts need a frame transport (#353): Linux's and macOS's (#379). Elsewhere sources
     // run inside the engine, as with CASTWRIGHT_SOURCE_HOSTS=0.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(media, any(target_os = "linux", target_os = "macos")))]
     if source_hosts() && castwright_media::host::hostable(source) {
         match std::env::current_exe() {
             Ok(exe) => {
@@ -1087,7 +1087,7 @@ fn source_unit(
 
 /// Whether sources run in their own processes: yes, unless `CASTWRIGHT_SOURCE_HOSTS=0` keeps
 /// them in the engine (for comparing, or debugging a source in one process).
-#[cfg(target_os = "linux")]
+#[cfg(all(media, any(target_os = "linux", target_os = "macos")))]
 fn source_hosts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
