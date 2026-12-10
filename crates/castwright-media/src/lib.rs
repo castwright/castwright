@@ -12,6 +12,7 @@ pub mod audio_devices;
 pub mod browser;
 #[cfg(feature = "gst")]
 pub mod compositor;
+pub mod drift;
 pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
@@ -189,6 +190,10 @@ pub fn audio_channel(source_id: &str) -> String {
 pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
 
 /// The mixer's one format: 32-bit float stereo at 48 kHz.
+/// What a drift-compensated input is converted to before its rate is adjusted: the mix's
+/// sample format and channels at the device's own rate.
+const DRIFT_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,channels=2";
+
 pub const MIX_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2";
 
 /// How an audio source ends: the mix format, a tap, then the source's inter-pipeline channel.
@@ -540,9 +545,12 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
             screen_src(elements::Os::CURRENT, *display, *fps, *cursor)?,
             tail(SYSTEM)
         )),
+        // Resampled by the device's own measured rate, so two interfaces on their own
+        // clocks stay in one mix all night (#363, `drift`).
         SourceKind::AudioInput { device } => Some(format!(
-            "{} ! audio/x-raw ! {}",
+            "{} ! audio/x-raw ! audioconvert ! {DRIFT_CAPS} ! identity name={} silent=true ! {}",
             audio_input_src(elements::Os::CURRENT, device.as_deref())?,
+            drift::ELEMENT,
             audio_tail(source, true, hosted)
         )),
         SourceKind::Color { color } => Some(format!(
@@ -713,9 +721,12 @@ pub fn source_unit_in(
         )),
     };
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
-    let unit = pipeline::PipelineUnit::new(desc, stall)
+    let mut unit = pipeline::PipelineUnit::new(desc, stall)
         .looping(looping)
         .on_frame(ctx.on_frame.clone());
+    if matches!(source.kind, SourceKind::AudioInput { .. }) {
+        unit = unit.with_setup(Box::new(drift::install));
+    }
     // An SRT caller says why it's offline: unreachable, not streaming, or no video.
     if let SourceKind::Srt { uri, .. } = &source.kind
         && let Some((host, port)) = srt::host_port(uri)
