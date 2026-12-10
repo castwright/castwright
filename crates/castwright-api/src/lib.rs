@@ -8,6 +8,7 @@ pub mod accounts;
 mod actions;
 mod alerts;
 mod auth;
+pub mod auto_switch;
 mod chat;
 mod credits;
 mod goals;
@@ -406,6 +407,8 @@ pub(crate) struct AppState {
     plugin_control: Arc<std::sync::OnceLock<Arc<dyn plugins::PluginControl>>>,
     /// Publishes dropped per plugin, mirrored in `plugin.<id>.dropped`.
     dropped: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
+    /// The engine's scene switcher ([`auto_switch`]), when the config turns it on.
+    auto_switch: Arc<std::sync::OnceLock<Arc<dyn auto_switch::AutoSwitch>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -1372,6 +1375,7 @@ impl Api {
                 links: plugin_links::PluginLinks::default(),
                 chat: Arc::default(),
                 dropped: Arc::default(),
+                auto_switch: Arc::default(),
             },
         }
     }
@@ -1436,6 +1440,29 @@ impl Api {
     /// first call counts.
     pub fn set_plugin_control(&self, control: Arc<dyn plugins::PluginControl>) {
         let _ = self.state.plugin_control.set(control);
+    }
+
+    /// Hands the API the engine's scene switcher, for `/auto-switch` ([`auto_switch`]). Only
+    /// the first call counts.
+    pub fn set_auto_switch(&self, switcher: Arc<dyn auto_switch::AutoSwitch>) {
+        let _ = self.state.auto_switch.set(switcher);
+    }
+
+    /// The scene on program, if there's a program.
+    pub fn program_scene(&self) -> Option<String> {
+        self.state.program.as_ref().map(|p| p.current())
+    }
+
+    /// Cuts program to `scene` the way `SetCurrentProgramScene` and `POST /program/scene`
+    /// do, announcing `program.scene`.
+    pub fn switch_program(&self, scene: &str) -> Result<(), ApiError> {
+        self.state
+            .switch(SwitchRequest {
+                scene: scene.to_string(),
+                transition: TransitionKind::Cut,
+                duration_ms: 0,
+            })
+            .map(|_| ())
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.
@@ -1777,6 +1804,7 @@ fn native_router(state: AppState) -> Router {
         .merge(actions::routes())
         .merge(chat::routes())
         .merge(providers::routes())
+        .merge(auto_switch::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

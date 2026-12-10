@@ -57,7 +57,31 @@ const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The latest frame from `src`, encoded as `shot` asks.
 pub fn screenshot(src: &FrameSource, shot: Shot) -> Result<Vec<u8>, String> {
-    let sample = match src {
+    encode(&sample_of(src)?, shot)
+}
+
+/// The latest frame from `src` scaled to `width`×`height`, as tightly packed RGB: what
+/// auto switching (#415) measures. The pipeline stays running between looks.
+pub fn rgb(src: &FrameSource, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
+    let sample = sample_of(src)?;
+    let caps = sample.caps().ok_or("frame has no format")?.to_owned();
+    let raw = kept(&sample, caps, width, height, "RGB", "identity".into())?;
+    // GStreamer pads each RGB row to 4 bytes.
+    let (row, stride) = (width as usize * 3, (width as usize * 3 + 3) & !3);
+    if raw.len() < stride * (height as usize - 1) + row {
+        return Err("short frame".into());
+    }
+    Ok(raw
+        .chunks(stride)
+        .take(height as usize)
+        .flat_map(|r| &r[..row])
+        .copied()
+        .collect())
+}
+
+fn sample_of(src: &FrameSource) -> Result<gst::Sample, String> {
+    Ok(match src {
         FrameSource::Mailbox(mb) => latest(mb)?,
         FrameSource::Shm(path) => {
             let r = FrameReader::open(path).map_err(|e| format!("no frame: {e}"))?;
@@ -77,8 +101,7 @@ pub fn screenshot(src: &FrameSource, shot: Shot) -> Result<Vec<u8>, String> {
                 .caps(&caps)
                 .build()
         }
-    };
-    encode(&sample, shot)
+    })
 }
 
 /// The size of `src`'s latest frame, before any crop or rotation; `None` until it has one.
@@ -156,15 +179,16 @@ fn encode(sample: &gst::Sample, shot: Shot) -> Result<Vec<u8>, String> {
     }
 }
 
-/// What a kept JPEG encoder was built for: the frames it takes and what it makes.
-type JpegKey = (String, u32, u32, Option<u8>);
+/// What a kept encoder was built for: the frames it takes, the size and the encoder.
+type JpegKey = (String, u32, u32, String);
 
-/// JPEG encoders kept running between frames. The preview asks for ten frames a second at
-/// one size, and building a pipeline for each cost the engine half a core on the G11.
+/// JPEG encoders (and auto switching's raw RGB look) kept running between frames. The
+/// preview asks for ten frames a second at one size, and building a pipeline for each cost
+/// the engine half a core on the G11.
 static JPEGS: Mutex<Vec<(JpegKey, Encoder)>> = Mutex::new(Vec::new());
 
-/// How many idle JPEG encoders to keep: a few previews and a screenshot tool at once.
-const KEEP_JPEGS: usize = 4;
+/// How many idle encoders to keep: a few previews, a screenshot tool and auto switching.
+const KEEP_JPEGS: usize = 5;
 
 fn jpeg(
     sample: &gst::Sample,
@@ -173,7 +197,23 @@ fn jpeg(
     oh: u32,
     quality: Option<u8>,
 ) -> Result<Vec<u8>, String> {
-    let key: JpegKey = (caps.to_string(), ow, oh, quality);
+    let jpegenc = match quality {
+        Some(q) => format!("jpegenc quality={}", q.min(100)),
+        None => "jpegenc".into(),
+    };
+    kept(sample, caps, ow, oh, "I420", jpegenc)
+}
+
+/// `sample` through a kept `format` + `encoder` pipeline at `ow`×`oh`.
+fn kept(
+    sample: &gst::Sample,
+    caps: gst::Caps,
+    ow: u32,
+    oh: u32,
+    format: &str,
+    encoder: String,
+) -> Result<Vec<u8>, String> {
+    let key: JpegKey = (caps.to_string(), ow, oh, encoder);
     let kept = {
         let mut jpegs = JPEGS.lock().unwrap();
         jpegs
@@ -183,13 +223,7 @@ fn jpeg(
     };
     let mut enc = match kept {
         Some(enc) => enc,
-        None => {
-            let jpegenc = match quality {
-                Some(q) => format!("jpegenc quality={}", q.min(100)),
-                None => "jpegenc".into(),
-            };
-            Encoder::new(&caps, ow, oh, "I420", &jpegenc)?
-        }
+        None => Encoder::new(&caps, ow, oh, format, &key.3)?,
     };
     enc.frames += 1;
     enc.push_buffer(sample, enc.frames)?;
@@ -379,8 +413,23 @@ mod tests {
         assert!(kept.len() <= KEEP_JPEGS);
         assert!(
             kept.iter()
-                .any(|((_, w, _, q), _)| *w == 640 && *q == Some(61))
+                .any(|((_, w, _, e), _)| *w == 640 && e == "jpegenc quality=61")
         );
+    }
+
+    #[test]
+    fn a_look_is_tightly_packed_rgb() {
+        let src = mailbox("NV12", 1920, 1080);
+        for (w, h) in [(160, 90), (161, 90)] {
+            let rgb = rgb(&src, w, h).unwrap();
+            assert_eq!(rgb.len(), (w * h * 3) as usize);
+            // Mid grey in, (near) grey out.
+            assert!(
+                rgb.iter().all(|v| (100..160).contains(v)),
+                "{:?}",
+                &rgb[..6]
+            );
+        }
     }
 
     #[test]

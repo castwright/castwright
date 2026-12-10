@@ -39,6 +39,8 @@ rpassword = "7"
 getrandom = "0.3"
 # The OS config folder for plugins (#234): ~/.config, ~/Library/Application Support, %APPDATA%.
 dirs = "6"
+# Auto switching's reference pictures (#415).
+image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native", "windows-native"] }
 
 [dev-dependencies]
@@ -51,6 +53,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 castwright-media = { workspace = true, features = ["gst"] }
+# The KWin focus script's calls to auto switching (#415), on the session bus.
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
 
 # The source-host tests read the frames a host sends back.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
