@@ -91,6 +91,10 @@ pid=$!
 
 fail() {
   echo "smoke test failed: $*"
+  # Which encoder each unit picked and what state it's in: the first thing to look at.
+  echo "--- stats"
+  curl -sf -H "Authorization: Bearer $token" "$api/stats" || true
+  echo
   echo "--- engine log"
   tail -n 200 "$work/engine.log" || true
   exit 1
