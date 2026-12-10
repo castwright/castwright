@@ -37,7 +37,7 @@ What it isn't: an OBS clone. Scope comes from one real rig â€” a repair bench â€
 
 ## Against OBS
 
-We ran OBS and Castwright head to head on the bench, with the same scenes, the same encode and the same measurements. Castwright delivered every camera frame in both of its rounds. OBS had one clean round and one where it fell behind for the whole round, repeating a fifth of its camera frames while its stream still showed 30 fps. Castwright currently uses more CPU and video-encoder time, and the reasons are known and tracked. Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
+We ran OBS and Castwright head to head on the bench, with the same scenes, the same encode and the same measurements. Then we fixed what the first run found and ran it again. Castwright now uses the same CPU as OBS (1.40 cores against 1.43), less VRAM, and a little more video-encoder time, and the whole bench runs lighter with it. Neither app repeated a camera frame in the second run. In five OBS rounds, one fell behind for the whole round and covered it by repeating a fifth of its camera frames while its stream still showed 30 fps. Castwright drops a handful of single frames per round, and that's being fixed. Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
 
 ## What's in here
 
