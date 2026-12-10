@@ -51,6 +51,8 @@ pub enum Area {
     Gpu,
     /// A platform sign-in: Twitch or YouTube.
     Platform,
+    /// The encoders together: more than this machine keeps up with (#364).
+    Encode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
