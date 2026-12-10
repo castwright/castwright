@@ -19,11 +19,15 @@ pub use process::{HostUnit, serve};
 use castwright_core::model::{Source, SourceKind};
 
 /// Whether a source runs in a source host: every kind but browser sources, which already run
-/// in their own helper process, and data-bound text and images, which read the engine's data
-/// channel and touch no device or decoder.
+/// in their own helper process, data-bound text and images, which read the engine's data
+/// channel and touch no device or decoder, and image files, decoded once in the engine when
+/// they change (#403).
 pub fn hostable(source: &Source) -> bool {
     !matches!(
         source.kind,
-        SourceKind::Browser { .. } | SourceKind::Text { .. } | SourceKind::DataImage { .. }
+        SourceKind::Browser { .. }
+            | SourceKind::Text { .. }
+            | SourceKind::DataImage { .. }
+            | SourceKind::Image { .. }
     )
 }
