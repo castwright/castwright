@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.30](https://github.com/castwright/castwright/compare/v0.1.29...v0.1.30) (2026-12-09)
+
+
+### Bug Fixes
+
+* **media:** keep VideoToolbox in source caps when sources leave VA-API ([066525d](https://github.com/castwright/castwright/commit/066525d779221d4e9c65f9851d96e3f3fe5d1bcb))
+
 ## [0.1.29](https://github.com/castwright/castwright/compare/v0.1.28...v0.1.29) (2026-12-09)
 
 
