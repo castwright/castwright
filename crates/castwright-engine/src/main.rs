@@ -36,6 +36,9 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         println!("castwright-engine {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Before any thread exists: the environment is set here and only read afterwards.
+    #[cfg(all(media, target_os = "macos"))]
+    use_bundled_gstreamer();
     // Where platform sign-ins live (#276), settled before anything reads one.
     castwright_engine::secrets::use_sign_ins(castwright_engine::secrets::SignIns::from_env()?);
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,6 +76,58 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// A packaged macOS engine carries its own GStreamer beside it (#347):
+/// `lib/` (GStreamer and what it links), `lib/gstreamer-1.0/` (the plugins) and
+/// `libexec/gstreamer-1.0/gst-plugin-scanner`. When those are there, GStreamer looks only at
+/// the bundle's plugins, never at a Homebrew or GStreamer.framework install on the same Mac,
+/// and keeps its plugin registry in the engine's own cache. A build from source (no `lib/`
+/// beside the binary) uses whatever GStreamer it was built against, as before.
+#[cfg(all(media, target_os = "macos"))]
+#[allow(unsafe_code)]
+fn use_bundled_gstreamer() {
+    let Some(dir) = std::env::current_exe()
+        .and_then(|e| e.canonicalize())
+        .ok()
+        .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
+    else {
+        return;
+    };
+    let plugins = dir.join("lib").join("gstreamer-1.0");
+    if !plugins.is_dir() {
+        return;
+    }
+    let scanner = dir
+        .join("libexec")
+        .join("gstreamer-1.0")
+        .join("gst-plugin-scanner");
+    // One registry per architecture: the universal binary may run as either.
+    let registry = dirs::cache_dir().map(|c| {
+        c.join("castwright")
+            .join(format!("gstreamer-registry-{}.bin", std::env::consts::ARCH))
+    });
+    if let Some(parent) = registry.as_deref().and_then(std::path::Path::parent) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // SAFETY: called from `run_cli` before the tokio runtime or any other thread starts, so
+    // nothing reads the environment while it changes. Source hosts inherit it.
+    unsafe {
+        for key in ["GST_PLUGIN_SYSTEM_PATH_1_0", "GST_PLUGIN_SYSTEM_PATH"] {
+            std::env::set_var(key, &plugins);
+        }
+        if scanner.is_file() {
+            for key in ["GST_PLUGIN_SCANNER_1_0", "GST_PLUGIN_SCANNER"] {
+                std::env::set_var(key, &scanner);
+            }
+        }
+        if let Some(registry) = registry
+            && std::env::var_os("GST_REGISTRY_1_0").is_none()
+            && std::env::var_os("GST_REGISTRY").is_none()
+        {
+            std::env::set_var("GST_REGISTRY_1_0", &registry);
+        }
+    }
 }
 
 /// Names and roles for everything the API reports by id, from the config.
