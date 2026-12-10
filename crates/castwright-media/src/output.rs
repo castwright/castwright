@@ -1625,6 +1625,8 @@ mod tests {
         }
         enc.set_state(gst::State::Playing).unwrap();
 
+        // What the SRT elements did, in the log, if this fails somewhere new.
+        gst::log::set_threshold_from_string("srtobject:5,srtsink:5,srtsrc:5", false);
         let port = free_udp_port();
         let mut out =
             SrtOutputUnit::new(&format!("srt://127.0.0.1:{port}?latency=120"), None, &tap);
@@ -1672,9 +1674,14 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "relay got {} frames, health {:?}",
+                "relay got {} frames, health {:?}, srtsink stats {:?}, relay {:?}",
                 frames.load(std::sync::atomic::Ordering::Relaxed),
-                out.health()
+                out.health(),
+                out.inner
+                    .as_ref()
+                    .and_then(|i| i.element("sink"))
+                    .and_then(|s| s.property::<Option<gst::Structure>>("stats")),
+                relay.state(gst::ClockTime::ZERO),
             );
             std::thread::sleep(Duration::from_millis(100));
         }
