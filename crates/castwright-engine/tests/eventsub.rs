@@ -345,6 +345,17 @@ impl Helix for Recorder {
 async fn fake_twitch(
     script: impl Fn(u32) -> Vec<Value> + Send + Sync + 'static,
 ) -> std::net::SocketAddr {
+    fake_twitch_when(|_| true, script).await
+}
+
+/// [`fake_twitch`], holding each socket's script until `ready(n)` (polled, up to [`WAIT`]):
+/// say, until the client has subscribed on session `s<n>`, so a revocation can't beat the
+/// subscription it revokes on a slow runner.
+async fn fake_twitch_when(
+    ready: impl Fn(u32) -> bool + Send + Sync + 'static,
+    script: impl Fn(u32) -> Vec<Value> + Send + Sync + 'static,
+) -> std::net::SocketAddr {
+    let ready = Arc::new(ready);
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -355,6 +366,7 @@ async fn fake_twitch(
         while let Ok((tcp, _)) = listener.accept().await {
             n += 1;
             let script = script.clone();
+            let ready = ready.clone();
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
                 let welcome = serde_json::json!({
@@ -364,8 +376,12 @@ async fn fake_twitch(
                                             "keepalive_timeout_seconds": 1, "reconnect_url": null}}
                 });
                 ws.send(Message::text(welcome.to_string())).await.unwrap();
-                // Give the client time to subscribe.
+                // Give the client time to subscribe: at least 300 ms, and until it's ready.
                 tokio::time::sleep(Duration::from_millis(300)).await;
+                let t = Instant::now();
+                while !ready(n) && t.elapsed() < WAIT {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 for m in script(n) {
                     let _ = ws.send(Message::text(m.to_string())).await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -411,16 +427,31 @@ fn revocation(ty: &str, status: &str) -> Value {
 async fn a_removal_revocation_and_a_missed_keepalive() {
     // The first socket clears a user's chat, revokes one type, then goes quiet; the second
     // stays fine.
-    let addr = fake_twitch(|n| match n {
-        1 => vec![
-            keepalive(1),
-            cleared("7734"),
-            revocation("channel.follow", "authorization_revoked"),
-        ],
-        _ => vec![keepalive(n)],
-    })
-    .await;
     let helix = Arc::new(Recorder::default());
+    let subscribed = helix.clone();
+    let per = castwright_engine::eventsub::TOPICS.len();
+    let addr = fake_twitch_when(
+        move |n| {
+            let s = format!("s{n}");
+            subscribed
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|x| **x == s)
+                .count()
+                >= per
+        },
+        |n| match n {
+            1 => vec![
+                keepalive(1),
+                cleared("7734"),
+                revocation("channel.follow", "authorization_revoked"),
+            ],
+            _ => vec![keepalive(n)],
+        },
+    )
+    .await;
     let client = EventSub::new();
     let (rtx, removals) = channel();
     let rtx = std::sync::Mutex::new(rtx);
