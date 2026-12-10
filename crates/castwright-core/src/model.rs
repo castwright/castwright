@@ -205,6 +205,35 @@ pub enum SourceKind {
     /// (`<sink name>.monitor`: what that output plays), or `@DEFAULT_MONITOR@` for what the
     /// default output plays, following it when it changes.
     PipewireAudio { node: String },
+    /// A camera through the OS's camera API: AVFoundation on macOS (Phase 3, #356), Media
+    /// Foundation on Windows later. Linux cameras are `v4l2`. `device_index` picks the camera
+    /// (0, the default, is the first); size and rate are what the camera is asked for.
+    Camera {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fps: Option<u32>,
+    },
+    /// A whole display (macOS: AVFoundation screen capture, #357). Needs the Screen Recording
+    /// permission. `display` picks the screen (0, the default, is the main one).
+    Screen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<u32>,
+        #[serde(default = "default_pattern_fps")]
+        fps: u32,
+        #[serde(default = "default_true")]
+        cursor: bool,
+    },
+    /// An audio input through the OS's audio API: CoreAudio on macOS (#358), WASAPI on Windows
+    /// later. `device` is the device's persistent unique ID; none is the default input.
+    AudioInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
     /// A window picked through the desktop portal. The restore token lives in engine state,
     /// not here: it changes on every start.
     WindowCapture {
@@ -269,6 +298,10 @@ fn default_text_color() -> String {
     "#ffffff".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_pattern() -> String {
     "smpte".into()
 }
@@ -301,7 +334,7 @@ impl SourceKind {
     pub fn has_video(&self) -> bool {
         const AUDIO: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac"];
         match self {
-            SourceKind::PipewireAudio { .. } => false,
+            SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. } => false,
             SourceKind::Media { path, .. } => !path
                 .extension()
                 .and_then(|e| e.to_str())
