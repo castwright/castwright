@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.40](https://github.com/castwright/castwright/compare/v0.1.39...v0.1.40) (2026-12-10)
+
+
+### Performance Improvements
+
+* **media:** decode image sources once in the engine, not 30 times a second ([beda040](https://github.com/castwright/castwright/commit/beda040bb29147d8c127d5031132794e43906afc))
+* **media:** decode image sources once in the engine, not 30 times a second ([29b3c47](https://github.com/castwright/castwright/commit/29b3c4737444a696f923b0a69b742f5629a1d9c5))
+
 ## [0.1.39](https://github.com/castwright/castwright/compare/v0.1.38...v0.1.39) (2026-12-10)
 
 
