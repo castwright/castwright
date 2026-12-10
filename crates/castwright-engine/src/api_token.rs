@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The API token every control client presents. `CASTWRIGHT_API_TOKEN` wins; otherwise it's
-//! kept in `$XDG_STATE_HOME/castwright/api-token` (default `~/.local/state/…`, mode 0600),
-//! created on first start. On Windows it's `%LOCALAPPDATA%\castwright\api-token`, whose
-//! default ACL is already owner-only. Never logged; `castwright-engine control-url` prints a
+//! kept in `api-token` (mode 0600) in the state folder, created on first start: that's
+//! `$XDG_STATE_HOME/castwright` (default `~/.local/state/…`) on Linux,
+//! `~/Library/Application Support/castwright` on macOS ([`castwright_core::paths`]) and
+//! `%LOCALAPPDATA%\castwright` on Windows, whose default ACL is already owner-only. Never logged; `castwright-engine control-url` prints a
 //! link with it.
 //!
 //! The overlay token (read-only: stream events and on-air data, #215) works the same way:
@@ -17,18 +18,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
+/// `api-token` in the state folder ([`castwright_core::paths::state_dir`]).
 pub fn default_path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    Some(local.join("castwright").join("api-token"))
-}
-
-#[cfg(not(windows))]
-pub fn default_path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/state")))?;
-    Some(state.join("castwright").join("api-token"))
+    Some(castwright_core::paths::state_dir()?.join("api-token"))
 }
 
 /// Where the overlay token lives when `CASTWRIGHT_OVERLAY_TOKEN_FILE` doesn't say.

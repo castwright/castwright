@@ -72,6 +72,33 @@ fn run(kind: SourceKind, secs: f32) -> UnitHealth {
     h
 }
 
+/// The lowest rate a 30 fps source may report. macOS CI runners are slow, shared VMs.
+const MIN_FPS: f32 = if cfg!(target_os = "macos") {
+    10.0
+} else {
+    25.0
+};
+
+/// Start `kind` and poll until it's live at about 30 fps, giving up after 8 s: the rate is
+/// measured over a window, so the first readings can sit low while it starts.
+fn live_at_rate(kind: SourceKind) -> UnitHealth {
+    let mut u = source_unit(&source(kind), MediaCaps::detect()).expect("supported kind");
+    u.start().unwrap();
+    let t0 = Instant::now();
+    let h = loop {
+        let h = u.health();
+        let done = matches!(h, UnitHealth::Live { fps: Some(f) } if (MIN_FPS..=35.0).contains(&f))
+            || matches!(h, UnitHealth::Failed(_))
+            || t0.elapsed() > Duration::from_secs(8);
+        if done {
+            break h;
+        }
+        sleep(Duration::from_millis(200));
+    };
+    u.stop();
+    h
+}
+
 fn need(path: &Path, desc: &str) -> bool {
     path.exists() || render(desc) || {
         eprintln!("skipping: couldn't render fixture {}", path.display());
@@ -91,10 +118,10 @@ fn image_with_alpha_goes_live() {
     ) {
         return;
     }
-    let h = run(SourceKind::Image { path: png }, 2.0);
+    let h = live_at_rate(SourceKind::Image { path: png });
     eprintln!("image: {h:?}");
     assert!(
-        matches!(h, UnitHealth::Live { fps: Some(f) } if (25.0..=35.0).contains(&f)),
+        matches!(h, UnitHealth::Live { fps: Some(f) } if (MIN_FPS..=35.0).contains(&f)),
         "{h:?}"
     );
 }

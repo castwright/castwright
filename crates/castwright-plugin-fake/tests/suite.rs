@@ -23,15 +23,17 @@ permissions = ["chat:publish", "events:publish:external", "data:write:own", "act
 actions = [{ id = "ping", name = "Ping" }]
 "#;
 
-/// A fresh `<tmp>/<n>/mock/` holding `manifest`.
+/// A fresh `<tmp>/<n>/mock/` holding `manifest`, one per call. A counter, not the clock: on
+/// Windows two tests can read the same 100 ns tick, share a folder, and one reads the other's
+/// manifest mid-write (empty).
 fn plugin_dir(manifest: &str) -> PathBuf {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir()
         .join(format!("cw-fake-test-{}-{n}", std::process::id()))
         .join("mock");
+    // Left over from an earlier run that had this pid.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("castwright-plugin.toml"), manifest).unwrap();
     dir
