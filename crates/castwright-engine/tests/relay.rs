@@ -298,6 +298,13 @@ async fn events_held_while_the_engine_is_down_are_delivered_once_when_it_connect
     .await;
     assert_eq!(post_kofi(raddr, fixture("subscription")).await, 200);
     until("the new one", || async { hit_list(eaddr).await.len() == 3 }).await;
+    // Each socket counts an event after storing it: wait for the counts too.
+    until("the counts", || {
+        let n = first.status().events + second.status().events;
+        async move { n == 3 }
+    })
+    .await;
+    // Then nothing more turns up.
     tokio::time::sleep(Duration::from_millis(400)).await;
     let events = hit_list(eaddr).await;
     assert_eq!(
