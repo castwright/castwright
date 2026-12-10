@@ -2373,7 +2373,7 @@ impl LiveControl {
     fn start_use(&self, run: &mut Running, what: Use) -> Result<Started, String> {
         use castwright_core::model::OutputKind;
         use castwright_media::output::{
-            DestinationUnit, EncoderSpec, RecordingUnit, SrtOutputUnit, StreamEncoderUnit,
+            DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
         };
 
         let ctx = media_context();
@@ -2399,9 +2399,7 @@ impl LiveControl {
         let streamed: std::collections::BTreeSet<_> = config
             .outputs
             .iter()
-            .filter(|o| {
-                o.enabled && matches!(o.kind, OutputKind::Rtmp { .. } | OutputKind::Srt { .. })
-            })
+            .filter(|o| o.enabled && matches!(o.kind, OutputKind::Rtmp { .. }))
             .map(|o| o.encoder.clone())
             .collect();
         let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
@@ -2461,24 +2459,6 @@ impl LiveControl {
                     let rec =
                         RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, &ctx.program, dir);
                     planned.push((o.id.as_str().into(), Box::new(rec)));
-                }
-                (
-                    OutputKind::Srt {
-                        uri,
-                        passphrase_ref,
-                    },
-                    Use::Live,
-                ) => {
-                    let passphrase = passphrase_ref
-                        .as_deref()
-                        .map(Self::stream_key)
-                        .transpose()
-                        .map_err(|e| format!("output `{}`: {e}", o.id))?;
-                    let (_, t) = tap(&o.encoder, &mut held)?;
-                    planned.push((
-                        o.id.as_str().into(),
-                        Box::new(SrtOutputUnit::new(uri, passphrase, &t)),
-                    ));
                 }
                 _ => {}
             }

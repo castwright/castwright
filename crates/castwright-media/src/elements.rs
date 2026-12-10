@@ -83,7 +83,7 @@ pub const LINUX: Table = Table {
     accel: Some(Accel::Va),
 };
 
-/// The DJ and Venue rigs': AVFoundation cameras and screens, CoreAudio, VideoToolbox encode
+/// macOS: AVFoundation cameras and screens, CoreAudio, VideoToolbox encode
 /// (the `_hw` variants refuse to fall back to Apple's software encoder).
 pub const MACOS: Table = Table {
     os: Os::MacOs,
@@ -126,8 +126,8 @@ pub const WINDOWS: Table = Table {
 /// The machine an encode runs on, where it changes the encoder settings (#364).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Host {
-    /// An Intel Mac: the 2019 MacBook Pro is the Venue rig's stream machine and runs hot, so
-    /// encodes there get conservative settings and a smaller budget (R5b, #22).
+    /// An Intel Mac: the 2019 MacBook Pro runs hot, so encodes there get conservative settings
+    /// and a smaller budget (R5b, #22).
     IntelMac,
     /// Apple silicon, Linux, Windows.
     Other,

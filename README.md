@@ -13,7 +13,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 ## What it's for
 
 - **Crash isolation.** Sources — browser, camera, screen capture, Syphon, NDI — run as isolated child processes. One dies, the program doesn't.
-- **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube, SRT, NDI and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
+- **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube, NDI and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
@@ -33,7 +33,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
   <img src="docs/screenshots/overlay-goal-subs.png" alt="Sub goal bar, 21 of 50" width="560">
 </p>
 
-What it isn't: an OBS clone. Scope comes from real rigs — a repair bench, a DJ booth, a venue stream over SRT — and the answer to everything else is no until it isn't.
+What it isn't: an OBS clone. Scope comes from one real rig — a repair bench — and the answer to everything else is no until it isn't.
 
 ## What's in here
 
