@@ -51,8 +51,13 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 /// scaled on the GPU, and with VA the DMA-BUFs go into the VA encoder as they are. Caps come
 /// with the first frame. When the encoder falls behind, the `appsrc` and the queue drop
 /// frames; [`EncodeLag`] counts them.
+///
+/// `max-bytes=0`: `appsrc` also caps its queue at 200,000 bytes by default, less than one
+/// 720p frame (1.4 MB). So it held one frame, not two, and two frames arriving together (the
+/// feeder catching up after a late render) dropped the first: 10–16 single frames per five
+/// minutes of stream, with the encoder idle (castwright/castwright#406).
 fn program_video() -> &'static str {
-    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 \
+    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 max-bytes=0 \
      leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=2 leaky=downstream"
 }
 
@@ -202,6 +207,8 @@ pub struct FlvHub {
     subscribers: Mutex<Vec<SyncSender<gst::Buffer>>>,
     /// The next video tag's number (see [`Self::publish_flv`]).
     video_seq: AtomicU64,
+    /// Video tags a destination's channel was too full to take (#406).
+    video_full: AtomicU64,
 }
 
 /// Whether an FLV buffer is a video tag (not the file header, an audio or a script tag).
@@ -232,7 +239,17 @@ impl FlvHub {
             .lock()
             .unwrap()
             .retain(|tx| match tx.try_send(buffer.clone()) {
-                Ok(()) | Err(TrySendError::Full(_)) => true,
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    if is_flv_video(&buffer) {
+                        let n = self.video_full.fetch_add(1, Ordering::Relaxed) + 1;
+                        eprintln!(
+                            "stream: a destination's channel is full; dropped video tag {} ({n} so far)",
+                            buffer.offset()
+                        );
+                    }
+                    true
+                }
                 Err(TrySendError::Disconnected(_)) => false,
             });
     }
@@ -756,6 +773,23 @@ impl Unit for DestinationUnit {
                 gst::PadProbeReturn::Ok
             });
         }
+        // The backlog leaks its oldest tag when it's over 2 s: say so, with what it held (#406).
+        if let Some(q) = inner.element("backlog") {
+            let overruns = Arc::new(AtomicU64::new(0));
+            q.connect("overrun", false, move |args| {
+                let n = overruns.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(q) = args.first().and_then(|v| v.get::<gst::Element>().ok()) {
+                    let level = |k: &str| q.property::<u64>(k);
+                    eprintln!(
+                        "stream: the send backlog overran ({n} so far): {} ms, {} buffers, {} bytes",
+                        level("current-level-time") / 1_000_000,
+                        q.property::<u32>("current-level-buffers"),
+                        q.property::<u32>("current-level-bytes"),
+                    );
+                }
+                None
+            });
+        }
         self.feeder = Some(spawn_feeder(self.hub.clone(), src, "cw-destination")?);
         self.inner = Some(inner);
         self.progress = None;
@@ -1258,6 +1292,12 @@ mod tests {
         assert!(
             d.starts_with("appsrc name=cw-video "),
             "takes the compositor's feed: {d}"
+        );
+        // appsrc's default byte cap (200 kB) is under one frame: without this it holds one
+        // frame, and two arriving together drop one (#406).
+        assert!(
+            d.contains("max-buffers=2 max-bytes=0"),
+            "the encode's appsrc holds two whole frames: {d}"
         );
         assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
         assert!(
