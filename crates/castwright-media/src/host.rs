@@ -8,6 +8,7 @@
 //! samples in the source's mailbox (the compositor reads them as before), and lets each one go
 //! when the compositor does.
 
+pub mod transport;
 pub mod wire;
 
 #[cfg(all(feature = "gst", target_os = "linux"))]
