@@ -902,8 +902,14 @@ pub enum OutputKind {
     /// RTMP(S) to a platform. The stream key is a reference into the system keyring, never
     /// the key itself.
     Rtmp { url: String, stream_key_ref: String },
-    /// SRT to a relay.
-    Srt { uri: String },
+    /// SRT to a relay (#365): MPEG-TS over an SRT caller to `srt://host:port[?…]`. Options
+    /// such as `latency` (ms, default 1000) and `streamid` go in the URI's query. The optional
+    /// passphrase (AES) is a keyring reference, like a stream key.
+    Srt {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase_ref: Option<String>,
+    },
     /// A local recording.
     Recording { dir: PathBuf },
 }

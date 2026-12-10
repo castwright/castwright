@@ -819,6 +819,218 @@ impl Drop for DestinationUnit {
     }
 }
 
+// ---- SRT out -------------------------------------------------------------------------------
+
+/// How long an SRT output may stay unconnected before it's failed with the reason (and the
+/// supervisor starts it again). Shorter drops are `srtsink`'s own auto-reconnect.
+const SRT_CONNECT_GRACE: Duration = Duration::from_secs(5);
+/// The SRT latency a URI that doesn't set one gets: room for retransmits over a home uplink.
+pub const SRT_DEFAULT_LATENCY_MS: i32 = 1000;
+
+/// An SRT caller URI: `mode=caller` unless the URI picks a mode. The passphrase never goes
+/// in here: it's set as a property.
+pub fn srt_caller_uri(uri: &str) -> String {
+    if uri.contains("mode=") {
+        return uri.to_string();
+    }
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    format!("{uri}{sep}mode=caller")
+}
+
+/// SRT to a relay (#365, the Venue rig): a stream encoder's video and audio, remuxed into
+/// MPEG-TS as they are (no second encode) and sent by an SRT caller.
+///
+/// The program never waits on it: the encoder's hubs drop what a slow output doesn't take,
+/// and a backlog queue in front of `srtsink` leaks. `srtsink` reconnects by itself after a
+/// short drop. An output that stays unconnected for [`SRT_CONNECT_GRACE`] is failed with the
+/// reason, and the supervisor starts it again with its backoff.
+pub struct SrtOutputUnit {
+    uri: String,
+    passphrase: Option<String>,
+    video: Arc<FlvHub>,
+    audio: Arc<FlvHub>,
+    codec: Codec,
+    inner: Option<PipelineUnit>,
+    feeder: Option<Feeder>,
+    /// When the current attempt started, and when it was last connected.
+    started: Option<Instant>,
+    connected_at: Option<Instant>,
+    window: Option<(u64, Instant)>,
+    kbps: Option<f64>,
+    rtt_ms: Option<f64>,
+    bytes_before: u64,
+    bytes_now: u64,
+}
+
+impl SrtOutputUnit {
+    /// `uri` is `srt://host:port[?…]`; `passphrase` encrypts the stream (AES, from the
+    /// keyring). Neither appears in logs or the pipeline description.
+    pub fn new(uri: &str, passphrase: Option<String>, tap: &StreamTap) -> Self {
+        Self {
+            uri: srt_caller_uri(uri),
+            passphrase,
+            video: tap.video.clone(),
+            audio: tap.audio.clone(),
+            codec: tap.codec,
+            inner: None,
+            feeder: None,
+            started: None,
+            connected_at: None,
+            window: None,
+            kbps: None,
+            rtt_ms: None,
+            bytes_before: 0,
+            bytes_now: 0,
+        }
+    }
+
+    pub fn description(&self) -> String {
+        let parse = match self.codec {
+            Codec::H264 => "h264parse",
+            Codec::Hevc => "h265parse",
+        };
+        let src = "is-live=true format=time do-timestamp=false max-bytes=0 max-buffers=0";
+        // Parameter sets before every keyframe: a relay or player joining mid-stream can
+        // start at the next one.
+        format!(
+            "appsrc name=vsrc {src} ! queue ! {parse} config-interval=-1 \
+             ! identity name=cw-tap silent=true ! queue ! mux. \
+             appsrc name=asrc {src} ! queue ! aacparse ! queue ! mux. \
+             mpegtsmux name=mux alignment=7 \
+             ! queue name=backlog max-size-time=2000000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream \
+             ! srtsink name=sink wait-for-connection=false auto-reconnect=true sync=false async=false"
+        )
+    }
+
+    /// (connected, bytes sent, round trip ms) from `srtsink`'s stats.
+    fn stats(&self) -> (bool, u64, Option<f64>) {
+        let Some(st) = self
+            .inner
+            .as_ref()
+            .and_then(|i| i.element("sink"))
+            .and_then(|s| s.property::<Option<gst::Structure>>("stats"))
+        else {
+            return (false, 0, None);
+        };
+        let num = |k: &str| {
+            st.get::<u64>(k)
+                .ok()
+                .or_else(|| st.get::<i64>(k).ok().map(|v| v.max(0) as u64))
+        };
+        let bytes = num("bytes-sent-total")
+            .or_else(|| num("bytes-sent"))
+            .unwrap_or(0);
+        let rtt = st.get::<f64>("rtt-ms").ok();
+        // A caller's stats carry the link's numbers only while there is a link.
+        let connected = st.has_field("rtt-ms") || st.has_field("negotiated-latency-ms");
+        (connected, bytes, rtt)
+    }
+}
+
+impl Unit for SrtOutputUnit {
+    fn start(&mut self) -> Result<(), String> {
+        let (uri, passphrase) = (self.uri.clone(), self.passphrase.clone());
+        let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(5)).with_setup(
+            Box::new(move |p: &gst::Pipeline| {
+                let sink = p.by_name("sink").ok_or("no srtsink")?;
+                // Before the URI, so a `latency=` in the URI wins.
+                sink.set_property("latency", SRT_DEFAULT_LATENCY_MS);
+                sink.set_property("uri", &uri);
+                if let Some(pass) = &passphrase {
+                    sink.set_property("passphrase", pass);
+                }
+                Ok(())
+            }),
+        );
+        inner.start()?;
+        let src = |n: &str| {
+            inner
+                .element(n)
+                .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+                .ok_or("SRT output has no appsrc")
+        };
+        self.feeder = Some(spawn_es_feeder(
+            self.video.clone(),
+            self.audio.clone(),
+            src("vsrc")?,
+            src("asrc")?,
+        )?);
+        self.inner = Some(inner);
+        self.bytes_before += std::mem::take(&mut self.bytes_now);
+        self.started = Some(Instant::now());
+        self.connected_at = None;
+        self.window = None;
+        self.kbps = None;
+        self.rtt_ms = None;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        stop_feeder(&mut self.feeder);
+        if let Some(mut inner) = self.inner.take() {
+            inner.stop();
+        }
+    }
+
+    fn health(&mut self) -> UnitHealth {
+        let Some(inner) = &mut self.inner else {
+            return UnitHealth::Failed("not running".into());
+        };
+        let h = inner.health();
+        if let UnitHealth::Failed(_) = h {
+            return h;
+        }
+        let (connected, bytes, rtt) = self.stats();
+        let now = Instant::now();
+        self.bytes_now = self.bytes_now.max(bytes);
+        self.rtt_ms = rtt;
+        if connected {
+            self.connected_at = Some(now);
+        }
+        match self.window {
+            Some((b, at)) if now.duration_since(at) >= RATE_WINDOW => {
+                let secs = now.duration_since(at).as_secs_f64();
+                self.kbps = Some(self.bytes_now.saturating_sub(b) as f64 * 8.0 / 1000.0 / secs);
+                self.window = Some((self.bytes_now, now));
+            }
+            Some(_) => {}
+            None => self.window = Some((self.bytes_now, now)),
+        }
+        let last = self.connected_at.or(self.started).unwrap_or(now);
+        if !connected {
+            if now.duration_since(last) >= SRT_CONNECT_GRACE {
+                let to = crate::srt::host_port(&self.uri)
+                    .map_or_else(|| "the relay".to_string(), |(h, p)| format!("{h}:{p}"));
+                return UnitHealth::Failed(format!(
+                    "not connected to {to} for {} s (is the relay up, and the port open?)",
+                    now.duration_since(last).as_secs()
+                ));
+            }
+            return UnitHealth::Starting;
+        }
+        h
+    }
+
+    /// `kbps` over the last second, `rtt_ms` while connected, and `bytes_sent` from the
+    /// unit's creation, across reconnects.
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        let mut m = vec![("bytes_sent", (self.bytes_before + self.bytes_now) as f64)];
+        if let Some(k) = self.kbps {
+            m.push(("kbps", k.round()));
+        }
+        if let Some(r) = self.rtt_ms {
+            m.push(("rtt_ms", (r * 10.0).round() / 10.0));
+        }
+        m
+    }
+}
+
+impl Drop for SrtOutputUnit {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 // ---- Recording -----------------------------------------------------------------------------
 
 pub struct RecordingUnit {
@@ -1284,6 +1496,168 @@ mod tests {
         let half = EncoderSpec { fps: 30, ..STREAM };
         let enc = StreamEncoderUnit::new(half, (1920, 1080, 60), VA, &feeds());
         assert_eq!(enc.spec.fps, 30);
+    }
+
+    #[test]
+    fn srt_outputs_call_unless_told_otherwise_and_keep_secrets_out_of_the_description() {
+        assert_eq!(
+            srt_caller_uri("srt://relay.example:9000"),
+            "srt://relay.example:9000?mode=caller"
+        );
+        assert_eq!(
+            srt_caller_uri("srt://relay.example:9000?latency=2000"),
+            "srt://relay.example:9000?latency=2000&mode=caller"
+        );
+        assert_eq!(
+            srt_caller_uri("srt://:9000?mode=listener"),
+            "srt://:9000?mode=listener"
+        );
+        let tap = StreamTap {
+            video: Arc::default(),
+            audio: Arc::default(),
+            codec: Codec::Hevc,
+        };
+        let u = SrtOutputUnit::new(
+            "srt://relay.example:9000",
+            Some("hunter2hunter2".into()),
+            &tap,
+        );
+        let d = u.description();
+        assert!(d.contains("h265parse config-interval=-1"), "{d}");
+        assert!(
+            d.contains("mpegtsmux") && d.contains("srtsink name=sink"),
+            "{d}"
+        );
+        assert!(
+            d.contains("leaky=downstream"),
+            "a slow link never holds the stream up: {d}"
+        );
+        assert!(
+            !d.contains("relay.example") && !d.contains("hunter2"),
+            "{d}"
+        );
+    }
+
+    /// A free UDP port on loopback, for an SRT listener.
+    fn free_udp_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn srt_out_reaches_a_relay_that_comes_up_late() {
+        gst::init().unwrap();
+        for e in [
+            "srtsink",
+            "srtsrc",
+            "mpegtsmux",
+            "tsdemux",
+            "x264enc",
+            "avenc_aac",
+        ] {
+            if gst::ElementFactory::find(e).is_none() {
+                eprintln!("skipping: no {e}");
+                return;
+            }
+        }
+        // A stream encoder's elementary streams, published the way StreamEncoderUnit does.
+        let tap = StreamTap {
+            video: Arc::default(),
+            audio: Arc::default(),
+            codec: Codec::H264,
+        };
+        let enc = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 \
+             ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=30 bitrate=500 \
+             ! h264parse ! video/x-h264,stream-format=avc ! appsink name=v sync=false \
+             audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac \
+             ! aacparse ! appsink name=a sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        for (name, hub) in [("v", tap.video.clone()), ("a", tap.audio.clone())] {
+            enc.by_name(name)
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap()
+                .set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_sample(move |s| {
+                            if let Ok(sample) = s.pull_sample()
+                                && let Some(buf) = sample.buffer_owned()
+                            {
+                                hub.publish(sample.caps_owned(), in_running_time(&sample, buf));
+                            }
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+        }
+        enc.set_state(gst::State::Playing).unwrap();
+
+        let port = free_udp_port();
+        let mut out =
+            SrtOutputUnit::new(&format!("srt://127.0.0.1:{port}?latency=120"), None, &tap);
+        out.start().unwrap();
+        // Nothing listening: it says so, and never blocks the encoder.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let reason = loop {
+            match out.health() {
+                UnitHealth::Failed(r) => break r,
+                UnitHealth::Live { .. } => panic!("live with nothing listening"),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "never said it wasn't connected");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(reason.contains(&format!("127.0.0.1:{port}")), "{reason}");
+
+        // The relay comes up; the supervisor starts the output again.
+        let relay = gst::parse::launch(&format!(
+            "srtsrc uri=srt://127.0.0.1:{port}?mode=listener latency=120 ! tsdemux name=d \
+             d. ! h264parse ! identity name=got silent=true ! fakesink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let f = frames.clone();
+        relay
+            .by_name("got")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        relay.set_state(gst::State::Playing).unwrap();
+        out.stop();
+        out.start().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let live = matches!(out.health(), UnitHealth::Live { .. });
+            if live && frames.load(std::sync::atomic::Ordering::Relaxed) >= 30 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "relay got {} frames, health {:?}",
+                frames.load(std::sync::atomic::Ordering::Relaxed),
+                out.health()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let m = out.metrics();
+        let sent = m.iter().find(|(k, _)| *k == "bytes_sent").unwrap().1;
+        assert!(sent > 0.0, "{m:?}");
+        out.stop();
+        relay.set_state(gst::State::Null).unwrap();
+        enc.set_state(gst::State::Null).unwrap();
     }
 
     #[test]
