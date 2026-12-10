@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.31](https://github.com/castwright/castwright/compare/v0.1.30...v0.1.31) (2026-12-10)
+
+
+### Features
+
+* **engine:** the media plane on macOS behind a media feature ([85ca3b5](https://github.com/castwright/castwright/commit/85ca3b582744b533111da97edf8802f8489e34c0))
+* **media:** camera, screen and audio-input sources on macOS ([d68a69d](https://github.com/castwright/castwright/commit/d68a69deb9b0197f652f82a3fb24cadaa00b1294))
+
 ## [0.1.30](https://github.com/castwright/castwright/compare/v0.1.29...v0.1.30) (2026-12-09)
 
 
