@@ -470,11 +470,21 @@ async fn a_crash_loop_lands_in_failed_and_stays_there_until_restarted() {
         why.contains("down 5 times") && why.contains("exited with status 3"),
         "{why}"
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(e.state().0, State::Failed, "it stays down");
-    let log = e.log();
+    // The last run's stderr is copied into the log on its own thread: wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let log = loop {
+        let log = e.log();
+        if log.matches("started (pid").count() == 5 && log.contains("stderr crashing on purpose")
+            || std::time::Instant::now() > deadline
+        {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(log.matches("started (pid").count(), 5, "{log}");
     assert!(log.contains("stderr crashing on purpose"), "{log}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(e.state().0, State::Failed, "it stays down");
 
     // Fixed, then restarted by hand.
     std::fs::write(e.plugin_dir().join("mode"), "hello").unwrap();
