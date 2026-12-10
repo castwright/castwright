@@ -2592,6 +2592,17 @@ impl castwright_api::Live for LiveControl {
             .extend(castwright_engine::preflight::twitch_events(
                 self.platforms.check_twitch_events(),
             ));
+        #[cfg(media)]
+        {
+            let hardware = castwright_media::elements::accel(media_context().caps).is_some();
+            report
+                .problems
+                .extend(castwright_engine::preflight::encode_load(
+                    &check,
+                    castwright_media::elements::Host::CURRENT.encode_budget(hardware),
+                    hardware,
+                ));
+        }
         for p in &report.problems {
             info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
         }

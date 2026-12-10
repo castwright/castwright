@@ -135,7 +135,12 @@ fn program_audio() -> String {
 }
 
 fn video_encoder(spec: &EncoderSpec, caps: MediaCaps) -> String {
-    use crate::elements::Accel;
+    video_encoder_on(spec, caps, crate::elements::Host::CURRENT)
+}
+
+/// The encoder part of an encode's pipeline on `host` (#364 tunes Intel Macs).
+fn video_encoder_on(spec: &EncoderSpec, caps: MediaCaps, host: crate::elements::Host) -> String {
+    use crate::elements::{Accel, Host};
     let gop = spec.fps * 2; // 2 s keyframes: what Twitch and YouTube ask for
     let kbps = spec.bitrate_kbps;
     let (enc, accel) = crate::elements::video_encoder(spec.codec, caps);
@@ -152,9 +157,27 @@ fn video_encoder(spec: &EncoderSpec, caps: MediaCaps) -> String {
             format!("{enc} bitrate={kbps} rate-control=cbr key-int-max={gop} ! {parse}")
         }
         // Real-time, no B-frames (live ingest), keyframes on the same 2 s.
+        (Some(Accel::VideoToolbox), _) if host == Host::IntelMac => {
+            // Intel's VideoToolbox has no CBR, and its average-bitrate mode overshoots on
+            // busy scenes. Peaks are held to 1.25× the target over each second, so the
+            // uplink and the ingest buffer never see a burst (R5b, #364).
+            let peak = kbps.saturating_mul(5) / 4;
+            format!(
+                "videoconvert ! {enc} bitrate={kbps} realtime=true allow-frame-reordering=false \
+                 max-keyframe-interval={gop} data-rate-limits=\"{peak},1\" ! {parse}"
+            )
+        }
         (Some(Accel::VideoToolbox), _) => format!(
             "videoconvert ! {enc} bitrate={kbps} realtime=true allow-frame-reordering=false \
              max-keyframe-interval={gop} ! {parse}"
+        ),
+        // Software on an Intel Mac: the fastest presets that still look like video, so the
+        // CPU keeps room for capture and the compositor.
+        (None, Codec::H264) if host == Host::IntelMac => format!(
+            "videoconvert ! {enc} bitrate={kbps} tune=zerolatency speed-preset=superfast key-int-max={gop} ! {parse}"
+        ),
+        (None, Codec::Hevc) if host == Host::IntelMac => format!(
+            "videoconvert ! {enc} bitrate={kbps} speed-preset=ultrafast key-int-max={gop} ! {parse}"
         ),
         (None, Codec::H264) => format!(
             "videoconvert ! {enc} bitrate={kbps} tune=zerolatency speed-preset=veryfast key-int-max={gop} ! {parse}"
@@ -1284,6 +1307,64 @@ mod tests {
         let half = EncoderSpec { fps: 30, ..STREAM };
         let enc = StreamEncoderUnit::new(half, (1920, 1080, 60), VA, &feeds());
         assert_eq!(enc.spec.fps, 30);
+    }
+
+    #[test]
+    fn intel_macs_cap_videotoolbox_peaks_and_use_faster_software_presets() {
+        use crate::elements::Host;
+        let spec = EncoderSpec {
+            codec: Codec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 4000,
+        };
+        let vt = MediaCaps {
+            videotoolbox: true,
+            ..Default::default()
+        };
+        let intel = video_encoder_on(&spec, vt, Host::IntelMac);
+        assert!(intel.contains("vtenc_h264_hw bitrate=4000"), "{intel}");
+        assert!(intel.contains(r#"data-rate-limits="5000,1""#), "{intel}");
+        assert!(intel.contains("allow-frame-reordering=false"), "{intel}");
+        let silicon = video_encoder_on(&spec, vt, Host::Other);
+        assert!(!silicon.contains("data-rate-limits"), "{silicon}");
+
+        let sw = video_encoder_on(&spec, MediaCaps::default(), Host::IntelMac);
+        assert!(sw.contains("speed-preset=superfast"), "{sw}");
+        let hevc = EncoderSpec {
+            codec: Codec::Hevc,
+            ..spec
+        };
+        let sw = video_encoder_on(&hevc, MediaCaps::default(), Host::IntelMac);
+        assert!(sw.contains("speed-preset=ultrafast"), "{sw}");
+        let sw = video_encoder_on(&hevc, MediaCaps::default(), Host::Other);
+        assert!(sw.contains("speed-preset=veryfast"), "{sw}");
+    }
+
+    #[test]
+    fn intel_mac_videotoolbox_settings_parse() {
+        // The real elements, where this GStreamer has them (macOS): a wrong property or value
+        // would only fail at go-live.
+        gst::init().unwrap();
+        if gst::ElementFactory::find("vtenc_h264").is_none() {
+            return;
+        }
+        let spec = EncoderSpec {
+            codec: Codec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 4000,
+        };
+        let vt = MediaCaps {
+            videotoolbox: true,
+            ..Default::default()
+        };
+        // The software VideoToolbox element has the same properties and exists on CI VMs.
+        let d = video_encoder_on(&spec, vt, crate::elements::Host::IntelMac)
+            .replace("vtenc_h264_hw", "vtenc_h264");
+        gst::parse::bin_from_description(&d, true).unwrap_or_else(|e| panic!("{d}: {e}"));
     }
 
     #[test]
