@@ -9,6 +9,8 @@ ssh repair-bench '~/obs-ab/obs-ab.sh'
 
 Close OBS and stop any engine first. The script refuses to start while anything holds 4455 or 4466. A full run is 2 rounds per app, alternating OBS and Castwright, and takes about 30 minutes. For a quick smoke run use `ROUNDS=1 DWELL=10`.
 
+To compare two Castwright builds instead, name them in `ORDER` as `castwright-<label>` and point `CW_BIN_<label>` at each engine. For example, `ORDER="castwright-old castwright-new" CW_BIN_old=/usr/bin/castwright-engine CW_BIN_new=~/build/castwright-engine KEEP_VIDEO=1`.
+
 ## What's the same for both apps
 
 - The scenes: the 10 BENCH scenes, visited in the same order, 30 s each, after a 30 s warm-up. One obs-websocket driver drives both apps.

@@ -47,7 +47,21 @@ done
 pgrep -x obs >/dev/null && die "OBS is running; close it first"
 command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || die "needs ffmpeg and ffprobe"
 python3 -c 'import websockets' 2>/dev/null || die "needs python3-websockets"
-[ -x "$CW_BIN" ] || die "no engine at $CW_BIN"
+# Castwright builds side by side: an ORDER entry "castwright-<label>" runs the engine in
+# $CW_BIN_<label> (e.g. ORDER="castwright-old castwright-new" CW_BIN_old=… CW_BIN_new=…).
+cw_bin_for() {
+  case "$1" in
+    castwright) echo "$CW_BIN" ;;
+    castwright-*) local v="CW_BIN_${1#castwright-}"; echo "${!v:-}" ;;
+  esac
+}
+for app in $ORDER; do
+  case "$app" in
+    obs) ;;
+    castwright*) b=$(cw_bin_for "$app"); [ -n "$b" ] && [ -x "$b" ] || die "no engine for $app (${b:-unset})" ;;
+    *) die "unknown app in ORDER: $app" ;;
+  esac
+done
 [ -f "$CW_CONF" ] || die "no Castwright config at $CW_CONF"
 [ -d "$OBS_CONF" ] || die "no OBS config at $OBS_CONF"
 avail=$(df --output=avail -k "$HOME" | tail -1)
@@ -65,7 +79,8 @@ chmod 700 "$RUN"
   echo "started: $(date -Is)"
   echo "host: $(hostname)  kernel: $(uname -r)"
   echo "obs: $(obs --version 2>/dev/null | head -1)"
-  echo "castwright: $(dpkg-query -W -f '${Version}' castwright-engine 2>/dev/null || echo "$CW_BIN")"
+  echo "castwright (package): $(dpkg-query -W -f '${Version}' castwright-engine 2>/dev/null || echo none)"
+  for app in $ORDER; do case "$app" in castwright*) echo "$app: $(cw_bin_for "$app")" ;; esac; done
   echo "rounds=$ROUNDS warmup=${WARMUP}s dwell=${DWELL}s order=$ORDER"
   echo "load before: $(cut -d' ' -f1-3 /proc/loadavg)  gpu busy: $(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | head -1)%"
   echo "other heavy processes:"; ps -eo pcpu,rss,comm --sort=-pcpu | head -8
@@ -138,7 +153,7 @@ one_round() {
       CASTWRIGHT_BIND="127.0.0.1:$CW_API" CASTWRIGHT_OBS_BIND="127.0.0.1:$CW_OBS" \
       CASTWRIGHT_OBS_PASSWORD_REF=env:CW_AB_OBS_PW CW_AB_OBS_PW="$PW" CW_AB_KEY=ab \
       CASTWRIGHT_STREAM_EVENTS_DIR="$SCRATCH/events" \
-      setsid "$CW_BIN" > "$rd/app.log" 2>&1 < /dev/null &
+      setsid "$(cw_bin_for "$app")" > "$rd/app.log" 2>&1 < /dev/null &
     APP=$!; wsport=$CW_OBS
   fi
   echo "$APP" > "$rd/app.pid"

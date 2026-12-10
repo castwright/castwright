@@ -477,11 +477,12 @@ ROWS = [
 
 def report(run):
     rounds = {}
-    for rd in sorted(glob.glob(os.path.join(run, "*-r*"))):
-        app = os.path.basename(rd).split("-r")[0]
+    for rd in sorted(glob.glob(os.path.join(run, "*-r[0-9]*"))):
+        app = os.path.basename(rd).rsplit("-r", 1)[0]
         rounds.setdefault(app, []).append(summarise(rd))
     json.dump(rounds, open(os.path.join(run, "summary.json"), "w"), indent=1)
-    apps = [a for a in ("obs", "castwright") if a in rounds]
+    apps = [a for a in ("obs", "castwright") if a in rounds] + sorted(
+        a for a in rounds if a not in ("obs", "castwright"))
     lines = [f"# OBS vs Castwright A/B: {os.path.basename(run.rstrip('/'))}", "",
              "Mean over rounds; each round's value in brackets.", "",
              "| Metric | " + " | ".join(apps) + " |", "|---|" + "---|" * len(apps)]
