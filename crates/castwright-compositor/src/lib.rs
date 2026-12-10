@@ -19,6 +19,9 @@ use thiserror::Error;
 
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
+pub mod import;
+
+pub use import::{GpuImport, ImportKind, SharedFrame};
 
 #[derive(Debug, Error)]
 pub enum Error {
