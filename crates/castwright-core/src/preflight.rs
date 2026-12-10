@@ -220,8 +220,31 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                     ),
                 }
             }
-            // SRT is UDP: there's nothing to connect to before the stream starts.
-            OutputKind::Srt { .. } => {}
+            // SRT is UDP: there's nothing to connect to before the stream starts. Its
+            // address and passphrase can still be checked.
+            OutputKind::Srt {
+                uri,
+                passphrase_ref,
+            } => {
+                if !srt_caller_address(uri) {
+                    add(
+                        Severity::Fatal,
+                        Area::Destination,
+                        o.id.as_str(),
+                        format!("{name}'s address isn't an srt://host:port URL."),
+                    );
+                }
+                if let Some(r) = passphrase_ref
+                    && let Err(e) = facts.key(r)
+                {
+                    add(
+                        Severity::Fatal,
+                        Area::Key,
+                        o.id.as_str(),
+                        sentence(format!("{name} has no SRT passphrase: {e}")),
+                    );
+                }
+            }
             OutputKind::Recording { dir } => {
                 let kbps = config
                     .encoders
@@ -315,6 +338,24 @@ pub fn rtmp_host_port(url: &str) -> Option<(String, u16)> {
         Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
         None => Some((authority.to_string(), default)),
     }
+}
+
+/// Whether `uri` is an SRT address a caller can send to: `srt://host:port`, with a host and a
+/// port (a listener's `srt://:port` has no one to call). An explicit `mode=listener` or
+/// `mode=rendezvous` passes too: the relay calls in, or both sides do.
+pub fn srt_caller_address(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("srt://") else {
+        return false;
+    };
+    if uri.contains("mode=listener") || uri.contains("mode=rendezvous") {
+        return true;
+    }
+    let authority = rest.split(['?', '/']).next().unwrap_or("");
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 fn size(bytes: u64) -> String {
@@ -577,5 +618,56 @@ dir = "/rec"
         );
         assert_eq!(rtmp_host_port("srt://x:1"), None);
         assert_eq!(rtmp_host_port("rtmp:///app"), None);
+    }
+
+    #[test]
+    fn srt_addresses_need_a_host_and_port_to_call() {
+        assert!(srt_caller_address("srt://relay.example:9000"));
+        assert!(srt_caller_address("srt://[::1]:9000?latency=2000"));
+        assert!(srt_caller_address("srt://:9000?mode=listener"));
+        assert!(!srt_caller_address("srt://relay.example"));
+        assert!(!srt_caller_address("srt://:9000"));
+        assert!(!srt_caller_address("rtmp://relay.example:9000"));
+        assert!(!srt_caller_address("srt://relay.example:0"));
+    }
+
+    #[test]
+    fn srt_outputs_check_their_address_and_passphrase() {
+        let mut toml = CONFIG.to_string();
+        toml += r#"
+[[output]]
+id = "relay"
+name = "Home relay"
+encoder = "x"
+kind = "srt"
+uri = "srt://relay.example:9000"
+passphrase_ref = "keyring:castwright/relay-srt"
+
+[[output]]
+id = "bad"
+name = "Bad relay"
+encoder = "x"
+kind = "srt"
+uri = "srt://relay.example"
+"#;
+        let config = crate::config::Config::from_toml(&toml).unwrap();
+        let mut f = all_well();
+        f.missing_keys = vec!["keyring:castwright/relay-srt"];
+        let r = check(&config, &Id::new("main"), &f);
+        let msgs: Vec<_> = r.fatal().map(|p| p.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            [
+                "Home relay has no SRT passphrase: not in the keyring.",
+                "Bad relay's address isn't an srt://host:port URL."
+            ]
+        );
+        f.missing_keys.clear();
+        let config = crate::config::Config::from_toml(&toml.replace(
+            "uri = \"srt://relay.example\"\n",
+            "uri = \"srt://relay.example:9001\"\n",
+        ))
+        .unwrap();
+        assert!(check(&config, &Id::new("main"), &f).clear());
     }
 }
