@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.37](https://github.com/castwright/castwright/compare/v0.1.36...v0.1.37) (2026-12-10)
+
+
+### Bug Fixes
+
+* **bench:** A/B listener survives preflight, OBS gets the Mevo direct, repeated-frame count ([0780003](https://github.com/castwright/castwright/commit/07800033738819290bff6ed7a74133c1a700b53b))
+* **bench:** count exact repeated frames per scene in the A/B ([07c10fa](https://github.com/castwright/castwright/commit/07c10fa4ec5c665b476c0489df3b911a6bc91457))
+
 ## [0.1.36](https://github.com/castwright/castwright/compare/v0.1.35...v0.1.36) (2026-12-10)
 
 
