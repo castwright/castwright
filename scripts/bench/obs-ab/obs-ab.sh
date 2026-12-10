@@ -164,7 +164,8 @@ one_round() {
   sleep 1
   $TOOL received "$rd" || true
   [ -s "$rd/received.json" ] || echo "obs-ab: nothing reached the listener for $app round $r" >&2
-  rm -f "$rd"/received-*.flv  # the results are in received.json; the video isn't kept
+  # The results are in received.json; KEEP_VIDEO=1 keeps the recordings for a second look.
+  [ "${KEEP_VIDEO:-0}" = 1 ] || rm -f "$rd"/received-*.flv
   if [ -s "$rd/watchdog.log" ]; then die "GPU watchdog fired during $app round $r; stopping the A/B"; fi
   sleep 15  # let the GPU and CPU settle between apps
 }

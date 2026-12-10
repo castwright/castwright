@@ -33,6 +33,10 @@ DEFAULT_SCENES = [
 ]
 
 
+# Scenes whose picture always moves (live cameras), where an exact repeat means a missed frame.
+CAMERA_SCENES = ["overhead-camera", "scope-camera"]
+
+
 def norm(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
@@ -319,6 +323,7 @@ def received(rd, nominal=30.0):
          "packet=pts_time", "-of", "csv=p=0", flv], capture_output=True, text=True, check=True)
     ts = sorted(float(x) for x in r.stdout.split() if x and x != "N/A")
     # The stream's first timestamp is close to the driver's "start"; cut to the measured window.
+    first = ts[0] if ts else 0.0
     if ts and t_start and t_meas and t_end:
         lo, hi = ts[0] + (t_meas - t_start), ts[0] + (t_end - t_start)
         ts = [t for t in ts if lo <= t <= hi]
@@ -348,15 +353,37 @@ def received(rd, nominal=30.0):
             "longest_gap_ms": round(max(gaps) * 1000, 1),
         })
     if lo is not None and len(ts) > 2:
-        # mpdecimate at its defaults drops frames that look the same as the last kept one.
+        # Exact repeats: a frame whose decoded picture is identical to the one before it
+        # (mpdecimate keeps a frame when any 8x8 block differs at all). On a camera scene the
+        # picture always moves, so a repeat there is a frame the app didn't render anew.
         d = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-nostats", "-threads", "2", "-ss", f"{lo:.3f}",
-             "-copyts", "-i", flv, "-t", f"{hi - lo:.3f}", "-an", "-vf", "mpdecimate",
-             "-loglevel", "debug", "-f", "null", "-"], capture_output=True, text=True)
-        drops = len(re.findall(r"mpdecimate.* drop pts:", d.stderr))
-        keeps = len(re.findall(r"mpdecimate.* keep pts:", d.stderr))
-        if drops + keeps:
-            res["repeated_frames_pct"] = round(100 * drops / (drops + keeps), 1)
+            ["ffmpeg", "-hide_banner", "-nostats", "-threads", "2", "-i", flv, "-an",
+             "-vf", "mpdecimate=hi=1:lo=1:frac=0", "-loglevel", "debug", "-f", "null", "-"],
+            capture_output=True, text=True)
+        marks = [(m.group(1), float(m.group(2))) for m in re.finditer(
+            r"mpdecimate.* (keep|drop) pts:\S+ pts_time:([0-9.]+)", d.stderr)]
+        per = {}
+        scene_ev = [e for e in ev if e["ev"] in ("scene", "scene_end")]
+        windows, cur = [], None
+        for e in scene_ev:
+            if e["ev"] == "scene":
+                cur = (e["scene"], e["t"])
+            elif cur and e["scene"] == cur[0]:
+                # skip the first 2 s after a switch: transitions and sources waking up
+                windows.append((cur[0], first + (cur[1] + 2 - t_start), first + (e["t"] - t_start)))
+        for kind, pt in marks:
+            for name, w0, w1 in windows:
+                if w0 <= pt <= w1:
+                    k, dr = per.get(name, (0, 0))
+                    per[name] = (k + (kind == "keep"), dr + (kind == "drop"))
+        res["repeats_by_scene_pct"] = {n: round(100 * dr / (k + dr), 1) for n, (k, dr) in per.items() if k + dr}
+        cams = [per[n] for n in CAMERA_SCENES if n in per]
+        if cams:
+            k = sum(x[0] for x in cams); dr = sum(x[1] for x in cams)
+            res["camera_repeats_pct"] = round(100 * dr / (k + dr), 2) if k + dr else None
+        inw = [kind for kind, pt in marks if lo <= pt <= hi]
+        if inw:
+            res["repeated_frames_pct"] = round(100 * inw.count("drop") / len(inw), 1)
     json.dump(res, open(os.path.join(rd, "received.json"), "w"), indent=1)
     return res
 
@@ -405,6 +432,7 @@ def summarise(rd):
         "recv_gaps": rec.get("gaps_over_1_5x"),
         "recv_longest_gap_ms": rec.get("longest_gap_ms"),
         "recv_repeated_pct": rec.get("repeated_frames_pct"),
+        "recv_camera_repeats_pct": rec.get("camera_repeats_pct"),
         "app_cpu_core_pct": mean(col("cpu_core_pct")),
         "app_cpu_core_p95": pct(col("cpu_core_pct"), 95),
         "sys_cpu_pct": mean(col("sys_cpu_pct")),
@@ -429,7 +457,8 @@ ROWS = [
     ("Received fps (worst 3 s)", "recv_worst_3s", "higher"),
     ("Received gaps > 1.5 frames", "recv_gaps", "lower"),
     ("Longest gap (ms)", "recv_longest_gap_ms", "lower"),
-    ("Received frames that repeat the last (%)", "recv_repeated_pct", "lower"),
+    ("Exact repeated frames, camera scenes (%)", "recv_camera_repeats_pct", "lower"),
+    ("Exact repeated frames, all scenes (%)", "recv_repeated_pct", None),
     ("App CPU, % of one core (mean)", "app_cpu_core_pct", "lower"),
     ("App CPU, % of one core (p95)", "app_cpu_core_p95", "lower"),
     ("System CPU, % of all cores", "sys_cpu_pct", "lower"),
