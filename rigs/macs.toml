@@ -1,0 +1,248 @@
+# The Mac rigs (#366): DJ on the Mac mini M2 and Venue on the 2019 Intel MacBook Pro, as rig
+# profiles in one config, the way BENCH is on the G11. Copy it to
+# ~/.config/castwright/castwright.toml and fill in the devices:
+#
+# - Audio inputs take a CoreAudio unique ID. The desk's audio picker lists them, and so does
+#   the API's `audio.devices` (on the control socket). With no `device`, a source uses the
+#   default input.
+# - Cameras are picked by index: 0 is the first AVFoundation camera.
+# - Stream keys and the relay's passphrase live in the keyring:
+#   `castwright-engine set-stream-key <name>`.
+#
+# Placeholders are the DEVICE-ID-… strings and the relay's .invalid address: replace them
+# before going live. The canvas is shared: 1080p30, which the Venue encode scales to 720p.
+schema_version = 1
+
+[canvas]
+width = 1920
+height = 1080
+fps = 30
+
+[[profile]]
+id = "dj"
+name = "DJ (Mac mini)"
+program_scene = "dj-main"
+
+[[profile]]
+id = "venue"
+name = "Venue (MacBook Pro)"
+program_scene = "venue-main"
+
+# ---- Shared --------------------------------------------------------------------------------
+
+[[source]]
+id = "logo"
+name = "Logo"
+kind = "image"
+path = "logos/logo-round.png"
+
+[[source]]
+id = "brb"
+name = "Be right back"
+kind = "color"
+color = "#101820"
+
+# ---- DJ: visuals, two interfaces, a camera, multistream and a recording ---------------------
+
+# The visuals machine's output on the second display, until Syphon in (#362) takes over.
+[[source]]
+id = "dj-visuals"
+name = "Visuals"
+kind = "screen"
+display = 1
+fps = 30
+cursor = false
+profiles = ["dj"]
+
+[[source]]
+id = "dj-cam"
+name = "Booth camera"
+kind = "camera"
+device_index = 0
+width = 1920
+height = 1080
+fps = 30
+profiles = ["dj"]
+
+# The mix: two interfaces on their own clocks, each resampled to the engine's (#363).
+[[source]]
+id = "rodecaster"
+name = "RØDECaster (mix)"
+kind = "audio-input"
+device = "DEVICE-ID-RODECASTER"
+profiles = ["dj"]
+
+[[source]]
+id = "scarlett"
+name = "Scarlett (mic)"
+kind = "audio-input"
+device = "DEVICE-ID-SCARLETT"
+profiles = ["dj"]
+
+[[scene]]
+id = "dj-main"
+name = "Visuals + camera"
+profiles = ["dj"]
+
+  [[scene.items]]
+  source = "dj-visuals"
+  transform = { x = 0.0, y = 0.0, width = 1920.0, height = 1080.0 }
+
+  [[scene.items]]
+  source = "dj-cam"
+  transform = { x = 1440.0, y = 750.0, width = 440.0, height = 248.0 }
+
+  [[scene.items]]
+  source = "rodecaster"
+
+  [[scene.items]]
+  source = "scarlett"
+
+  [[scene.items]]
+  source = "logo"
+  transform = { x = 40.0, y = 40.0, width = 140.0, height = 140.0 }
+
+[[scene]]
+id = "dj-visuals-only"
+name = "Visuals only"
+profiles = ["dj"]
+
+  [[scene.items]]
+  source = "dj-visuals"
+
+  [[scene.items]]
+  source = "rodecaster"
+
+  [[scene.items]]
+  source = "scarlett"
+
+[[scene]]
+id = "dj-brb"
+name = "Be right back"
+profiles = ["dj"]
+
+  [[scene.items]]
+  source = "brb"
+
+  [[scene.items]]
+  source = "logo"
+  transform = { x = 860.0, y = 440.0, width = 200.0, height = 200.0 }
+
+  [[scene.items]]
+  source = "rodecaster"
+
+# Apple silicon: 1080p30 to the platforms on VideoToolbox, and HEVC for the archive.
+[[encoder]]
+id = "dj-stream"
+codec = "h264"
+width = 1920
+height = 1080
+fps = 30
+bitrate_kbps = 6000
+
+[[encoder]]
+id = "dj-record"
+codec = "hevc"
+width = 1920
+height = 1080
+fps = 30
+bitrate_kbps = 12000
+
+[[output]]
+id = "dj-twitch"
+name = "Twitch"
+encoder = "dj-stream"
+kind = "rtmp"
+url = "rtmp://live.twitch.tv/app"
+stream_key_ref = "keyring:castwright/twitch"
+profiles = ["dj"]
+
+[[output]]
+id = "dj-youtube"
+name = "YouTube"
+encoder = "dj-stream"
+kind = "rtmp"
+url = "rtmps://a.rtmps.youtube.com:443/live2"
+stream_key_ref = "keyring:castwright/youtube"
+profiles = ["dj"]
+
+[[output]]
+id = "dj-recording"
+name = "Archive"
+encoder = "dj-record"
+kind = "recording"
+dir = "Movies/Castwright"
+profiles = ["dj"]
+
+# ---- Venue: camera and room audio to the home relay, on a hot Intel laptop ------------------
+
+[[source]]
+id = "venue-cam"
+name = "Camera"
+kind = "camera"
+device_index = 0
+width = 1280
+height = 720
+fps = 30
+profiles = ["venue"]
+
+[[source]]
+id = "venue-audio"
+name = "Room feed"
+kind = "audio-input"
+device = "DEVICE-ID-VENUE-INTERFACE"
+profiles = ["venue"]
+
+[[scene]]
+id = "venue-main"
+name = "Camera"
+profiles = ["venue"]
+
+  [[scene.items]]
+  source = "venue-cam"
+  transform = { x = 0.0, y = 0.0, width = 1920.0, height = 1080.0 }
+
+  [[scene.items]]
+  source = "venue-audio"
+
+  [[scene.items]]
+  source = "logo"
+  transform = { x = 40.0, y = 40.0, width = 120.0, height = 120.0 }
+
+[[scene]]
+id = "venue-brb"
+name = "Be right back"
+profiles = ["venue"]
+
+  [[scene.items]]
+  source = "brb"
+
+  [[scene.items]]
+  source = "logo"
+  transform = { x = 860.0, y = 440.0, width = 200.0, height = 200.0 }
+
+# One encode on the Intel Mac: 720p30 H.264 (#364's budget), sent to the relay and recorded
+# as it is. The relay does the platforms; the laptop never encodes twice.
+[[encoder]]
+id = "venue-stream"
+codec = "h264"
+width = 1280
+height = 720
+fps = 30
+bitrate_kbps = 4000
+
+[[output]]
+id = "venue-relay"
+name = "Home relay"
+encoder = "venue-stream"
+kind = "srt"
+uri = "srt://relay.example.invalid:9000?latency=2000&streamid=venue"
+profiles = ["venue"]
+
+[[output]]
+id = "venue-recording"
+name = "Backup recording"
+encoder = "venue-stream"
+kind = "recording"
+dir = "Movies/Castwright"
+profiles = ["venue"]
