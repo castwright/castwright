@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.35](https://github.com/castwright/castwright/compare/v0.1.34...v0.1.35) (2026-12-10)
+
+
+### Features
+
+* **output:** SRT out to a relay ([8e9367c](https://github.com/castwright/castwright/commit/8e9367c5209e59e2c507aac213dd6c06f13e8fe7))
+
+
+### Bug Fixes
+
+* **output:** rebuild the SRT branch with backoff and judge the link by bytes leaving ([e6aa8cd](https://github.com/castwright/castwright/commit/e6aa8cd98ede1b8e4ed96aa9f2045789f69a20c7))
+
 ## [0.1.34](https://github.com/castwright/castwright/compare/v0.1.33...v0.1.34) (2026-12-10)
 
 
