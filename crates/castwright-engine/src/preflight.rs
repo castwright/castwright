@@ -114,9 +114,130 @@ pub fn twitch_events(
     })
 }
 
+/// Preflight's word on how much encoding the outputs ask of this machine (#364): a warning
+/// when the encoders that enabled outputs use add up to more pixels a second than `budget`
+/// (`castwright_media::elements::Host::encode_budget`). Never fatal: it may still hold for a
+/// short show. `None` budget, nothing to say.
+pub fn encode_load(
+    config: &castwright_core::Config,
+    budget: Option<u64>,
+    hardware: bool,
+) -> Option<castwright_core::preflight::Problem> {
+    use castwright_core::preflight::{Area, Problem, Severity};
+    let budget = budget?;
+    let mut used: Vec<&castwright_core::model::Encoder> = Vec::new();
+    for o in config.outputs.iter().filter(|o| o.enabled) {
+        // Outputs sharing an encoder share its encode: a stream and its remuxed recording.
+        if let Some(e) = config.encoders.iter().find(|e| e.id == o.encoder)
+            && !used.iter().any(|u| u.id == e.id)
+        {
+            used.push(e);
+        }
+    }
+    let rate = |e: &castwright_core::model::Encoder| {
+        u64::from(e.width) * u64::from(e.height) * u64::from(e.fps)
+    };
+    let load: u64 = used.iter().map(|e| rate(e)).sum();
+    if load <= budget {
+        return None;
+    }
+    let list = used
+        .iter()
+        .map(|e| format!("{} {}x{}@{}", e.id.as_str(), e.width, e.height, e.fps))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let kind = if hardware {
+        "VideoToolbox"
+    } else {
+        "software encoding"
+    };
+    let mpx = |n: u64| n.div_ceil(1_000_000);
+    Some(Problem {
+        severity: Severity::Warning,
+        area: Area::Encode,
+        subject: used
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        message: format!(
+            "This Intel Mac keeps up with about {} Mpx/s of {kind}; these encoders need {} ({list}). \
+             Expect dropped frames as it heats up. Lower the resolution or frame rate, or record \
+             the stream instead of a second encode.",
+            mpx(budget),
+            mpx(load),
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_config(
+        encoders: &[(&str, u32, u32, u32)],
+        outputs: &[(&str, bool)],
+    ) -> castwright_core::Config {
+        let mut toml = String::from("schema_version = 1\n");
+        for (id, w, h, fps) in encoders {
+            toml += &format!(
+                "[[encoder]]\nid = \"{id}\"\ncodec = \"h264\"\nwidth = {w}\nheight = {h}\nfps = {fps}\nbitrate_kbps = 4000\n"
+            );
+        }
+        for (i, (enc, enabled)) in outputs.iter().enumerate() {
+            toml += &format!(
+                "[[output]]\nid = \"o{i}\"\nname = \"O{i}\"\nencoder = \"{enc}\"\nenabled = {enabled}\nkind = \"recording\"\ndir = \"rec\"\n"
+            );
+        }
+        toml::from_str(&toml).unwrap()
+    }
+
+    #[test]
+    fn encode_load_warns_only_past_the_budget() {
+        use castwright_core::preflight::{Area, Severity};
+        let hw = Some(1920 * 1080 * 60);
+        // 1080p30 stream + 1080p30 recording: exactly a 1080p60 budget.
+        let two = encode_config(
+            &[("stream", 1920, 1080, 30), ("record", 1920, 1080, 30)],
+            &[("stream", true), ("record", true)],
+        );
+        assert_eq!(encode_load(&two, hw, true), None);
+        assert_eq!(encode_load(&two, None, true), None, "no budget, no word");
+
+        let three = encode_config(
+            &[
+                ("stream", 1920, 1080, 60),
+                ("record", 1920, 1080, 30),
+                ("spare", 3840, 2160, 60),
+            ],
+            &[
+                ("stream", true),
+                ("stream", true),
+                ("record", true),
+                ("spare", false),
+            ],
+        );
+        let p = encode_load(&three, hw, true).expect("1080p60 + 1080p30 is over");
+        assert_eq!(p.severity, Severity::Warning);
+        assert_eq!(p.area, Area::Encode);
+        assert_eq!(
+            p.subject, "stream,record",
+            "the disabled output's encoder isn't counted"
+        );
+        assert!(
+            p.message.contains("125 Mpx/s") && p.message.contains("187"),
+            "{}",
+            p.message
+        );
+        assert!(p.message.contains("VideoToolbox"), "{}", p.message);
+
+        // 720p30 is what software gets.
+        let sw = Some(1280 * 720 * 30);
+        let one = encode_config(&[("stream", 1280, 720, 30)], &[("stream", true)]);
+        assert_eq!(encode_load(&one, sw, false), None);
+        let p = encode_load(&two, sw, false).unwrap();
+        assert!(p.message.contains("software"), "{}", p.message);
+    }
 
     #[test]
     fn missing_twitch_event_scopes_are_a_warning_and_a_full_sign_in_is_quiet() {

@@ -12,6 +12,7 @@ pub mod audio_devices;
 pub mod browser;
 #[cfg(feature = "gst")]
 pub mod compositor;
+pub mod drift;
 pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
@@ -72,9 +73,42 @@ impl MediaCaps {
             va,
             va_jpeg: va && env_opt_in("CASTWRIGHT_VA_JPEG"),
             dmabuf: false,
-            videotoolbox: on(elements::Accel::VideoToolbox),
+            // The `_hw` elements exist on every Mac, but a Mac without an encode block for
+            // VideoToolbox (some Intel Macs, VMs) fails them at the first frame: try one.
+            videotoolbox: on(elements::Accel::VideoToolbox)
+                && encodes("vtenc_h264_hw", std::time::Duration::from_secs(5)),
         }
     }
+}
+
+/// Whether `encoder` encodes a couple of small frames within `timeout`.
+#[cfg(feature = "gst")]
+fn encodes(encoder: &str, timeout: std::time::Duration) -> bool {
+    use gstreamer::prelude::*;
+    let desc = format!(
+        "videotestsrc num-buffers=3 ! video/x-raw,format=NV12,width=320,height=240,framerate=30/1 \
+         ! {encoder} ! fakesink"
+    );
+    let Ok(p) = gstreamer::parse::launch(&desc) else {
+        return false;
+    };
+    let Some(bus) = p.bus() else {
+        return false;
+    };
+    if p.set_state(gstreamer::State::Playing).is_err() {
+        let _ = p.set_state(gstreamer::State::Null);
+        return false;
+    }
+    let ok = matches!(
+        bus.timed_pop_filtered(
+            gstreamer::ClockTime::from_nseconds(timeout.as_nanos() as u64),
+            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+        )
+        .map(|m| m.type_()),
+        Some(gstreamer::MessageType::Eos)
+    );
+    let _ = p.set_state(gstreamer::State::Null);
+    ok
 }
 
 /// Whether the environment variable `name` switches an opt-in on (`1`, `true`, `yes`, `on`).
@@ -156,6 +190,10 @@ pub fn audio_channel(source_id: &str) -> String {
 pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
 
 /// The mixer's one format: 32-bit float stereo at 48 kHz.
+/// What a drift-compensated input is converted to before its rate is adjusted: the mix's
+/// sample format and channels at the device's own rate.
+const DRIFT_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,channels=2";
+
 pub const MIX_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2";
 
 /// How an audio source ends: the mix format, a tap, then the source's inter-pipeline channel.
@@ -507,9 +545,12 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
             screen_src(elements::Os::CURRENT, *display, *fps, *cursor)?,
             tail(SYSTEM)
         )),
+        // Resampled by the device's own measured rate, so two interfaces on their own
+        // clocks stay in one mix all night (#363, `drift`).
         SourceKind::AudioInput { device } => Some(format!(
-            "{} ! audio/x-raw ! {}",
+            "{} ! audio/x-raw ! audioconvert ! {DRIFT_CAPS} ! identity name={} silent=true ! {}",
             audio_input_src(elements::Os::CURRENT, device.as_deref())?,
+            drift::ELEMENT,
             audio_tail(source, true, hosted)
         )),
         SourceKind::Color { color } => Some(format!(
@@ -680,9 +721,12 @@ pub fn source_unit_in(
         )),
     };
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
-    let unit = pipeline::PipelineUnit::new(desc, stall)
+    let mut unit = pipeline::PipelineUnit::new(desc, stall)
         .looping(looping)
         .on_frame(ctx.on_frame.clone());
+    if matches!(source.kind, SourceKind::AudioInput { .. }) {
+        unit = unit.with_setup(Box::new(drift::install));
+    }
     // An SRT caller says why it's offline: unreachable, not streaming, or no video.
     if let SourceKind::Srt { uri, .. } = &source.kind
         && let Some((host, port)) = srt::host_port(uri)
@@ -706,6 +750,17 @@ pub fn source_unit_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gst")]
+    #[test]
+    fn an_encoder_is_tried_before_it_counts() {
+        gstreamer::init().unwrap();
+        let t = std::time::Duration::from_secs(10);
+        assert!(!encodes("nonexistentelement", t));
+        if gstreamer::ElementFactory::find("x264enc").is_some() {
+            assert!(encodes("x264enc", t));
+        }
+    }
     use castwright_core::model::{AudioPolicy, Id};
 
     fn src(kind: SourceKind) -> Source {
