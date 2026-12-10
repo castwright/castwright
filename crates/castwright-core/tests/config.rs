@@ -196,8 +196,8 @@ bitrate_kbps = 4500
 id = "o"
 name = "O"
 encoder = "missing"
-kind = "srt"
-uri = "srt://192.0.2.1:9000"
+kind = "recording"
+dir = "/rec"
 "##,
     );
     assert_eq!(

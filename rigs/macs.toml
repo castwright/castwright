@@ -1,16 +1,14 @@
-# The Mac rigs (#366): DJ on the Mac mini M2 and Venue on the 2019 Intel MacBook Pro, as rig
-# profiles in one config, the way BENCH is on the G11. Copy it to
+# The Mac rig (#366): DJ on the Mac mini M2, as a rig profile, the way BENCH is on the G11. Copy it to
 # ~/.config/castwright/castwright.toml and fill in the devices:
 #
 # - Audio inputs take a CoreAudio unique ID. The desk's audio picker lists them, and so does
 #   the API's `audio.devices` (on the control socket). With no `device`, a source uses the
 #   default input.
 # - Cameras are picked by index: 0 is the first AVFoundation camera.
-# - Stream keys and the relay's passphrase live in the keyring:
-#   `castwright-engine set-stream-key <name>`.
+# - Stream keys live in the keyring: `castwright-engine set-stream-key <name>`.
 #
-# Placeholders are the DEVICE-ID-… strings and the relay's .invalid address: replace them
-# before going live. The canvas is shared: 1080p30, which the Venue encode scales to 720p.
+# Placeholders are the DEVICE-ID-… strings: replace them before going live. The canvas is
+# 1080p30.
 schema_version = 1
 
 [canvas]
@@ -22,11 +20,6 @@ fps = 30
 id = "dj"
 name = "DJ (Mac mini)"
 program_scene = "dj-main"
-
-[[profile]]
-id = "venue"
-name = "Venue (MacBook Pro)"
-program_scene = "venue-main"
 
 # ---- Shared --------------------------------------------------------------------------------
 
@@ -173,76 +166,3 @@ encoder = "dj-record"
 kind = "recording"
 dir = "Movies/Castwright"
 profiles = ["dj"]
-
-# ---- Venue: camera and room audio to the home relay, on a hot Intel laptop ------------------
-
-[[source]]
-id = "venue-cam"
-name = "Camera"
-kind = "camera"
-device_index = 0
-width = 1280
-height = 720
-fps = 30
-profiles = ["venue"]
-
-[[source]]
-id = "venue-audio"
-name = "Room feed"
-kind = "audio-input"
-device = "DEVICE-ID-VENUE-INTERFACE"
-profiles = ["venue"]
-
-[[scene]]
-id = "venue-main"
-name = "Camera"
-profiles = ["venue"]
-
-  [[scene.items]]
-  source = "venue-cam"
-  transform = { x = 0.0, y = 0.0, width = 1920.0, height = 1080.0 }
-
-  [[scene.items]]
-  source = "venue-audio"
-
-  [[scene.items]]
-  source = "logo"
-  transform = { x = 40.0, y = 40.0, width = 120.0, height = 120.0 }
-
-[[scene]]
-id = "venue-brb"
-name = "Be right back"
-profiles = ["venue"]
-
-  [[scene.items]]
-  source = "brb"
-
-  [[scene.items]]
-  source = "logo"
-  transform = { x = 860.0, y = 440.0, width = 200.0, height = 200.0 }
-
-# One encode on the Intel Mac: 720p30 H.264 (#364's budget), sent to the relay and recorded
-# as it is. The relay does the platforms; the laptop never encodes twice.
-[[encoder]]
-id = "venue-stream"
-codec = "h264"
-width = 1280
-height = 720
-fps = 30
-bitrate_kbps = 4000
-
-[[output]]
-id = "venue-relay"
-name = "Home relay"
-encoder = "venue-stream"
-kind = "srt"
-uri = "srt://relay.example.invalid:9000?latency=2000&streamid=venue"
-profiles = ["venue"]
-
-[[output]]
-id = "venue-recording"
-name = "Backup recording"
-encoder = "venue-stream"
-kind = "recording"
-dir = "Movies/Castwright"
-profiles = ["venue"]

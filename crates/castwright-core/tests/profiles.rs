@@ -63,7 +63,7 @@ fn switching_is_an_edit_with_an_exact_inverse() {
     let run = doc.config().running();
     assert_eq!(ids(run.sources.iter().map(|s| &s.id)), ["logo", "bars"]);
     assert_eq!(ids(run.scenes.iter().map(|s| &s.id)), ["test-card"]);
-    assert_eq!(ids(run.outputs.iter().map(|o| &o.id)), ["loopback"]);
+    assert_eq!(ids(run.outputs.iter().map(|o| &o.id)), ["test-recording"]);
     assert_eq!(run.starting_scene().unwrap().id, id("test-card"));
 
     let undone = doc.undo().unwrap();
@@ -201,14 +201,14 @@ fn tags_survive_a_round_trip() {
     assert!(c.outputs.iter().all(|o| o.extra.is_empty()));
 }
 
-/// The shipped Mac rigs (#366): DJ and Venue as profiles of one config.
+/// The shipped Mac rig (#366): DJ as a profile.
 const MACS: &str = include_str!("../../../rigs/macs.toml");
 
 #[test]
-fn the_mac_rigs_load_and_each_runs_its_own_rig() {
-    use castwright_core::model::{OutputKind, SourceKind};
+fn the_mac_rig_loads_and_runs_the_dj_rig() {
+    use castwright_core::model::SourceKind;
     let c = Config::from_toml(MACS).unwrap();
-    assert_eq!(ids(c.profiles.iter().map(|p| &p.id)), ["dj", "venue"]);
+    assert_eq!(ids(c.profiles.iter().map(|p| &p.id)), ["dj"]);
 
     let dj = c.for_profile(&c.profiles[0]);
     assert_eq!(dj.starting_scene().unwrap().id, id("dj-main"));
@@ -240,28 +240,4 @@ fn the_mac_rigs_load_and_each_runs_its_own_rig() {
         ids(dj.outputs.iter().map(|o| &o.id)),
         ["dj-twitch", "dj-youtube", "dj-recording"]
     );
-
-    let venue = c.for_profile(&c.profiles[1]);
-    assert_eq!(venue.starting_scene().unwrap().id, id("venue-main"));
-    assert_eq!(kinds(&venue), ["image", "color", "camera", "audio-input"]);
-    let outs: Vec<_> = venue.outputs.iter().collect();
-    assert!(matches!(outs[0].kind, OutputKind::Srt { .. }));
-    assert!(matches!(outs[1].kind, OutputKind::Recording { .. }));
-    // One encode on the Intel Mac: the recording takes the stream's encoder, so it remuxes.
-    assert_eq!(outs[0].encoder, outs[1].encoder);
-    let enc = venue
-        .encoders
-        .iter()
-        .find(|e| e.id == outs[0].encoder)
-        .unwrap();
-    // Within #364's software budget even if VideoToolbox isn't there: 720p30.
-    assert!(u64::from(enc.width) * u64::from(enc.height) * u64::from(enc.fps) <= 1280 * 720 * 30);
-
-    // Nothing of one rig runs in the other.
-    for s in &venue.sources {
-        assert!(!s.id.as_str().starts_with("dj-"), "{}", s.id.as_str());
-    }
-    for s in &dj.sources {
-        assert!(!s.id.as_str().starts_with("venue-"), "{}", s.id.as_str());
-    }
 }

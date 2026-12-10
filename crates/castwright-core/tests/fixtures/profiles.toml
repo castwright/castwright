@@ -1,5 +1,5 @@
-# Two rig profiles in one config: BENCH, and a test rig with a colour card and a loopback
-# destination. The logo and the stream encoder are shared; everything else belongs to one.
+# Two rig profiles in one config: BENCH, and a test rig with a colour card and a local
+# recording. The logo and the stream encoder are shared; everything else belongs to one.
 schema_version = 1
 
 [[profile]]
@@ -78,9 +78,9 @@ stream_key_ref = "keyring:castwright/twitch"
 profiles = ["bench"]
 
 [[output]]
-id = "loopback"
-name = "Loopback SRT"
+id = "test-recording"
+name = "Test recording"
 encoder = "stream"
-kind = "srt"
-uri = "srt://127.0.0.1:9999"
+kind = "recording"
+dir = "test-recordings"
 profiles = ["test"]
