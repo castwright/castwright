@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Chat platform requests (Kick, TikTok, Instagram…) → duplexchat
+    url: https://github.com/castwright/duplexchat/issues?q=label%3Aplatform
+    about: Chat comes from the duplexchat plugin, not the engine. Check the open platform issues there and add to one, or file a new one.
