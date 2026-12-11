@@ -336,6 +336,8 @@ pub fn apply<S: Read + Write>(
         .any(|k| fit.contains_key(*k));
     if framing {
         let target = Crop::of_framing(zoom, px, py);
+        // Crops belong to a client with a preview session open.
+        s.start()?;
         s.call(json!({ "command": "cancel_crop_move", "delay_frames": 4 }))?;
         let steps: Vec<Value> = now
             .move_to(target, CROP_STEPS)

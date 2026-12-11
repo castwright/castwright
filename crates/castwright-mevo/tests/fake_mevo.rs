@@ -21,8 +21,10 @@ use serde_json::{Map, Value, json};
 struct Camera {
     settings: Map<String, Value>,
     asked: Vec<Value>,
-    /// Refuse `set_crop` as the real camera did on 2026-12-11 (error 84).
+    /// Refuse `set_crop` as the real camera did on 2026-12-11 (error 84), even started.
     block_crop: bool,
+    /// A client opened a preview session: the real camera refuses crops until one has.
+    started: bool,
 }
 
 fn camera() -> Camera {
@@ -59,6 +61,7 @@ fn camera() -> Camera {
         settings: s.as_object().unwrap().clone(),
         asked: Vec::new(),
         block_crop: false,
+        started: false,
     }
 }
 
@@ -108,7 +111,14 @@ fn answer(cam: &mut Camera, msg: &Value) -> Vec<Value> {
             vec![note, ok(json!({"unapplied": unapplied}))]
         }
         "cancel_crop_move" => vec![ok(json!({}))],
-        "set_crop" if cam.block_crop => vec![json!({
+        "start" => {
+            cam.started = true;
+            vec![ok(
+                json!({"ffov_net_protocol_type": 1, "start_timestamp": 0, "enc_type": 2,
+                           "audio_enc_format": 1}),
+            )]
+        }
+        "set_crop" if cam.block_crop || !cam.started => vec![json!({
             "command": "set_crop_result", "result": false, "error_code": 84,
             "error_description": "Someone else is already blocking this camera. Please, try again later."
         })],
@@ -393,4 +403,56 @@ fn a_refused_crop_skips_framing_and_changes_nothing_else() {
     let cam = cam.lock().unwrap();
     assert_eq!(cam.settings["reset_crop_on_disconnect"], true, "untouched");
     assert!(!cam.asked.iter().any(|m| m["command"] == "dismiss_crop"));
+}
+
+/// The camera takes crops only after `start` (2026-12-11): the client opens a small preview
+/// session first, once, at this end's own address.
+#[test]
+fn a_crop_opens_a_preview_session_first() {
+    let cam = Arc::new(Mutex::new(camera()));
+    let addr = serve(cam.clone());
+    let mut s = Session::open(&addr, &Client::castwright()).unwrap();
+    let a = controls::apply(&mut s, &values(&[("zoom", 150)]), true).unwrap();
+    assert_eq!(a.skipped, [], "{a:#?}");
+    let a = controls::apply(&mut s, &values(&[("zoom", 120)]), true).unwrap();
+    assert_eq!(a.skipped, [], "{a:#?}");
+    let cam = cam.lock().unwrap();
+    let starts: Vec<&Value> = cam
+        .asked
+        .iter()
+        .filter(|m| m["command"] == "start")
+        .collect();
+    assert_eq!(starts.len(), 1, "once per session");
+    assert_eq!(starts[0]["socks_ip"], "127.0.0.1", "at this end's address");
+    assert_eq!(
+        (starts[0]["width"].as_u64(), starts[0]["height"].as_u64()),
+        (Some(640), Some(360))
+    );
+    let first_start = cam
+        .asked
+        .iter()
+        .position(|m| m["command"] == "start")
+        .unwrap();
+    let first_crop = cam
+        .asked
+        .iter()
+        .position(|m| m["command"] == "set_crop")
+        .unwrap();
+    assert!(first_start < first_crop);
+}
+
+/// Picture settings alone open no preview session.
+#[test]
+fn picture_settings_alone_dont_start_anything() {
+    let cam = Arc::new(Mutex::new(camera()));
+    let addr = serve(cam.clone());
+    let mut s = Session::open(&addr, &Client::castwright()).unwrap();
+    controls::apply(&mut s, &values(&[("ev_correction", 3)]), true).unwrap();
+    assert!(
+        !cam.lock()
+            .unwrap()
+            .asked
+            .iter()
+            .any(|m| m["command"] == "start")
+    );
 }
