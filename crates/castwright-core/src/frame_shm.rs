@@ -159,6 +159,22 @@ impl FrameReader {
         // If the writer published twice while we copied, it overwrote the slot we were reading.
         (self.seq() <= seq + 1).then_some(seq)
     }
+
+    /// Hand the latest complete frame to `f` where it lies in the mapping, with no copy, and
+    /// return its sequence number with what `f` returned. `None` if there's no frame yet, or
+    /// if the writer lapped us while `f` ran: whatever `f` made of the frame may be torn, so
+    /// throw it away or redo it (the writer is a whole frame period ahead, so `f` would have to
+    /// take one to be lapped).
+    pub fn with_latest<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<(u64, R)> {
+        let seq = self.seq();
+        if seq == 0 {
+            return None;
+        }
+        let len = slot_len(self.width, self.height);
+        let start = HEADER + (seq as usize % 2) * len;
+        let made = f(&self.map[start..start + len]);
+        (self.seq() <= seq + 1).then_some((seq, made))
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +203,27 @@ mod tests {
         w.write(&frame2, 4, 2, 16);
         assert_eq!(r.read(&mut out), Some(2));
         assert_eq!(out, frame2);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_latest_frame_is_lent_in_place() {
+        let path = tmp("lend");
+        let mut w = FrameWriter::create(&path, 4, 2).unwrap();
+        let r = FrameReader::open(&path).unwrap();
+        assert_eq!(r.with_latest(|b| b.to_vec()), None, "no frame yet");
+        let frame: Vec<u8> = (0..32).collect();
+        w.write(&frame, 4, 2, 16);
+        assert_eq!(r.with_latest(|b| b.to_vec()), Some((1, frame)));
+        // Lapped while lending: two frames published during `f`.
+        let got = r.with_latest(|_| {
+            w.write(&[1; 32], 4, 2, 16);
+            w.write(&[2; 32], 4, 2, 16);
+        });
+        assert_eq!(
+            got, None,
+            "a frame read while the writer lapped it is refused"
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
