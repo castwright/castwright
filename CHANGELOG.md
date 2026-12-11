@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.41](https://github.com/castwright/castwright/compare/v0.1.40...v0.1.41) (2026-12-11)
+
+
+### Features
+
+* **media:** log every stream frame a destination drops, and where ([3a65382](https://github.com/castwright/castwright/commit/3a65382b07590877df10947bb6659689899593d5))
+* **preflight:** warn when a live mic sends exact digital zero ([3013510](https://github.com/castwright/castwright/commit/3013510da67095ff34ed92c31d35141ed1e3049f))
+* **preflight:** warn when a live mic sends exact digital zero ([6214d79](https://github.com/castwright/castwright/commit/6214d793e414ec4d9bc76a3377ae62f2ab050516))
+
+
+### Bug Fixes
+
+* **media:** hold 8 frames in front of the encoder, not 2 ([ffba27a](https://github.com/castwright/castwright/commit/ffba27a85b416bad1bd17c0f7b2f364288ff3e2f))
+* **media:** let the encode's appsrc hold two whole frames (max-bytes=0) ([4d136de](https://github.com/castwright/castwright/commit/4d136dec65b7f5da6c76031908952f5f42a7ee5c))
+* **media:** let the encode's appsrc hold two whole frames (max-bytes=0) ([a47c8ae](https://github.com/castwright/castwright/commit/a47c8ae1114dd4c976dc541cc05be907d34d516a))
+
+
+### Reverts
+
+* **media:** back to a 2-frame encode queue; the depth wasn't the cause ([0e3f767](https://github.com/castwright/castwright/commit/0e3f7677e82770b7cfe269c49e2a84705f6e2826))
+
 ## [0.1.40](https://github.com/castwright/castwright/compare/v0.1.39...v0.1.40) (2026-12-10)
 
 
