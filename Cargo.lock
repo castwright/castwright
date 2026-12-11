@@ -569,6 +569,7 @@ dependencies = [
  "memmap2",
  "pretty_assertions",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
