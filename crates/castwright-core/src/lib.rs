@@ -12,6 +12,7 @@ pub mod chat;
 pub mod config;
 pub mod credits;
 pub mod data;
+pub mod device_controls;
 pub mod edit;
 pub mod frame_shm;
 pub mod goals;

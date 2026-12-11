@@ -4,6 +4,7 @@
 //! Every struct keeps unknown keys in `extra`, so a config written by a newer Castwright (or
 //! hand-edited with notes) survives a load/save round trip through an older one.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -175,6 +176,11 @@ pub enum SourceKind {
         height: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fps: Option<u32>,
+        /// Camera controls to apply each time it starts, by the device's name for them
+        /// (`white_balance_temperature = 4800`); see [`crate::device_controls`]. Changing
+        /// only these applies them to the running camera instead of restarting it.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        controls: BTreeMap<String, i64>,
     },
     /// An SRT caller, e.g. a network camera, or (with a `udp://` uri) MPEG-TS from a local relay.
     /// Offline after `stall_timeout_s` without frames.
@@ -339,7 +345,31 @@ pub fn parse_color(s: &str) -> Option<u32> {
     }
 }
 
+impl Source {
+    /// Whether `self` and `other` differ only in camera controls: the engine applies those to
+    /// the running camera rather than restarting it (castwright/castwright#439).
+    pub fn controls_only_change(&self, other: &Source) -> bool {
+        self != other && self.without_controls() == other.without_controls()
+    }
+
+    fn without_controls(&self) -> Source {
+        let mut s = self.clone();
+        if let SourceKind::V4l2 { controls, .. } = &mut s.kind {
+            controls.clear();
+        }
+        s
+    }
+}
+
 impl SourceKind {
+    /// The camera controls this source keeps, if it's a kind that has them.
+    pub fn controls(&self) -> Option<&BTreeMap<String, i64>> {
+        match self {
+            SourceKind::V4l2 { controls, .. } => Some(controls),
+            _ => None,
+        }
+    }
+
     /// Whether the source produces a picture (as opposed to audio only).
     pub fn has_video(&self) -> bool {
         const AUDIO: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac"];

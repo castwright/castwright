@@ -11,6 +11,7 @@ mod auth;
 pub mod auto_switch;
 mod chat;
 mod credits;
+pub mod device_controls;
 mod goals;
 pub mod import_obs;
 pub mod obs;
@@ -409,6 +410,8 @@ pub(crate) struct AppState {
     dropped: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
     /// The engine's scene switcher ([`auto_switch`]), when the config turns it on.
     auto_switch: Arc<std::sync::OnceLock<Arc<dyn auto_switch::AutoSwitch>>>,
+    /// Camera controls on sources ([`device_controls`]).
+    device_controls: Arc<std::sync::OnceLock<Arc<dyn device_controls::DeviceControls>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -1376,6 +1379,7 @@ impl Api {
                 chat: Arc::default(),
                 dropped: Arc::default(),
                 auto_switch: Arc::default(),
+                device_controls: Arc::default(),
             },
         }
     }
@@ -1446,6 +1450,12 @@ impl Api {
     /// the first call counts.
     pub fn set_auto_switch(&self, switcher: Arc<dyn auto_switch::AutoSwitch>) {
         let _ = self.state.auto_switch.set(switcher);
+    }
+
+    /// Hands the API the engine's camera controls, for `/sources/{id}/controls`
+    /// ([`device_controls`]). Only the first call counts.
+    pub fn set_device_controls(&self, d: Arc<dyn device_controls::DeviceControls>) {
+        let _ = self.state.device_controls.set(d);
     }
 
     /// The scene on program, if there's a program.
@@ -1805,6 +1815,7 @@ fn native_router(state: AppState) -> Router {
         .merge(chat::routes())
         .merge(providers::routes())
         .merge(auto_switch::routes())
+        .merge(device_controls::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

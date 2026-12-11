@@ -627,6 +627,7 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
 ]

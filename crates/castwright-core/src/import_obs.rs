@@ -299,6 +299,7 @@ impl Importer<'_> {
                     width,
                     height,
                     fps,
+                    controls: Default::default(),
                 }
             }
             "ffmpeg_source" => {

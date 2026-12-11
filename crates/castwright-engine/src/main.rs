@@ -1054,6 +1054,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(cfg) = config.auto_switch.clone() {
         start_auto_switch(cfg, &api);
     }
+    api.set_device_controls(Arc::new(castwright_engine::camera_controls::Cameras::new()));
     // Ctrl-C and SIGTERM both stop the engine the same way: units stop, and the program's
     // shared-memory file goes with the compositor (castwright/castwright#207).
     let stop = castwright_engine::shutdown::signal()?;
@@ -1192,11 +1193,14 @@ fn source_unit(
     if source_hosts() && castwright_media::host::hostable(source) {
         match std::env::current_exe() {
             Ok(exe) => {
-                return Some(castwright_media::host::HostUnit::for_source(
+                return Some(castwright_engine::camera_controls::with_controls(
                     source,
-                    &ctx,
-                    exe,
-                    vec!["source-host".into()],
+                    castwright_media::host::HostUnit::for_source(
+                        source,
+                        &ctx,
+                        exe,
+                        vec!["source-host".into()],
+                    ),
                 ));
             }
             Err(e) => warn!(
@@ -1206,6 +1210,7 @@ fn source_unit(
         }
     }
     castwright_media::source_unit_in(source, &ctx)
+        .map(|u| castwright_engine::camera_controls::with_controls(source, u))
 }
 
 /// Whether sources run in their own processes: yes, unless `CASTWRIGHT_SOURCE_HOSTS=0` keeps
@@ -1961,6 +1966,16 @@ impl Editor {
         for id in &plan.stop {
             sup.remove(id.as_str());
             info!(source = %id, "source removed");
+        }
+        // Camera controls alone changed: set them on the running camera (#439).
+        for id in &plan.retune {
+            if let (Some(before), Some(after)) = (old.source(id), next.source(id)) {
+                castwright_engine::camera_controls::retune_change(
+                    &castwright_media::v4l2_controls::V4l2Ctl,
+                    before,
+                    after,
+                );
+            }
         }
         if switching {
             // Strips that stay keep their volume, mute and offset.
