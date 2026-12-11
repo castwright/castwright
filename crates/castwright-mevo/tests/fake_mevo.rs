@@ -21,6 +21,8 @@ use serde_json::{Map, Value, json};
 struct Camera {
     settings: Map<String, Value>,
     asked: Vec<Value>,
+    /// Refuse `set_crop` as the real camera did on 2026-12-11 (error 84).
+    block_crop: bool,
 }
 
 fn camera() -> Camera {
@@ -56,6 +58,7 @@ fn camera() -> Camera {
     Camera {
         settings: s.as_object().unwrap().clone(),
         asked: Vec::new(),
+        block_crop: false,
     }
 }
 
@@ -105,6 +108,10 @@ fn answer(cam: &mut Camera, msg: &Value) -> Vec<Value> {
             vec![note, ok(json!({"unapplied": unapplied}))]
         }
         "cancel_crop_move" => vec![ok(json!({}))],
+        "set_crop" if cam.block_crop => vec![json!({
+            "command": "set_crop_result", "result": false, "error_code": 84,
+            "error_description": "Someone else is already blocking this camera. Please, try again later."
+        })],
         "set_crop" => {
             let last = msg["transition_aray"]
                 .as_array()
@@ -353,4 +360,37 @@ fn a_port_that_isnt_a_mevo_fails_cleanly() {
     });
     let e = Session::open(&addr, &Client::castwright()).err().unwrap();
     assert!(!e.is_empty());
+}
+
+/// The real camera refused a crop with nobody holding it (2026-12-11). The picture settings
+/// still go on, zoom comes back skipped with the camera's words, and the camera's
+/// `reset_crop_on_disconnect` is left as it was.
+#[test]
+fn a_refused_crop_skips_framing_and_changes_nothing_else() {
+    let mut c = camera();
+    c.block_crop = true;
+    let cam = Arc::new(Mutex::new(c));
+    let addr = serve(cam.clone());
+    let mut s = Session::open(&addr, &Client::castwright()).unwrap();
+    let a = controls::apply(
+        &mut s,
+        &values(&[("zoom", 150), ("ev_correction", 5)]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        value(&a.controls, "ev_correction"),
+        Some(5),
+        "the picture still changes"
+    );
+    assert_eq!(value(&a.controls, "zoom"), Some(100));
+    assert_eq!(a.skipped.len(), 1, "{a:#?}");
+    assert_eq!(a.skipped[0].id, "zoom");
+    assert!(
+        a.skipped[0].reason.contains("blocking this camera"),
+        "{a:#?}"
+    );
+    let cam = cam.lock().unwrap();
+    assert_eq!(cam.settings["reset_crop_on_disconnect"], true, "untouched");
+    assert!(!cam.asked.iter().any(|m| m["command"] == "dismiss_crop"));
 }

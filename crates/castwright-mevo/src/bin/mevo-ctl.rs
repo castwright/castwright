@@ -61,15 +61,28 @@ fn show(c: &Control) -> String {
     format!("{:<22} {:>8}{unit:<4}  {range}{flags}", c.id, v)
 }
 
-/// Waits a moment for announcements, so `busy` is known before connecting.
-fn watcher() -> Arc<Watcher> {
+/// Waits for `host`'s announcement (up to [`WAIT`]), so `busy` is known before connecting.
+/// A camera can take a few seconds to answer the first query.
+fn watcher(host: &str) -> Arc<Watcher> {
     let w = Watcher::start(Box::new(|_, _| {})).unwrap_or_else(|e| {
         eprintln!("mDNS unavailable ({e}); not checking whether the Mevo app holds the camera");
         Watcher::none()
     });
-    std::thread::sleep(Duration::from_millis(1500));
+    let until = std::time::Instant::now() + WAIT;
+    while w.at(host).is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if w.at(host).is_none() {
+        eprintln!(
+            "{host} didn't announce itself in {} s; not checking whether the Mevo app holds it",
+            WAIT.as_secs()
+        );
+    }
     Arc::new(w)
 }
+
+/// How long to listen for announcements.
+const WAIT: Duration = Duration::from_secs(8);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -80,10 +93,10 @@ fn main() -> ExitCode {
             let _w = Watcher::start(Box::new(move |st, _| {
                 s.lock().unwrap().insert(st.instance.clone(), st.clone());
             }));
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(WAIT);
             let seen = seen.lock().unwrap();
             if seen.is_empty() {
-                eprintln!("no Mevo announced itself in 3 s");
+                eprintln!("no Mevo announced itself in {} s", WAIT.as_secs());
                 return ExitCode::FAILURE;
             }
             for st in seen.values() {
@@ -99,7 +112,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("list") if args.len() == 2 => {
-            let m = Mevo::new(watcher());
+            let m = Mevo::new(watcher(&args[1]));
             match m.list(&args[1]) {
                 Ok(controls) => {
                     for c in &controls {
@@ -127,7 +140,7 @@ fn main() -> ExitCode {
                 };
                 values.insert(k.to_string(), v);
             }
-            let m = Mevo::new(watcher());
+            let m = Mevo::new(watcher(&args[1]));
             match m.set(&args[1], &values, true) {
                 Ok(a) => {
                     for c in a.controls.iter().filter(|c| values.contains_key(&c.id)) {

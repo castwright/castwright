@@ -335,15 +335,6 @@ pub fn apply<S: Read + Write>(
         .iter()
         .any(|k| fit.contains_key(*k));
     if framing {
-        if settings["reset_crop_on_disconnect"] != false {
-            let mut keep = Map::new();
-            keep.insert("reset_crop_on_disconnect".into(), json!(false));
-            if !s.set_settings(keep)?.is_empty() {
-                tracing::warn!(
-                    "the Mevo kept reset_crop_on_disconnect: its zoom resets when Castwright disconnects"
-                );
-            }
-        }
         let target = Crop::of_framing(zoom, px, py);
         s.call(json!({ "command": "cancel_crop_move", "delay_frames": 4 }))?;
         let steps: Vec<Value> = now
@@ -351,15 +342,41 @@ pub fn apply<S: Read + Write>(
             .iter()
             .map(|c| json!({ "x": c.x, "y": c.y, "w": c.w, "h": c.h, "a": 0 }))
             .collect();
-        s.call(json!({
+        let moved = s.call(json!({
             "command": "set_crop",
             "transition_type": "crop_move",
             // Sic: the camera's spelling.
             "transition_aray": steps,
-        }))?;
-        // Let the move finish before letting go and reading back.
-        std::thread::sleep(std::time::Duration::from_millis(40 * CROP_STEPS as u64));
-        s.call(json!({ "command": "dismiss_crop" }))?;
+        }));
+        match moved {
+            // The camera can refuse the crop as a whole ("Someone else is already blocking
+            // this camera", error 84): the picture settings above still stand.
+            Err(why) => {
+                for id in ["zoom", "pan_x", "pan_y"] {
+                    if fit.contains_key(id) && !skipped.iter().any(|k| k.id == id) {
+                        skipped.push(Skipped {
+                            id: id.into(),
+                            reason: why.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(_) => {
+                // Only now that the camera took the crop: keep it when Castwright disconnects.
+                if settings["reset_crop_on_disconnect"] != false {
+                    let mut keep = Map::new();
+                    keep.insert("reset_crop_on_disconnect".into(), json!(false));
+                    if !s.set_settings(keep)?.is_empty() {
+                        tracing::warn!(
+                            "the Mevo kept reset_crop_on_disconnect: its zoom resets when Castwright disconnects"
+                        );
+                    }
+                }
+                // Let the move finish before letting go and reading back.
+                std::thread::sleep(std::time::Duration::from_millis(40 * CROP_STEPS as u64));
+                s.call(json!({ "command": "dismiss_crop" }))?;
+            }
+        }
     }
 
     let after = list(s)?;
