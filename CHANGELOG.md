@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.45](https://github.com/castwright/castwright/compare/v0.1.44...v0.1.45) (2026-12-11)
+
+
+### Features
+
+* **media:** the PIXY's smart controls in its camera panel, no EMEET app ([b3c8a4c](https://github.com/castwright/castwright/commit/b3c8a4c745837e50527611d867bbf46db83cd6a1))
+* **media:** the PIXY's smart controls over its vendor HID: AI mode, gestures, privacy timer, mic mode, flip ([#447](https://github.com/castwright/castwright/issues/447)) ([f6f081c](https://github.com/castwright/castwright/commit/f6f081c827a996b13f890478658b082dca339026))
+* **media:** V4L2 camera controls through the kernel, no v4l2-ctl needed ([96a56d3](https://github.com/castwright/castwright/commit/96a56d3709ee455410ddb68f0ccc001621e0c560))
+
 ## [0.1.44](https://github.com/castwright/castwright/compare/v0.1.43...v0.1.44) (2026-12-11)
 
 
