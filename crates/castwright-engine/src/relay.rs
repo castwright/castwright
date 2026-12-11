@@ -20,6 +20,11 @@
 //!   `refund`: a note on the hit list that's never counted (the original stays in the totals).
 //!   A private supporter shows as "Anonymous" with no message, and a dashboard test (`live_mode:
 //!   false`) is a test event: shown, never counted.
+//! - **Patreon** (#434): `members:pledge:create` (or `members:create` with an active pledge;
+//!   the relay gives both one id) becomes `kind: member`, the tier's title in the amount and a
+//!   US dollar pledge in the dollar total. `members:pledge:delete` comes in as a `refund` note,
+//!   "Pledge cancelled", never counted. A pledge that comes in off air is held like a tip and
+//!   recorded on go-live, but quietly: hit list, totals and credits, never the alert box.
 //! - **Drops:** a new socket after a backoff (1 s, doubling to a minute). A refused token
 //!   waits for a new one.
 //!
@@ -79,6 +84,7 @@ pub fn to_event(
     match source {
         "kofi" => kofi_event(id, data, received_at),
         "bmac" => bmac_event(id, data, received_at),
+        "patreon" => patreon_event(id, data, received_at),
         other => Err(format!("unknown source `{}`", clip(other, 20))),
     }
 }
@@ -205,6 +211,54 @@ pub fn bmac_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, 
     })
 }
 
+/// A Patreon webhook's fields (as the relay kept them) as a stream event.
+pub fn patreon_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, String> {
+    let ty = d["type"].as_str().unwrap_or_default();
+    let (refund, message) = match ty {
+        "members:pledge:create" | "members:create" => (false, None),
+        "members:pledge:delete" => (true, Some("Pledge cancelled".to_string())),
+        other => return Err(format!("unknown Patreon trigger `{}`", clip(other, 40))),
+    };
+    let name = text(&d["full_name"]).map(|s| clip(&s, MAX_NAME));
+    let tier = text(&d["tier_title"]).map(|s| clip(&s, 40));
+    let usd_cents = (!refund && currency(&d["currency"]).as_deref() == Some("USD"))
+        .then(|| d["amount_cents"].as_u64())
+        .flatten();
+    // A new pledge is dated by when it started; a cancellation by when the relay heard of it.
+    let at = (!refund)
+        .then(|| text(&d["pledge_relationship_start"]))
+        .flatten()
+        .and_then(|t| parse_rfc3339(&t))
+        .filter(|s| *s > 0)
+        .map(|s| rfc3339(s as u64))
+        .unwrap_or_else(|| rfc3339(received_at));
+    Ok(StreamEvent {
+        id: 0,
+        platform_id: Some(clip(&format!("patreon:{id}"), MAX_PLATFORM_ID)),
+        at,
+        platform: Platform::External,
+        kind: Kind::Member,
+        user: User {
+            id: None,
+            login: None,
+            anonymous: name.is_none(),
+            display: name.unwrap_or_else(|| "Anonymous".into()),
+        },
+        amount: Some(Amount::Subs { count: 1, tier }),
+        usd_cents,
+        message,
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        test: false,
+        ack: false,
+        hidden: false,
+        message_removed: false,
+        refund,
+    })
+}
+
 // ---------- status ----------
 
 /// What `status` says about the client, under `platforms.relay`.
@@ -242,7 +296,9 @@ pub fn off_json(why: &str) -> Value {
 pub enum Delivery {
     /// Recorded, or a repeat of one that was: ack it.
     Kept,
-    /// Not now (off air, or the disk failed): try again later, don't ack.
+    /// The stream is off air: try again later, don't ack.
+    OffAir,
+    /// Not now (the disk failed): try again later, don't ack.
     Later(String),
     /// Never: ack it so the relay lets it go.
     Dropped(String),
@@ -254,13 +310,26 @@ pub enum Delivery {
 pub fn delivery(r: Result<Value, castwright_api::ApiError>) -> Delivery {
     match r {
         Ok(_) => Delivery::Kept,
-        Err(e) if e.code.as_u16() == 409 || e.code.is_server_error() => Delivery::Later(e.message),
+        Err(e) if e.code.as_u16() == 409 => Delivery::OffAir,
+        Err(e) if e.code.is_server_error() => Delivery::Later(e.message),
         Err(e) => Delivery::Dropped(e.message),
     }
 }
 
-/// Where events go: the engine records them through the API.
-pub type Sink = Arc<dyn Fn(StreamEvent) -> Delivery + Send + Sync>;
+/// Where events go: the engine records them through the API. The flag is whether it may
+/// alert: false for a Patreon pledge held from off air (#434), recorded with
+/// `record_stream_event_quietly`.
+pub type Sink = Arc<dyn Fn(StreamEvent, bool) -> Delivery + Send + Sync>;
+
+/// Whether `e`, refused because the stream was off air, should stay off the alert box when
+/// it's recorded later: a new Patreon pledge (#434). A tip held from off air still alerts.
+pub fn quiet_after_off_air(e: &StreamEvent) -> bool {
+    !e.refund
+        && e.platform == Platform::External
+        && e.platform_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("patreon:"))
+}
 /// Where the engine token comes from: the keyring in the engine.
 pub type TokenSource = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 
@@ -527,21 +596,35 @@ async fn ack(ws: &mut Ws, seq: u64) -> Result<(), End> {
     .map_err(|e| End::Dropped(format!("relay socket: {e}")))
 }
 
-/// Hands `e` to the sink; true if it's settled (ack it), false to try again later.
-fn deliver(ctx: &Ctx, e: StreamEvent) -> bool {
-    match (ctx.sink)(e) {
+/// What became of one handed to the sink.
+enum Outcome {
+    /// Recorded or dropped: ack it.
+    Settled,
+    /// Try again later.
+    Later,
+    /// Try again later: the stream is off air.
+    OffAir,
+}
+
+/// Hands `e` to the sink, with or without its alert.
+fn deliver(ctx: &Ctx, e: StreamEvent, alert: bool) -> Outcome {
+    match (ctx.sink)(e, alert) {
         Delivery::Kept => {
             ctx.set(|s| s.events += 1);
-            true
+            Outcome::Settled
         }
         Delivery::Dropped(why) => {
             debug!("relayed event dropped: {why}");
             ctx.set(|s| s.dropped += 1);
-            true
+            Outcome::Settled
+        }
+        Delivery::OffAir => {
+            debug!("relayed event held for the show");
+            Outcome::OffAir
         }
         Delivery::Later(why) => {
             debug!("relayed event held for later: {why}");
-            false
+            Outcome::Later
         }
     }
 }
@@ -577,8 +660,8 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
         s.retry_in_ms = None;
     });
 
-    // Events the store wouldn't take yet, by seq.
-    let mut later: Vec<(u64, StreamEvent)> = Vec::new();
+    // Events the store wouldn't take yet, by seq, and whether each may still alert.
+    let mut later: Vec<(u64, StreamEvent, bool)> = Vec::new();
     let mut retry = tokio::time::interval(ctx.cfg.retry_later);
     retry.tick().await;
     let mut deadline = tokio::time::Instant::now() + ctx.cfg.quiet;
@@ -587,11 +670,14 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
             m = tokio::time::timeout_at(deadline, ws.next()) => m,
             _ = retry.tick(), if !later.is_empty() => {
                 let mut still = Vec::new();
-                for (seq, e) in std::mem::take(&mut later) {
-                    if deliver(ctx, e.clone()) {
-                        ack(&mut ws, seq).await?;
-                    } else {
-                        still.push((seq, e));
+                for (seq, e, alert) in std::mem::take(&mut later) {
+                    match deliver(ctx, e.clone(), alert) {
+                        Outcome::Settled => ack(&mut ws, seq).await?,
+                        Outcome::OffAir => {
+                            let alert = alert && !quiet_after_off_air(&e);
+                            still.push((seq, e, alert));
+                        }
+                        Outcome::Later => still.push((seq, e, alert)),
                     }
                 }
                 later = still;
@@ -614,7 +700,7 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
                 if f.ty != "event" || f.seq == 0 {
                     continue;
                 }
-                if later.iter().any(|(s, _)| *s == f.seq) {
+                if later.iter().any(|(s, _, _)| *s == f.seq) {
                     continue;
                 }
                 match to_event(&f.source, &f.id, &f.data, f.received_at) {
@@ -623,14 +709,14 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
                         ctx.set(|s| s.dropped += 1);
                         ack(&mut ws, f.seq).await?;
                     }
-                    Ok(e) => {
-                        if deliver(ctx, e.clone()) {
-                            ack(&mut ws, f.seq).await?;
-                        } else {
-                            later.push((f.seq, e));
+                    Ok(e) => match deliver(ctx, e.clone(), true) {
+                        Outcome::Settled => ack(&mut ws, f.seq).await?,
+                        o => {
+                            let alert = !(matches!(o, Outcome::OffAir) && quiet_after_off_air(&e));
+                            later.push((f.seq, e, alert));
                             ctx.set(|s| s.later = later.len() as u64);
                         }
-                    }
+                    },
                 }
             }
             Message::Close(c) => {
@@ -846,6 +932,116 @@ mod tests {
         assert!(bmac_event(&id, &d, 0).is_err());
         d["type"] = "wishlist_payment.created".into();
         assert!(bmac_event(&id, &d, 0).is_err());
+    }
+
+    const PATREON_SECRET: &str = "made-up-patreon-webhook-secret";
+
+    /// A Patreon fixture as the relay passes it on: signed, checked and trimmed.
+    fn patreon(name: &str, trigger: &str) -> (String, Value) {
+        let all: Value = serde_json::from_str(include_str!(
+            "../../castwright-relay/tests/fixtures/patreon.json"
+        ))
+        .unwrap();
+        let body = serde_json::to_vec(&all[name]).unwrap();
+        let sig = castwright_relay::patreon::sign(&body, PATREON_SECRET);
+        match castwright_relay::patreon::check(&body, Some(trigger), Some(&sig), PATREON_SECRET) {
+            castwright_relay::patreon::Checked::Kept { id, data } => (id, data),
+            other => panic!("fixture {name}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_patron_is_an_external_member_with_the_tier() {
+        for trigger in ["members:pledge:create", "members:create"] {
+            let (id, d) = patreon("pledge_create", trigger);
+            let e = to_event("patreon", &id, &d, 0).unwrap();
+            e.validate().unwrap();
+            assert_eq!((e.platform, e.kind), (Platform::External, Kind::Member));
+            assert_eq!(
+                e.platform_id.as_deref(),
+                Some("patreon:create:0b1a2c3d-1111-4a4a-9b9b-000000000001"),
+                "{trigger}: both create triggers are one event"
+            );
+            assert_eq!(e.user.display, "Pat Ron");
+            assert!(!e.user.anonymous);
+            assert_eq!(
+                e.amount,
+                Some(Amount::Subs {
+                    count: 1,
+                    tier: Some("Signed builds".into())
+                })
+            );
+            assert_eq!(e.usd_cents, Some(500));
+            assert_eq!(e.message, None, "the creator's note never shows");
+            assert_eq!(e.at, "2026-12-11T03:00:00Z");
+            assert!(!e.refund && !e.test);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_pledge_is_an_uncounted_refund_note() {
+        let (id, d) = patreon("pledge_delete", "members:pledge:delete");
+        let e = to_event("patreon", &id, &d, 1_796_700_000).unwrap();
+        e.validate().unwrap();
+        assert_eq!(e.kind, Kind::Member);
+        assert!(e.refund);
+        assert_eq!(e.message.as_deref(), Some("Pledge cancelled"));
+        assert_eq!(e.usd_cents, None);
+        assert_eq!(e.at, rfc3339(1_796_700_000));
+        assert_eq!(
+            e.platform_id.as_deref(),
+            Some("patreon:delete:0b1a2c3d-1111-4a4a-9b9b-000000000001")
+        );
+    }
+
+    #[test]
+    fn only_a_new_patreon_pledge_stays_quiet_after_off_air() {
+        let (id, d) = patreon("pledge_create", "members:pledge:create");
+        assert!(quiet_after_off_air(&patreon_event(&id, &d, 0).unwrap()));
+        let (id, d) = patreon("pledge_delete", "members:pledge:delete");
+        assert!(
+            !quiet_after_off_air(&patreon_event(&id, &d, 0).unwrap()),
+            "a cancellation never alerts anyway"
+        );
+        assert!(!quiet_after_off_air(&bmac_of("membership")));
+        assert!(!quiet_after_off_air(
+            &kofi_event("tx1", &fixture("donation"), 0).unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_409_is_off_air_and_a_500_is_for_later() {
+        use axum::http::StatusCode;
+        let err = |code: StatusCode| {
+            Err(castwright_api::ApiError {
+                code,
+                message: "x".into(),
+                data: None,
+            })
+        };
+        assert_eq!(delivery(err(StatusCode::CONFLICT)), Delivery::OffAir);
+        assert!(matches!(
+            delivery(err(StatusCode::INTERNAL_SERVER_ERROR)),
+            Delivery::Later(_)
+        ));
+        assert!(matches!(
+            delivery(err(StatusCode::BAD_REQUEST)),
+            Delivery::Dropped(_)
+        ));
+        assert_eq!(delivery(Ok(json!({}))), Delivery::Kept);
+    }
+
+    #[test]
+    fn a_patreon_pledge_in_another_currency_isnt_counted_as_dollars() {
+        let (id, mut d) = patreon("pledge_create", "members:pledge:create");
+        d["currency"] = "EUR".into();
+        assert_eq!(patreon_event(&id, &d, 0).unwrap().usd_cents, None);
+        d.as_object_mut().unwrap().remove("currency");
+        assert_eq!(patreon_event(&id, &d, 0).unwrap().usd_cents, None);
+        d.as_object_mut().unwrap().remove("full_name");
+        assert!(patreon_event(&id, &d, 0).unwrap().user.anonymous);
+        d["type"] = "members:pledge:update".into();
+        assert!(patreon_event(&id, &d, 0).is_err());
     }
 
     #[test]

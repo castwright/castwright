@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Ko-fi (#243) and Buy Me a Coffee (#244) through `castwright-relay` into the hit list, with
-//! the relay and the engine's API both in this process on loopback. The posts are the recorded
-//! payloads in `castwright-relay/tests/fixtures/{kofi,bmac}.json`; nothing here talks to
-//! ko-fi.com or buymeacoffee.com, and every token and secret is made up.
+//! Ko-fi (#243), Buy Me a Coffee (#244) and Patreon (#434) through `castwright-relay` into the
+//! hit list, with the relay and the engine's API both in this process on loopback. The posts
+//! are the payloads in `castwright-relay/tests/fixtures/{kofi,bmac,patreon}.json`; nothing here
+//! talks to ko-fi.com, buymeacoffee.com or patreon.com, and every token and secret is made up.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ const API_TOKEN: &str = "test-api-token";
 const ENGINE_TOKEN: &str = "made-up-engine-token-0123456789";
 const KOFI_TOKEN: &str = "made-up-verification-token";
 const BMAC_SECRET: &str = "made-up-bmac-signing-secret";
+const PATREON_SECRET: &str = "made-up-patreon-webhook-secret";
 const WAIT: Duration = Duration::from_secs(10);
 
 struct TempDir(PathBuf);
@@ -58,6 +59,7 @@ async fn relay(dir: &std::path::Path) -> (Relay, SocketAddr) {
     let mut cfg = castwright_relay::Config::new(dir, ENGINE_TOKEN);
     cfg.kofi_token = Some(KOFI_TOKEN.into());
     cfg.bmac_secret = Some(BMAC_SECRET.into());
+    cfg.patreon_secret = Some(PATREON_SECRET.into());
     cfg.ping = Duration::from_millis(200);
     let relay = Relay::open(cfg).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -146,7 +148,13 @@ fn client(api: &Api, relay: SocketAddr, token: &str) -> RelayClient {
     c.spawn(
         cfg,
         Arc::new(move || Ok(Some(token.clone()))),
-        Arc::new(move |e| delivery(recorder.record_stream_event(e))),
+        Arc::new(move |e, alert| {
+            delivery(if alert {
+                recorder.record_stream_event(e)
+            } else {
+                recorder.record_stream_event_quietly(e)
+            })
+        }),
     );
     c
 }
@@ -514,4 +522,256 @@ async fn a_bad_bmac_signature_is_refused() {
     let app = off.router();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     assert_eq!(post_bmac(addr, body, Some(BMAC_SECRET)).await, 404);
+}
+
+fn patreon_fixture(name: &str) -> Value {
+    let all: Value = serde_json::from_str(include_str!(
+        "../../castwright-relay/tests/fixtures/patreon.json"
+    ))
+    .unwrap();
+    assert!(all[name].is_object(), "no fixture {name}");
+    all[name].clone()
+}
+
+/// Posts `body` as Patreon does: raw JSON, the trigger in `X-Patreon-Event`, signed with
+/// `secret` in `X-Patreon-Signature`. The HTTP status.
+async fn post_patreon(addr: SocketAddr, trigger: &str, body: Value, secret: &str) -> u16 {
+    let body = serde_json::to_vec(&body).unwrap();
+    let sig = castwright_relay::patreon::sign(&body, secret);
+    let trigger = trigger.to_string();
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        agent
+            .post(&format!("http://{addr}/hooks/patreon"))
+            .header("Content-Type", "application/json")
+            .header("X-Patreon-Event", &trigger)
+            .header("X-Patreon-Signature", &sig)
+            .send(&body[..])
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await
+    .unwrap()
+}
+
+/// The engine's API with member alerts on and the alert queue paused, so queued alerts can
+/// be counted.
+async fn engine_api_with_alerts(dir: &std::path::Path) -> (Api, Arc<Mutex<Store>>, SocketAddr) {
+    #[derive(serde::Deserialize)]
+    struct W {
+        alerts: castwright_core::alerts::AlertsConfig,
+    }
+    let alerts = toml::from_str::<W>("[alerts.kinds.member]\nenabled = true\n")
+        .unwrap()
+        .alerts;
+    let store = Arc::new(Mutex::new(Store::open(dir).unwrap()));
+    let api = Api::new(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            token: Some(API_TOKEN.into()),
+            stream_events: Some(store.clone()),
+            alerts,
+            ..Controls::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = api.router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    alerts_call(addr, Some(json!({"pause": true}))).await;
+    (api, store, addr)
+}
+
+/// `GET` (or `POST` with a body) `/stream-events/alerts` on the engine's API.
+async fn alerts_call(addr: SocketAddr, body: Option<Value>) -> Value {
+    tokio::task::spawn_blocking(move || {
+        let url = format!("http://{addr}/stream-events/alerts");
+        let auth = format!("Bearer {API_TOKEN}");
+        let mut r = match body {
+            Some(b) => ureq::post(&url)
+                .header("Authorization", &auth)
+                .send_json(b)
+                .unwrap(),
+            None => ureq::get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .unwrap(),
+        };
+        r.body_mut().read_json::<Value>().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_patron_on_air_alerts_once_and_a_cancellation_is_a_note() {
+    let (rd, ed) = (
+        TempDir::new("patreon-relay"),
+        TempDir::new("patreon-engine"),
+    );
+    let (relay, raddr) = relay(&rd.0).await;
+    let (api, store, eaddr) = engine_api_with_alerts(&ed.0).await;
+    store.lock().unwrap().open_session(1).unwrap();
+    let c = client(&api, raddr, ENGINE_TOKEN);
+    until("the relay socket", || {
+        let s = c.status();
+        async move { s.state == "live" }
+    })
+    .await;
+
+    let create = patreon_fixture("pledge_create");
+    assert_eq!(
+        post_patreon(raddr, "members:pledge:create", create.clone(), "guessed").await,
+        401
+    );
+    assert_eq!(
+        post_patreon(
+            raddr,
+            "members:pledge:create",
+            create.clone(),
+            PATREON_SECRET
+        )
+        .await,
+        200
+    );
+    // Patreon's retry, and `members:create` for the same patron: one new patron, one event.
+    for trigger in ["members:pledge:create", "members:create"] {
+        assert_eq!(
+            post_patreon(raddr, trigger, create.clone(), PATREON_SECRET).await,
+            200
+        );
+    }
+    until("the pledge on the hit list", || async {
+        hit_list(eaddr).await.len() == 1
+    })
+    .await;
+    assert_eq!(
+        post_patreon(
+            raddr,
+            "members:pledge:delete",
+            patreon_fixture("pledge_delete"),
+            PATREON_SECRET
+        )
+        .await,
+        200
+    );
+    until("the cancellation", || async {
+        hit_list(eaddr).await.len() == 2
+    })
+    .await;
+    until("the relay to let them go", || {
+        let n = relay.held();
+        async move { n == 0 }
+    })
+    .await;
+
+    let events = hit_list(eaddr).await;
+    assert_eq!(
+        ids(&events),
+        [
+            "patreon:create:0b1a2c3d-1111-4a4a-9b9b-000000000001",
+            "patreon:delete:0b1a2c3d-1111-4a4a-9b9b-000000000001",
+        ]
+    );
+    let m = &events[0];
+    assert_eq!(
+        (m["platform"].as_str(), m["kind"].as_str()),
+        (Some("external"), Some("member"))
+    );
+    assert_eq!(m["user"]["display"], "Pat Ron");
+    assert_eq!(m["amount"]["tier"], "Signed builds");
+    assert_eq!(events[1]["refund"], true);
+    assert_eq!(events[1]["message"], "Pledge cancelled");
+    assert_eq!(
+        alerts_call(eaddr, None).await["queued"],
+        1,
+        "the pledge alerts; the cancellation doesn't"
+    );
+    {
+        let store = store.lock().unwrap();
+        let t = &store.session().unwrap().totals;
+        assert_eq!(t.usd_cents, 500, "the $5 pledge, once");
+        assert_eq!(
+            t.counts.get(&castwright_core::stream_events::Kind::Member),
+            Some(&1)
+        );
+    }
+    let disk = std::fs::read_to_string(rd.0.join("queue.json")).unwrap();
+    assert!(!disk.contains(PATREON_SECRET) && !disk.contains("@example.com"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pledge_made_off_air_lands_on_the_hit_list_at_go_live_without_an_alert() {
+    let (rd, ed) = (
+        TempDir::new("patreon-offair-relay"),
+        TempDir::new("patreon-offair-engine"),
+    );
+    let (relay, raddr) = relay(&rd.0).await;
+    let (api, store, eaddr) = engine_api_with_alerts(&ed.0).await;
+    let c = client(&api, raddr, ENGINE_TOKEN);
+    // 3 a.m.: a new patron, and a Ko-fi subscription for comparison.
+    assert_eq!(
+        post_patreon(
+            raddr,
+            "members:pledge:create",
+            patreon_fixture("pledge_create"),
+            PATREON_SECRET
+        )
+        .await,
+        200
+    );
+    assert_eq!(post_kofi(raddr, fixture("subscription")).await, 200);
+    until("both held for the show", || {
+        let s = c.status();
+        async move { s.later == 2 }
+    })
+    .await;
+    assert_eq!(relay.held(), 2, "not acked while off air");
+
+    store.lock().unwrap().open_session(1).unwrap();
+    until("both on the hit list", || async {
+        hit_list(eaddr).await.len() == 2
+    })
+    .await;
+    until("the acks", || {
+        let n = relay.held();
+        async move { n == 0 }
+    })
+    .await;
+    let events = hit_list(eaddr).await;
+    let mut got = ids(&events);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "kofi:aaaaaaaa-0000-4000-8000-000000000003",
+            "patreon:create:0b1a2c3d-1111-4a4a-9b9b-000000000001",
+        ]
+    );
+    // The Ko-fi sub alerts at go-live as tips always have; the overnight patron doesn't.
+    let st = alerts_call(eaddr, None).await;
+    assert_eq!(st["queued"], 1, "{st}");
+    let shown = alerts_call(eaddr, Some(json!({"pause": false}))).await;
+    let user = shown["current"]["user"].as_str().unwrap_or_default();
+    assert_ne!(
+        user, "Pat Ron",
+        "the overnight patron never alerts: {shown}"
+    );
+    // Still counted: on the hit list, in the totals.
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .session()
+            .unwrap()
+            .totals
+            .counts
+            .get(&castwright_core::stream_events::Kind::Member),
+        Some(&2)
+    );
+    assert_eq!(c.status().events, 2);
 }

@@ -1094,7 +1094,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         client.spawn(
             cfg,
             Arc::new(castwright_engine::relay::stored_token),
-            Arc::new(move |e| castwright_engine::relay::delivery(recorder.record_stream_event(e))),
+            Arc::new(move |e, alert| {
+                castwright_engine::relay::delivery(if alert {
+                    recorder.record_stream_event(e)
+                } else {
+                    recorder.record_stream_event_quietly(e)
+                })
+            }),
         );
         let _ = relay.set(client);
     }

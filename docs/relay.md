@@ -1,6 +1,6 @@
-# Ko-fi and Buy Me a Coffee tips through castwright-relay
+# Ko-fi, Buy Me a Coffee and Patreon through castwright-relay
 
-Ko-fi and Buy Me a Coffee only talk webhooks: they post each tip to a public URL. The engine
+Ko-fi, Buy Me a Coffee and Patreon only talk webhooks: they post each tip or pledge to a public URL. The engine
 never listens on the internet, so a small relay sits in between. The site posts to the relay,
 the relay holds the tip on disk, and the engine connects out to the relay and picks it up.
 
@@ -39,6 +39,35 @@ address, the shipping address or the shop items.
 - **Dashboard tests:** BMAC's **Send test** button sends `live_mode: false`. It reaches the hit
   list as a test event: shown, never counted.
 
+### Patreon (#434)
+
+A new patron pops up like a sub: alert box, hit list, credits.
+
+| Patreon trigger | Stream event |
+| --- | --- |
+| `members:pledge:create` | `kind: member`, the tier's title, and the pledge in the dollar total when the campaign is in US dollars |
+| `members:create` with `patron_status: active_patron` | the same event: one new patron is one alert |
+| `members:pledge:delete` | `kind: member` with `refund: true` and the message "Pledge cancelled" |
+
+- **One patron, one alert:** Patreon can fire `members:create` and `members:pledge:create`
+  for the same new patron, and it retries. The relay files both create triggers under
+  `create:<member id>` and takes it once; a cancellation is `delete:<member id>`.
+- **Off air:** a pledge made while you're off air (a 3 a.m. patron) waits like a tip and lands
+  on the hit list when the show starts. It counts in the totals and the credits, but it never
+  pops on the alert box: only a pledge that comes in while you're live does. A tip held from
+  off air still alerts at go-live, as before. One gap: if the relay socket happens to be down
+  when you go live and reconnects after, a held pledge arrives on air and alerts.
+- **Cancellations** are notes on the hit list, like BMAC's: never counted, alerted, credited or
+  shown in a ticker.
+- **Not shown:** tier changes (`members:pledge:update`, `members:update`), `members:delete`,
+  free followers and post triggers. They're answered `200` and dropped.
+- **Dropped at the relay:** the e-mail address, the creator's note on the patron, the
+  address, the user and campaign ids and the charge history. What's kept is the patron's
+  name, the tier's title, the pledge in cents and the campaign's currency.
+- **Currency:** Patreon puts it on the campaign, not the member. If the webhook's `included`
+  doesn't carry the campaign, the pledge still shows with its tier but doesn't count toward
+  the dollar total.
+
 ## The image
 
 CI publishes the relay as a container image for `linux/amd64` and `linux/arm64`:
@@ -72,12 +101,13 @@ Secret and tunnel route all live there. What that deployment needs to give the r
 | `CASTWRIGHT_RELAY_ENGINE_TOKEN_FILE` | path to the engine token, mounted from a Secret. Required, 24+ characters. Make one with `openssl rand -hex 32`. |
 | `CASTWRIGHT_RELAY_KOFI_TOKEN_FILE` | path to Ko-fi's verification token, mounted from the same Secret. Without it, `/hooks/kofi` returns 404. Ko-fi shows the token under **Settings → More → API → Webhooks → Advanced → Verification Token**. |
 | `CASTWRIGHT_RELAY_BMAC_SECRET_FILE` | path to Buy Me a Coffee's webhook signing secret, mounted from the same Secret. Without it, `/hooks/bmac` returns 404. BMAC shows it on the webhook's page under **Integrations → Webhooks**. |
+| `CASTWRIGHT_RELAY_PATREON_SECRET_FILE` | path to Patreon's webhook secret, mounted from the same Secret. Without it, `/hooks/patreon` returns 404. Patreon shows it on the webhook in the [developer portal](https://www.patreon.com/portal/registration/register-webhooks). |
 | `CASTWRIGHT_RELAY_LISTEN` | `0.0.0.0:8790` (the image's default) |
 | `CASTWRIGHT_RELAY_DATA` | `/data` (the image's default). Mount a small volume there so held tips survive a restart. Without one, a restart loses tips the engine hasn't picked up yet. |
 
-- **Secrets:** the tokens and the BMAC secret live only in the Kubernetes Secret, never in the image or a manifest.
+- **Secrets:** the tokens and the BMAC and Patreon secrets live only in the Kubernetes Secret, never in the image or a manifest.
   - Mount them as files and use the `_FILE` variables.
-  - `CASTWRIGHT_RELAY_ENGINE_TOKEN`, `CASTWRIGHT_RELAY_KOFI_TOKEN` and `CASTWRIGHT_RELAY_BMAC_SECRET` also work as plain environment variables, filled from the Secret.
+  - `CASTWRIGHT_RELAY_ENGINE_TOKEN`, `CASTWRIGHT_RELAY_KOFI_TOKEN`, `CASTWRIGHT_RELAY_BMAC_SECRET` and `CASTWRIGHT_RELAY_PATREON_SECRET` also work as plain environment variables, filled from the Secret.
   - The relay never logs any of them.
 - **Replicas:** one. The queue is a file on that volume, not shared between pods, so use a `Recreate` rollout rather than a rolling one.
 - **Health:** `GET /healthz` answers `ok`, for liveness and readiness probes.
@@ -92,6 +122,9 @@ Cloudflare Tunnel route points it at the relay's Service on port 8790.
 - `POST https://relay.example.com/hooks/bmac`: Buy Me a Coffee's webhooks. Add a webhook with
   this URL under **Integrations → Webhooks** and pick at least `donation.created`,
   `donation.refunded`, `membership.started` and `membership.cancelled`.
+- `POST https://relay.example.com/hooks/patreon`: Patreon's webhooks. Add a webhook with
+  this URL in Patreon's developer portal and pick `members:create`, `members:pledge:create`
+  and `members:pledge:delete`.
 - `wss://relay.example.com/engine`: the engine's WebSocket. The engine connects out to it and
   authenticates with `Authorization: Bearer <engine token>`.
 
@@ -99,8 +132,8 @@ Cloudflare carries WebSockets through a tunnel without extra settings. Cloudflar
 connection that has been idle for about 100 s, so the relay pings the engine every 30 s to
 keep it open.
 
-If Cloudflare Access protects the hostname, exempt `/hooks/kofi`, `/hooks/bmac` and `/engine`.
-Ko-fi and BMAC can't sign in, and the engine authenticates with its own token. The relay refuses anything without
+If Cloudflare Access protects the hostname, exempt `/hooks/kofi`, `/hooks/bmac`,
+`/hooks/patreon` and `/engine`. Ko-fi, BMAC and Patreon can't sign in, and the engine authenticates with its own token. The relay refuses anything without
 the right token.
 
 ## Point the engine at it
@@ -136,10 +169,13 @@ and land on the hit list as test events, which never count.
 
 - The relay answers `200` once the tip is on disk. A wrong Ko-fi verification token, or a
   missing or wrong BMAC signature (`x-signature-sha256`, the HMAC-SHA256 of the raw body),
-  gets `401`, and the relay's log says only `kofi: refused` or `bmac: refused`.
-- Both sites retry a post they didn't hear back about. The relay takes each
+  gets `401`, and the relay's log says only `kofi: refused` or `bmac: refused`. Patreon's
+  `X-Patreon-Signature` is the hex HMAC-MD5 of the raw body; a missing or wrong one gets `401`
+  and `patreon: refused`.
+- All three sites retry a post they didn't hear back about. The relay takes each
   `kofi_transaction_id` once, and each BMAC event type and payment or membership id once.
   BMAC's `event_id` changes from one delivery attempt to the next, so it can't de-dup.
+  Patreon's are de-duped by member id and create or delete.
   The engine de-dups by the same ids.
 - The engine acks each tip once it's on the hit list. The relay holds a tip until then, for up
   to 24 hours, through restarts of either side.
