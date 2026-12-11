@@ -131,6 +131,11 @@ impl From<RawSource> for Source {
             &r.kind,
             &["id", "name", "audio", "volume", "fallback", "profiles"],
         );
+        // A default `paint` isn't written back, so it isn't among the kind's keys: still
+        // the kind's, not an unknown one.
+        if matches!(r.kind, SourceKind::Browser { .. }) {
+            extra.remove("paint");
+        }
         Self {
             id: r.id,
             name: r.name,
@@ -200,6 +205,11 @@ pub enum SourceKind {
         height: u32,
         #[serde(default = "default_browser_fps")]
         fps: u32,
+        /// Where the page paints: `"cpu"` (the default) or `"gpu"` (castwright/castwright#431).
+        /// GPU paint pays off for a page that animates all the time — a 1080p starting-soon
+        /// loop — and costs more than it saves for a mostly idle overlay, so it's per source.
+        #[serde(default, skip_serializing_if = "BrowserPaint::is_cpu")]
+        paint: BrowserPaint,
     },
     /// PipeWire audio. `node` is an input's node name (a mic), an output's monitor
     /// (`<sink name>.monitor`: what that output plays), or `@DEFAULT_MONITOR@` for what the
@@ -381,6 +391,36 @@ fn default_stall_timeout_s() -> u32 {
 }
 fn default_browser_fps() -> u32 {
     30
+}
+
+/// Where a browser source paints.
+///
+/// - `cpu`: Chromium's software renderer, frames through shared memory. Cheapest for pages
+///   that sit still most of the time (alerts, chat, labels), and what every source gets unless
+///   it says otherwise.
+/// - `gpu`: Chromium renders on the GPU in a second helper process, and each frame reaches the
+///   compositor as a DMA-BUF it copies on the GPU. Worth it for a page that animates
+///   continuously. Linux only, and it needs the desktop's X display (`DISPLAY`); without one,
+///   or with `CASTWRIGHT_BROWSER_GPU=0`, or if the GPU path fails, the source paints on the
+///   CPU instead.
+///
+/// An engine older than this field keeps `paint` as an unknown key (sources keep keys they
+/// don't know, so a save doesn't lose it) and paints on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserPaint {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl BrowserPaint {
+    pub fn is_cpu(&self) -> bool {
+        *self == Self::Cpu
+    }
+    pub fn is_gpu(&self) -> bool {
+        *self == Self::Gpu
+    }
 }
 
 /// A named arrangement of sources (and other scenes) on the canvas.
@@ -909,6 +949,64 @@ pub enum OutputKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn browser(extra: &str) -> Result<Source, toml::de::Error> {
+        toml::from_str(&format!(
+            "id = \"intro\"\nname = \"Intro\"\nkind = \"browser\"\nurl = \"file:///intro.html\"\nwidth = 1920\nheight = 1080\n{extra}"
+        ))
+    }
+
+    fn paint(s: &Source) -> BrowserPaint {
+        match s.kind {
+            SourceKind::Browser { paint, .. } => paint,
+            _ => panic!("not a browser source"),
+        }
+    }
+
+    #[test]
+    fn a_browser_source_paints_on_the_cpu_unless_it_asks() {
+        let s = browser("").unwrap();
+        assert_eq!(paint(&s), BrowserPaint::Cpu);
+        assert!(s.extra.is_empty());
+        // The default isn't written back: configs that never mention it stay as they were.
+        assert!(!toml::to_string(&s).unwrap().contains("paint"));
+        let s = browser("paint = \"cpu\"").unwrap();
+        assert_eq!(paint(&s), BrowserPaint::Cpu);
+        assert!(
+            s.extra.is_empty(),
+            "paint is the kind's key, not an unknown one"
+        );
+    }
+
+    #[test]
+    fn a_browser_source_can_ask_for_gpu_paint_and_keeps_it() {
+        let s = browser("paint = \"gpu\"").unwrap();
+        assert_eq!(paint(&s), BrowserPaint::Gpu);
+        assert!(s.extra.is_empty());
+        let back: Source = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn an_unknown_paint_is_an_error_that_names_the_choices() {
+        let e = browser("paint = \"vulkan\"").unwrap_err().to_string();
+        assert!(
+            e.contains("vulkan") && e.contains("cpu") && e.contains("gpu"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_source_kind_without_paint_keeps_a_paint_key_as_unknown() {
+        // What an older engine does with `paint`, in effect: unknown keys stay in `extra`
+        // and are written back. Here on a kind that has no such field.
+        let s: Source = toml::from_str(
+            "id = \"c\"\nname = \"C\"\nkind = \"color\"\ncolor = \"#000000\"\npaint = \"gpu\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.extra.get("paint").and_then(|v| v.as_str()), Some("gpu"));
+        assert!(toml::to_string(&s).unwrap().contains("paint = \"gpu\""));
+    }
 
     #[test]
     fn text_and_data_image_sources_read_with_defaults() {

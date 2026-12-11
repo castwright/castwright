@@ -378,6 +378,7 @@ impl Importer<'_> {
                     width,
                     height,
                     fps,
+                    paint: Default::default(),
                 }
             }
             "pulse_input_capture" | "pulse_output_capture" => {
