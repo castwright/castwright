@@ -72,6 +72,8 @@ fn fake_helper_entry() {
                     });
                     #[cfg(not(unix))]
                     let _ = gpu_mode;
+                    // Opening an id again replaces its view, as the real helper does.
+                    views.retain(|v| v.id != cmd["id"].as_str().unwrap());
                     views.push(FakeView {
                         id: cmd["id"].as_str().unwrap().into(),
                         writer: FrameWriter::create(&path, w, h).unwrap(),
@@ -414,6 +416,8 @@ fn a_plugin_going_down_fails_only_its_own_source() {
 #[derive(Default)]
 struct Sink {
     refuse: bool,
+    /// Fail the calibration step, as a misread buffer layout would.
+    wrong_picture: bool,
     frames: std::sync::atomic::AtomicU64,
 }
 
@@ -434,6 +438,23 @@ impl castwright_media::browser::GpuFrameSink for Sink {
             AckStatus::Copied
         }
     }
+
+    fn calibration(&self) -> castwright_media::browser::Calibration {
+        use castwright_media::browser::Calibration;
+        if !self.wrong_picture {
+            Calibration::Passed
+        } else if self.frames.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            Calibration::Waiting
+        } else {
+            Calibration::Failed("the picture came out scrambled".into())
+        }
+    }
+}
+
+/// What the fake helper was last told to open for `u`.
+#[cfg(unix)]
+fn last_opened(u: &BrowserUnit) -> String {
+    std::fs::read_to_string(format!("{}.url", u.frame_path().display())).unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -559,4 +580,85 @@ fn a_gpu_helper_fallback_moves_only_its_own_sources_and_none_fails() {
     assert_eq!(cpu.pid(), cpu_pid, "the CPU helper wasn't restarted");
     let h = settle_never_failing(&mut plain, 5, |h| matches!(h, UnitHealth::Live { .. }));
     assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gpu_source_shows_the_calibration_pattern_first_then_its_page() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let mut u = BrowserUnit::new(
+        "calibrated",
+        "https://example.invalid/intro",
+        32,
+        16,
+        30,
+        cpu.clone(),
+    )
+    .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    u.start().unwrap();
+    // The helper's first open is the pattern...
+    let t0 = Instant::now();
+    while !last_opened(&u).starts_with("data:text/html,") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "never opened the pattern"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    // ...and once it checks out, the page.
+    let h = settle_never_failing(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+    let t0 = Instant::now();
+    while last_opened(&u) != "https://example.invalid/intro" {
+        assert!(t0.elapsed() < Duration::from_secs(5), "{}", last_opened(&u));
+        sleep(Duration::from_millis(20));
+    }
+    assert!(u.on_gpu_helper());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrong_picture_moves_only_that_source_to_the_cpu_and_the_gpu_helper_carries_on() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let mut bad = BrowserUnit::new(
+        "scrambled",
+        "https://example.invalid/a",
+        32,
+        16,
+        30,
+        cpu.clone(),
+    )
+    .on_gpu(
+        gpu.clone(),
+        Arc::new(Sink {
+            wrong_picture: true,
+            ..Default::default()
+        }),
+    );
+    let mut good = BrowserUnit::new("fine", "https://example.invalid/b", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    bad.start().unwrap();
+    good.start().unwrap();
+    let t0 = Instant::now();
+    loop {
+        let h = settle_never_failing(&mut bad, 1, |h| matches!(h, UnitHealth::Live { .. }));
+        if !bad.on_gpu_helper()
+            && matches!(h, UnitHealth::Live { .. })
+            && castwright_core::frame_shm::FrameReader::open(bad.frame_path())
+                .is_ok_and(|r| r.seq() > 0)
+        {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "last {h:?}");
+    }
+    assert_eq!(
+        last_opened(&bad),
+        "https://example.invalid/a",
+        "its page, on the CPU"
+    );
+    // The GPU helper didn't give up, and its other source stays on it.
+    assert!(!gpu.gave_up() && gpu.gpu());
+    let h = settle_never_failing(&mut good, 10, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+    assert!(good.on_gpu_helper());
 }

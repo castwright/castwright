@@ -298,6 +298,12 @@ pub struct BrowserUnit {
     gpu_link: Option<gpu_link::GpuLink>,
     /// The CPU helper, for a view on the GPU helper to move to if that gives up.
     cpu_host: Option<Arc<BrowserHost>>,
+    /// On the GPU helper, showing the calibration pattern since then, before the page itself:
+    /// the open command to send once it passes.
+    calibrating: Option<(Instant, serde_json::Value)>,
+    /// Why this view moves to the CPU helper at the next look, if it does (a calibration that
+    /// never finished).
+    to_cpu: Option<String>,
 }
 
 /// How long a view may go without a heartbeat before it's stalled.
@@ -333,6 +339,8 @@ impl BrowserUnit {
             #[cfg(unix)]
             gpu_link: None,
             cpu_host: None,
+            calibrating: None,
+            to_cpu: None,
         }
     }
 
@@ -350,12 +358,37 @@ impl BrowserUnit {
         self.cpu_host.is_some()
     }
 
-    /// If the GPU helper gave up, move to the CPU helper. Whether the view moved.
+    /// If the GPU helper gave up, or this view's own GPU frames came out wrong, move to the CPU
+    /// helper. Whether the view moved.
     fn leave_gpu_if_given_up(&mut self) -> bool {
-        if self.cpu_host.is_none() || !self.host.gave_up() {
+        if self.cpu_host.is_none() {
             return false;
         }
+        #[cfg(unix)]
+        let failed = self.gpu_sink.as_ref().and_then(|s| match s.calibration() {
+            Calibration::Failed(why) => Some(why),
+            _ => None,
+        });
+        #[cfg(not(unix))]
+        let failed: Option<String> = None;
+        let own = self.to_cpu.take().or(failed);
+        if own.is_none() && !self.host.gave_up() {
+            return false;
+        }
+        if let Some(why) = &own {
+            // Only this view: close it on the GPU helper, which carries on for the others.
+            eprintln!(
+                "castwright-media: browser source {}: moving to the CPU helper: {why}",
+                self.id
+            );
+            if self.host.alive() {
+                let _ = self
+                    .host
+                    .send(&serde_json::json!({ "op": "close", "id": self.id }));
+            }
+        }
         self.close_gpu_link();
+        self.calibrating = None;
         self.host = self.cpu_host.take().expect("checked");
         eprintln!(
             "castwright-media: browser source {}: reopening on the CPU helper",
@@ -445,6 +478,113 @@ fn frame_path(id: &str) -> PathBuf {
     dir.join(format!("castwright-{}-{safe}", std::process::id()))
 }
 
+/// The calibration pattern a GPU-painted view shows first (castwright/castwright#431): 16-px
+/// cells, each a colour worked out from its place. The engine reads the copied frame back and
+/// checks every cell, so a buffer whose layout was read wrong — tiled memory read as rows,
+/// which scrambled the bench's Starting Soon into streaks — is caught before the source's own
+/// page is ever shown. A view that fails moves to the CPU helper.
+pub mod calibration {
+    /// A cell's side, in pixels.
+    pub const CELL: usize = 16;
+    /// How far a channel may be off and still match (rendering can round).
+    const TOLERANCE: u8 = 6;
+
+    /// The cell at column `cx`, row `cy`: red, green, blue. Neighbours always differ in every
+    /// channel, and the pattern repeats only far apart.
+    pub fn color(cx: usize, cy: usize) -> [u8; 3] {
+        [
+            ((cx * 37 + 11) % 256) as u8,
+            ((cy * 53 + 7) % 256) as u8,
+            (((cx + cy) * 29 + 3) % 256) as u8,
+        ]
+    }
+
+    /// The page: a canvas filling the view, cells drawn by a script that uses the same formula
+    /// as [`color`]. No background, so it reads as blank until it has drawn.
+    pub fn url() -> String {
+        let html = "<!doctype html><body style=\"margin:0;overflow:hidden\"><canvas id=c \
+                    style=\"display:block\"></canvas><script>var c=document.getElementById('c');\
+                    c.width=innerWidth;c.height=innerHeight;var g=c.getContext('2d');\
+                    for(var y=0;y*16<c.height;y++)for(var x=0;x*16<c.width;x++){g.fillStyle='rgb('+\
+                    ((x*37+11)%256)+','+((y*53+7)%256)+','+(((x+y)*29+3)%256)+')';\
+                    g.fillRect(x*16,y*16,16,16)}</script>";
+        let mut url = String::from("data:text/html,");
+        for b in html.bytes() {
+            if b.is_ascii_alphanumeric() {
+                url.push(b as char);
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
+        }
+        url
+    }
+
+    /// What a frame of the pattern says.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Verdict {
+        /// Not drawn yet (mostly transparent): wait for the next frame.
+        Blank,
+        /// Every cell, or near enough, is where and what it should be.
+        Matches,
+        /// The picture's wrong: what share of cells matched, and the first that didn't.
+        Wrong { matched: f32, example: String },
+    }
+
+    /// Check a `width`×`height` BGRA frame (rows `width × 4` bytes) against the pattern, at
+    /// each whole cell's centre.
+    pub fn check(bgra: &[u8], width: usize, height: usize) -> Verdict {
+        let (cols, rows) = (width / CELL, height / CELL);
+        if cols == 0 || rows == 0 || bgra.len() < width * height * 4 {
+            return Verdict::Blank;
+        }
+        let (mut matched, mut clear, mut example) = (0usize, 0usize, None);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let (x, y) = (cx * CELL + CELL / 2, cy * CELL + CELL / 2);
+                let at = (y * width + x) * 4;
+                let [b, g, r, a] = [bgra[at], bgra[at + 1], bgra[at + 2], bgra[at + 3]];
+                let [er, eg, eb] = color(cx, cy);
+                if a < 250 {
+                    clear += 1;
+                } else if r.abs_diff(er) <= TOLERANCE
+                    && g.abs_diff(eg) <= TOLERANCE
+                    && b.abs_diff(eb) <= TOLERANCE
+                {
+                    matched += 1;
+                } else if example.is_none() {
+                    example = Some(format!(
+                        "cell ({cx}, {cy}) is rgb({r}, {g}, {b}), not rgb({er}, {eg}, {eb})"
+                    ));
+                }
+            }
+        }
+        let cells = cols * rows;
+        if clear * 10 > cells {
+            return Verdict::Blank;
+        }
+        if matched * 100 >= cells * 95 {
+            Verdict::Matches
+        } else {
+            Verdict::Wrong {
+                matched: matched as f32 / cells as f32,
+                example: example.unwrap_or_default(),
+            }
+        }
+    }
+
+    /// The pattern as the view would paint it, BGRA, for tests.
+    pub fn render(width: usize, height: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let [r, g, b] = color(x / CELL, y / CELL);
+                out.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        out
+    }
+}
+
 /// A fresh path for a view's GPU frame socket: short, as socket paths must be, and never
 /// reused within the engine.
 #[cfg(unix)]
@@ -471,7 +611,30 @@ pub trait GpuFrameSink: Send + Sync {
     ) -> castwright_core::browser_gpu::AckStatus;
     /// The view (re)started: frames from before are stale.
     fn reset(&self) {}
+    /// The view is about to show the [`calibration`] pattern: check its frames against it,
+    /// and show none of them.
+    fn calibrate(&self) {}
+    /// How the calibration went. A sink that doesn't check passes everything.
+    fn calibration(&self) -> Calibration {
+        Calibration::Passed
+    }
+    /// The helper connected (again): a reopened view's frames follow.
+    fn connected(&self) {}
 }
+
+/// Where a GPU-painted view's calibration has got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Calibration {
+    /// Waiting for a frame of the pattern.
+    Waiting,
+    /// The pattern came through right: the view's own page can follow.
+    Passed,
+    /// It didn't: the view belongs on the CPU helper.
+    Failed(String),
+}
+
+/// How long a GPU view's calibration may take before it gives up and paints on the CPU.
+pub const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 mod gpu_link {
@@ -558,14 +721,26 @@ mod gpu_link {
                     continue;
                 }
             };
-            let rx = match GpuReceiver::new(sock, POLL) {
+            let mut rx = match GpuReceiver::new(sock, POLL) {
                 Ok(rx) => rx,
                 Err(e) => {
                     eprintln!("castwright-media: GPU frame socket: {e}");
                     continue;
                 }
             };
+            sink.connected();
             while !stop.load(Ordering::Relaxed) {
+                // A reopened view connects afresh while the old one may not have let go yet
+                // (CEF closes a browser in its own time): the newest connection wins.
+                if let Ok((sock, _)) = listener.accept() {
+                    match GpuReceiver::new(sock, POLL) {
+                        Ok(newer) => {
+                            rx = newer;
+                            sink.connected();
+                        }
+                        Err(e) => eprintln!("castwright-media: GPU frame socket: {e}"),
+                    }
+                }
                 match rx.recv() {
                     Ok(Received::Frame(f, fd)) => {
                         // A copy that panics (a wgpu validation error, say) refuses GPU
@@ -610,8 +785,18 @@ impl Unit for BrowserUnit {
             "width": self.width, "height": self.height, "fps": self.fps,
             "shm": self.shm,
         });
+        self.calibrating = None;
         if let Some(gpu) = self.open_gpu_link()? {
             open["gpu"] = serde_json::json!(gpu);
+            // The calibration pattern first, at the view's size; the page once it checks out.
+            #[cfg(unix)]
+            if let Some(sink) = &self.gpu_sink {
+                sink.calibrate();
+                let mut pattern = open.clone();
+                pattern["url"] = serde_json::json!(calibration::url());
+                self.calibrating = Some((Instant::now(), open));
+                open = pattern;
+            }
         }
         self.host.send(&open)?;
         self.opened = Some(url);
@@ -650,6 +835,42 @@ impl Unit for BrowserUnit {
         }
         if !alive {
             return UnitHealth::Failed("browser helper exited".into());
+        }
+        #[cfg(unix)]
+        if let Some((since, _)) = &self.calibrating {
+            let state = self
+                .gpu_sink
+                .as_ref()
+                .map_or(Calibration::Passed, |s| s.calibration());
+            match state {
+                Calibration::Passed => {
+                    // Now the page itself, in the same view on the same socket.
+                    let (_, open) = self.calibrating.take().expect("checked");
+                    if let Err(e) = self.host.send(&open) {
+                        return UnitHealth::Failed(e);
+                    }
+                    self.started = Some(Instant::now());
+                    self.reader = None;
+                    return UnitHealth::Starting;
+                }
+                Calibration::Waiting if since.elapsed() < CALIBRATION_TIMEOUT => {
+                    return UnitHealth::Starting;
+                }
+                Calibration::Waiting => {
+                    self.to_cpu = Some(format!(
+                        "no frame of the calibration pattern in {} s",
+                        CALIBRATION_TIMEOUT.as_secs()
+                    ));
+                }
+                // Moves below, at the next look.
+                Calibration::Failed(_) => {}
+            }
+            if self.leave_gpu_if_given_up() {
+                return match self.start() {
+                    Ok(()) => UnitHealth::Starting,
+                    Err(e) => UnitHealth::Failed(e),
+                };
+            }
         }
         if plugin_url::is_plugin_url(&self.url) {
             // The plugin went away, or came back somewhere else: fail, and the restart
@@ -743,6 +964,148 @@ mod tests {
         assert!(gpu_unavailable_in(true, None, None).is_some());
         assert!(gpu_unavailable_in(true, None, Some(" ")).is_some());
         assert!(gpu_unavailable_in(false, None, Some(":0")).is_some());
+    }
+
+    /// `pic` stored the way AMD's swizzled layouts roughly store it: `b`×`b` blocks one after
+    /// another, each in Z (Morton) order (x and y address bits interleaved, as in the 256-byte
+    /// micro blocks and 64 KiB blocks of the standard swizzles), then read back as plain rows —
+    /// what the bench's GPU path did. Sides must be multiples of `b`, a power of two.
+    fn swizzled_read_as_rows(pic: &[u8], w: usize, h: usize, b: usize) -> Vec<u8> {
+        let bits = b.trailing_zeros();
+        let mut out = Vec::with_capacity(pic.len());
+        for by in (0..h).step_by(b) {
+            for bx in (0..w).step_by(b) {
+                for m in 0..b * b {
+                    let (mut x, mut y) = (0, 0);
+                    for k in 0..bits {
+                        x |= ((m >> (2 * k)) & 1) << k;
+                        y |= ((m >> (2 * k + 1)) & 1) << k;
+                    }
+                    let at = ((by + y) * w + bx + x) * 4;
+                    out.extend_from_slice(&pic[at..at + 4]);
+                }
+            }
+        }
+        out
+    }
+
+    /// `pic` stored as `t`×`t` tiles, each tile's rows together, then read back as rows.
+    fn tiled_read_as_rows(pic: &[u8], w: usize, h: usize, t: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pic.len());
+        for ty in (0..h).step_by(t) {
+            for tx in (0..w).step_by(t) {
+                for y in ty..ty + t {
+                    let at = (y * w + tx) * 4;
+                    out.extend_from_slice(&pic[at..at + t * 4]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_pattern_read_right_matches_at_every_size_the_bench_uses() {
+        for (w, h) in [(1920, 1080), (800, 600), (450, 700), (400, 200), (600, 90)] {
+            let pic = calibration::render(w, h);
+            assert_eq!(
+                calibration::check(&pic, w, h),
+                calibration::Verdict::Matches,
+                "{w}×{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pattern_survives_rounding() {
+        let (w, h) = (400, 200);
+        let mut pic = calibration::render(w, h);
+        for (i, v) in pic.iter_mut().enumerate() {
+            if i % 4 != 3 {
+                *v = v.saturating_add((i % 5) as u8); // off by up to 4
+            }
+        }
+        assert_eq!(
+            calibration::check(&pic, w, h),
+            calibration::Verdict::Matches
+        );
+    }
+
+    #[test]
+    fn a_swizzled_buffer_read_as_rows_never_matches() {
+        let (w, h) = (1920, 1024);
+        let pic = calibration::render(w, h);
+        for b in [8, 16, 32, 64, 128] {
+            let wrong = swizzled_read_as_rows(&pic, w, h, b);
+            let v = calibration::check(&wrong, w, h);
+            assert!(
+                matches!(v, calibration::Verdict::Wrong { matched, .. } if matched < 0.5),
+                "{b}×{b} blocks: {v:?}"
+            );
+        }
+        for t in [8, 16, 64] {
+            let wrong = tiled_read_as_rows(&pic, w, h, t);
+            assert!(
+                matches!(
+                    calibration::check(&wrong, w, h),
+                    calibration::Verdict::Wrong { .. }
+                ),
+                "{t}×{t} tiles"
+            );
+        }
+        // A small view too: CEF's 400×200 buffer is 512 wide; read at the wrong pitch.
+        let (w, h) = (512, 256);
+        let pic = calibration::render(w, h);
+        let wrong = swizzled_read_as_rows(&pic, w, h, 8);
+        assert!(matches!(
+            calibration::check(&wrong, w, h),
+            calibration::Verdict::Wrong { .. }
+        ));
+    }
+
+    #[test]
+    fn an_undrawn_pattern_is_waited_for_not_judged() {
+        let (w, h) = (400, 200);
+        assert_eq!(
+            calibration::check(&vec![0; w * h * 4], w, h),
+            calibration::Verdict::Blank
+        );
+        // Half drawn.
+        let mut pic = calibration::render(w, h);
+        pic[w * h * 2..].fill(0);
+        assert_eq!(calibration::check(&pic, w, h), calibration::Verdict::Blank);
+        assert_eq!(calibration::check(&[], 8, 8), calibration::Verdict::Blank);
+    }
+
+    #[test]
+    fn the_pattern_page_is_a_data_url_with_the_same_formula() {
+        let url = calibration::url();
+        assert!(url.starts_with("data:text/html,"));
+        assert!(
+            !url[15..].contains(['<', '>', ' ', '"', '#', '\'']),
+            "all escaped"
+        );
+        // The script's numbers are [`calibration::color`]'s.
+        let decoded: String = {
+            let b = &url.as_bytes()[15..];
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' {
+                    out.push(
+                        u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap(), 16)
+                            .unwrap(),
+                    );
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        };
+        for part in ["x*37+11", "y*53+7", "(x+y)*29+3", "y*16", "x*16"] {
+            assert!(decoded.contains(part), "{part}");
+        }
     }
 
     #[cfg(unix)]

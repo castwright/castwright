@@ -14,6 +14,12 @@
 //! frame. Frames are only refused — which sends the helper back to the CPU — when the GPU
 //! can't take them at all (no DMA-BUF import, a format or layout it can't read) or when a view
 //! has gone [`GIVE_UP_AFTER`] without a single good copy while frames kept failing.
+//!
+//! Before a view shows its page it shows the [`crate::browser::calibration`] pattern, and the
+//! feed checks the copy of it cell by cell (never showing it). A buffer layout read wrong —
+//! CEF's implicit-modifier buffers are tiled on radeonsi, and were first read as linear rows —
+//! fails that check, and the view moves to the CPU helper before a wrong frame reaches the
+//! program.
 
 // DMA-BUF imports are Linux's: elsewhere every frame is refused and the copying parts sit
 // unused.
@@ -31,11 +37,15 @@ use crate::browser::GpuFrameSink;
 /// Where the running compositor lends out its GPU. Empty while it isn't running.
 pub type CopierSlot = Mutex<Option<Arc<FrameCopier>>>;
 
-/// How long a copy may take on the GPU before the frame is dropped. The helper gives up
-/// waiting at [`wire::ACK_TIMEOUT`] anyway.
-const COPY_TIMEOUT: Duration = Duration::from_millis(80);
-/// How long to wait for CEF's own writes to the buffer to land before copying it.
-const WRITE_FENCE_TIMEOUT: Duration = Duration::from_millis(15);
+/// The engine's share of a frame's time: waiting for CEF's writes, importing, and copying
+/// together. The helper gives up waiting at [`wire::ACK_TIMEOUT`] (100 ms) anyway.
+const FRAME_BUDGET: Duration = Duration::from_millis(90);
+/// The most of [`FRAME_BUDGET`] spent waiting for CEF's own writes to the buffer to land. At
+/// 15 ms, three of the bench's 1080p frames were dropped in a round on its busy GFX ring;
+/// whatever this leaves is the copy's.
+const WRITE_FENCE_TIMEOUT: Duration = Duration::from_millis(45);
+/// The copy gets at least this, however long the fence took.
+const MIN_COPY_TIME: Duration = Duration::from_millis(10);
 /// A view that has gone this long without a good copy, with at least [`GIVE_UP_FAILURES`]
 /// failures meanwhile, has its frames refused: the GPU path isn't working for it.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(5);
@@ -156,6 +166,20 @@ struct Work {
     said: std::collections::BTreeSet<&'static str>,
     /// Whether CEF not reusing its buffers has been logged.
     churn_said: bool,
+    /// Whether the view is showing the calibration pattern, and how it went.
+    calib: Calib,
+}
+
+/// The calibration step ([`crate::browser::calibration`]) as the feed sees it.
+#[derive(Debug, Clone, PartialEq)]
+enum Calib {
+    /// Not calibrating: frames are the page, and shown.
+    Off,
+    /// Checking each frame against the pattern; none shown.
+    Waiting,
+    /// The pattern checked out; frames are still the pattern's until the page's view connects.
+    Passed,
+    Failed(String),
 }
 
 impl Default for Work {
@@ -169,6 +193,7 @@ impl Default for Work {
             since: None,
             said: Default::default(),
             churn_said: false,
+            calib: Calib::Off,
         }
     }
 }
@@ -210,6 +235,40 @@ impl GpuFeed {
         Some((tex.width(), tex.height(), px))
     }
 
+    /// Check the frame just copied against the calibration pattern.
+    fn check_calibration(&self, w: &mut Work, copier: &FrameCopier) {
+        use crate::browser::calibration::{self, Verdict};
+        let Some(t) = w.texture.clone() else { return };
+        let px = match copier.read_bgra(&t) {
+            Ok(px) => px,
+            Err(e) => {
+                w.calib = Calib::Failed(format!("couldn't read the calibration frame back: {e}"));
+                return;
+            }
+        };
+        let id = &self.id;
+        match calibration::check(&px, t.width() as usize, t.height() as usize) {
+            Verdict::Blank => {}
+            Verdict::Matches => {
+                eprintln!(
+                    "castwright-media: browser source {id}: GPU picture checks out against the calibration pattern ({}×{})",
+                    t.width(),
+                    t.height()
+                );
+                w.calib = Calib::Passed;
+            }
+            Verdict::Wrong { matched, example } => {
+                let why = format!(
+                    "the GPU picture is WRONG: {:.0}% of the calibration pattern matched ({example}); \
+                     the buffer's layout was read wrong",
+                    matched * 100.0
+                );
+                eprintln!("castwright-media: browser source {id}: {why}; moving it to the CPU");
+                w.calib = Calib::Failed(why);
+            }
+        }
+    }
+
     /// Import (once per CEF buffer) and copy one frame into the view's own texture.
     #[cfg(target_os = "linux")]
     fn copy(
@@ -219,11 +278,20 @@ impl GpuFeed {
         f: &GpuFrame,
         fd: BorrowedFd<'_>,
     ) -> Result<(), String> {
-        use castwright_compositor::dmabuf::{self, Plane};
+        use castwright_compositor::dmabuf::{self, BgraLayout, Plane};
+        let started = Instant::now();
+        let layout = match wire::buffer_layout(f.modifier) {
+            Some(wire::BufferLayout::Linear) => BgraLayout::Linear,
+            Some(wire::BufferLayout::Implicit) => BgraLayout::Implicit,
+            None => return Err(format!("modifier {:#x}", f.modifier)),
+        };
         // CEF has normally finished drawing by the time it calls back; this only catches a
-        // buffer still being written, and never waits long.
+        // buffer still being written.
         if !dmabuf::wait_written(fd, WRITE_FENCE_TIMEOUT) {
-            return Err("CEF's write fence didn't signal in time".into());
+            return Err(format!(
+                "CEF's write fence didn't signal within {} ms",
+                WRITE_FENCE_TIMEOUT.as_millis()
+            ));
         }
         let (dev, ino) = dmabuf::identity(fd).map_err(|e| e.to_string())?;
         let key = BufferKey {
@@ -239,14 +307,22 @@ impl GpuFeed {
             offset: u64::from(f.offset),
             stride: u64::from(f.stride),
         };
+        // The size CEF allocated: its own word for it, or what the stride says.
+        let allocated = (
+            f.coded_width.max(f.stride / 4),
+            f.coded_height.max(f.height),
+        );
         let src = w
             .imported
             .get_or_import(key, || {
-                copier.import_bgra_dmabuf(fd, f.width, f.height, plane)
+                copier.import_bgra_dmabuf(fd, f.width, f.height, allocated, plane, layout)
             })
             .map_err(|e| e.to_string())?;
         let mut texture = w.texture.take();
-        let r = copier.copy_bgra(src, &mut texture, COPY_TIMEOUT);
+        let left = FRAME_BUDGET
+            .saturating_sub(started.elapsed())
+            .max(MIN_COPY_TIME);
+        let r = copier.copy_bgra(src, &mut texture, left);
         w.texture = texture;
         if r.is_err() {
             w.imported.remove(&key);
@@ -285,8 +361,14 @@ impl GpuFrameSink for GpuFeed {
         if f.fourcc != wire::DRM_FORMAT_ARGB8888 {
             return refuse(&mut w, "a pixel format other than BGRA");
         }
-        if wire::import_modifier(f.modifier).is_none() {
-            return refuse(&mut w, "a tiled or compressed buffer (only linear imports)");
+        if wire::buffer_layout(f.modifier).is_none() {
+            return refuse(
+                &mut w,
+                "an explicitly tiled or compressed buffer (only linear and implicit import)",
+            );
+        }
+        if matches!(w.calib, Calib::Failed(_)) {
+            return AckStatus::Dropped; // on its way to the CPU helper
         }
         if !w.copier.as_ref().is_some_and(|c| Arc::ptr_eq(c, &copier)) {
             // A new compositor, on a new device: start over on it.
@@ -320,6 +402,16 @@ impl GpuFrameSink for GpuFeed {
                         "castwright-media: browser source {id}: {} imports for {} GPU frames; CEF isn't reusing its buffers",
                         w.imported.imports, w.frames
                     );
+                }
+                // The pattern is checked, never shown; nor is anything before the page's own
+                // view connects.
+                match w.calib {
+                    Calib::Off => {}
+                    Calib::Waiting => {
+                        self.check_calibration(&mut w, &copier);
+                        return AckStatus::Copied;
+                    }
+                    Calib::Passed | Calib::Failed(_) => return AckStatus::Copied,
                 }
                 let t = w.texture.clone().expect("a copy makes the texture");
                 *self.latest.lock().unwrap() = Some((copier, t, w.frames));
@@ -361,7 +453,29 @@ impl GpuFrameSink for GpuFeed {
         w.frames = 0;
         w.said.clear();
         w.churn_said = false;
+        w.calib = Calib::Off;
         *self.latest.lock().unwrap() = None;
+    }
+
+    fn calibrate(&self) {
+        self.work.lock().unwrap().calib = Calib::Waiting;
+    }
+
+    fn calibration(&self) -> crate::browser::Calibration {
+        use crate::browser::Calibration;
+        match &self.work.lock().unwrap().calib {
+            Calib::Off | Calib::Passed => Calibration::Passed,
+            Calib::Waiting => Calibration::Waiting,
+            Calib::Failed(why) => Calibration::Failed(why.clone()),
+        }
+    }
+
+    fn connected(&self) {
+        // After a passed calibration, the next connection is the page's own view.
+        let mut w = self.work.lock().unwrap();
+        if w.calib == Calib::Passed {
+            w.calib = Calib::Off;
+        }
     }
 }
 
@@ -517,6 +631,61 @@ mod tests {
         assert!(!give_up(5, t0, t0 + Duration::from_secs(60)));
         // Failing for seconds on end, no good copy: refused.
         assert!(give_up(GIVE_UP_FAILURES, t0, t0 + GIVE_UP_AFTER));
+    }
+
+    #[test]
+    fn the_pattern_is_checked_never_shown_and_a_wrong_one_moves_the_source() {
+        use crate::browser::{Calibration, GpuFrameSink, calibration};
+        let Some(gpu) = gpu() else { return };
+        let copier = Arc::new(gpu.frame_copier());
+        let (w, h) = (256u32, 128u32);
+        let feed = GpuFeed::new("test", Arc::default());
+        let copied = |pic: &[u8]| {
+            let src = copier.source_from_bgra(w, h, pic).unwrap();
+            let mut tex = None;
+            copier
+                .copy_bgra(&src, &mut tex, Duration::from_secs(5))
+                .unwrap();
+            Work {
+                texture: tex,
+                frames: 1,
+                calib: Calib::Waiting,
+                ..Default::default()
+            }
+        };
+        // Not drawn yet: keep waiting.
+        let mut blank = copied(&vec![0; (w * h * 4) as usize]);
+        feed.check_calibration(&mut blank, &copier);
+        assert_eq!(blank.calib, Calib::Waiting);
+        // Drawn right: passed.
+        let pattern = calibration::render(w as usize, h as usize);
+        let mut right = copied(&pattern);
+        feed.check_calibration(&mut right, &copier);
+        assert_eq!(right.calib, Calib::Passed);
+        // Read as rows from a tiled buffer: failed, and the source asks for the CPU.
+        let mut wrong = pattern.clone();
+        for (i, chunk) in wrong.chunks_mut(64 * 4).enumerate() {
+            chunk.rotate_left((i % 7) * 4 * 8); // rows out of place, as a misread layout puts them
+        }
+        let mut bad = copied(&wrong);
+        feed.check_calibration(&mut bad, &copier);
+        assert!(matches!(bad.calib, Calib::Failed(_)), "{:?}", bad.calib);
+        // What the unit sees, through the sink.
+        feed.calibrate();
+        assert_eq!(feed.calibration(), Calibration::Waiting);
+        *feed.work.lock().unwrap() = Work {
+            calib: Calib::Passed,
+            ..Default::default()
+        };
+        assert_eq!(feed.calibration(), Calibration::Passed);
+        feed.connected();
+        assert_eq!(
+            feed.work.lock().unwrap().calib,
+            Calib::Off,
+            "the page's view is shown"
+        );
+        // Nothing was ever published as the source's frame.
+        assert!(feed.still().is_none());
     }
 
     #[test]
