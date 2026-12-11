@@ -1269,8 +1269,37 @@ fn media_context() -> &'static castwright_media::Context {
         info!(path = %path.display(), "window-capture restore tokens");
         let ctx = castwright_media::Context::detect();
         info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), source_va = castwright_media::source_caps(ctx.caps).va, compositor_va = castwright_media::compositor_va(ctx.caps), "media");
-        castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
+        castwright_media::Context {
+            tokens: Arc::new(Tokens(FileTokenStore::open(path))),
+            browser: Arc::new(browser_host()),
+            ..ctx
+        }
     })
+}
+
+/// The browser helper every browser source shares. `CASTWRIGHT_BROWSER_GPU=1` (Linux) has it
+/// paint on the GPU and hand frames over as DMA-BUFs (castwright/castwright#431); it falls
+/// back to shared memory on its own. Off, browser sources run exactly as before.
+#[cfg(media)]
+fn browser_host() -> castwright_media::browser::BrowserHost {
+    use castwright_media::browser::{self, BrowserHost};
+    let mut gpu = browser::gpu_asked();
+    if gpu {
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        if display.is_empty() {
+            gpu = false;
+            warn!(
+                "CASTWRIGHT_BROWSER_GPU=1, but DISPLAY isn't set: browser sources paint on the CPU (GPU paint goes through X11)"
+            );
+        } else {
+            info!(
+                display = %display,
+                xauthority = %std::env::var("XAUTHORITY").unwrap_or_default(),
+                "browser sources paint on the GPU (CASTWRIGHT_BROWSER_GPU=1), falling back to the CPU on their own"
+            );
+        }
+    }
+    BrowserHost::new(BrowserHost::default_program()).with_gpu(gpu)
 }
 
 /// `#rrggbb` as 0–1 RGB.

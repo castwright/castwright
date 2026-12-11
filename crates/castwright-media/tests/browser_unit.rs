@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The browser unit and helper lifecycle against a fake helper that speaks the same protocol.
 //! The fake is this test binary re-run with `CW_FAKE_BROWSER_HELPER=1`, so no CEF is needed.
+//! In GPU mode (castwright/castwright#431) the fake sends its frames over the view's GPU socket
+//! the way the real helper does, a file standing in for the DMA-BUF.
 
 use std::io::BufRead;
 use std::sync::Arc;
@@ -12,12 +14,32 @@ use castwright_core::plugin_url::BaseUrls;
 use castwright_core::unit::{Unit, UnitHealth};
 use castwright_media::browser::{BrowserHost, BrowserUnit};
 
-/// Run as the fake helper: on `open`, write a 30 fps test pattern into the frame file.
+/// One view of the fake helper: its frame file, and its GPU link in GPU mode.
+struct FakeView {
+    id: String,
+    writer: FrameWriter,
+    width: u32,
+    height: u32,
+    #[cfg(unix)]
+    gpu: Option<castwright_core::browser_gpu::GpuSender>,
+}
+
+/// Run as the fake helper: on `open`, write a 30 fps test pattern into the frame file, or in
+/// GPU mode send it over the view's GPU socket.
 #[test]
 fn fake_helper_entry() {
     if std::env::var("CW_FAKE_BROWSER_HELPER").is_err() {
         return;
     }
+    let gpu_mode = std::env::var("CASTWRIGHT_BROWSER_GPU").as_deref() == Ok("1");
+    // The "DMA-BUF" every GPU frame hands over.
+    #[cfg(unix)]
+    let buffer = {
+        let path = std::env::temp_dir().join(format!("cw-fake-dmabuf-{}", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        f
+    };
     let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -26,7 +48,7 @@ fn fake_helper_entry() {
             }
         }
     });
-    let mut views: Vec<(String, FrameWriter, u32, u32)> = vec![];
+    let mut views: Vec<FakeView> = vec![];
     let mut frame = 0u8;
     loop {
         loop {
@@ -42,15 +64,24 @@ fn fake_helper_entry() {
                         format!("{}.url", path.display()),
                         cmd["url"].as_str().unwrap_or_default(),
                     );
-                    views.push((
-                        cmd["id"].as_str().unwrap().into(),
-                        FrameWriter::create(&path, w, h).unwrap(),
-                        w,
-                        h,
-                    ));
+                    #[cfg(unix)]
+                    let gpu = cmd["gpu"].as_str().filter(|_| gpu_mode).map(|p| {
+                        castwright_core::browser_gpu::GpuSender::connect(std::path::Path::new(p))
+                            .unwrap()
+                    });
+                    #[cfg(not(unix))]
+                    let _ = gpu_mode;
+                    views.push(FakeView {
+                        id: cmd["id"].as_str().unwrap().into(),
+                        writer: FrameWriter::create(&path, w, h).unwrap(),
+                        width: w,
+                        height: h,
+                        #[cfg(unix)]
+                        gpu,
+                    });
                 }
                 Ok(cmd) if cmd["op"] == "close" => {
-                    views.retain(|v| v.0 != cmd["id"].as_str().unwrap())
+                    views.retain(|v| v.id != cmd["id"].as_str().unwrap())
                 }
                 Ok(_) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -58,9 +89,31 @@ fn fake_helper_entry() {
             }
         }
         frame = frame.wrapping_add(1);
-        for (_, w, width, height) in &mut views {
-            let buf = vec![frame; (*width * *height * 4) as usize];
-            w.write(&buf, *width, *height, *width as usize * 4);
+        for v in &mut views {
+            #[cfg(unix)]
+            if let Some(gpu) = &mut v.gpu {
+                use castwright_core::browser_gpu::{self as g, AckStatus, GpuFrame};
+                use std::os::fd::AsFd;
+                let f = GpuFrame {
+                    width: v.width,
+                    height: v.height,
+                    stride: v.width * 4,
+                    size: u64::from(v.width * v.height * 4),
+                    modifier: g::MOD_INVALID,
+                    fourcc: g::DRM_FORMAT_ARGB8888,
+                    ..Default::default()
+                };
+                match gpu.send(f, buffer.as_fd(), g::ACK_TIMEOUT) {
+                    Ok(Some(AckStatus::Refused)) => std::process::exit(g::FALLBACK_EXIT.into()),
+                    Ok(_) => {}
+                    Err(_) => v.gpu = None,
+                }
+                v.writer.beat();
+                continue;
+            }
+            let buf = vec![frame; (v.width * v.height * 4) as usize];
+            v.writer
+                .write(&buf, v.width, v.height, v.width as usize * 4);
         }
         sleep(Duration::from_millis(33));
     }
@@ -353,4 +406,85 @@ fn a_plugin_going_down_fails_only_its_own_source() {
         settle(&mut cam, 1, |_| false),
         UnitHealth::Live { .. }
     ));
+}
+
+/// Takes GPU frames the way the engine's copier would, or refuses them all.
+#[cfg(unix)]
+#[derive(Default)]
+struct Sink {
+    refuse: bool,
+    frames: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(unix)]
+impl castwright_media::browser::GpuFrameSink for Sink {
+    fn frame(
+        &self,
+        f: &castwright_core::browser_gpu::GpuFrame,
+        _fd: std::os::fd::BorrowedFd<'_>,
+    ) -> castwright_core::browser_gpu::AckStatus {
+        use castwright_core::browser_gpu::AckStatus;
+        assert_eq!((f.width, f.height, f.stride), (32, 16, 128));
+        self.frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.refuse {
+            AckStatus::Refused
+        } else {
+            AckStatus::Copied
+        }
+    }
+}
+
+#[cfg(unix)]
+fn gpu_host() -> Arc<BrowserHost> {
+    let host = Arc::into_inner(host()).unwrap();
+    Arc::new(host.with_gpu(true))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gpu_view_goes_live_on_frames_over_its_socket() {
+    let host = gpu_host();
+    let sink = Arc::new(Sink::default());
+    let mut u = BrowserUnit::new("gpu-page", "about:blank", 32, 16, 30, host.clone())
+        .with_gpu(sink.clone());
+    u.start().unwrap();
+    let h = settle(
+        &mut u,
+        10,
+        |h| matches!(h, UnitHealth::Live { fps: Some(f) } if *f >= MIN_FPS),
+    );
+    assert!(
+        matches!(h, UnitHealth::Live { fps: Some(f) } if f >= MIN_FPS),
+        "{h:?}"
+    );
+    assert!(sink.frames.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    // Nothing went through shared memory: the frames all came over the socket.
+    let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
+    assert_eq!(r.seq(), 0);
+    assert!(host.gpu());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_gpu_frame_restarts_the_helper_on_the_cpu() {
+    let host = gpu_host();
+    let sink = Arc::new(Sink {
+        refuse: true,
+        ..Default::default()
+    });
+    let mut u = BrowserUnit::new("gpu-refused", "about:blank", 32, 16, 30, host.clone())
+        .with_gpu(sink.clone());
+    u.start().unwrap();
+    let h = settle(&mut u, 10, |h| matches!(h, UnitHealth::Failed(_)));
+    assert_eq!(h, UnitHealth::Failed("browser helper exited".into()));
+    // What the supervisor does next: the restart brings the helper back on the CPU.
+    u.stop();
+    u.start().unwrap();
+    assert!(!host.gpu(), "the host paints on the CPU from now on");
+    let h = settle(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+    let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
+    assert!(r.seq() > 0, "frames through shared memory");
+    assert_eq!(sink.frames.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

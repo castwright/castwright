@@ -371,29 +371,51 @@ fn upload(comp: &Compositor, src: FrameSource) -> Option<SourceTexture> {
             upload_system(comp, &mut t, &buf, &caps).ok()?;
             t
         }
-        FrameSource::Shm(path) => {
-            let r = FrameReader::open(&path).ok()?;
-            if r.seq() == 0 || r.heartbeat_age_ms() > 2000 {
-                return None; // nothing drawn yet, or the browser host is gone
+        FrameSource::Shm(path) => upload_shm(comp, &path),
+        // A GPU-painted view: its frame read back from the program's GPU (this still renders
+        // on a GPU of its own), or its frame file while its helper paints on the CPU.
+        #[cfg(unix)]
+        FrameSource::BrowserGpu { shm, feed } => match feed.still() {
+            Some((w, h, pixels)) => {
+                let mut t = None;
+                comp.upload(
+                    &mut t,
+                    w,
+                    h,
+                    Pixels::Bgra {
+                        data: &pixels,
+                        stride: w * 4,
+                    },
+                )
+                .ok()?;
+                t
             }
-            let mut pixels = Vec::new();
-            if !(0..3).any(|_| r.read(&mut pixels).is_some()) {
-                return None;
-            }
-            let mut t = None;
-            comp.upload(
-                &mut t,
-                r.width,
-                r.height,
-                Pixels::Bgra {
-                    data: &pixels,
-                    stride: r.width * 4,
-                },
-            )
-            .ok()?;
-            t
-        }
+            None => upload_shm(comp, &shm),
+        },
     }
+}
+
+fn upload_shm(comp: &Compositor, path: &std::path::Path) -> Option<SourceTexture> {
+    let r = FrameReader::open(path).ok()?;
+    if r.seq() == 0 || r.heartbeat_age_ms() > 2000 {
+        return None; // nothing drawn yet, or the browser host is gone
+    }
+    let mut pixels = Vec::new();
+    if !(0..3).any(|_| r.read(&mut pixels).is_some()) {
+        return None;
+    }
+    let mut t = None;
+    comp.upload(
+        &mut t,
+        r.width,
+        r.height,
+        Pixels::Bgra {
+            data: &pixels,
+            stride: r.width * 4,
+        },
+    )
+    .ok()?;
+    t
 }
 
 #[cfg(test)]

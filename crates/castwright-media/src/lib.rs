@@ -10,6 +10,8 @@ use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color}
 
 pub mod audio_devices;
 pub mod browser;
+#[cfg(all(feature = "gst", unix))]
+pub mod browser_gpu;
 #[cfg(feature = "gst")]
 pub mod compositor;
 pub mod drift;
@@ -734,6 +736,21 @@ pub fn source_unit_in(
                 ctx.browser.clone(),
             )
             .with_plugin_urls(ctx.plugin_urls.clone());
+            // Painted on the GPU when the host is (castwright/castwright#431); otherwise
+            // exactly the shared-memory path.
+            #[cfg(unix)]
+            if ctx.browser.gpu() {
+                let feed = std::sync::Arc::new(browser_gpu::GpuFeed::new(ctx.frames.copier()));
+                let unit = unit.with_gpu(feed.clone());
+                ctx.frames.insert(
+                    source.id.as_str(),
+                    frames::FrameSource::BrowserGpu {
+                        shm: unit.frame_path().into(),
+                        feed,
+                    },
+                );
+                return Some(Box::new(unit));
+            }
             ctx.frames.insert(
                 source.id.as_str(),
                 frames::FrameSource::Shm(unit.frame_path().into()),
