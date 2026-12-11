@@ -10,7 +10,7 @@
 //! A POST sets the values on the camera right away; nothing restarts. With `save` (the
 //! default) it's also an edit: saved on the source, undoable, and applied again each time
 //! the camera starts. `"save": false` is for a slider being dragged: the camera follows, and
-//! the release saves.
+//! the release saves. Buttons (`pan_tilt_reset`) act once and are never saved.
 //!
 //! Every value must name one of the camera's controls and be a value it takes, or nothing
 //! is set (400). Values the camera can't take right now, like a manual exposure while
@@ -99,7 +99,7 @@ impl AppState {
         if p.save {
             let mut next = source.clone();
             if let castwright_core::model::SourceKind::V4l2 { controls, .. } = &mut next.kind {
-                controls.extend(p.values);
+                controls.extend(device_controls::savable(&applied.controls, &p.values));
                 saved = controls.clone();
             }
             if next != source {

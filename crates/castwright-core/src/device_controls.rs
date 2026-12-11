@@ -133,6 +133,20 @@ pub fn check(controls: &[Control], values: &BTreeMap<String, i64>) -> Result<(),
     Ok(())
 }
 
+/// The values worth keeping on the source: all but buttons, which act once when pressed and
+/// would act again on every start if kept.
+pub fn savable(controls: &[Control], values: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    values
+        .iter()
+        .filter(|(id, _)| {
+            !controls
+                .iter()
+                .any(|c| &c.id == *id && c.kind == ControlKind::Button)
+        })
+        .map(|(id, v)| (id.clone(), *v))
+        .collect()
+}
+
 /// Values to set, in order: (control, value).
 pub type Settings = Vec<(String, i64)>;
 
@@ -291,6 +305,20 @@ mod tests {
         assert_eq!(c[0].value, None);
         assert!(c[1].read_only);
         assert!(c[1].check(250).is_err());
+    }
+
+    #[test]
+    fn buttons_are_never_kept() {
+        let c = parse_v4l2_ctl(
+            "Camera Controls\n\
+             pan_tilt_reset 0x009a0906 (button) : value=0 flags=write-only, execute-on-write\n\
+             zoom_absolute 0x009a090d (int) : min=100 max=150 step=1 default=100 value=113\n",
+        );
+        let v = BTreeMap::from([("pan_tilt_reset".into(), 1), ("zoom_absolute".into(), 120)]);
+        assert_eq!(
+            savable(&c, &v),
+            BTreeMap::from([("zoom_absolute".into(), 120)])
+        );
     }
 
     #[test]
