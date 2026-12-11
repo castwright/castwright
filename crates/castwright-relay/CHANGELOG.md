@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.27](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.26...castwright-relay-v0.1.27) (2026-12-11)
+
+
+### Features
+
+* **relay:** Patreon pledges into stream events ([#434](https://github.com/castwright/castwright/issues/434)) ([0024b9d](https://github.com/castwright/castwright/commit/0024b9d3194b98aceb1f20368c54d710aec430ed))
+* **relay:** Patreon pledges into stream events ([#434](https://github.com/castwright/castwright/issues/434)) ([1c28464](https://github.com/castwright/castwright/commit/1c2846460ee8845144d75f2112a0dbae6d6862f3))
+
 ## [0.1.26](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.25...castwright-relay-v0.1.26) (2026-12-09)
 
 
