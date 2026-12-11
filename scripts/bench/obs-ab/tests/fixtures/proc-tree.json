@@ -1,0 +1,19 @@
+{
+ "_about": "A fake /proc for the renderer lookup: OBS with CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv), a second OBS's renderer that isn't ours, and a Castwright engine whose browser helper's renderer runs as /proc/self/exe.",
+ "procs": [
+  {"pid": 1, "ppid": 0, "comm": "systemd", "argv": ["/sbin/init"]},
+  {"pid": 100, "ppid": 1, "comm": "obs", "argv": ["obs", "--disable-shutdown-check"]},
+  {"pid": 101, "ppid": 100, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=gpu-process"], "exe": "obs-browser-page"},
+  {"pid": 102, "ppid": 100, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=zygote", "--no-zygote-sandbox"], "exe": "obs-browser-page"},
+  {"pid": 103, "ppid": 102, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=zygote"], "exe": "obs-browser-page"},
+  {"pid": 110, "ppid": 103, "comm": "obs-browser-pag", "title": "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page --type=renderer --lang=en-US --renderer-client-id=5"},
+  {"pid": 111, "ppid": 103, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=renderer", "--renderer-client-id=6"], "exe": "obs-browser-page"},
+  {"pid": 112, "ppid": 100, "comm": "helper", "argv": ["/usr/bin/some-helper", "--type=renderer"]},
+  {"pid": 113, "ppid": 103, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=utility", "--utility-sub-type=network.mojom.NetworkService"], "exe": "obs-browser-page"},
+  {"pid": 200, "ppid": 1, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=renderer"], "exe": "obs-browser-page"},
+  {"pid": 300, "ppid": 1, "comm": "castwright-engi", "argv": ["/usr/bin/castwright-engine"]},
+  {"pid": 301, "ppid": 300, "comm": "castwright-brow", "argv": ["/usr/lib/castwright/castwright-browser", "--view", "chat"], "exe": "castwright-browser"},
+  {"pid": 302, "ppid": 301, "comm": "castwright-brow", "argv": ["/proc/self/exe", "--type=zygote"], "exe": "castwright-browser"},
+  {"pid": 303, "ppid": 302, "comm": "castwright-brow", "argv": ["/proc/self/exe", "--type=renderer"], "exe": "castwright-browser"}
+ ]
+}

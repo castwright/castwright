@@ -78,6 +78,22 @@ jobs:
             --expect chat.publish --expect stream-events.publish \
             -- ./target/debug/castwright-plugin-echo
 
+  obs-ab:
+    name: obs-ab harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends python3-websockets shellcheck
+      - run: shellcheck -S warning scripts/bench/obs-ab/obs-ab.sh scripts/bench/obs-ab/tests/test-stop.sh
+      - run: python3 -m unittest discover -s scripts/bench/obs-ab/tests -v
+      - name: Stop by recorded PID
+        run: bash scripts/bench/obs-ab/tests/test-stop.sh
+      - name: Dry run against the fixtures
+        env:
+          OBS_CONF: scripts/bench/obs-ab/tests/fixtures/obs-studio
+          CW_CONF: scripts/bench/obs-ab/tests/fixtures/bench.toml
+        run: HOURS=2 FAULTS=1 scripts/bench/obs-ab/obs-ab.sh --dry-run
+
   streamdeck:
     name: Stream Deck plugin
     runs-on: ubuntu-latest

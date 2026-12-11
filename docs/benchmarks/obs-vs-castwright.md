@@ -198,4 +198,4 @@ scp scripts/bench/obs-ab/*.sh scripts/bench/obs-ab/*.py repair-bench:obs-ab/
 ssh repair-bench '~/obs-ab/obs-ab.sh'
 ```
 
-`ROUNDS`, `DWELL`, `WARMUP` and `ORDER` change the run, and `KEEP_VIDEO=1` keeps the recordings. `HOURS=2 FAULTS=1` is the long test: hours per app, two destinations, and scheduled faults (the Mevo dropping, a browser page crashing). Results land in `~/obs-ab-runs/<stamp>/report.md`. The [harness README](../../scripts/bench/obs-ab/README.md) has the details, including how it stays off air.
+`ROUNDS`, `DWELL`, `WARMUP` and `ORDER` change the run, and `KEEP_VIDEO=1` keeps the recordings. `HOURS=2 FAULTS=1` is the long test: hours per app, two destinations, and scheduled faults (a browser page crashing; the Mevo fault is off by default). Results land in `~/obs-ab-runs/<stamp>/report.md`. The [harness README](../../scripts/bench/obs-ab/README.md) has the details, including how it stays off air.

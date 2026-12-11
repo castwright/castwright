@@ -301,17 +301,21 @@ def read(path, default=""):
         return default
 
 
-def tree(root):
+def tree(root, proc="/proc"):
+    """`root` and every process descended from it, by the real parent links (the ppid in
+    /proc/<pid>/stat), whatever session or process group they're in."""
     kids = {}
-    for d in os.listdir("/proc"):
+    for d in os.listdir(proc):
         if d.isdigit():
-            st = read(f"/proc/{d}/stat")
+            st = read(f"{proc}/{d}/stat")
             if st:
                 ppid = int(st.rsplit(")", 1)[1].split()[1])
                 kids.setdefault(ppid, []).append(int(d))
-    seen, todo = [], [root]
+    seen, todo = [], [int(root)]
     while todo:
         p = todo.pop()
+        if p in seen:
+            continue
         seen.append(p)
         todo.extend(kids.get(p, []))
     return seen
@@ -467,29 +471,43 @@ def nft_unblock():
     return not nft_leftover()
 
 
-def cmdline(pid):
-    return [a for a in read(f"/proc/{pid}/cmdline").split("\0") if a]
+def cmdline(pid, proc="/proc"):
+    """argv as a list. Chromium rewrites a zygote-forked child's title into one string
+    ("…/obs-browser-page --type=renderer …"), so NULs and spaces both split."""
+    return [a for a in re.split(r"[\0 ]+", read(f"{proc}/{pid}/cmdline")) if a]
 
 
-def exe_name(pid):
-    """The executable's name. Chromium can start its children as /proc/self/exe, so the exe
-    link is the truth; argv[0] is the fallback."""
+def exe_name(pid, proc="/proc"):
+    """The executable's name: the exe link when it can be read (a sandboxed renderer's often
+    can't), otherwise argv[0]."""
     try:
-        return os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        name = os.path.basename(os.readlink(f"{proc}/{pid}/exe"))
+        name = name.removesuffix(" (deleted)")
+        if name in RENDERER_EXES:
+            return name
     except OSError:
-        args = cmdline(pid)
-        return os.path.basename(args[0]) if args else "?"
+        pass
+    args = cmdline(pid, proc)
+    return os.path.basename(args[0]) if args else "?"
 
 
-def renderers(root):
-    """Chromium renderer subprocesses under the app: in its process tree, with
+def proc_type(pid, proc="/proc"):
+    return next((a.split("=", 1)[1] for a in cmdline(pid, proc) if a.startswith("--type=")), None)
+
+
+def renderers(root, proc="/proc"):
+    """Chromium renderer subprocesses under the app: descended from it by parent links, with
     --type=renderer, and run from one of the browser helpers. Never matched by name alone."""
-    out = []
-    for p in tree(int(root)):
-        if p == int(root):
-            continue
-        if "--type=renderer" in cmdline(p) and exe_name(p) in RENDERER_EXES:
-            out.append(p)
+    return [p for p in tree(root, proc)
+            if p != int(root) and proc_type(p, proc) == "renderer" and exe_name(p, proc) in RENDERER_EXES]
+
+
+def tree_summary(root, proc="/proc"):
+    """What's in the app's tree, for when no renderer turns up: name and --type only."""
+    out = {}
+    for p in tree(root, proc):
+        k = f"{exe_name(p, proc)}{'/' + proc_type(p, proc) if proc_type(p, proc) else ''}"
+        out[k] = out.get(k, 0) + 1
     return out
 
 
@@ -497,7 +515,7 @@ async def kill_renderer(root):
     """SIGKILL the busiest renderer in the app's tree, as a page crash would."""
     cands = renderers(root)
     if not cands:
-        return {"error": "no renderer subprocess in the app's tree"}
+        return {"error": "no renderer subprocess in the app's tree", "tree": tree_summary(root)}
     t0 = {p: proc_ticks(p) for p in cands}
     await asyncio.sleep(1)
     busy = sorted(cands, key=lambda p: proc_ticks(p) - t0[p], reverse=True)
@@ -511,10 +529,14 @@ async def kill_renderer(root):
 
 
 def fault_schedule(duration, every=1800, spec="", block=30, mevo_scene="overhead-camera",
-                   browser_scene="overhead-camera", observe=60):
+                   browser_scene="overhead-camera", observe=60, allow_mevo=False):
     """The faults both apps get, at the same offsets from the start of the measured window.
-    `spec` is "at:kind,..." with at in seconds (or "25m"); otherwise one every `every` s,
-    alternating the Mevo and a browser page, while there's room to watch the recovery."""
+    `spec` is "at:kind,..." with at in seconds (or "25m"); otherwise one every `every` s while
+    there's room to watch the recovery: a browser page each time, or with `allow_mevo`,
+    alternating the Mevo and a browser page.
+
+    The Mevo fault is off unless asked for: a 30 s silent drop of its SRT session locked the
+    real camera up on the bench (2026-12-10) and it needed a reset."""
     def secs(x):
         x = x.strip()
         return float(x[:-1]) * 60 if x.endswith("m") else float(x)
@@ -526,13 +548,15 @@ def fault_schedule(duration, every=1800, spec="", block=30, mevo_scene="overhead
     else:
         at, i = float(every), 0
         while every > 0 and at + block + observe + 30 <= duration:
-            items.append((at, ("mevo", "browser")[i % 2]))
+            items.append((at, ("mevo", "browser")[i % 2] if allow_mevo else "browser"))
             at += every
             i += 1
     out = []
     for n, (at, kind) in enumerate(sorted(items), 1):
         if kind not in ("mevo", "browser"):
             sys.exit(f"schedule: unknown fault {kind!r} (mevo or browser)")
+        if kind == "mevo" and not allow_mevo:
+            raise Unsafe("the Mevo fault is off: it locked up the real camera. MEVO_FAULT=1 turns it on")
         out.append({"id": f"f{n}", "at": at, "kind": kind,
                     "scene": norm(mevo_scene if kind == "mevo" else browser_scene) or None,
                     "block_s": block if kind == "mevo" else 0, "observe_s": observe})
@@ -562,7 +586,7 @@ def log_excerpt(path, offset, limit=30):
 
 async def drive(port, password, out, warmup, dwell, scenes, duration=None, cycles=None, dests=1,
                 ports=None, aitum_config=None, cw_config=None, faults=None, app_pid=None,
-                app_log=None, cw_api=None, mevo=None, aitum_delay=3.0):
+                app_log=None, cw_api=None, mevo=None, aitum_delay=3.0, allow_mevo=False):
     import websockets
 
     long_mode = bool(duration or cycles)
@@ -715,7 +739,9 @@ async def drive(port, password, out, warmup, dwell, scenes, duration=None, cycle
             blocked = False
             try:
                 if f["kind"] == "mevo":
-                    if not mevo:
+                    if not allow_mevo:
+                        detail = {"error": "the Mevo fault is off (MEVO_FAULT=1 turns it on)"}
+                    elif not mevo:
                         detail = {"error": "no Mevo address"}
                     else:
                         nft_block(*mevo)
@@ -1498,6 +1524,7 @@ def main():
     p.add_argument("--every", type=float, default=1800); p.add_argument("--plan", default="")
     p.add_argument("--block", type=float, default=30); p.add_argument("--observe", type=float, default=60)
     p.add_argument("--mevo-scene", default="overhead-camera"); p.add_argument("--browser-scene", default="overhead-camera")
+    p.add_argument("--allow-mevo", action="store_true", help="allow the Mevo fault (MEVO_FAULT=1)")
     p = sub.add_parser("plan")
     for x, t, d in (("--obs", str, None), ("--cw", str, None), ("--ports", str, None), ("--order", str, "obs castwright"),
                     ("--dests", int, 1), ("--port1", int, 19350), ("--port2", int, 19351), ("--hours", float, 0),
@@ -1524,6 +1551,7 @@ def main():
     p.add_argument("--cw-api", help="Castwright: its API port, for unit states around faults")
     p.add_argument("--faults", help="a schedule from `abtool.py schedule`")
     p.add_argument("--mevo", help="ip:port the Mevo fault blocks")
+    p.add_argument("--allow-mevo", action="store_true", help="allow the Mevo fault (MEVO_FAULT=1)")
     p.add_argument("--app-pid", type=int)
     p.add_argument("--app-log")
     p = sub.add_parser("received"); p.add_argument("rd"); p.add_argument("--sub")
@@ -1548,7 +1576,7 @@ def run(a):
             raise Unsafe("; ".join(bad))
     elif a.cmd == "schedule":
         print(json.dumps(fault_schedule(a.duration, a.every, a.plan, a.block, a.mevo_scene,
-                                        a.browser_scene, a.observe)))
+                                        a.browser_scene, a.observe, a.allow_mevo)))
     elif a.cmd == "plan":
         plan(a)
     elif a.cmd == "mevo-addr":
@@ -1578,7 +1606,8 @@ def run(a):
             a.port, a.password, a.out, a.warmup, a.dwell, [norm(s) for s in a.scenes.split(",") if s],
             duration=a.duration, cycles=a.cycles, dests=a.dests, ports=ports,
             aitum_config=a.aitum_config, cw_config=a.cw_config, faults=faults, app_pid=a.app_pid,
-            app_log=a.app_log, cw_api=a.cw_api, mevo=mevo, aitum_delay=a.aitum_delay)))
+            app_log=a.app_log, cw_api=a.cw_api, mevo=mevo, aitum_delay=a.aitum_delay,
+            allow_mevo=a.allow_mevo)))
     elif a.cmd == "received":
         print(json.dumps(received(a.rd, sub=a.sub)))
     elif a.cmd == "report":

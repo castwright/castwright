@@ -138,15 +138,22 @@ class PrepCw(unittest.TestCase):
 
 
 class Faults(unittest.TestCase):
-    def test_default_schedule(self):
+    def test_default_schedule_is_browser_only(self):
         s = abtool.fault_schedule(7200)
-        self.assertEqual([(f["at"], f["kind"]) for f in s], [(1800, "mevo"), (3600, "browser"), (5400, "mevo")])
-        self.assertEqual(s[0]["block_s"], 30)
-        self.assertEqual(s[1]["block_s"], 0)
+        self.assertEqual([(f["at"], f["kind"]) for f in s], [(1800, "browser"), (3600, "browser"), (5400, "browser")])
+        self.assertEqual(s[0]["block_s"], 0)
         self.assertEqual(s[0]["scene"], "overhead-camera")
 
+    def test_mevo_needs_asking_for(self):
+        with self.assertRaises(abtool.Unsafe):
+            abtool.fault_schedule(600, spec="100:mevo")
+        s = abtool.fault_schedule(7200, allow_mevo=True)
+        self.assertEqual([(f["at"], f["kind"]) for f in s], [(1800, "mevo"), (3600, "browser"), (5400, "mevo")])
+        self.assertEqual(s[0]["block_s"], 30)
+
     def test_spec(self):
-        s = abtool.fault_schedule(600, spec="5m:browser,100:mevo", block=20, mevo_scene="Scope Camera")
+        s = abtool.fault_schedule(600, spec="5m:browser,100:mevo", block=20, mevo_scene="Scope Camera",
+                                  allow_mevo=True)
         self.assertEqual([(f["id"], f["at"], f["kind"], f["scene"]) for f in s],
                          [("f1", 100, "mevo", "scope-camera"), ("f2", 300, "browser", "overhead-camera")])
 
@@ -177,6 +184,47 @@ class Faults(unittest.TestCase):
                              ["MP: Failed to open media: srt://x?…", "renderer crashed"])
         finally:
             os.remove(f.name)
+
+
+class ProcTree(unittest.TestCase):
+    """The renderer lookup on a fake /proc built from fixtures/proc-tree.json."""
+
+    def setUp(self):
+        self.proc = tempfile.mkdtemp()
+        bins = os.path.join(self.proc, "_bin")
+        os.makedirs(bins)
+        for p in json.load(open(os.path.join(FIX, "proc-tree.json")))["procs"]:
+            d = os.path.join(self.proc, str(p["pid"]))
+            os.makedirs(d)
+            # fields 3..: state, ppid, then enough zeros to reach starttime (field 22)
+            open(os.path.join(d, "stat"), "w").write(
+                f"{p['pid']} ({p['comm']}) S {p['ppid']} " + " ".join(["0"] * 20) + "\n")
+            argv = p.get("argv") or [p["title"]]
+            open(os.path.join(d, "cmdline"), "w").write("\0".join(argv) + "\0")
+            if p.get("exe"):
+                target = os.path.join(bins, p["exe"])
+                open(target, "w").close()
+                os.symlink(target, os.path.join(d, "exe"))
+
+    def tearDown(self):
+        shutil.rmtree(self.proc)
+
+    def test_tree_follows_parent_links(self):
+        self.assertEqual(sorted(abtool.tree(100, self.proc)), [100, 101, 102, 103, 110, 111, 112, 113])
+        self.assertNotIn(200, abtool.tree(100, self.proc))
+
+    def test_obs_renderers(self):
+        # the rewritten title and the normal argv both count; a renderer of another OBS, a
+        # --type=renderer from some other executable, and the zygotes and utility don't
+        self.assertEqual(sorted(abtool.renderers(100, self.proc)), [110, 111])
+
+    def test_castwright_renderer_runs_as_proc_self_exe(self):
+        self.assertEqual(abtool.renderers(300, self.proc), [303])
+
+    def test_summary_for_the_failure_case(self):
+        summ = abtool.tree_summary(100, self.proc)
+        self.assertEqual(summ["obs-browser-page/renderer"], 2)
+        self.assertEqual(summ["obs-browser-page/zygote"], 2)
 
 
 def framecrc(path, pts_ms, tb="1/1000"):
@@ -389,7 +437,8 @@ class Driver(unittest.TestCase):
         return abtool.jl(out)
 
     def test_long_with_aitum_and_a_fault(self):
-        faults = [{"id": "f1", "at": 0, "kind": "browser", "scene": "overhead-camera", "block_s": 0, "observe_s": 0.1}]
+        faults = [{"id": "f1", "at": 0, "kind": "browser", "scene": "overhead-camera", "block_s": 0, "observe_s": 0.1},
+                  {"id": "f2", "at": 0, "kind": "mevo", "scene": "overhead-camera", "block_s": 30, "observe_s": 0.1}]
         ev = self.drive(cycles=2, dests=2, faults=faults)
         kinds = [c[0] if c[0] != "CallVendorRequest" else c[1] for c in self.calls]
         self.assertLess(kinds.index("StartStream"), kinds.index("start_output"))
@@ -400,8 +449,10 @@ class Driver(unittest.TestCase):
             self.assertIn(n, names)
         self.assertTrue(next(e for e in ev if e["ev"] == "dest2_active")["ok"])
         self.assertEqual(names.count("cycle"), 2)
-        fs = next(e for e in ev if e["ev"] == "fault_start")
-        self.assertEqual(fs["error"], "no app pid")  # no app here: nothing is killed
+        fs = [e for e in ev if e["ev"] == "fault_start"]
+        self.assertEqual(fs[0]["error"], "no app pid")  # no app here: nothing is killed
+        # the Mevo fault wasn't asked for (no allow_mevo): it's refused, nothing is blocked
+        self.assertIn("off", fs[1]["error"])
         self.assertNotIn("FAKE", open(os.path.join(self.tmp, "drive.jsonl")).read())
 
     def test_short_round_is_one_pass(self):

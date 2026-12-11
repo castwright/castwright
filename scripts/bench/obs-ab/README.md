@@ -43,16 +43,18 @@ ssh repair-bench 'HOURS=2 FAULTS=1 ~/obs-ab/obs-ab.sh --dry-run'   # the plan: s
 ssh repair-bench 'HOURS=2 FAULTS=1 ~/obs-ab/obs-ab.sh'
 ```
 
-For a smoke run first, keep it short and put a fault of each kind early: `HOURS=0.2 FAULTS=1 FAULT_PLAN="120:mevo,360:browser" DWELL=20`. That's about 12 minutes per app.
+For a smoke run first, keep it short and put the faults early: `HOURS=0.2 FAULTS=1 FAULT_PLAN="120:browser,360:browser" DWELL=20`. That's about 12 minutes per app.
+
+To stop a run, Ctrl-C or `kill -TERM` the script, however it was started (`nohup`, `setsid`, `ssh '… &'`), or from anywhere: `~/obs-ab/obs-ab.sh --stop ~/obs-ab-runs/<stamp>`. Either way it stops the driver (which stops the stream), lifts a Mevo block if there is one, then stops the app, the sampler, the watchdogs and the listeners. Everything goes by the PIDs recorded in `<run>/pids/`, checked against each process's start time, never by name or pattern.
 
 What changes from the short rounds:
 
 - **Two destinations per app, both on loopback.** Two ffmpeg listeners, on 19350 and 19351, each relistening after every connection. Castwright gets two `[[output]]` blocks (`ab` and `ab2`) on the same encoder, and `StartStream` starts both. OBS keeps the bench's Aitum Multistream profile as it is (no second video encoder, its own 128 kbps AAC), with every output rewritten to the second listener and a test key. The driver starts it the way the bench's old go-live script did: `CallVendorRequest` to `aitum-multistream`, `get_outputs`, then `start_output` a few seconds after the main stream, and `stop_output` at the end. `GetOutputList` confirms the `aitum_multi_output_*` output is active, at the start and after every pass through the scenes.
 - **One run per app, for the whole duration.** `HOURS=2` (or `CYCLES=N` passes through the scene list) cycles the scenes, OBS for the whole time, then Castwright (`ORDER` flips it). Sampling is the same 1 s as before.
 - **Analysed as it arrives.** Each listener writes every video packet's timestamp (`pkts-<n>.txt`) and, from a low-priority decode, the frames `mpdecimate` kept (`kept-<n>.txt`). No video stays on disk unless `KEEP_VIDEO=1`, which keeps it in 10-minute files. The decode costs both apps the same, roughly a tenth of a core per destination; `REPEATS=0` turns it off and loses the repeat counts.
-- **Faults, optional, on a fixed schedule** (`FAULTS=1`). The offsets count from the start of the measured window, so both apps get the same fault at the same time. By default there's one every 30 minutes, alternating:
-  - **The Mevo drops.** Its SRT traffic, both ways (from the config's SRT URI, 192.168.7.33 udp 4201 on the bench), is dropped for 30 s with an nftables table of its own, `inet obs_ab_fault`, via `sudo -n`. The program sits on `MEVO_SCENE` for it.
-  - **A browser page crashes.** The busiest Chromium renderer in the app's process tree gets SIGKILL: OBS's `obs-browser-page` or Castwright's `castwright-browser` with `--type=renderer`, found by walking the app's tree, never by name alone.
+- **Faults, optional, on a fixed schedule** (`FAULTS=1`). The offsets count from the start of the measured window, so both apps get the same fault at the same time. By default there's one every 30 minutes:
+  - **A browser page crashes.** The busiest Chromium renderer descended from the app gets SIGKILL: OBS's `obs-browser-page` or Castwright's `castwright-browser` with `--type=renderer`. It's found by walking the real parent links in `/proc/<pid>/stat` from the app's PID (whatever session or process group CEF put it in), never by name alone. If none turns up, the drive log records what the tree held instead.
+  - **The Mevo drops, off by default.** `MEVO_FAULT=1` turns it on and alternates it with the browser fault. It drops the camera's SRT traffic both ways (from the config's SRT URI, 192.168.7.33 udp 4201 on the bench) for 30 s, with an nftables table of its own, `inet obs_ab_fault`, via `sudo -n`. **Don't use it on the real Mevo:** on the first smoke run (2026-12-10) the silent drop locked the camera up (blinking white light, no video) until it was reset, and OBS's input flapped for the rest of the round. Without `MEVO_FAULT=1`, a `FAULT_PLAN` that names `mevo` is refused, and nothing touches nftables or sudo.
 
   Each fault's start and end go in the drive log. For the 60 s after each one the driver polls the app's own view (stream and output status, skipped frames, the renderer count, Castwright's unit states, OBS's Mevo media state) and keeps the app log lines that mention it.
 
@@ -66,8 +68,9 @@ The report keeps the short-round table as it was and adds a long-run section: pe
 | `DESTS` | 2 long, 1 short | Destinations per app |
 | `RTMP_PORT`, `RTMP_PORT2` | 19350, 19351 | The loopback listeners |
 | `FAULTS` | 0 | 1 turns on the fault schedule (long test only) |
-| `FAULT_EVERY` | 1800 | Seconds between faults, alternating Mevo and browser |
-| `FAULT_PLAN` | — | An exact schedule instead: `"1800:mevo,3600:browser"` (seconds, or `30m`) |
+| `FAULT_EVERY` | 1800 | Seconds between faults: browser only, or alternating with the Mevo under `MEVO_FAULT=1` |
+| `FAULT_PLAN` | — | An exact schedule instead: `"1800:browser,3600:browser"` (seconds, or `30m`) |
+| `MEVO_FAULT` | 0 | 1 allows the Mevo fault. It locked up the real camera; see above |
 | `FAULT_BLOCK` | 30 | Seconds the Mevo stays blocked |
 | `MEVO_SCENE`, `BROWSER_SCENE` | `overhead-camera` | The scene the program holds for each fault |
 | `REPEATS` | 1 | Decode as it arrives to count repeated frames |
@@ -86,16 +89,17 @@ The report keeps the short-round table as it was and adds a long-run section: pe
 - Castwright runs a scratch `bench.toml` with only the loopback outputs and no `[relay]`. It also gets `CASTWRIGHT_PLATFORMS=off`, `CASTWRIGHT_KEYRING_SERVICE=castwright-test`, its own API token, and its own API and obs-websocket ports.
 - The preflight refuses to start while anything holds 4455, 4466, the listeners' ports, or the harness's own websocket and API ports.
 - Sources stay off VA-API (`CASTWRIGHT_SOURCE_VA=off`), as in `start-engine.sh`. A kernel-log watchdog stops whichever app is under test if amdgpu reports a ring timeout or a reset.
-- The Mevo block lives in its own nftables table. The run refuses to start if that table is left over from an earlier run, the driver removes it in a `finally`, and the script's exit trap removes it again on any exit, Ctrl-C included. If it ever can't, it says so loudly: `sudo nft delete table inet obs_ab_fault`.
+- The Mevo fault is off unless `MEVO_FAULT=1`. When it's on, the block lives in its own nftables table. The run refuses to start if that table is left over from an earlier run, the driver removes it in a `finally`, and the script removes it again on any exit, INT and TERM included (the script re-execs itself with both signals at their defaults, because a backgrounded bash can't trap an INT it inherited as ignored), and so does `--stop`. If it ever can't, it says so loudly: `sudo nft delete table inet obs_ab_fault`.
 
 ## Testing it without the bench
 
 ```bash
 python3 -m unittest discover -s scripts/bench/obs-ab/tests -v
+bash scripts/bench/obs-ab/tests/test-stop.sh   # Linux only: --stop against stand-in processes
 OBS_CONF=scripts/bench/obs-ab/tests/fixtures/obs-studio CW_CONF=scripts/bench/obs-ab/tests/fixtures/bench.toml \
   HOURS=2 FAULTS=1 scripts/bench/obs-ab/obs-ab.sh --dry-run
 ```
 
-The tests prepare both apps' configs from the fixtures (fake keys) and check the refusals, the fault schedule, the long-run analysis on a synthetic run, that the short report is byte for byte what it was, and the driver against a fake obs-websocket playing OBS with Aitum (that last one needs `websockets`). The dry run prints the listeners, both apps' outputs, the fault schedule, the bench time and the disk, from scratch copies of the configs. It starts nothing and needs no sudo.
+The tests prepare both apps' configs from the fixtures (fake keys) and check the refusals, the fault schedule, the long-run analysis on a synthetic run, that the short report is byte for byte what it was, and the driver against a fake obs-websocket playing OBS with Aitum (that one needs `websockets`), and the renderer lookup on a fake `/proc`. `test-stop.sh` runs `--stop` against stand-in processes. CI runs all of it, plus the dry run, in the `obs-ab harness` job. The dry run prints the listeners, both apps' outputs, the fault schedule, the bench time and the disk, from scratch copies of the configs. It starts nothing and needs no sudo.
 
 The first run, with what it found: [docs/benchmarks/obs-vs-castwright.md](../../../docs/benchmarks/obs-vs-castwright.md).
