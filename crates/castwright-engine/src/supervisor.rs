@@ -99,6 +99,72 @@ struct Slot {
     labels: Vec<(&'static str, String)>,
     /// When it went down lately, for [`Backoff::give_up`].
     downs: std::collections::VecDeque<Instant>,
+    /// Restarts so far when it last went down, to say how many it took to come back.
+    restarts_at_down: u32,
+    /// Down and back transitions not yet collected by [`Supervisor::take_transitions`].
+    transitions: Vec<Transition>,
+}
+
+/// A unit going down or coming back (castwright/castwright#436). The supervisor logs each one;
+/// the engine collects them to look into the cause (e.g. whether a camera still answers ping).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Transition {
+    Down {
+        id: String,
+        reason: String,
+    },
+    Back {
+        id: String,
+        after: Duration,
+        restarts: u32,
+    },
+}
+
+/// "3m 12s", "45s", "1h 2m": how long a unit was down, in a log line.
+pub fn human(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The unit has stopped producing output: note when, once, and say so.
+fn mark_down(slot: &mut Slot, now: Instant, reason: &str) {
+    if slot.down_since.is_some() {
+        return;
+    }
+    slot.down_since = Some(now);
+    slot.restarts_at_down = slot.restarts;
+    tracing::warn!(unit = %slot.id, reason, "{} went down: {reason}", slot.id);
+    slot.transitions.push(Transition::Down {
+        id: slot.id.clone(),
+        reason: reason.to_string(),
+    });
+}
+
+/// The unit is live again: say how long it was down and how many restarts it took.
+fn mark_back(slot: &mut Slot, now: Instant) {
+    let Some(since) = slot.down_since.take() else {
+        return;
+    };
+    let after = now.saturating_duration_since(since);
+    let restarts = slot.restarts.saturating_sub(slot.restarts_at_down);
+    tracing::info!(
+        unit = %slot.id,
+        down_ms = after.as_millis() as u64,
+        restarts,
+        "{} is back after {} ({restarts} restart{})",
+        slot.id,
+        human(after),
+        if restarts == 1 { "" } else { "s" }
+    );
+    slot.transitions.push(Transition::Back {
+        id: slot.id.clone(),
+        after,
+        restarts,
+    });
 }
 
 /// How long the supervisor waits for a start or stop before leaving it to finish on its own.
@@ -213,6 +279,8 @@ impl Supervisor {
             metrics: Vec::new(),
             labels: Vec::new(),
             downs: Default::default(),
+            restarts_at_down: 0,
+            transitions: Vec::new(),
         };
         begin(
             &mut slot,
@@ -330,11 +398,13 @@ impl Supervisor {
                     else {
                         unreachable!()
                     };
+                    // Live (true) or stalled (false), noted once the phase isn't borrowed.
+                    let mut change = None;
                     match &health {
                         UnitHealth::Starting => {}
                         UnitHealth::Live { .. } => {
                             *stalled_since = None;
-                            slot.down_since = None;
+                            change = Some(true);
                             let since = *live_since.get_or_insert(now);
                             if now.duration_since(since) >= policy.stable_after {
                                 slot.backoff = policy.initial;
@@ -342,7 +412,7 @@ impl Supervisor {
                         }
                         UnitHealth::Stalled => {
                             *live_since = None;
-                            slot.down_since.get_or_insert(now);
+                            change = Some(false);
                             let since = *stalled_since.get_or_insert(now);
                             if now.duration_since(since) >= policy.restart_stalled_after {
                                 fail(slot, &policy, now, "stalled — no output".into());
@@ -356,9 +426,22 @@ impl Supervisor {
                         }
                     }
                     *last = health;
+                    match change {
+                        Some(true) => mark_back(slot, now),
+                        Some(false) => mark_down(slot, now, "no new frames"),
+                        None => {}
+                    }
                 }
             }
         }
+    }
+
+    /// The down and back transitions since the last call, oldest first per unit.
+    pub fn take_transitions(&mut self) -> Vec<Transition> {
+        self.slots
+            .values_mut()
+            .flat_map(|s| std::mem::take(&mut s.transitions))
+            .collect()
     }
 
     /// Every unit's state right now.
@@ -454,12 +537,12 @@ fn finish(slot: &mut Slot, policy: &Backoff, now: Instant, done: Done) {
 
 /// Stop a unit that failed, then back off before restarting it.
 fn fail(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
-    slot.down_since.get_or_insert(now);
+    mark_down(slot, now, &reason);
     begin(slot, policy, now, Op::Stop, Some(reason));
 }
 
 fn wait(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
-    slot.down_since.get_or_insert(now);
+    mark_down(slot, now, &reason);
     if let Some((n, within)) = policy.give_up {
         slot.downs.push_back(now);
         while slot
@@ -708,6 +791,86 @@ mod tests {
             UnitState::Stalled,
             "stall clock restarted at t0+4"
         );
+    }
+
+    #[test]
+    fn a_drop_out_is_reported_once_down_and_once_back_with_how_long() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        sup.add("mevo", Box::new(u.clone()), t0);
+        u.set(UnitHealth::Live { fps: Some(30.0) });
+        sup.tick(t0);
+        assert_eq!(
+            sup.take_transitions(),
+            vec![],
+            "live from the start is no drop-out"
+        );
+        // Stalls, gets restarted, fails a few times, then comes back.
+        u.set(UnitHealth::Stalled);
+        sup.tick(t0 + secs(1));
+        u.set(UnitHealth::Failed("no route".into()));
+        for s in [6, 7, 8, 10, 14, 22, 30] {
+            sup.tick(t0 + secs(s));
+        }
+        let downs = sup.take_transitions();
+        assert_eq!(
+            downs,
+            vec![Transition::Down {
+                id: "mevo".into(),
+                reason: "no new frames".into()
+            }],
+            "one Down for the whole outage, with the first reason"
+        );
+        u.set(UnitHealth::Live { fps: Some(30.0) });
+        for s in [38, 39] {
+            sup.tick(t0 + secs(s));
+        }
+        let back = sup.take_transitions();
+        let [
+            Transition::Back {
+                id,
+                after,
+                restarts,
+            },
+        ] = back.as_slice()
+        else {
+            panic!("{back:?}");
+        };
+        assert_eq!(id, "mevo");
+        assert!(
+            (secs(36)..=secs(38)).contains(after),
+            "down from t0+1 to about t0+38: {after:?}"
+        );
+        assert!(*restarts >= 2, "it took restarts to come back: {restarts}");
+        assert_eq!(
+            sup.take_transitions(),
+            vec![],
+            "nothing new while it stays live"
+        );
+    }
+
+    #[test]
+    fn a_unit_that_never_starts_is_one_drop_out() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.0.lock().unwrap().fail_start = true;
+        sup.add("pixy", Box::new(u.clone()), t0);
+        for s in [1, 3, 7, 15] {
+            sup.tick(t0 + secs(s));
+        }
+        let t = sup.take_transitions();
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert!(matches!(&t[0], Transition::Down { id, .. } if id == "pixy"));
+    }
+
+    #[test]
+    fn down_time_reads_like_a_person_wrote_it() {
+        assert_eq!(human(secs(0)), "0s");
+        assert_eq!(human(secs(45)), "45s");
+        assert_eq!(human(secs(192)), "3m 12s");
+        assert_eq!(human(secs(3720)), "1h 2m");
     }
 
     #[test]

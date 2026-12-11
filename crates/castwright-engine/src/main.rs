@@ -767,14 +767,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
             let mut interval = tokio::time::interval(TICK);
+            // SRT cameras through their drop-outs: pinged while down (#436).
+            #[cfg(media)]
+            let mut dropouts = castwright_engine::dropouts::Watcher::default();
             loop {
                 interval.tick().await;
                 let now = Instant::now();
-                let units = {
+                let (units, transitions) = {
                     let mut sup = supervisor.lock().unwrap();
                     sup.tick(now);
-                    sup.snapshot(now)
+                    (sup.snapshot(now), sup.take_transitions())
                 };
+                #[cfg(media)]
+                if !transitions.is_empty() {
+                    let config = fallback_config.read().unwrap().clone();
+                    dropouts.handle(&transitions, &config);
+                }
+                #[cfg(not(media))]
+                drop(transitions);
                 // Sources that aren't live: the compositor shows their fallbacks.
                 #[cfg(media)]
                 if let Some(control) = &fallback_control {
