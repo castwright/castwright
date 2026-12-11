@@ -331,8 +331,16 @@ impl GpuFrameSink for GpuFeed {
                 // The first failure in a run, then every 50th: with the reason each time.
                 if w.failures == 1 || w.failures.is_multiple_of(50) {
                     eprintln!(
-                        "castwright-media: browser source {id}: GPU frame dropped ({} in a row): {e}",
-                        w.failures
+                        "castwright-media: browser source {id}: GPU frame dropped ({} in a row): {e} \
+                         [frame {}×{} in a {}×{} buffer, stride {}, offset {}, modifier {:#x}]",
+                        w.failures,
+                        f.width,
+                        f.height,
+                        f.coded_width,
+                        f.coded_height,
+                        f.stride,
+                        f.offset,
+                        f.modifier
                     );
                 }
                 if give_up(w.failures, since, now) {

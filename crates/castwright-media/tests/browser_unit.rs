@@ -65,9 +65,10 @@ fn fake_helper_entry() {
                         cmd["url"].as_str().unwrap_or_default(),
                     );
                     #[cfg(unix)]
-                    let gpu = cmd["gpu"].as_str().filter(|_| gpu_mode).map(|p| {
+                    // A view the test already closed has no socket left: no GPU link then.
+                    let gpu = cmd["gpu"].as_str().filter(|_| gpu_mode).and_then(|p| {
                         castwright_core::browser_gpu::GpuSender::connect(std::path::Path::new(p))
-                            .unwrap()
+                            .ok()
                     });
                     #[cfg(not(unix))]
                     let _ = gpu_mode;
@@ -441,13 +442,32 @@ fn gpu_host() -> Arc<BrowserHost> {
     Arc::new(host.with_gpu(true))
 }
 
+/// Health until `want`, failing the test if the unit ever reports Failed.
+#[cfg(unix)]
+fn settle_never_failing(
+    u: &mut dyn Unit,
+    secs: u64,
+    want: impl Fn(&UnitHealth) -> bool,
+) -> UnitHealth {
+    let t0 = Instant::now();
+    loop {
+        let h = u.health();
+        assert!(!matches!(h, UnitHealth::Failed(_)), "{h:?}");
+        if want(&h) || t0.elapsed() > Duration::from_secs(secs) {
+            return h;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn a_gpu_view_goes_live_on_frames_over_its_socket() {
-    let host = gpu_host();
+fn a_gpu_source_goes_live_on_frames_over_its_socket_in_the_gpu_helper() {
+    let (cpu, gpu) = (host(), gpu_host());
     let sink = Arc::new(Sink::default());
-    let mut u = BrowserUnit::new("gpu-page", "about:blank", 32, 16, 30, host.clone())
-        .with_gpu(sink.clone());
+    let mut u = BrowserUnit::new("gpu-page", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), sink.clone());
+    assert!(u.on_gpu_helper());
     u.start().unwrap();
     let h = settle(
         &mut u,
@@ -462,43 +482,81 @@ fn a_gpu_view_goes_live_on_frames_over_its_socket() {
     // Nothing went through shared memory: the frames all came over the socket.
     let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
     assert_eq!(r.seq(), 0);
-    assert!(host.gpu());
+    assert!(gpu.gpu() && gpu.started());
+    assert!(
+        !cpu.started(),
+        "no CPU helper for a config with only GPU sources"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn a_refused_gpu_frame_reopens_every_view_on_the_cpu_without_failing() {
-    let host = gpu_host();
-    let sink = Arc::new(Sink {
-        refuse: true,
-        ..Default::default()
-    });
-    let mut a = BrowserUnit::new("gpu-refused", "about:blank", 32, 16, 30, host.clone())
-        .with_gpu(sink.clone());
-    // A second view on the same helper that never sends a GPU frame of its own.
-    let mut b = BrowserUnit::new("gpu-other", "about:blank", 32, 16, 30, host.clone())
-        .with_gpu(Arc::new(Sink::default()));
+fn the_gpu_helper_starts_only_when_a_gpu_source_does() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let mut a = BrowserUnit::new("cpu-page", "about:blank", 32, 16, 30, cpu.clone());
+    assert!(!a.on_gpu_helper());
     a.start().unwrap();
+    assert!(matches!(
+        settle(&mut a, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    assert!(cpu.started());
+    assert!(
+        !gpu.started(),
+        "CPU sources alone never start the GPU helper"
+    );
+    let mut b = BrowserUnit::new("gpu-page2", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), Arc::new(Sink::default()));
     b.start().unwrap();
-    let gpu_pid = host.pid();
-    // No restart from the supervisor: each view notices the fallback and reopens on its own,
+    assert!(gpu.started());
+    assert_ne!(gpu.pid(), cpu.pid(), "a helper of its own");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gpu_helper_fallback_moves_only_its_own_sources_and_none_fails() {
+    let (cpu, gpu) = (host(), gpu_host());
+    // On the CPU helper from the start: must never notice.
+    let mut plain = BrowserUnit::new("overlay", "about:blank", 32, 16, 30, cpu.clone());
+    plain.start().unwrap();
+    assert!(matches!(
+        settle(&mut plain, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    let cpu_pid = cpu.pid();
+    // Two GPU sources: one whose frames the engine refuses, and one that never sends any.
+    let mut refused = BrowserUnit::new("gpu-refused", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(
+            gpu.clone(),
+            Arc::new(Sink {
+                refuse: true,
+                ..Default::default()
+            }),
+        );
+    let mut other = BrowserUnit::new("gpu-other", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    refused.start().unwrap();
+    other.start().unwrap();
+    // No restart from the supervisor: each GPU source notices and reopens on the CPU helper,
     // never reporting Failed (which would show its fallback slate and back off).
-    for u in [&mut a, &mut b] {
+    for u in [&mut refused, &mut other] {
         let t0 = Instant::now();
-        let h = loop {
-            let h = u.health();
-            assert!(!matches!(h, UnitHealth::Failed(_)), "{h:?}");
-            if matches!(h, UnitHealth::Live { .. }) && !host.gpu() {
-                let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
-                if r.seq() > 0 {
-                    break h;
-                }
+        loop {
+            let h = settle_never_failing(u, 1, |h| matches!(h, UnitHealth::Live { .. }));
+            if !u.on_gpu_helper()
+                && matches!(h, UnitHealth::Live { .. })
+                && castwright_core::frame_shm::FrameReader::open(u.frame_path())
+                    .is_ok_and(|r| r.seq() > 0)
+            {
+                break;
             }
             assert!(t0.elapsed() < Duration::from_secs(15), "last {h:?}");
-            sleep(Duration::from_millis(50));
-        };
-        assert!(matches!(h, UnitHealth::Live { .. }));
+        }
+        // The plain overlay carries on throughout.
+        assert!(!matches!(plain.health(), UnitHealth::Failed(_)));
     }
-    assert!(!host.gpu(), "the host paints on the CPU from now on");
-    assert_ne!(host.pid(), gpu_pid, "a new helper, on the CPU");
+    assert!(gpu.gave_up());
+    assert_eq!(cpu.pid(), cpu_pid, "the CPU helper wasn't restarted");
+    let h = settle_never_failing(&mut plain, 5, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
 }
