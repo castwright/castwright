@@ -95,6 +95,10 @@ pub struct Session<S: Read + Write = StreamOwned<ClientConnection, TcpStream>> {
     stream: S,
     /// What `authorize` said: `protocol_version` and the like.
     pub hello: Value,
+    /// This end's address on the connection: where a preview session would go.
+    pub local_ip: Option<std::net::IpAddr>,
+    /// A preview session is open ([`Session::start`]).
+    started: bool,
 }
 
 impl Session {
@@ -115,7 +119,10 @@ impl Session {
                 .with_no_client_auth();
         let name = ServerName::try_from("localhost").expect("a valid name");
         let conn = ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
-        Self::authorize(StreamOwned::new(conn, tcp), client)
+        let local_ip = tcp.local_addr().ok().map(|a| a.ip());
+        let mut s = Self::authorize(StreamOwned::new(conn, tcp), client)?;
+        s.local_ip = local_ip;
+        Ok(s)
     }
 }
 
@@ -125,6 +132,8 @@ impl<S: Read + Write> Session<S> {
         let mut s = Session {
             stream,
             hello: Value::Null,
+            local_ip: None,
+            started: false,
         };
         let hello = s.call(json!({
             "command": "authorize",
@@ -169,6 +178,32 @@ impl<S: Read + Write> Session<S> {
             }
             return Ok(reply);
         }
+    }
+
+    /// Opens a preview session, once per session: the camera takes crops only from a client
+    /// with one ("Someone else is already blocking this camera", error 84, otherwise; seen
+    /// 2026-12-11). It sends no video until the client asks over UDP, which Castwright never
+    /// does, so this costs the camera nothing on the air: the smallest size, as the app's own
+    /// `start` without its bitrate tables, which the camera doesn't need.
+    pub fn start(&mut self) -> Result<(), String> {
+        if self.started {
+            return Ok(());
+        }
+        let ip = self
+            .local_ip
+            .map_or_else(|| "0.0.0.0".to_string(), |ip| ip.to_string());
+        self.call(json!({
+            "command": "start",
+            "socks_ip": ip,
+            "socks_port": 9050,
+            "width": 640,
+            "height": 360,
+            "enc_type": 2,
+            "ping_interval": 10,
+            "force": false,
+        }))?;
+        self.started = true;
+        Ok(())
     }
 
     /// `get_settings` for `names` only: the full list carries the camera's saved platform
