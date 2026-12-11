@@ -1,19 +1,242 @@
 {
- "_about": "A fake /proc for the renderer lookup: OBS with CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv), a second OBS's renderer that isn't ours, and a Castwright engine whose browser helper's renderer runs as /proc/self/exe.",
+ "_about": "A fake /proc for the renderer lookup: OBS with CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv), a second OBS's renderer that isn't ours, and a Castwright engine with two browser helpers (CPU and GPU, #432) that re-run themselves as /proc/self/exe, whose sandboxed renderers have no readable exe link, one with its title rewritten and one with no --type at all.",
  "procs": [
-  {"pid": 1, "ppid": 0, "comm": "systemd", "argv": ["/sbin/init"]},
-  {"pid": 100, "ppid": 1, "comm": "obs", "argv": ["obs", "--disable-shutdown-check"]},
-  {"pid": 101, "ppid": 100, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=gpu-process"], "exe": "obs-browser-page"},
-  {"pid": 102, "ppid": 100, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=zygote", "--no-zygote-sandbox"], "exe": "obs-browser-page"},
-  {"pid": 103, "ppid": 102, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=zygote"], "exe": "obs-browser-page"},
-  {"pid": 110, "ppid": 103, "comm": "obs-browser-pag", "title": "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page --type=renderer --lang=en-US --renderer-client-id=5"},
-  {"pid": 111, "ppid": 103, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=renderer", "--renderer-client-id=6"], "exe": "obs-browser-page"},
-  {"pid": 112, "ppid": 100, "comm": "helper", "argv": ["/usr/bin/some-helper", "--type=renderer"]},
-  {"pid": 113, "ppid": 103, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=utility", "--utility-sub-type=network.mojom.NetworkService"], "exe": "obs-browser-page"},
-  {"pid": 200, "ppid": 1, "comm": "obs-browser-pag", "argv": ["/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page", "--type=renderer"], "exe": "obs-browser-page"},
-  {"pid": 300, "ppid": 1, "comm": "castwright-engi", "argv": ["/usr/bin/castwright-engine"]},
-  {"pid": 301, "ppid": 300, "comm": "castwright-brow", "argv": ["/usr/lib/castwright/castwright-browser", "--view", "chat"], "exe": "castwright-browser"},
-  {"pid": 302, "ppid": 301, "comm": "castwright-brow", "argv": ["/proc/self/exe", "--type=zygote"], "exe": "castwright-browser"},
-  {"pid": 303, "ppid": 302, "comm": "castwright-brow", "argv": ["/proc/self/exe", "--type=renderer"], "exe": "castwright-browser"}
+  {
+   "pid": 1,
+   "ppid": 0,
+   "comm": "systemd",
+   "argv": [
+    "/sbin/init"
+   ]
+  },
+  {
+   "pid": 100,
+   "ppid": 1,
+   "comm": "obs",
+   "argv": [
+    "obs",
+    "--disable-shutdown-check"
+   ]
+  },
+  {
+   "pid": 101,
+   "ppid": 100,
+   "comm": "obs-browser-pag",
+   "argv": [
+    "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page",
+    "--type=gpu-process"
+   ],
+   "exe": "obs-browser-page"
+  },
+  {
+   "pid": 102,
+   "ppid": 100,
+   "comm": "obs-browser-pag",
+   "argv": [
+    "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page",
+    "--type=zygote",
+    "--no-zygote-sandbox"
+   ],
+   "exe": "obs-browser-page"
+  },
+  {
+   "pid": 103,
+   "ppid": 102,
+   "comm": "obs-browser-pag",
+   "argv": [
+    "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page",
+    "--type=zygote"
+   ],
+   "exe": "obs-browser-page"
+  },
+  {
+   "pid": 110,
+   "ppid": 103,
+   "comm": "obs-browser-pag",
+   "title": "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page --type=renderer --lang=en-US --renderer-client-id=5"
+  },
+  {
+   "pid": 111,
+   "ppid": 103,
+   "comm": "obs-browser-pag",
+   "argv": [
+    "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page",
+    "--type=renderer",
+    "--renderer-client-id=6"
+   ],
+   "exe": "obs-browser-page"
+  },
+  {
+   "pid": 112,
+   "ppid": 100,
+   "comm": "helper",
+   "argv": [
+    "/usr/bin/some-helper",
+    "--type=renderer"
+   ]
+  },
+  {
+   "pid": 113,
+   "ppid": 103,
+   "comm": "obs-browser-pag",
+   "argv": [
+    "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page",
+    "--type=utility",
+    "--utility-sub-type=network.mojom.NetworkService"
+   ],
+   "exe": "obs-browser-page"
+  },
+  {
+   "pid": 200,
+   "ppid": 1,
+   "comm": "obs-browser-pag",
+   "argv": [
+    "/usr/lib/x86_64-linux-gnu/obs-plugins/obs-browser-page",
+    "--type=renderer"
+   ],
+   "exe": "obs-browser-page"
+  },
+  {
+   "pid": 300,
+   "ppid": 1,
+   "comm": "castwright-engi",
+   "argv": [
+    "/usr/bin/castwright-engine"
+   ],
+   "exe": "castwright-engine"
+  },
+  {
+   "pid": 301,
+   "ppid": 300,
+   "comm": "castwright-brow",
+   "argv": [
+    "/home/bench/cw-bins/b6842d2/castwright-browser",
+    "--view",
+    "chat"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 302,
+   "ppid": 301,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote",
+    "--no-zygote-sandbox"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 303,
+   "ppid": 301,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 304,
+   "ppid": 303,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ]
+  },
+  {
+   "pid": 305,
+   "ppid": 304,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=renderer",
+    "--renderer-client-id=4"
+   ]
+  },
+  {
+   "pid": 306,
+   "ppid": 304,
+   "comm": "castwright-brow",
+   "title": "/proc/self/exe --type=renderer --renderer-client-id=5"
+  },
+  {
+   "pid": 307,
+   "ppid": 301,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=utility",
+    "--utility-sub-type=network.mojom.NetworkService"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 311,
+   "ppid": 300,
+   "comm": "castwright-brow",
+   "argv": [
+    "/home/bench/cw-bins/b6842d2/castwright-browser",
+    "--view",
+    "meters"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 312,
+   "ppid": 311,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 313,
+   "ppid": 312,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ]
+  },
+  {
+   "pid": 314,
+   "ppid": 313,
+   "comm": "castwright-brow",
+   "title": "castwright-browser"
+  },
+  {
+   "pid": 315,
+   "ppid": 311,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=gpu-process"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 316,
+   "ppid": 313,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=utility"
+   ]
+  },
+  {
+   "pid": 320,
+   "ppid": 300,
+   "comm": "castwright-sour",
+   "argv": [
+    "/usr/lib/castwright/castwright-source",
+    "--type=renderer"
+   ],
+   "exe": "castwright-source"
+  }
  ]
 }

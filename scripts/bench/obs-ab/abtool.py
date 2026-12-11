@@ -495,11 +495,46 @@ def proc_type(pid, proc="/proc"):
     return next((a.split("=", 1)[1] for a in cmdline(pid, proc) if a.startswith("--type=")), None)
 
 
+# What a browser helper's zygote forks that isn't a page: never killed as a renderer.
+NOT_RENDERERS = {"zygote", "utility", "gpu-process", "broker", "crashpad-handler"}
+
+
+def ppid_map(proc="/proc"):
+    out = {}
+    for d in os.listdir(proc):
+        if d.isdigit():
+            st = read(f"{proc}/{d}/stat")
+            if st:
+                out[int(d)] = int(st.rsplit(")", 1)[1].split()[1])
+    return out
+
+
 def renderers(root, proc="/proc"):
-    """Chromium renderer subprocesses under the app: descended from it by parent links, with
-    --type=renderer, and run from one of the browser helpers. Never matched by name alone."""
-    return [p for p in tree(root, proc)
-            if p != int(root) and proc_type(p, proc) == "renderer" and exe_name(p, proc) in RENDERER_EXES]
+    """Chromium renderer subprocesses under the app, descended from it by parent links. One
+    counts when it says --type=renderer and runs from a browser helper (obs-browser-page,
+    castwright-browser), or when it was forked by such a helper's zygote and isn't a zygote,
+    utility or GPU process itself. The second rule is Castwright's case: its helper re-runs
+    itself as /proc/self/exe, and a sandboxed renderer's exe link can't be read, so the
+    renderer's own name says nothing (smoke run 2, 2026-12-10). Never matched by name alone."""
+    pp = ppid_map(proc)
+    members = set(tree(root, proc))
+
+    def helper_zygote_above(p):
+        q = pp.get(p)
+        while q and q in members and q != int(root):
+            if proc_type(q, proc) == "zygote" and exe_name(q, proc) in RENDERER_EXES:
+                return True
+            q = pp.get(q)
+        return False
+
+    out = []
+    for p in sorted(members - {int(root)}):
+        t = proc_type(p, proc)
+        if t == "renderer" and exe_name(p, proc) in RENDERER_EXES:
+            out.append(p)
+        elif t not in NOT_RENDERERS and helper_zygote_above(p):
+            out.append(p)
+    return out
 
 
 def tree_summary(root, proc="/proc"):
@@ -1060,6 +1095,12 @@ def report(run):
 # ---------------------------------------------------------------- long run
 
 WINDOW = 600  # the long run's time series: 10-minute windows
+# The measured window ends this long before the driver's last event, so the stop never counts.
+# Received frames sit on the wall clock by their timestamps from the driver's "start", but the
+# first frame reaches the listener later than that (0.3-2 s on the bench), so every frame maps
+# that much early, and the last ones land just short of the stop. Counted to the stop, that
+# shortfall read as a 0.3-2 s outage at the end of every run (smoke run 2, 2026-12-10).
+TAIL = 5
 EDGE = 300    # memory at the start and the end: the first and last 5 minutes
 
 
@@ -1135,10 +1176,11 @@ def count_in(xs, a, b):
     return bisect.bisect_left(xs, b) - bisect.bisect_left(xs, a)
 
 
-def gap_list(frames, t_end, nominal=30.0):
-    """(start, length) of every gap over 1.5 frame times, plus a stream that never came back."""
+def gap_list(frames, t_end, nominal=30.0, more_after=False):
+    """(start, length) of every gap over 1.5 frame times, plus a stream that never came back:
+    no frame at all after the last one before `t_end` (`more_after` says there was one)."""
     g = [(a, b - a) for a, b in zip(frames, frames[1:]) if b - a > 1.5 / nominal]
-    if frames and t_end and t_end - frames[-1] >= LOST_GAP:
+    if frames and t_end and not more_after and t_end - frames[-1] >= LOST_GAP:
         g.append((frames[-1], t_end - frames[-1]))
     return g
 
@@ -1182,9 +1224,11 @@ def slope_per_hour(pts):
 def long_summary(rd):
     ev = jl(os.path.join(rd, "drive.jsonl"))
     t_meas = next((e["t"] for e in ev if e["ev"] == "measure"), None)
-    t_end = next((e["t"] for e in reversed(ev) if e["ev"] in ("scene_end", "cycle")), None)
-    if not t_meas or not t_end:
+    t_last = next((e["t"] for e in reversed(ev) if e["ev"] in ("scene_end", "cycle")), None)
+    t_stop = next((e["t"] for e in reversed(ev) if e["ev"] == "stop"), None)
+    if not t_meas or not t_last:
         return None
+    t_end = t_last - TAIL
     smp = [s for s in jl(os.path.join(rd, "samples.jsonl")) if t_meas <= s["t"] <= t_end]
     # camera scenes outside the fault windows: steady state
     cams, cur = [], None
@@ -1211,10 +1255,11 @@ def long_summary(rd):
         if sub and not os.path.isdir(os.path.join(rd, sub)):
             continue
         tl = timeline(rd, sub)
+        more_after = bool(tl["frames"]) and tl["frames"][-1] > t_end
         fr = tl["frames"] = [w for w in tl["frames"] if t_meas <= w <= t_end]
         if tl["repeats"] is not None:
             tl["repeats"] = [w for w in tl["repeats"] if t_meas <= w <= t_end]
-        gaps = gap_list(fr, t_end)
+        gaps = gap_list(fr, t_end, more_after=more_after)
         steady = [(s, g) for s, g in gaps if outside(s)]
         span = (fr[-1] - fr[0]) if len(fr) > 1 else 0
         dests[n] = {
@@ -1297,6 +1342,7 @@ def long_summary(rd):
         dest2 = None
     return {
         "hours": round((t_end - t_meas) / 3600, 2), "cycles": len(cyc), "samples": len(smp),
+        "measured_to_s": round(t_end - t_meas), "stop_at_s": round(t_stop - t_meas) if t_stop else None,
         "dest2": dest2,
         "dests": {n: {k: v for k, v in d.items() if k not in ("tl", "gaps")} for n, d in dests.items()},
         "app_cpu_core_pct": mean([s.get("cpu_core_pct") for s in smp]),
@@ -1370,6 +1416,8 @@ def long_report(run):
         L.append(f"| {label} | " + " | ".join(fmt(f(runs[a])) for a in apps) + " |")
 
     row("Hours measured", lambda r: r["hours"])
+    row(f"Measured window (ends {TAIL} s before the last scene)", lambda r: f"0:00:00–{hms(r['measured_to_s'])}")
+    row("Stream stopped at", lambda r: r["stop_at_s"] is not None and hms(r["stop_at_s"]) or None)
     row("Cycles of the scene list", lambda r: r["cycles"])
     for n in range(1, nd + 1):
         g = lambda r, k, n=n: r["dests"].get(n, {}).get(k)  # noqa: E731

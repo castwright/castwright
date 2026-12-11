@@ -218,8 +218,11 @@ class ProcTree(unittest.TestCase):
         # --type=renderer from some other executable, and the zygotes and utility don't
         self.assertEqual(sorted(abtool.renderers(100, self.proc)), [110, 111])
 
-    def test_castwright_renderer_runs_as_proc_self_exe(self):
-        self.assertEqual(abtool.renderers(300, self.proc), [303])
+    def test_castwright_renderers_under_both_helpers(self):
+        # /proc/self/exe with no readable exe link (305), a rewritten title (306), and no
+        # --type at all (314) count because a helper's zygote forked them; the zygotes, the
+        # utility and GPU processes, and a --type=renderer from something else (320) don't
+        self.assertEqual(abtool.renderers(300, self.proc), [305, 306, 314])
 
     def test_summary_for_the_failure_case(self):
         summ = abtool.tree_summary(100, self.proc)
@@ -335,6 +338,40 @@ class LongRun(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.run, "summary-long.json")))
         self.assertFalse(os.path.exists(os.path.join(self.run, "summary.json")) and
                          json.load(open(os.path.join(self.run, "summary.json"))))
+
+
+class StopNotLoss(unittest.TestCase):
+    """Frames sit on the wall clock from the driver's "start", but the first one arrives later,
+    so the last ones map short of the stop. That isn't loss (smoke run 2)."""
+
+    def test_the_stop_isnt_counted(self):
+        run = tempfile.mkdtemp()
+        try:
+            rd = os.path.join(run, "obs-long")
+            os.makedirs(rd)
+            t0, meas, last = 1000.0, 1030.0, 1750.0
+            ev = [{"t": t0, "ev": "start"}, {"t": meas, "ev": "measure", "stats": {}},
+                  {"t": meas, "ev": "scene", "scene": "ending"},
+                  {"t": last, "ev": "scene_end", "scene": "ending", "stats": {}},
+                  {"t": last, "ev": "cycle", "n": 1, "outputs": []}, {"t": last + 0.4, "ev": "stop"}]
+            with open(os.path.join(rd, "drive.jsonl"), "w") as f:
+                f.write("".join(json.dumps(e) + "\n" for e in ev))
+            # the stream really started 2 s after "start" and ran without a gap to the stop
+            n = int((last + 0.4 - (t0 + 2)) * 30)
+            framecrc(os.path.join(rd, "pkts-1.txt"), [round(i * 1000 / 30) for i in range(n)])
+            s = abtool.long_summary(rd)
+            self.assertEqual(s["dests"][1]["frames_lost"], 0)
+            self.assertEqual(s["windows"][-1]["lost_1"], 0)
+            self.assertEqual((s["measured_to_s"], s["stop_at_s"]), (715, 720))
+            # a stream that really died before the end still counts
+            framecrc(os.path.join(rd, "pkts-1.txt"), [round(i * 1000 / 30) for i in range(n - 30 * 60)])
+            self.assertGreater(abtool.long_summary(rd)["dests"][1]["frames_lost"], 1000)
+            abtool.report(run)
+            text = open(os.path.join(run, "report.md")).read()
+            self.assertIn("| Stream stopped at | 0:12:00 |", text)
+            self.assertIn("| Measured window (ends 5 s before the last scene) | 0:00:00–0:11:55 |", text)
+        finally:
+            shutil.rmtree(run)
 
 
 class ShortReport(unittest.TestCase):
