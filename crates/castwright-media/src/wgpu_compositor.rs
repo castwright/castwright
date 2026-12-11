@@ -360,7 +360,6 @@ struct Slot {
     last_buffer: Option<gst::Buffer>,
     shm: Option<FrameReader>,
     shm_seq: u64,
-    shm_pixels: Vec<u8>,
 }
 
 /// Imported buffers kept per source before the cache is dropped and rebuilt (a decoder that
@@ -475,18 +474,29 @@ impl Slot {
                 }
                 let Some(r) = &self.shm else { return Ok(()) };
                 let seq = r.seq();
-                if seq != self.shm_seq && seq > 0 && r.read(&mut self.shm_pixels).is_some() {
-                    self.shm_seq = seq;
-                    comp.upload(
-                        &mut self.texture,
-                        r.width,
-                        r.height,
-                        Pixels::Bgra {
-                            data: &self.shm_pixels,
-                            stride: r.width * 4,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+                if seq != self.shm_seq && seq > 0 {
+                    // Uploaded straight from the shared mapping: no copy into the engine first
+                    // (8 MB a frame for a 1080p page, #403's follow-up). A frame the helper
+                    // lapped mid-upload is uploaded again next time.
+                    let (width, height) = (r.width, r.height);
+                    let texture = &mut self.texture;
+                    match r.with_latest(|data| {
+                        comp.upload(
+                            texture,
+                            width,
+                            height,
+                            Pixels::Bgra {
+                                data,
+                                stride: width * 4,
+                            },
+                        )
+                    }) {
+                        Some((seq, done)) => {
+                            done.map_err(|e| e.to_string())?;
+                            self.shm_seq = seq;
+                        }
+                        None => self.shm_seq = 0,
+                    }
                     self.current = None;
                 }
                 if r.heartbeat_age_ms() > 2000 {
