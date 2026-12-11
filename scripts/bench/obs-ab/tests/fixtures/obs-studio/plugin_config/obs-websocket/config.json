@@ -1,0 +1,1 @@
+{"server_enabled": true, "server_port": 4455, "auth_required": true, "server_password": "FAKE-ws-password", "alerts_enabled": false, "first_load": false}

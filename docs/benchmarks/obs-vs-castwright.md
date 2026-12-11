@@ -191,11 +191,11 @@ Run `2026-12-10b`, 15:59–16:39, three rounds per app, on a quiet bench (load a
 The harness runs on the bench and refuses to start while OBS or an engine is running. It stops only processes it started, and a kernel-log watchdog stops the app under test if the GPU reports a hang.
 
 ```bash
-scp scripts/bench/obs-ab/* repair-bench:obs-ab/
+scp scripts/bench/obs-ab/*.sh scripts/bench/obs-ab/*.py repair-bench:obs-ab/
 ```
 
 ```bash
 ssh repair-bench '~/obs-ab/obs-ab.sh'
 ```
 
-`ROUNDS`, `DWELL`, `WARMUP` and `ORDER` change the run, and `KEEP_VIDEO=1` keeps the recordings. Results land in `~/obs-ab-runs/<stamp>/report.md`. The [harness README](../../scripts/bench/obs-ab/README.md) has the details, including how it stays off air.
+`ROUNDS`, `DWELL`, `WARMUP` and `ORDER` change the run, and `KEEP_VIDEO=1` keeps the recordings. `HOURS=2 FAULTS=1` is the long test: hours per app, two destinations, and scheduled faults (the Mevo dropping, a browser page crashing). Results land in `~/obs-ab-runs/<stamp>/report.md`. The [harness README](../../scripts/bench/obs-ab/README.md) has the details, including how it stays off air.
