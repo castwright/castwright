@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 
 use castwright_media::v4l2_controls::{Controls, V4l2Ctl, apply, list};
 
+/// One camera, two tests: they take turns, or each undoes the other's changes mid-run.
+static CAMERA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn value(c: &[castwright_core::device_controls::Control], id: &str) -> Option<i64> {
     c.iter().find(|c| c.id == id).and_then(|c| c.value)
 }
@@ -28,6 +31,9 @@ fn modes_free_their_values_natively() {
 }
 
 fn modes_free_their_values(ctl: &dyn Controls) {
+    let _turn = CAMERA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(dev) = std::env::var_os("CASTWRIGHT_TEST_CAMERA") else {
         eprintln!("CASTWRIGHT_TEST_CAMERA isn't set; skipping");
         return;
