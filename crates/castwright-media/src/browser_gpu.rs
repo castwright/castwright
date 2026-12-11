@@ -6,17 +6,22 @@
 //! The copy happens on the view's socket thread ([`crate::browser`]), with the compositor's
 //! [`FrameCopier`], which the render thread lends out through [`CopierSlot`] while it runs.
 //! The helper waits for the copy before it lets CEF reuse the buffer. Until the compositor is
-//! running, frames are dropped (acked at once); when the GPU can't import them at all, or the
-//! import keeps failing, they're refused and the helper falls back to the CPU.
+//! running, frames are dropped (acked at once).
+//!
+//! CEF cycles a small pool of buffers per view, so each buffer is imported once and kept
+//! ([`ImportCache`], keyed by the buffer's identity and layout); a resize drops the old size's
+//! imports. A frame that fails to import or copy is dropped, and the view keeps its last good
+//! frame. Frames are only refused — which sends the helper back to the CPU — when the GPU
+//! can't take them at all (no DMA-BUF import, a format or layout it can't read) or when a view
+//! has gone [`GIVE_UP_AFTER`] without a single good copy while frames kept failing.
 
 // DMA-BUF imports are Linux's: elsewhere every frame is refused and the copying parts sit
 // unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use castwright_compositor::{CopySource, FrameCopier, SourceTexture};
 use castwright_core::browser_gpu::{self as wire, AckStatus, GpuFrame};
@@ -28,13 +33,100 @@ pub type CopierSlot = Mutex<Option<Arc<FrameCopier>>>;
 
 /// How long a copy may take on the GPU before the frame is dropped. The helper gives up
 /// waiting at [`wire::ACK_TIMEOUT`] anyway.
-const COPY_TIMEOUT: Duration = Duration::from_millis(90);
+const COPY_TIMEOUT: Duration = Duration::from_millis(80);
 /// How long to wait for CEF's own writes to the buffer to land before copying it.
-const WRITE_FENCE_TIMEOUT: Duration = Duration::from_millis(50);
-/// Imports failing in a row before GPU frames are refused.
-const MAX_FAILURES: u32 = 3;
-/// Buffers kept imported per view: CEF cycles a few, and a resize makes new ones.
-const MAX_IMPORTED: usize = 8;
+const WRITE_FENCE_TIMEOUT: Duration = Duration::from_millis(15);
+/// A view that has gone this long without a good copy, with at least [`GIVE_UP_FAILURES`]
+/// failures meanwhile, has its frames refused: the GPU path isn't working for it.
+pub const GIVE_UP_AFTER: Duration = Duration::from_secs(5);
+const GIVE_UP_FAILURES: u32 = 20;
+/// Buffers kept imported per view. CEF cycles a few; more than this means it isn't reusing
+/// them, and the oldest import is let go.
+const MAX_IMPORTED: usize = 6;
+
+/// Whether a view's GPU frames should be refused: failing for a while with no good copy.
+/// `ok_or_first_failure` is the last good copy, or the first failure if there never was one.
+pub fn give_up(failures: u32, ok_or_first_failure: Instant, now: Instant) -> bool {
+    failures >= GIVE_UP_FAILURES && now.duration_since(ok_or_first_failure) >= GIVE_UP_AFTER
+}
+
+/// One CEF buffer as imported: which buffer (`st_dev`, `st_ino` of the DMA-BUF) and its layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferKey {
+    pub dev: u64,
+    pub ino: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u32,
+}
+
+/// Imported buffers, most recently used last. A frame of a new size drops every import of the
+/// old one; past `cap`, the least recently used goes. Dropping an import releases its Vulkan
+/// image and memory, and with them the engine's hold on CEF's buffer.
+pub struct ImportCache<V> {
+    entries: Vec<(BufferKey, V)>,
+    cap: usize,
+    size: Option<(u32, u32)>,
+    /// Imports made, ever: compared with frames, it says whether CEF reuses its buffers.
+    pub imports: u64,
+}
+
+impl<V> ImportCache<V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            cap: cap.max(1),
+            size: None,
+            imports: 0,
+        }
+    }
+
+    /// The import for `key`, made with `import` if there isn't one. A failed import isn't kept.
+    pub fn get_or_import<E>(
+        &mut self,
+        key: BufferKey,
+        import: impl FnOnce() -> Result<V, E>,
+    ) -> Result<&V, E> {
+        if self.size != Some((key.width, key.height)) {
+            self.entries.clear();
+            self.size = Some((key.width, key.height));
+        }
+        match self.entries.iter().position(|(k, _)| *k == key) {
+            Some(i) => {
+                let e = self.entries.remove(i);
+                self.entries.push(e);
+            }
+            None => {
+                let v = import()?;
+                self.imports += 1;
+                if self.entries.len() >= self.cap {
+                    self.entries.remove(0);
+                }
+                self.entries.push((key, v));
+            }
+        }
+        Ok(&self.entries.last().expect("just pushed").1)
+    }
+
+    /// Forget one buffer (its copy failed: import it afresh next time).
+    pub fn remove(&mut self, key: &BufferKey) {
+        self.entries.retain(|(k, _)| k != key);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.size = None;
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 /// The latest copied frame: which GPU it's on, the texture, and a number that changes with
 /// every frame.
@@ -42,28 +134,49 @@ type Latest = (Arc<FrameCopier>, Arc<SourceTexture>, u64);
 
 /// One GPU-painted view's frames on the engine's GPU.
 pub struct GpuFeed {
+    /// The source's id, for logs.
+    id: String,
     copier: Arc<CopierSlot>,
     latest: Mutex<Option<Latest>>,
     /// The socket thread's own state.
     work: Mutex<Work>,
 }
 
-#[derive(Default)]
 struct Work {
     /// The GPU the imports and the texture below were made on.
     copier: Option<Arc<FrameCopier>>,
-    /// Buffers imported, by (inode, width, height, stride, offset).
-    imported: HashMap<(u64, u32, u32, u64, u64), CopySource>,
+    imported: ImportCache<CopySource>,
     texture: Option<Arc<SourceTexture>>,
     frames: u64,
+    /// Failures since the last good copy, and when the last good copy (or, before any, the
+    /// first failure) was.
     failures: u32,
+    since: Option<Instant>,
     /// Problems already logged, so each is logged once per view start.
     said: std::collections::BTreeSet<&'static str>,
+    /// Whether CEF not reusing its buffers has been logged.
+    churn_said: bool,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            copier: None,
+            imported: ImportCache::new(MAX_IMPORTED),
+            texture: None,
+            frames: 0,
+            failures: 0,
+            since: None,
+            said: Default::default(),
+            churn_said: false,
+        }
+    }
 }
 
 impl GpuFeed {
-    pub fn new(copier: Arc<CopierSlot>) -> Self {
+    pub fn new(id: &str, copier: Arc<CopierSlot>) -> Self {
         Self {
+            id: id.into(),
             copier,
             latest: Mutex::new(None),
             work: Mutex::default(),
@@ -97,6 +210,7 @@ impl GpuFeed {
         Some((tex.width(), tex.height(), px))
     }
 
+    /// Import (once per CEF buffer) and copy one frame into the view's own texture.
     #[cfg(target_os = "linux")]
     fn copy(
         &self,
@@ -106,34 +220,37 @@ impl GpuFeed {
         fd: BorrowedFd<'_>,
     ) -> Result<(), String> {
         use castwright_compositor::dmabuf::{self, Plane};
+        // CEF has normally finished drawing by the time it calls back; this only catches a
+        // buffer still being written, and never waits long.
         if !dmabuf::wait_written(fd, WRITE_FENCE_TIMEOUT) {
             return Err("CEF's write fence didn't signal in time".into());
         }
-        let ino = dmabuf::inode(fd).map_err(|e| e.to_string())?;
-        let key = (
+        let (dev, ino) = dmabuf::identity(fd).map_err(|e| e.to_string())?;
+        let key = BufferKey {
+            dev,
             ino,
-            f.width,
-            f.height,
-            u64::from(f.stride),
-            u64::from(f.offset),
-        );
-        if !w.imported.contains_key(&key) {
-            if w.imported.len() >= MAX_IMPORTED {
-                w.imported.clear();
-            }
-            let plane = Plane {
-                offset: u64::from(f.offset),
-                stride: u64::from(f.stride),
-            };
-            let src = copier
-                .import_bgra_dmabuf(fd, f.width, f.height, plane)
-                .map_err(|e| e.to_string())?;
-            w.imported.insert(key, src);
-        }
-        let src = &w.imported[&key];
+            width: f.width,
+            height: f.height,
+            stride: f.stride,
+            offset: f.offset,
+        };
+        // The plane's own stride and offset, never width × 4: CEF pads small views' rows.
+        let plane = Plane {
+            offset: u64::from(f.offset),
+            stride: u64::from(f.stride),
+        };
+        let src = w
+            .imported
+            .get_or_import(key, || {
+                copier.import_bgra_dmabuf(fd, f.width, f.height, plane)
+            })
+            .map_err(|e| e.to_string())?;
         let mut texture = w.texture.take();
         let r = copier.copy_bgra(src, &mut texture, COPY_TIMEOUT);
         w.texture = texture;
+        if r.is_err() {
+            w.imported.remove(&key);
+        }
         r.map_err(|e| e.to_string())
     }
 
@@ -155,9 +272,10 @@ impl GpuFrameSink for GpuFeed {
             return AckStatus::Dropped; // no compositor yet
         };
         let mut w = self.work.lock().unwrap();
+        let id = &self.id;
         let refuse = |w: &mut Work, why: &'static str| {
             if w.said.insert(why) {
-                eprintln!("castwright-media: browser GPU frames refused: {why}");
+                eprintln!("castwright-media: browser source {id}: GPU frames refused: {why}");
             }
             AckStatus::Refused
         };
@@ -176,14 +294,31 @@ impl GpuFrameSink for GpuFeed {
             w.texture = None;
             w.copier = Some(copier.clone());
         }
+        let now = Instant::now();
         match self.copy(&mut w, &copier, f, fd) {
             Ok(()) => {
+                if w.failures > 0 {
+                    eprintln!(
+                        "castwright-media: browser source {id}: GPU frames copying again after {} failed",
+                        w.failures
+                    );
+                }
                 w.failures = 0;
+                w.since = Some(now);
                 w.frames += 1;
                 if w.frames == 1 {
                     eprintln!(
-                        "castwright-media: browser view on the GPU: {}×{} BGRA, stride {}, modifier {:#x}",
+                        "castwright-media: browser source {id} on the GPU: {}×{} BGRA, stride {}, modifier {:#x}",
                         f.width, f.height, f.stride, f.modifier
+                    );
+                }
+                // A buffer imported for most frames: CEF isn't cycling a pool, so every frame
+                // pays for an import. Worth knowing when reading VRAM and CPU numbers.
+                if !w.churn_said && w.frames >= 300 && w.imported.imports * 2 > w.frames {
+                    w.churn_said = true;
+                    eprintln!(
+                        "castwright-media: browser source {id}: {} imports for {} GPU frames; CEF isn't reusing its buffers",
+                        w.imported.imports, w.frames
                     );
                 }
                 let t = w.texture.clone().expect("a copy makes the texture");
@@ -192,13 +327,18 @@ impl GpuFrameSink for GpuFeed {
             }
             Err(e) => {
                 w.failures += 1;
-                if w.failures >= MAX_FAILURES {
-                    eprintln!("castwright-media: browser GPU frame: {e}");
+                let since = *w.since.get_or_insert(now);
+                // The first failure in a run, then every 50th: with the reason each time.
+                if w.failures == 1 || w.failures.is_multiple_of(50) {
+                    eprintln!(
+                        "castwright-media: browser source {id}: GPU frame dropped ({} in a row): {e}",
+                        w.failures
+                    );
+                }
+                if give_up(w.failures, since, now) {
+                    eprintln!("castwright-media: browser source {id}: last GPU frame error: {e}");
                     refuse(&mut w, "GPU frames keep failing to import or copy")
                 } else {
-                    if w.failures == 1 {
-                        eprintln!("castwright-media: browser GPU frame dropped: {e}");
-                    }
                     AckStatus::Dropped
                 }
             }
@@ -209,8 +349,10 @@ impl GpuFrameSink for GpuFeed {
         let mut w = self.work.lock().unwrap();
         w.imported.clear();
         w.failures = 0;
+        w.since = None;
         w.frames = 0;
         w.said.clear();
+        w.churn_said = false;
         *self.latest.lock().unwrap() = None;
     }
 }
@@ -252,7 +394,7 @@ mod tests {
             return; // Vulkan with DMA-BUF import: the bench's case, tested there
         }
         let slot: Arc<CopierSlot> = Arc::new(Mutex::new(Some(Arc::new(copier))));
-        let feed = GpuFeed::new(slot);
+        let feed = GpuFeed::new("test", slot);
         let f = std::fs::File::open("/dev/null").unwrap();
         assert_eq!(feed.frame(&bgra_frame(), f.as_fd()), AckStatus::Refused);
     }
@@ -267,7 +409,7 @@ mod tests {
         copier
             .copy_bgra(&src, &mut tex, Duration::from_secs(5))
             .unwrap();
-        let feed = GpuFeed::new(Arc::default());
+        let feed = GpuFeed::new("test", Arc::default());
         *feed.latest.lock().unwrap() = Some((copier.clone(), tex.unwrap(), 1));
         assert!(feed.latest_on(&copier).is_some());
         // Another compositor (a restart, a new device) doesn't draw this one's texture.
@@ -279,9 +421,99 @@ mod tests {
         assert!(feed.still().is_none());
     }
 
+    fn key(ino: u64, width: u32) -> BufferKey {
+        BufferKey {
+            dev: 1,
+            ino,
+            width,
+            height: 100,
+            stride: width * 4,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn a_buffer_that_comes_round_again_is_imported_once() {
+        let mut c = ImportCache::new(4);
+        let mut made = 0;
+        for _ in 0..3 {
+            for ino in [10, 11, 12] {
+                let v = c
+                    .get_or_import(key(ino, 400), || {
+                        made += 1;
+                        Ok::<_, ()>(ino)
+                    })
+                    .unwrap();
+                assert_eq!(*v, ino);
+            }
+        }
+        assert_eq!(made, 3);
+        assert_eq!(c.imports, 3);
+        assert_eq!(c.len(), 3);
+    }
+
+    #[test]
+    fn a_resize_drops_the_old_sizes_imports() {
+        let mut c = ImportCache::new(4);
+        c.get_or_import(key(10, 400), || Ok::<_, ()>(1)).unwrap();
+        c.get_or_import(key(11, 400), || Ok::<_, ()>(2)).unwrap();
+        c.get_or_import(key(20, 800), || Ok::<_, ()>(3)).unwrap();
+        assert_eq!(c.len(), 1);
+        // Back at the old size, its buffers are imported afresh.
+        let mut made = false;
+        c.get_or_import(key(10, 400), || {
+            made = true;
+            Ok::<_, ()>(4)
+        })
+        .unwrap();
+        assert!(made);
+    }
+
+    #[test]
+    fn past_the_cap_the_least_recently_used_import_goes() {
+        let mut c = ImportCache::new(2);
+        c.get_or_import(key(1, 400), || Ok::<_, ()>(1)).unwrap();
+        c.get_or_import(key(2, 400), || Ok::<_, ()>(2)).unwrap();
+        c.get_or_import(key(1, 400), || Ok::<_, ()>(0)).unwrap(); // 1 is used again
+        c.get_or_import(key(3, 400), || Ok::<_, ()>(3)).unwrap(); // 2 goes
+        let mut made = Vec::new();
+        for ino in [1, 3, 2] {
+            c.get_or_import(key(ino, 400), || {
+                made.push(ino);
+                Ok::<_, ()>(ino)
+            })
+            .unwrap();
+        }
+        assert_eq!(made, vec![2]);
+    }
+
+    #[test]
+    fn a_failed_import_isnt_kept_and_a_failed_copy_is_forgotten() {
+        let mut c: ImportCache<u64> = ImportCache::new(4);
+        assert!(c.get_or_import(key(1, 400), || Err("Unexpected")).is_err());
+        assert!(c.is_empty());
+        c.get_or_import(key(1, 400), || Ok::<_, ()>(1)).unwrap();
+        c.remove(&key(1, 400));
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn a_stray_failure_is_dropped_only_a_long_run_of_them_refused() {
+        let t0 = Instant::now();
+        // One import failing among good frames (the bench's 400×200 view): never refused.
+        assert!(!give_up(1, t0, t0));
+        assert!(!give_up(3, t0, t0 + Duration::from_millis(200)));
+        // Many failures in a short burst (a busy GPU for a moment): still dropped.
+        assert!(!give_up(100, t0, t0 + Duration::from_secs(1)));
+        // A few failures spread over a long time: dropped.
+        assert!(!give_up(5, t0, t0 + Duration::from_secs(60)));
+        // Failing for seconds on end, no good copy: refused.
+        assert!(give_up(GIVE_UP_FAILURES, t0, t0 + GIVE_UP_AFTER));
+    }
+
     #[test]
     fn frames_before_the_compositor_runs_are_dropped_not_refused() {
-        let feed = GpuFeed::new(Arc::default());
+        let feed = GpuFeed::new("test", Arc::default());
         let f = std::fs::File::open("/dev/null").unwrap();
         assert_eq!(
             feed.frame(&GpuFrame::default(), f.as_fd()),

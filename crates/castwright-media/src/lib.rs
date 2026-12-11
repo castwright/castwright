@@ -740,7 +740,10 @@ pub fn source_unit_in(
             // exactly the shared-memory path.
             #[cfg(unix)]
             if ctx.browser.gpu() {
-                let feed = std::sync::Arc::new(browser_gpu::GpuFeed::new(ctx.frames.copier()));
+                let feed = std::sync::Arc::new(browser_gpu::GpuFeed::new(
+                    source.id.as_str(),
+                    ctx.frames.copier(),
+                ));
                 let unit = unit.with_gpu(feed.clone());
                 ctx.frames.insert(
                     source.id.as_str(),
