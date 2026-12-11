@@ -5,7 +5,7 @@
 //!
 //! | Scope | Allows |
 //! |---|---|
-//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills and auto switching: read only |
+//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching and camera controls: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
@@ -14,7 +14,7 @@
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
-//! | `scenes:edit` | the scene editor: `edit.*` |
+//! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record` |
 //! | `stream-info:write` | `stream-info.set` |
@@ -178,6 +178,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/auto-switch", STATE_READ),
     ("POST", "/auto-switch/calibrate", ADMIN),
     ("POST", "/auto-switch/forget", ADMIN),
+    ("GET", "/sources/{id}/controls", STATE_READ),
+    ("POST", "/sources/{id}/controls", SCENES_EDIT),
 ];
 
 /// The WebSocket methods at `/ws`: (method, scope).
@@ -276,7 +278,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip" | "status"
-        | "stats" | "audio.meters" => Some(STATE_READ),
+        | "stats" | "audio.meters" | "source.controls" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
@@ -336,6 +338,7 @@ mod tests {
             include_str!("chat.rs"),
             include_str!("providers.rs"),
             include_str!("auto_switch.rs"),
+            include_str!("device_controls.rs"),
         ];
         let mut out = Vec::new();
         for src in sources {

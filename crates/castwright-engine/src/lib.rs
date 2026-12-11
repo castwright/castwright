@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod api_token;
 pub mod auto_switch;
+pub mod camera_controls;
 pub mod data_feed;
 pub mod dropouts;
 pub mod eventsub;

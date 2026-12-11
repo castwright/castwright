@@ -37,6 +37,7 @@ pub mod srt;
 pub mod still;
 #[cfg(feature = "gst")]
 pub mod text;
+pub mod v4l2_controls;
 #[cfg(all(feature = "gst", target_os = "linux"))]
 pub mod va;
 #[cfg(feature = "gst")]
@@ -462,6 +463,7 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
             width,
             height,
             fps,
+            ..
         } => {
             let dims = raw_caps(*width, *height, *fps);
             let decode = match format {
@@ -952,6 +954,7 @@ mod tests {
             width: Some(1280),
             height: Some(720),
             fps: Some(30),
+            controls: Default::default(),
         });
         let d = source_pipeline(&pixy, gpu).unwrap();
         assert!(
@@ -996,6 +999,7 @@ mod tests {
             width: Some(1280),
             height: Some(720),
             fps: Some(30),
+            controls: Default::default(),
         });
         let va = source_pipeline(&pixy, VA_JPEG).unwrap();
         assert!(va.starts_with("v4l2src device=/dev/video0"), "{va}");
@@ -1087,6 +1091,7 @@ mod tests {
             width: None,
             height: None,
             fps: None,
+            controls: Default::default(),
         });
         let d = source_pipeline(&hud, VA).unwrap();
         assert!(

@@ -184,6 +184,7 @@ fn a_source_that_fails_in_its_host_says_why() {
         width: Some(640),
         height: Some(480),
         fps: Some(30),
+        controls: Default::default(),
     });
     let mut unit = HostUnit::new(
         s,

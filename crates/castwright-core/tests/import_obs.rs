@@ -85,7 +85,8 @@ fn sources_map_to_their_castwright_kinds() {
             format: Some(V4l2Format::Mjpeg),
             width: Some(1280),
             height: Some(720),
-            fps: None
+            fps: None,
+            controls: Default::default(),
         }
     );
     assert!(matches!(

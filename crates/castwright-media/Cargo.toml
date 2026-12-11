@@ -19,6 +19,7 @@ gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstream
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast"], optional = true }
 castwright-core.workspace = true
 castwright-compositor = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
 gstreamer = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time"], optional = true }

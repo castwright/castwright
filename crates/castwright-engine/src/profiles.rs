@@ -56,6 +56,9 @@ pub struct SourcePlan {
     pub start: Vec<Id>,
     /// In both, with different settings.
     pub restart: Vec<Id>,
+    /// In both, with only camera controls changed: applied to the running camera, no
+    /// restart (castwright/castwright#439).
+    pub retune: Vec<Id>,
     /// Gone from `next`: another profile's, or removed.
     pub stop: Vec<Id>,
 }
@@ -65,6 +68,7 @@ pub fn source_plan(old: &Config, next: &Config) -> SourcePlan {
     for s in &next.sources {
         match old.source(&s.id) {
             None => plan.start.push(s.id.clone()),
+            Some(before) if before.controls_only_change(s) => plan.retune.push(s.id.clone()),
             Some(before) if before != s => plan.restart.push(s.id.clone()),
             Some(_) => {}
         }
@@ -219,6 +223,36 @@ mod tests {
         let back = source_plan(&test, &bench);
         assert_eq!(names(&back.stop), ["bars"]);
         assert_eq!(names(&back.start), ["pixy", "mic"]);
+    }
+
+    #[test]
+    fn a_change_of_camera_controls_retunes_instead_of_restarting() {
+        let (bench, _) = switched("test");
+        let mut next = bench.clone();
+        let pixy = next
+            .sources
+            .iter_mut()
+            .find(|s| s.id.as_str() == "pixy")
+            .unwrap();
+        let castwright_core::model::SourceKind::V4l2 { controls, .. } = &mut pixy.kind else {
+            panic!("pixy is v4l2")
+        };
+        controls.insert("zoom_absolute".into(), 120);
+        let plan = source_plan(&bench, &next);
+        assert_eq!(names(&plan.retune), ["pixy"]);
+        assert!(plan.restart.is_empty());
+
+        // Controls and anything else: a restart, which applies the controls on start.
+        let mut both = next.clone();
+        let pixy = both
+            .sources
+            .iter_mut()
+            .find(|s| s.id.as_str() == "pixy")
+            .unwrap();
+        pixy.name = "Desk cam".into();
+        let plan = source_plan(&bench, &both);
+        assert_eq!(names(&plan.restart), ["pixy"]);
+        assert!(plan.retune.is_empty());
     }
 
     #[test]

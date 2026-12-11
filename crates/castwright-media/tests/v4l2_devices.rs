@@ -33,6 +33,7 @@ fn v4l2(device: String, format: Option<V4l2Format>, size: Option<(u32, u32, u32)
             width: size.map(|s| s.0),
             height: size.map(|s| s.1),
             fps: size.map(|s| s.2),
+            controls: Default::default(),
         },
         audio: AudioPolicy::Use,
         volume: 1.0,
