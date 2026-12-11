@@ -38,6 +38,8 @@ pub mod still;
 #[cfg(feature = "gst")]
 pub mod text;
 pub mod v4l2_controls;
+#[cfg(target_os = "linux")]
+pub mod v4l2_native;
 #[cfg(all(feature = "gst", target_os = "linux"))]
 pub mod va;
 #[cfg(feature = "gst")]

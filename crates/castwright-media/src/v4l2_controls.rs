@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A V4L2 camera's controls, read and set through `v4l2-ctl` (castwright/castwright#439).
+//! A V4L2 camera's controls (castwright/castwright#439).
 //!
-//! `v4l2-ctl` rather than our own ioctls: the workspace denies `unsafe`, the engine already
-//! shells out to it for sizes, and a control change is a person moving a slider, not a hot
-//! path. A camera may hold controls open while `v4l2src` streams from it; V4L2 lets another
-//! open set them.
+//! Two ways in, behind [`Controls`]: the kernel's own ioctls ([`crate::v4l2_native`], Linux;
+//! the default there), and `v4l2-ctl` ([`V4l2Ctl`]; `CASTWRIGHT_V4L2_CTL=1`, or where the
+//! native one can't run). Both name controls the same way, so saved values carry over. A
+//! camera may hold controls open while `v4l2src` streams from it; V4L2 lets another open set
+//! them.
 //!
 //! Setting goes in two passes: modes first (auto exposure, auto white balance), then a fresh
 //! read, then the values those modes leave active. Each value is read back after, since a
@@ -42,10 +43,48 @@ impl Ctl for V4l2Ctl {
     }
 }
 
+/// A camera's controls: read them all, set some.
+pub trait Controls: Send + Sync {
+    /// Every control and its value now.
+    fn list(&self, device: &str) -> Result<Vec<Control>, String>;
+    /// Sets `values` in order.
+    fn set(&self, device: &str, values: &[(String, i64)]) -> Result<(), String>;
+}
+
+/// Anything that runs `v4l2-ctl` reads and sets through it.
+impl<T: Ctl + ?Sized> Controls for T {
+    fn list(&self, device: &str) -> Result<Vec<Control>, String> {
+        let text = self.run(&["-d".into(), device.into(), "--list-ctrls-menus".into()])?;
+        Ok(device_controls::parse_v4l2_ctl(&text))
+    }
+
+    fn set(&self, device: &str, values: &[(String, i64)]) -> Result<(), String> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let list = values
+            .iter()
+            .map(|(id, v)| format!("{id}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.run(&["-d".into(), device.into(), format!("--set-ctrl={list}")])
+            .map(|_| ())
+    }
+}
+
+/// The way in for this build: the kernel's ioctls on Linux, unless `CASTWRIGHT_V4L2_CTL=1`
+/// asks for `v4l2-ctl`; `v4l2-ctl` elsewhere.
+pub fn default_controls() -> std::sync::Arc<dyn Controls> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("CASTWRIGHT_V4L2_CTL").is_none_or(|v| v != "1") {
+        return std::sync::Arc::new(crate::v4l2_native::Native);
+    }
+    std::sync::Arc::new(V4l2Ctl)
+}
+
 /// The device's controls and their values now.
-pub fn list(ctl: &dyn Ctl, device: &str) -> Result<Vec<Control>, String> {
-    let text = ctl.run(&["-d".into(), device.into(), "--list-ctrls-menus".into()])?;
-    Ok(device_controls::parse_v4l2_ctl(&text))
+pub fn list(c: &dyn Controls, device: &str) -> Result<Vec<Control>, String> {
+    c.list(device)
 }
 
 /// Sets `values` on `device`.
@@ -54,7 +93,7 @@ pub fn list(ctl: &dyn Ctl, device: &str) -> Result<Vec<Control>, String> {
 /// nothing is set. Otherwise (saved values on start) the ones that don't fit this camera are
 /// skipped, so a camera swapped for another model still gets the rest.
 pub fn apply(
-    ctl: &dyn Ctl,
+    ctl: &dyn Controls,
     device: &str,
     values: &BTreeMap<String, i64>,
     strict: bool,
@@ -76,7 +115,7 @@ pub fn apply(
         }
     }
     let (modes, rest) = device_controls::split_modes(&before, &fit);
-    set(ctl, device, &modes)?;
+    ctl.set(device, &modes)?;
     let mid = if modes.is_empty() {
         before
     } else {
@@ -93,7 +132,7 @@ pub fn apply(
             reason: "inactive: another control (an automatic mode) overrides it".into(),
         });
     }
-    set(ctl, device, &active)?;
+    ctl.set(device, &active)?;
     let controls = list(ctl, device)?;
     // Read back: a camera can take a write and keep its own value.
     for (id, v) in fit {
@@ -107,19 +146,6 @@ pub fn apply(
         }
     }
     Ok(Applied { controls, skipped })
-}
-
-fn set(ctl: &dyn Ctl, device: &str, values: &[(String, i64)]) -> Result<(), String> {
-    if values.is_empty() {
-        return Ok(());
-    }
-    let list = values
-        .iter()
-        .map(|(id, v)| format!("{id}={v}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    ctl.run(&["-d".into(), device.into(), format!("--set-ctrl={list}")])
-        .map(|_| ())
 }
 
 #[cfg(test)]

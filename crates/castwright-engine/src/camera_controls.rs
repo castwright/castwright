@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use castwright_core::device_controls::{Applied, Control};
 use castwright_core::model::{CameraKind, Source, SourceKind};
 use castwright_core::unit::{Unit, UnitHealth};
-use castwright_media::v4l2_controls::{self, Ctl, V4l2Ctl};
+use castwright_media::v4l2_controls::{self, Controls};
 use castwright_mevo::Mevo;
 use tracing::{info, warn};
 
@@ -41,7 +41,7 @@ fn device(source: &Source) -> Result<Device<'_>, String> {
 
 /// The ways the engine reaches cameras.
 pub struct Cameras {
-    ctl: Arc<dyn Ctl>,
+    ctl: Arc<dyn Controls>,
     /// `None`: the engine's, once [`start_mevo`] has run (looked up when used, so a source
     /// wrapped before it still reaches its Mevo).
     mevo: Option<Arc<Mevo>>,
@@ -50,16 +50,16 @@ pub struct Cameras {
 }
 
 impl Cameras {
-    /// `v4l2-ctl`, and the engine's Mevos.
+    /// The kernel's V4L2 controls (or `v4l2-ctl`), and the engine's Mevos.
     pub fn new() -> Self {
         Self {
-            ctl: Arc::new(V4l2Ctl),
+            ctl: v4l2_controls::default_controls(),
             mevo: None,
             no_mevo: false,
         }
     }
 
-    pub fn with(ctl: Arc<dyn Ctl>, mevo: Option<Arc<Mevo>>) -> Self {
+    pub fn with(ctl: Arc<dyn Controls>, mevo: Option<Arc<Mevo>>) -> Self {
         Self {
             ctl,
             no_mevo: mevo.is_none(),
@@ -253,6 +253,8 @@ impl Unit for WithControls {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+
+    use castwright_media::v4l2_controls::Ctl;
 
     use super::*;
 
