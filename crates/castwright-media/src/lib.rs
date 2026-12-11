@@ -27,6 +27,7 @@ pub mod mixer;
 pub mod output;
 #[cfg(feature = "gst")]
 pub mod pipeline;
+pub mod pixy_hid;
 #[cfg(feature = "gst")]
 pub mod scene_still;
 #[cfg(feature = "gst")]
