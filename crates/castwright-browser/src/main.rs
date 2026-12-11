@@ -18,7 +18,16 @@
 //! paint) into its shared-memory frame file ([`castwright_core::frame_shm`]). The helper beats
 //! every view's heartbeat twice a second and exits when stdin closes, so it never outlives the
 //! engine. CEF re-executes this same binary for its renderer and GPU subprocesses.
-#![allow(unsafe_code)] // CEF hands paint buffers over as raw pointers
+//!
+//! GPU paint (castwright/castwright#431): with `CASTWRIGHT_BROWSER_GPU=1` (the engine sets it)
+//! and an X display, CEF paints on the GPU through X11 and hands each paint over as a DMA-BUF.
+//! An `open` then carries a `"gpu"` socket path: the helper passes each paint's buffer to the
+//! engine there and waits (up to 100 ms) for the engine to copy it before CEF reuses it
+//! ([`castwright_core::browser_gpu`]). The frame file is still made and beaten. Without a
+//! display the helper paints on the CPU as before; if nothing paints within a few seconds, or
+//! the engine refuses GPU frames, it exits with status 75 and the engine restarts it on the
+//! CPU. `CASTWRIGHT_BROWSER_FLAGS` adds Chromium switches in GPU mode, for experiments.
+#![allow(unsafe_code)] // CEF hands paint buffers over as raw pointers and fds
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,7 +35,9 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use castwright_core::frame_shm::FrameWriter;
@@ -43,6 +54,9 @@ enum Command {
         height: u32,
         fps: u32,
         shm: PathBuf,
+        /// The engine's socket for this view's GPU paints, when it takes them.
+        #[serde(default)]
+        gpu: Option<PathBuf>,
     },
     Active {
         id: String,
@@ -102,13 +116,26 @@ wrap_app! {
             }
             // Overlays play alert sounds and videos without a click.
             cl.append_switch_with_value(Some(&"autoplay-policy".into()), Some(&"no-user-gesture-required".into()));
-            // No display connection needed: windowless rendering on a headless platform.
-            cl.append_switch_with_value(Some(&"ozone-platform".into()), Some(&"headless".into()));
-            // Phase 1 paints on the CPU (castwright/castwright#36). Without a display, ANGLE can't
-            // start a GPU process anyway; software rendering also keeps the helper out of the
-            // 4 GB VRAM budget. The GPU paint path comes with the wgpu compositor.
-            for s in ["disable-gpu", "disable-gpu-compositing"] {
-                cl.append_switch(Some(&s.into()));
+            if gpu_mode() {
+                // GPU paint (#431). CEF 158 shares GPU buffers only on X11: headless and Wayland
+                // render on the GPU but fail to allocate them ("Unable to allocate frame for
+                // first frame capture"). ANGLE on GL with Vulkan off is what delivered on the
+                // bench (radeonsi under Xwayland).
+                for (k, v) in gpu_switches() {
+                    match v {
+                        Some(v) => cl.append_switch_with_value(Some(&k.as_str().into()), Some(&v.as_str().into())),
+                        None => cl.append_switch(Some(&k.as_str().into())),
+                    }
+                }
+            } else {
+                // No display connection needed: windowless rendering on a headless platform.
+                cl.append_switch_with_value(Some(&"ozone-platform".into()), Some(&"headless".into()));
+                // CPU paint (castwright/castwright#36): without a display, ANGLE can't start a GPU
+                // process anyway; software rendering also keeps the helper out of the 4 GB VRAM
+                // budget.
+                for s in ["disable-gpu", "disable-gpu-compositing"] {
+                    cl.append_switch(Some(&s.into()));
+                }
             }
         }
 
@@ -122,9 +149,21 @@ wrap_app! {
 
 #[derive(Clone)]
 struct ViewPainter {
+    id: Rc<str>,
     width: u32,
     height: u32,
     writer: Rc<RefCell<FrameWriter>>,
+    /// Where GPU paints go: the engine's socket for this view.
+    #[cfg(target_os = "linux")]
+    gpu: Rc<RefCell<Option<GpuLink>>>,
+}
+
+/// A view's GPU paint link and how it's going.
+#[cfg(target_os = "linux")]
+struct GpuLink {
+    sender: castwright_core::browser_gpu::GpuSender,
+    copied: u64,
+    late: u64,
 }
 
 wrap_render_handler! {
@@ -164,12 +203,115 @@ wrap_render_handler! {
             if type_ != PaintElementType::default() || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
+            PAINTED.store(true, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if gpu_mode() && !SAID.swap(true, Ordering::Relaxed) {
+                // CEF's GPU compositing is off after all (a GPU process that gave up, say).
+                // Frames still arrive, through shared memory.
+                eprintln!(
+                    "castwright-browser: GPU mode, but CEF painted on the CPU; frames go through shared memory"
+                );
+            }
             let (w, h) = (width as u32, height as u32);
             let len = w as usize * h as usize * 4;
             // SAFETY: CEF guarantees `buffer` holds width × height × 4 bytes of BGRA for the
             // duration of this call; we copy it out before returning.
             let pixels = unsafe { std::slice::from_raw_parts(buffer, len) };
             self.painter.writer.borrow_mut().write(pixels, w, h, w as usize * 4);
+        }
+
+        // A GPU paint (#431): hand the buffer to the engine and wait for its copy.
+        #[cfg(target_os = "linux")]
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            if type_ != PaintElementType::default() {
+                return;
+            }
+            let Some(info) = info else { return };
+            PAINTED.store(true, Ordering::Relaxed);
+            self.painter.gpu_paint(info);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ViewPainter {
+    fn gpu_paint(&self, info: &AcceleratedPaintInfo) {
+        use castwright_core::browser_gpu::{self as wire, AckStatus, GpuFrame};
+        let mut link = self.gpu.borrow_mut();
+        let Some(l) = link.as_mut() else { return };
+        if info.plane_count != 1 {
+            // A compressed (DCC) or multi-plane layout: the engine imports one linear plane.
+            request_fallback(format!(
+                "CEF handed over {} planes; the engine takes one",
+                info.plane_count
+            ));
+            return;
+        }
+        let fourcc = if info.format == ColorType::BGRA_8888 {
+            wire::DRM_FORMAT_ARGB8888
+        } else {
+            wire::DRM_FORMAT_ABGR8888
+        };
+        let p = &info.planes[0];
+        let Ok(offset) = u32::try_from(p.offset) else {
+            return;
+        };
+        if p.fd < 0 {
+            return;
+        }
+        let (width, height) = (self.width, self.height);
+        let frame = GpuFrame {
+            frame: 0,
+            width,
+            height,
+            stride: p.stride,
+            offset,
+            size: p.size,
+            modifier: info.modifier,
+            fourcc,
+        };
+        // SAFETY: CEF owns the fd and keeps it open for the duration of this callback; it's
+        // only borrowed here, to send a duplicate to the engine.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(p.fd) };
+        match l.sender.send(frame, fd, wire::ACK_TIMEOUT) {
+            Ok(Some(AckStatus::Copied)) => {
+                l.copied += 1;
+                if l.copied == 1 {
+                    eprintln!(
+                        "castwright-browser: view {}: GPU paint on: {}×{} BGRA, stride {}, offset {}, modifier {:#018x}",
+                        self.id, width, height, p.stride, p.offset, info.modifier
+                    );
+                }
+                debug(|| format!("view {}: GPU frame {} copied", self.id, l.copied));
+            }
+            Ok(Some(AckStatus::Dropped)) => {}
+            Ok(Some(AckStatus::Refused)) => {
+                request_fallback(format!("the engine refused view {}'s GPU frames", self.id));
+            }
+            Ok(None) => {
+                l.late += 1;
+                if l.late == 1 || l.late.is_multiple_of(100) {
+                    eprintln!(
+                        "castwright-browser: view {}: the engine didn't copy a GPU frame within {} ms; dropped it ({} so far)",
+                        self.id,
+                        wire::ACK_TIMEOUT.as_millis(),
+                        l.late
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "castwright-browser: view {}: GPU frame socket: {e}; no more GPU frames for it",
+                    self.id
+                );
+                *link = None;
+            }
         }
     }
 }
@@ -280,23 +422,57 @@ impl View {
 }
 
 fn open_view(
+    id: &str,
     width: u32,
     height: u32,
     fps: u32,
     url: &str,
     shm: &std::path::Path,
+    gpu: Option<&std::path::Path>,
 ) -> Result<View, String> {
     let writer = Rc::new(RefCell::new(
         FrameWriter::create(shm, width, height)
             .map_err(|e| format!("frame file {}: {e}", shm.display()))?,
     ));
+    // GPU paints go to the engine's socket for this view. Without one, they'd go nowhere.
+    #[cfg(target_os = "linux")]
+    let link = match gpu.filter(|_| gpu_mode()) {
+        Some(path) => match castwright_core::browser_gpu::GpuSender::connect(path) {
+            Ok(sender) => Some(GpuLink {
+                sender,
+                copied: 0,
+                late: 0,
+            }),
+            Err(e) => {
+                request_fallback(format!(
+                    "can't reach the engine's GPU frame socket {}: {e}",
+                    path.display()
+                ));
+                None
+            }
+        },
+        None if gpu_mode() => {
+            request_fallback(format!(
+                "the engine opened view {id} without a GPU frame socket"
+            ));
+            None
+        }
+        None => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (id, gpu);
     let painter = ViewPainter {
+        id: id.into(),
         width,
         height,
         writer: writer.clone(),
+        #[cfg(target_os = "linux")]
+        gpu: Rc::new(RefCell::new(link)),
     };
     let window_info = WindowInfo {
         windowless_rendering_enabled: true as _,
+        // GPU paint: CEF hands each paint over as a DMA-BUF (`on_accelerated_paint`).
+        shared_texture_enabled: gpu_mode() as _,
         // Windowless rendering is only supported in Alloy style; Chrome style (the default)
         // loads pages but never composites them into off-screen paints.
         runtime_style: RuntimeStyle::ALLOY,
@@ -360,6 +536,17 @@ fn main() -> ExitCode {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
 
+    match gpu_decision() {
+        Ok(()) => eprintln!(
+            "castwright-browser: painting on the GPU through X11 (DISPLAY={}); falls back to the CPU on its own",
+            std::env::var("DISPLAY").unwrap_or_default()
+        ),
+        Err(why) if std::env::var(castwright_core::browser_gpu::ENV).as_deref() == Ok("1") => {
+            eprintln!("castwright-browser: GPU paint off: {why}; painting on the CPU")
+        }
+        Err(_) => {}
+    }
+
     let cache = std::env::temp_dir().join(format!("castwright-browser-{}", std::process::id()));
     let settings = Settings {
         windowless_rendering_enabled: true as _,
@@ -381,6 +568,12 @@ fn main() -> ExitCode {
     ) != 1
     {
         eprintln!("castwright-browser: CEF failed to initialise");
+        if gpu_mode() {
+            eprintln!(
+                "castwright-browser: giving up on GPU paint; the engine restarts this helper on the CPU"
+            );
+            return ExitCode::from(castwright_core::browser_gpu::FALLBACK_EXIT);
+        }
         return ExitCode::FAILURE;
     }
 
@@ -402,6 +595,9 @@ fn main() -> ExitCode {
 
     let mut views: BTreeMap<String, View> = BTreeMap::new();
     let mut last_beat = Instant::now();
+    // When the first view opened: GPU paint gets a few seconds from then to show up.
+    let mut first_open: Option<Instant> = None;
+    let mut exit = ExitCode::SUCCESS;
     'run: loop {
         do_message_loop_work();
         while CONTEXT_READY.load(std::sync::atomic::Ordering::Acquire) {
@@ -413,13 +609,15 @@ fn main() -> ExitCode {
                     height,
                     fps,
                     shm,
+                    gpu,
                 }) => {
                     if let Some(old) = views.remove(&id) {
                         close(old);
                     }
-                    match open_view(width, height, fps, &url, &shm) {
+                    match open_view(&id, width, height, fps, &url, &shm, gpu.as_deref()) {
                         Ok(v) => {
                             debug(|| format!("opened view {id}"));
+                            first_open.get_or_insert_with(Instant::now);
                             views.insert(id, v);
                         }
                         Err(e) => eprintln!("castwright-browser: view {id}: {e}"),
@@ -444,6 +642,25 @@ fn main() -> ExitCode {
         // view's frame rate. Forcing a repaint at that rate re-rendered pages that hadn't
         // changed, for about a quarter of a core across the bench's pages (R1, #114).
         let now = Instant::now();
+        if gpu_mode()
+            && castwright_core::browser_gpu::first_paint_overdue(
+                first_open,
+                PAINTED.load(Ordering::Relaxed),
+                now,
+            )
+        {
+            request_fallback(format!(
+                "nothing painted within {} s of the first view",
+                castwright_core::browser_gpu::FIRST_PAINT_TIMEOUT.as_secs()
+            ));
+        }
+        if let Some(why) = FALLBACK.lock().unwrap().as_ref() {
+            eprintln!(
+                "castwright-browser: giving up on GPU paint: {why}; the engine restarts this helper on the CPU"
+            );
+            exit = ExitCode::from(castwright_core::browser_gpu::FALLBACK_EXIT);
+            break 'run;
+        }
         if now.duration_since(last_beat) >= Duration::from_millis(500) {
             for v in views.values() {
                 v.writer.borrow().beat();
@@ -461,7 +678,63 @@ fn main() -> ExitCode {
     }
     shutdown();
     let _ = std::fs::remove_dir_all(&cache);
-    ExitCode::SUCCESS
+    exit
+}
+
+/// Set by any paint, CPU or GPU: the GPU-mode watchdog's evidence that painting works.
+static PAINTED: AtomicBool = AtomicBool::new(false);
+/// Why GPU paint should stop, once something has said so: the main loop then exits for the
+/// engine to restart the helper on the CPU.
+static FALLBACK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Ask for a restart on the CPU. Only the first reason is kept, and only in GPU mode.
+fn request_fallback(why: String) {
+    if gpu_mode() {
+        FALLBACK.lock().unwrap().get_or_insert(why);
+    }
+}
+
+/// Whether this helper paints on the GPU: asked for, on Linux, with an X display.
+fn gpu_decision() -> Result<(), &'static str> {
+    castwright_core::browser_gpu::helper_mode(
+        std::env::var(castwright_core::browser_gpu::ENV)
+            .ok()
+            .as_deref(),
+        std::env::var("DISPLAY").ok().as_deref(),
+    )
+}
+
+fn gpu_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gpu_decision().is_ok())
+}
+
+/// The Chromium switches for GPU paint, then any from `CASTWRIGHT_BROWSER_FLAGS`
+/// (`--use-angle=gles …`) for experiments on the bench.
+fn gpu_switches() -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = [
+        ("ozone-platform", Some("x11")),
+        ("use-gl", Some("angle")),
+        ("use-angle", Some("gl")),
+        ("disable-features", Some("Vulkan")),
+        ("ignore-gpu-blocklist", None),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.map(String::from)))
+    .collect();
+    for f in std::env::var("CASTWRIGHT_BROWSER_FLAGS")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
+        let f = f.trim_start_matches('-');
+        let (k, v) = match f.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (f.to_string(), None),
+        };
+        out.retain(|(o, _)| *o != k);
+        out.push((k, v));
+    }
+    out
 }
 
 /// `CASTWRIGHT_BROWSER_DEBUG=1` logs view and paint events to stderr.
