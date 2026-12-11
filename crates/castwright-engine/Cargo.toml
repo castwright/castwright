@@ -19,6 +19,7 @@ media = ["castwright-media/gst"]
 [dependencies]
 castwright-core.workspace = true
 castwright-media.workspace = true
+castwright-mevo.workspace = true
 castwright-api.workspace = true
 axum.workspace = true
 tokio = { workspace = true, features = ["sync"] }
