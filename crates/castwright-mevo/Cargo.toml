@@ -1,0 +1,29 @@
+[package]
+name = "castwright-mevo"
+description = "A Mevo camera's control channel and mDNS status (castwright/castwright#444)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mevo-ctl"
+path = "src/bin/mevo-ctl.rs"
+
+[dependencies]
+castwright-core.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+# The control channel: TLS to a cert the camera makes at boot. Same rustls (ring) ureq uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The camera's status (battery, Wi-Fi, busy) from its mDNS announcement.
+mdns-sd = "0.13"
+
+[dev-dependencies]
+# A fake Mevo's cert.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

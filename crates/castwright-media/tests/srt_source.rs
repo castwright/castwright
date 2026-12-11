@@ -50,6 +50,8 @@ fn srt_source(port: u16) -> Source {
             codec: Codec::Hevc,
             latency_ms: 120,
             stall_timeout_s: 1,
+            camera: None,
+            controls: Default::default(),
         },
         audio: AudioPolicy::Drop,
         volume: 1.0,

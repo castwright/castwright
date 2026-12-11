@@ -193,6 +193,13 @@ pub enum SourceKind {
         latency_ms: u32,
         #[serde(default = "default_stall_timeout_s")]
         stall_timeout_s: u32,
+        /// The camera behind the stream, when Castwright can drive it: `"mevo"` reaches its
+        /// controls at the `uri`'s host (castwright/castwright#444).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera: Option<CameraKind>,
+        /// Camera controls to apply each time it starts, as for `v4l2`.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        controls: BTreeMap<String, i64>,
     },
     /// A media file (video and/or audio).
     Media {
@@ -354,7 +361,7 @@ impl Source {
 
     fn without_controls(&self) -> Source {
         let mut s = self.clone();
-        if let SourceKind::V4l2 { controls, .. } = &mut s.kind {
+        if let Some(controls) = s.kind.controls_mut() {
             controls.clear();
         }
         s
@@ -366,6 +373,24 @@ impl SourceKind {
     pub fn controls(&self) -> Option<&BTreeMap<String, i64>> {
         match self {
             SourceKind::V4l2 { controls, .. } => Some(controls),
+            SourceKind::Srt {
+                camera: Some(_),
+                controls,
+                ..
+            } => Some(controls),
+            _ => None,
+        }
+    }
+
+    /// [`Self::controls`], to change.
+    pub fn controls_mut(&mut self) -> Option<&mut BTreeMap<String, i64>> {
+        match self {
+            SourceKind::V4l2 { controls, .. } => Some(controls),
+            SourceKind::Srt {
+                camera: Some(_),
+                controls,
+                ..
+            } => Some(controls),
             _ => None,
         }
     }
@@ -382,6 +407,14 @@ impl SourceKind {
             _ => true,
         }
     }
+}
+
+/// A network camera Castwright can drive (castwright/castwright#444).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraKind {
+    /// A Mevo: its control channel is TLS on port 38000 at the stream's host.
+    Mevo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
