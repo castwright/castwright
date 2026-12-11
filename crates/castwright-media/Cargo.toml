@@ -20,6 +20,7 @@ ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "sc
 castwright-core.workspace = true
 castwright-compositor = { workspace = true, optional = true }
 serde.workspace = true
+tracing.workspace = true
 serde_json.workspace = true
 gstreamer = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
@@ -35,7 +36,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # Sockets, fd passing and shared memory between the engine and its source hosts.
 libc = "0.2"
 # statvfs, for a recording's free disk space.
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "event"] }
 
 
 # Only the GStreamer-backed tests use it, and those only build with the `gst` feature (Linux).

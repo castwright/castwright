@@ -77,7 +77,8 @@ impl<T: Ctl + ?Sized> Controls for T {
 pub fn default_controls() -> std::sync::Arc<dyn Controls> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("CASTWRIGHT_V4L2_CTL").is_none_or(|v| v != "1") {
-        return std::sync::Arc::new(crate::v4l2_native::Native);
+        // The kernel's controls, and a PIXY's smart ones beside them (#447).
+        return std::sync::Arc::new(crate::pixy_hid::WithSmart(crate::v4l2_native::Native));
     }
     std::sync::Arc::new(V4l2Ctl)
 }
