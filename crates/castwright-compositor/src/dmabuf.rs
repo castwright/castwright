@@ -6,9 +6,11 @@
 //! the plane offsets and strides the decoder reports. Decoders recycle a small pool of
 //! buffers, so callers import each buffer once and key it by [`inode`].
 //!
-//! Browser views painted on the GPU arrive as single-plane linear BGRA
+//! Browser views painted on the GPU arrive as single-plane BGRA
 //! ([`FrameCopier::import_bgra_dmabuf`], castwright/castwright#431). Those are copied, not
-//! drawn in place: CEF reuses its buffer as soon as the copy is done.
+//! drawn in place: CEF reuses its buffer as soon as the copy is done. CEF's buffers come with
+//! an *implicit* modifier, and on radeonsi that means tiled, not linear: they're imported the
+//! way radv reads a radeonsi buffer's own layout ([`BgraLayout::Implicit`]).
 #![allow(unsafe_code)] // Vulkan external-memory import and poll(2) on the fd
 
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -52,6 +54,24 @@ pub fn wait_written(fd: BorrowedFd<'_>, timeout: Duration) -> bool {
     let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
     // SAFETY: one valid pollfd for the duration of the call; the fd is borrowed, so open.
     unsafe { libc::poll(&mut p, 1, ms) > 0 }
+}
+
+/// How a BGRA buffer's pixels are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgraLayout {
+    /// `DRM_FORMAT_MOD_LINEAR`: rows at the plane's stride and offset.
+    Linear,
+    /// `DRM_FORMAT_MOD_INVALID`: the layout the driver that made the buffer recorded with it.
+    ///
+    /// Imported the way radv takes a buffer from radeonsi that has no modifier: an image with
+    /// optimal tiling and *no* modifier info, then the fd as that image's dedicated memory.
+    /// radv then reads the buffer's tiling from the metadata radeonsi attached to it in the
+    /// kernel, and lays the image out to match (radv_alloc_memory: "a basic ability to import
+    /// radeonsi images that don't have DCC", in Mesa from at least 22.3 through 26.0). The
+    /// image must be the size the buffer was allocated at, so its pitch comes out the same.
+    /// Not guaranteed by any spec, and gone from Mesa's main branch: whoever imports this way
+    /// checks the pixels.
+    Implicit,
 }
 
 /// One plane of an NV12 frame in a DMA-BUF.
@@ -165,19 +185,38 @@ impl Compositor {
 }
 
 impl FrameCopier {
-    /// Import a single-plane linear BGRA DMA-BUF (`DRM_FORMAT_ARGB8888`) to copy from with
-    /// [`FrameCopier::copy_bgra`]. The copy source reads the buffer itself: drop it, or at
-    /// least stop copying from it, before the producer writes the buffer again. A buffer
-    /// that comes round again can be imported once and kept (key it by [`inode`]).
+    /// Import a single-plane BGRA DMA-BUF (`DRM_FORMAT_ARGB8888`) holding a `width`×`height`
+    /// frame, to copy from with [`FrameCopier::copy_bgra`]. `allocated` is the size the buffer
+    /// was made at, if bigger than the frame (CEF rounds small views up). The copy source reads
+    /// the buffer itself: drop it, or at least stop copying from it, before the producer writes
+    /// the buffer again. A buffer that comes round again can be imported once and kept (key it
+    /// by [`identity`]).
     pub fn import_bgra_dmabuf(
         &self,
         fd: BorrowedFd<'_>,
         width: u32,
         height: u32,
+        allocated: (u32, u32),
         plane: Plane,
+        layout: BgraLayout,
     ) -> Result<CopySource, Error> {
         if !self.can_import {
             return Err(Error::Invalid("this GPU can't import DMA-BUFs".into()));
+        }
+        if layout == BgraLayout::Implicit {
+            if width == 0 || height == 0 {
+                return Err(Error::Invalid(format!("BGRA frame {width}×{height}")));
+            }
+            if plane.offset != 0 {
+                // The driver's layout starts at the start of the buffer.
+                return Err(Error::Invalid(format!(
+                    "an implicit-layout buffer at offset {}",
+                    plane.offset
+                )));
+            }
+            let (aw, ah) = (allocated.0.max(width), allocated.1.max(height));
+            let tex = self.import_implicit_bgra(fd, aw, ah)?;
+            return Ok(CopySource { tex, width, height });
         }
         if width == 0 || height == 0 || plane.stride < u64::from(width) * 4 {
             return Err(Error::Invalid(format!(
@@ -205,7 +244,7 @@ impl FrameCopier {
             plane,
             Usage::CopySource,
         )
-        .map(|tex| CopySource { tex })
+        .map(|tex| CopySource { tex, width, height })
         .map_err(|e| match e {
             // wgpu-hal says only "Unexpected": find out which step Vulkan balks at.
             Error::Device(msg) => Error::Device(format!(
@@ -213,6 +252,148 @@ impl FrameCopier {
                 self.diagnose_bgra_import(fd, width, height, plane)
             )),
             e => e,
+        })
+    }
+
+    /// The [`BgraLayout::Implicit`] import: done here with ash, since wgpu-hal's DMA-BUF import
+    /// always states a modifier. The image and its memory go to wgpu, which frees them when
+    /// the texture is dropped.
+    fn import_implicit_bgra(
+        &self,
+        fd: BorrowedFd<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, Error> {
+        use ash::vk;
+        use std::os::fd::IntoRawFd;
+        use wgpu::hal::api::Vulkan;
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let vk_err =
+            |what: &str, r: vk::Result| Error::Device(format!("DMA-BUF import: {what}: {r:?}"));
+        // SAFETY: the device is Vulkan with VULKAN_EXTERNAL_MEMORY_DMA_BUF (`can_import`, so
+        // VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf are enabled). Every
+        // object made here is destroyed on the way out of a failure, and on success handed to
+        // wgpu-hal with the memory as the texture's own (it frees both). The fd is duplicated:
+        // Vulkan takes the duplicate on a successful import; on a failed one we close it.
+        let hal_tex = unsafe {
+            let d = self
+                .device
+                .as_hal::<Vulkan>()
+                .ok_or_else(|| Error::Invalid("not a Vulkan device".into()))?;
+            let raw = d.raw_device();
+            let ext =
+                ash::khr::external_memory_fd::Device::new(d.shared_instance().raw_instance(), raw);
+            let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::B8G8R8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                // Optimal, with no modifier info: what lets radv take the buffer's own layout.
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut external);
+            let image = raw
+                .create_image(&info, None)
+                .map_err(|r| vk_err("vkCreateImage", r))?;
+            let req = raw.get_image_memory_requirements(image);
+            let mut props = vk::MemoryFdPropertiesKHR::default();
+            if let Err(r) = ext.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                fd.as_raw_fd(),
+                &mut props,
+            ) {
+                raw.destroy_image(image, None);
+                return Err(vk_err("vkGetMemoryFdPropertiesKHR", r));
+            }
+            let types = req.memory_type_bits & props.memory_type_bits;
+            if types == 0 {
+                raw.destroy_image(image, None);
+                return Err(Error::Device(format!(
+                    "DMA-BUF import: no memory type fits both the image ({:#x}) and the buffer ({:#x})",
+                    req.memory_type_bits, props.memory_type_bits
+                )));
+            }
+            let dup = match fd.try_clone_to_owned() {
+                Ok(f) => f.into_raw_fd(),
+                Err(e) => {
+                    raw.destroy_image(image, None);
+                    return Err(Error::Invalid(format!("dup DMA-BUF fd: {e}")));
+                }
+            };
+            let mut import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(dup);
+            // Dedicated to the image: radv lays out a dedicated import's image from the
+            // buffer's metadata.
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(types.trailing_zeros())
+                .push_next(&mut import)
+                .push_next(&mut dedicated);
+            let memory = match raw.allocate_memory(&alloc, None) {
+                Ok(m) => m,
+                Err(r) => {
+                    libc::close(dup);
+                    raw.destroy_image(image, None);
+                    return Err(vk_err("vkAllocateMemory", r));
+                }
+            };
+            if let Err(r) = raw.bind_image_memory(image, memory, 0) {
+                raw.free_memory(memory, None);
+                raw.destroy_image(image, None);
+                return Err(vk_err("vkBindImageMemory", r));
+            }
+            let hal_desc = wgpu::hal::TextureDescriptor {
+                label: Some("cw-dmabuf-implicit"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUses::COPY_SRC,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: vec![],
+            };
+            d.texture_from_raw(
+                image,
+                &hal_desc,
+                None,
+                wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
+            )
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("cw-dmabuf-implicit"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        // SAFETY: `hal_tex` was made on this device with a matching descriptor.
+        Ok(unsafe {
+            self.device.create_texture_from_hal::<Vulkan>(
+                hal_tex,
+                &desc,
+                wgpu::TextureUses::UNINITIALIZED,
+            )
         })
     }
 

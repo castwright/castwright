@@ -1289,7 +1289,19 @@ fn read_texture(
     bpp: u32,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
-    let (w, h) = (tex.width(), tex.height());
+    let region = [0, 0, tex.width(), tex.height()];
+    read_texture_region(device, queue, tex, region, bpp, out)
+}
+
+/// [`read_texture`] for the part of `tex` at `[x, y, width, height]`.
+fn read_texture_region(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    [x, y, w, h]: [u32; 4],
+    bpp: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     let row = w * bpp;
     let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1300,7 +1312,10 @@ fn read_texture(
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        tex.as_image_copy(),
+        wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            ..tex.as_image_copy()
+        },
         wgpu::TexelCopyBufferInfo {
             buffer: &buf,
             layout: wgpu::TexelCopyBufferLayout {
@@ -1309,7 +1324,11 @@ fn read_texture(
                 rows_per_image: None,
             },
         },
-        tex.size(),
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1348,14 +1367,19 @@ fn read_texture(
 #[derive(Debug)]
 pub struct CopySource {
     tex: wgpu::Texture,
+    /// The part that's the frame, from the top left: a producer's buffer can be bigger than
+    /// its picture (CEF rounds small views' buffers up, 400 px wide into 512).
+    width: u32,
+    height: u32,
 }
 
 impl CopySource {
+    /// The frame's width, which the copy takes.
     pub fn width(&self) -> u32 {
-        self.tex.width()
+        self.width
     }
     pub fn height(&self) -> u32 {
-        self.tex.height()
+        self.height
     }
 }
 
@@ -1427,7 +1451,7 @@ impl FrameCopier {
             },
             tex.size(),
         );
-        Ok(CopySource { tex })
+        Ok(CopySource { tex, width, height })
     }
 
     /// Copy `src` into `dst`, making (or remaking, at a new size) the engine's own BGRA
@@ -1466,7 +1490,15 @@ impl FrameCopier {
         }
         let t = dst.as_ref().expect("just filled");
         let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_texture(src.tex.as_image_copy(), t.a.as_image_copy(), src.tex.size());
+        enc.copy_texture_to_texture(
+            src.tex.as_image_copy(),
+            t.a.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         self.queue.submit([enc.finish()]);
         if !wait_done(&self.device, &self.queue, timeout) {
             return Err(Error::Device(format!(
@@ -1479,13 +1511,39 @@ impl FrameCopier {
 
     /// Read a texture [`FrameCopier::copy_bgra`] made back as tightly packed BGRA.
     pub fn read_bgra(&self, t: &SourceTexture) -> Result<Vec<u8>, Error> {
+        self.read_bgra_region(t, 0, 0, t.width, t.height)
+    }
+
+    /// Read a `width`×`height` part of a texture [`FrameCopier::copy_bgra`] made, from
+    /// (`x`, `y`), as tightly packed BGRA: a cheap look at a frame without reading it all.
+    pub fn read_bgra_region(
+        &self,
+        t: &SourceTexture,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, Error> {
         if t.kind != Kind::Bgra || !t.a.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return Err(Error::Invalid(
                 "only frames the copier made can be read back".into(),
             ));
         }
+        if width == 0 || height == 0 || x + width > t.width || y + height > t.height {
+            return Err(Error::Invalid(format!(
+                "a {width}×{height} region at ({x}, {y}) of a {}×{} frame",
+                t.width, t.height
+            )));
+        }
         let mut out = Vec::new();
-        read_texture(&self.device, &self.queue, &t.a, 4, &mut out)?;
+        read_texture_region(
+            &self.device,
+            &self.queue,
+            &t.a,
+            [x, y, width, height],
+            4,
+            &mut out,
+        )?;
         Ok(out)
     }
 }

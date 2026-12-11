@@ -58,11 +58,26 @@ pub const FRAME_LEN: usize = 64;
 /// An ack on the wire: frame number, status, padding.
 pub const ACK_LEN: usize = 16;
 
-/// The modifier to import a buffer with, or `None` if the import can't take it. An implicit
-/// modifier is taken as linear, as OBS does: on the bench (radeonsi under Xwayland) CEF's
-/// single-plane BGRA buffers say `MOD_INVALID` and are laid out linear, stride `width × 4`.
-pub fn import_modifier(modifier: u64) -> Option<u64> {
-    matches!(modifier, MOD_LINEAR | MOD_INVALID).then_some(MOD_LINEAR)
+/// How a buffer's pixels are laid out, as far as its modifier says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferLayout {
+    /// `DRM_FORMAT_MOD_LINEAR`: rows at the plane's stride.
+    Linear,
+    /// `DRM_FORMAT_MOD_INVALID`: the driver's own layout, recorded with the buffer. **Not**
+    /// linear: on the bench (radeonsi under Xwayland) these buffers are tiled, and reading
+    /// them as rows scrambled the picture into streaks. Only an import that asks the driver
+    /// for the buffer's layout reads them right.
+    Implicit,
+}
+
+/// The layout a buffer with `modifier` has, or `None` for an explicit tiled or compressed
+/// modifier, which the import doesn't take.
+pub fn buffer_layout(modifier: u64) -> Option<BufferLayout> {
+    match modifier {
+        MOD_LINEAR => Some(BufferLayout::Linear),
+        MOD_INVALID => Some(BufferLayout::Implicit),
+        _ => None,
+    }
 }
 
 /// One GPU paint: a single-plane buffer whose fd travels alongside.
@@ -442,11 +457,12 @@ mod tests {
     }
 
     #[test]
-    fn an_implicit_modifier_imports_as_linear_and_tiled_ones_dont() {
-        assert_eq!(import_modifier(MOD_LINEAR), Some(MOD_LINEAR));
-        assert_eq!(import_modifier(MOD_INVALID), Some(MOD_LINEAR));
+    fn an_implicit_modifier_is_its_own_layout_never_taken_as_linear() {
+        assert_eq!(buffer_layout(MOD_LINEAR), Some(BufferLayout::Linear));
+        // The bench's scrambled frames came from reading these as linear.
+        assert_eq!(buffer_layout(MOD_INVALID), Some(BufferLayout::Implicit));
         // AMD_FMT_MOD with DCC, say.
-        assert_eq!(import_modifier(0x0200_0000_0000_1234), None);
+        assert_eq!(buffer_layout(0x0200_0000_0000_1234), None);
     }
 
     #[test]
