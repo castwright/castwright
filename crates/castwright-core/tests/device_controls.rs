@@ -148,3 +148,18 @@ fn saved_controls_survive_an_edit_saved_to_the_file() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A cheap webcam's quirks: a write-only menu, and a mode whose value isn't one it lists.
+#[test]
+fn reads_a_quirky_webcam() {
+    let c = parse_v4l2_ctl(include_str!("fixtures/yw3609a-ctrls.txt"));
+    let by = |id: &str| c.iter().find(|c| c.id == id).unwrap();
+    let plf = by("power_line_frequency");
+    assert_eq!(plf.value, None, "write-only: its value can't be read");
+    assert_eq!(plf.default, Some(1));
+    assert!(by("white_balance_temperature").inactive);
+    let ae = by("auto_exposure");
+    assert_eq!(ae.value, Some(0));
+    assert!(ae.check(0).is_err(), "0 isn't a mode it offers");
+    assert!(ae.check(1).is_ok());
+}
