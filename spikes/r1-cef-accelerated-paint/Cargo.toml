@@ -1,0 +1,18 @@
+[package]
+name = "r1-cef-accelerated-paint"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# A spike, not part of the engine workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+cef = { version = "158", default-features = false }
+libc = "0.2"
+pollster = "0.4"
+toml = "0.8"
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"] }
