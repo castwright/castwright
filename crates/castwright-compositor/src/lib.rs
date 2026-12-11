@@ -1243,52 +1243,219 @@ impl Compositor {
 
     /// Append `tex`'s texels to `out`, tightly packed (`bpp` bytes each).
     fn read_texture(&self, tex: &wgpu::Texture, bpp: u32, out: &mut Vec<u8>) -> Result<(), Error> {
-        let (w, h) = (tex.width(), tex.height());
-        let row = w * bpp;
-        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cw-readback"),
-            size: u64::from(padded) * u64::from(h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
+        read_texture(&self.device, &self.queue, tex, bpp, out)
+    }
+
+    /// A handle on this compositor's GPU for another thread (see [`FrameCopier`]).
+    pub fn frame_copier(&self) -> FrameCopier {
+        FrameCopier {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            can_import: self.can_import,
+        }
+    }
+}
+
+/// Append `tex`'s texels to `out`, tightly packed (`bpp` bytes each), waiting for the GPU.
+fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    bpp: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let (w, h) = (tex.width(), tex.height());
+    let row = w * bpp;
+    let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cw-readback"),
+        size: u64::from(padded) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: None,
+            },
+        },
+        tex.size(),
+    );
+    let index = queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buf.slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: None,
+        })
+        .map_err(|e| Error::Readback(e.to_string()))?;
+    rx.recv()
+        .map_err(|e| Error::Readback(e.to_string()))?
+        .map_err(|e| Error::Readback(e.to_string()))?;
+    {
+        let data = buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| Error::Readback(format!("{e:?}")))?;
+        out.reserve((row * h) as usize);
+        for r in data.chunks_exact(padded as usize) {
+            out.extend_from_slice(&r[..row as usize]);
+        }
+    }
+    buf.unmap();
+    Ok(())
+}
+
+/// A frame in GPU memory that isn't the compositor's (a browser view's DMA-BUF), to copy
+/// from with [`FrameCopier::copy_bgra`]. Single-plane BGRA.
+#[derive(Debug)]
+pub struct CopySource {
+    tex: wgpu::Texture,
+}
+
+impl CopySource {
+    pub fn width(&self) -> u32 {
+        self.tex.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.tex.height()
+    }
+}
+
+/// A handle on the compositor's GPU that another thread can use: it copies frames that arrive
+/// in someone else's GPU memory into source textures of the compositor's own, and reads those
+/// back for stills (castwright/castwright#431). The copy lets the producer have its buffer
+/// back as soon as the copy is done; the texture it lands in is drawn like any upload.
+///
+/// Writes go through the compositor's one queue, so a render submitted before a copy sees the
+/// old frame and one submitted after sees the new: no tearing, with one texture per source.
+#[derive(Clone)]
+pub struct FrameCopier {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    can_import: bool,
+}
+
+impl fmt::Debug for FrameCopier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameCopier").finish_non_exhaustive()
+    }
+}
+
+impl Gpu {
+    /// A [`FrameCopier`] on this GPU.
+    pub fn frame_copier(&self) -> FrameCopier {
+        FrameCopier {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            can_import: self.dmabuf,
+        }
+    }
+}
+
+impl FrameCopier {
+    /// Whether DMA-BUFs can be imported to copy from (Vulkan on Linux).
+    pub fn can_import_dmabuf(&self) -> bool {
+        self.can_import
+    }
+
+    /// A copy source holding `bgra` (`width × 4` bytes a row): for tests, and anything else
+    /// that has a frame in memory.
+    pub fn source_from_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<CopySource, Error> {
+        if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
+            return Err(Error::Invalid(format!(
+                "{} bytes for a {width}×{height} BGRA frame",
+                bgra.len()
+            )));
+        }
+        let tex = texture(
+            &self.device,
+            width,
+            height,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        );
+        self.queue.write_texture(
             tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: None,
-                },
+            bgra,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
             },
             tex.size(),
         );
-        self.queue.submit([enc.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        buf.slice(..)
-            .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+        Ok(CopySource { tex })
+    }
+
+    /// Copy `src` into `dst`, making (or remaking, at a new size) the engine's own BGRA
+    /// texture there, and wait up to `timeout` for the GPU to finish: after `Ok` the producer
+    /// may reuse its buffer. A texture already in `dst` is written in place; the compositor
+    /// may be drawing from it on another thread.
+    pub fn copy_bgra(
+        &self,
+        src: &CopySource,
+        dst: &mut Option<Arc<SourceTexture>>,
+        timeout: std::time::Duration,
+    ) -> Result<(), Error> {
+        let (w, h) = (src.width(), src.height());
+        let fits = dst
+            .as_ref()
+            .is_some_and(|t| (t.kind, t.width, t.height) == (Kind::Bgra, w, h));
+        if !fits {
+            let a = texture(
+                &self.device,
+                w,
+                h,
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+            );
+            *dst = Some(Arc::new(SourceTexture {
+                kind: Kind::Bgra,
+                width: w,
+                height: h,
+                a_view: a.create_view(&Default::default()),
+                a,
+                b_view: None,
+                b: None,
+            }));
+        }
+        let t = dst.as_ref().expect("just filled");
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(src.tex.as_image_copy(), t.a.as_image_copy(), src.tex.size());
+        let index = self.queue.submit([enc.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
+                submission_index: Some(index),
+                timeout: Some(timeout),
             })
-            .map_err(|e| Error::Readback(e.to_string()))?;
-        rx.recv()
-            .map_err(|e| Error::Readback(e.to_string()))?
-            .map_err(|e| Error::Readback(e.to_string()))?;
-        {
-            let data = buf
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|e| Error::Readback(format!("{e:?}")))?;
-            out.reserve((row * h) as usize);
-            for r in data.chunks_exact(padded as usize) {
-                out.extend_from_slice(&r[..row as usize]);
-            }
-        }
-        buf.unmap();
+            .map_err(|e| Error::Device(format!("waiting for the frame copy: {e}")))?;
         Ok(())
+    }
+
+    /// Read a texture [`FrameCopier::copy_bgra`] made back as tightly packed BGRA.
+    pub fn read_bgra(&self, t: &SourceTexture) -> Result<Vec<u8>, Error> {
+        if t.kind != Kind::Bgra || !t.a.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err(Error::Invalid(
+                "only frames the copier made can be read back".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        read_texture(&self.device, &self.queue, &t.a, 4, &mut out)?;
+        Ok(out)
     }
 }

@@ -5,13 +5,17 @@
 //! Only linear NV12 is taken: Y as an R8 texture and UV as an RG8 texture over the same fd, at
 //! the plane offsets and strides the decoder reports. Decoders recycle a small pool of
 //! buffers, so callers import each buffer once and key it by [`inode`].
+//!
+//! Browser views painted on the GPU arrive as single-plane linear BGRA
+//! ([`FrameCopier::import_bgra_dmabuf`], castwright/castwright#431). Those are copied, not
+//! drawn in place: CEF reuses its buffer as soon as the copy is done.
 #![allow(unsafe_code)] // Vulkan external-memory import and poll(2) on the fd
 
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
-use crate::{Compositor, Error, Kind, SourceTexture, YuvMatrix};
+use crate::{Compositor, CopySource, Error, FrameCopier, Kind, SourceTexture, YuvMatrix};
 
 /// `DRM_FORMAT_MOD_LINEAR`.
 pub const MOD_LINEAR: u64 = 0;
@@ -140,62 +144,118 @@ impl Compositor {
         plane: Plane,
         target: bool,
     ) -> Result<wgpu::Texture, Error> {
-        use wgpu::hal::api::Vulkan;
-        let owned = fd
-            .try_clone_to_owned()
-            .map_err(|e| Error::Invalid(format!("dup DMA-BUF fd: {e}")))?;
-        let size = wgpu::Extent3d {
+        let usage = if target { Usage::Target } else { Usage::Source };
+        import(&self.device, fd, width, height, format, plane, usage)
+    }
+}
+
+impl FrameCopier {
+    /// Import a single-plane linear BGRA DMA-BUF (`DRM_FORMAT_ARGB8888`) to copy from with
+    /// [`FrameCopier::copy_bgra`]. The copy source reads the buffer itself: drop it, or at
+    /// least stop copying from it, before the producer writes the buffer again. A buffer
+    /// that comes round again can be imported once and kept (key it by [`inode`]).
+    pub fn import_bgra_dmabuf(
+        &self,
+        fd: BorrowedFd<'_>,
+        width: u32,
+        height: u32,
+        plane: Plane,
+    ) -> Result<CopySource, Error> {
+        if !self.can_import {
+            return Err(Error::Invalid("this GPU can't import DMA-BUFs".into()));
+        }
+        if width == 0 || height == 0 || plane.stride < u64::from(width) * 4 {
+            return Err(Error::Invalid(format!(
+                "BGRA frame {width}×{height} at stride {}",
+                plane.stride
+            )));
+        }
+        let tex = import(
+            &self.device,
+            fd,
             width,
             height,
-            depth_or_array_layers: 1,
-        };
-        let hal_desc = wgpu::hal::TextureDescriptor {
-            label: Some("cw-dmabuf"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: if target {
-                wgpu::TextureUses::COLOR_TARGET
-            } else {
-                wgpu::TextureUses::RESOURCE
-            },
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
-            view_formats: vec![],
-        };
-        // SAFETY: the device is Vulkan with VULKAN_EXTERNAL_MEMORY_DMA_BUF (checked by
-        // `can_import`); Vulkan takes ownership of the duplicated fd. The plane's offset and
-        // stride come from the producer's own layout of this linear buffer.
-        let hal_tex = unsafe {
-            let d = self
-                .device
-                .as_hal::<Vulkan>()
-                .ok_or_else(|| Error::Invalid("not a Vulkan device".into()))?;
-            d.texture_from_dmabuf_fd(owned, &hal_desc, MOD_LINEAR, plane.stride, plane.offset)
-                .map_err(|e| Error::Device(format!("DMA-BUF import: {e:?}")))?
-        };
-        let desc = wgpu::TextureDescriptor {
-            label: Some("cw-dmabuf"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: if target {
-                wgpu::TextureUsages::RENDER_ATTACHMENT
-            } else {
-                wgpu::TextureUsages::TEXTURE_BINDING
-            },
-            view_formats: &[],
-        };
-        // SAFETY: `hal_tex` was made on this device with a matching descriptor.
-        Ok(unsafe {
-            self.device.create_texture_from_hal::<Vulkan>(
-                hal_tex,
-                &desc,
-                wgpu::TextureUses::UNINITIALIZED,
-            )
-        })
+            wgpu::TextureFormat::Bgra8Unorm,
+            plane,
+            Usage::CopySource,
+        )?;
+        Ok(CopySource { tex })
     }
+}
+
+/// What an imported texture is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Usage {
+    /// Sampled by the compositor.
+    Source,
+    /// Rendered into.
+    Target,
+    /// Copied from.
+    CopySource,
+}
+
+fn import(
+    device: &wgpu::Device,
+    fd: BorrowedFd<'_>,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    plane: Plane,
+    usage: Usage,
+) -> Result<wgpu::Texture, Error> {
+    use wgpu::hal::api::Vulkan;
+    let owned = fd
+        .try_clone_to_owned()
+        .map_err(|e| Error::Invalid(format!("dup DMA-BUF fd: {e}")))?;
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let (hal_usage, wgpu_usage) = match usage {
+        Usage::Source => (
+            wgpu::TextureUses::RESOURCE,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        ),
+        Usage::Target => (
+            wgpu::TextureUses::COLOR_TARGET,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        ),
+        Usage::CopySource => (wgpu::TextureUses::COPY_SRC, wgpu::TextureUsages::COPY_SRC),
+    };
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: Some("cw-dmabuf"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: hal_usage,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: vec![],
+    };
+    // SAFETY: callers check the device is Vulkan with VULKAN_EXTERNAL_MEMORY_DMA_BUF
+    // (`can_import`); Vulkan takes ownership of the duplicated fd. The plane's offset and
+    // stride come from the producer's own layout of this linear buffer.
+    let hal_tex = unsafe {
+        let d = device
+            .as_hal::<Vulkan>()
+            .ok_or_else(|| Error::Invalid("not a Vulkan device".into()))?;
+        d.texture_from_dmabuf_fd(owned, &hal_desc, MOD_LINEAR, plane.stride, plane.offset)
+            .map_err(|e| Error::Device(format!("DMA-BUF import: {e:?}")))?
+    };
+    let desc = wgpu::TextureDescriptor {
+        label: Some("cw-dmabuf"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu_usage,
+        view_formats: &[],
+    };
+    // SAFETY: `hal_tex` was made on this device with a matching descriptor.
+    Ok(unsafe {
+        device.create_texture_from_hal::<Vulkan>(hal_tex, &desc, wgpu::TextureUses::UNINITIALIZED)
+    })
 }
