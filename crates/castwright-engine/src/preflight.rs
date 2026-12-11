@@ -18,6 +18,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct EngineFacts {
     /// The supervisor's snapshot when preflight started.
     pub units: BTreeMap<String, UnitStatus>,
+    /// Source id → how long the mixer has heard only exact zero from it (#423).
+    pub silence: BTreeMap<String, Duration>,
 }
 
 impl Facts for EngineFacts {
@@ -59,6 +61,10 @@ impl Facts for EngineFacts {
 
     fn vram(&self) -> Option<(u64, u64)> {
         vram()
+    }
+
+    fn silent_for(&self, id: &str) -> Option<Duration> {
+        self.silence.get(id).copied()
     }
 }
 
@@ -277,6 +283,7 @@ mod tests {
                 ("c".to_string(), status(UnitState::Stalled)),
             ]
             .into(),
+            silence: BTreeMap::new(),
         };
         assert_eq!(facts.source("a"), Some(SourceState::Live));
         assert_eq!(
@@ -296,6 +303,7 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let facts = EngineFacts {
             units: BTreeMap::new(),
+            silence: BTreeMap::new(),
         };
         assert_eq!(facts.reach("127.0.0.1", port), Ok(()));
         drop(l);
