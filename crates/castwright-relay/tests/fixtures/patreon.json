@@ -1,0 +1,107 @@
+{
+  "_comment": "Patreon webhook bodies, shaped like the member resource in Patreon's API v2 docs (docs.patreon.com, Webhooks and Member). Each is posted as JSON with its trigger in X-Patreon-Event and signed (hex HMAC-MD5) with the made-up secret `made-up-patreon-webhook-secret`. The ids, names and addresses are made up.",
+  "pledge_create": {
+    "data": {
+      "type": "member",
+      "id": "0b1a2c3d-1111-4a4a-9b9b-000000000001",
+      "attributes": {
+        "full_name": "Pat Ron",
+        "email": "pat@example.com",
+        "is_follower": false,
+        "is_free_trial": false,
+        "is_gifted": false,
+        "patron_status": "active_patron",
+        "pledge_cadence": 1,
+        "pledge_relationship_start": "2026-12-11T03:00:00.000+00:00",
+        "currently_entitled_amount_cents": 500,
+        "will_pay_amount_cents": 500,
+        "campaign_lifetime_support_cents": 500,
+        "lifetime_support_cents": 500,
+        "last_charge_date": "2026-12-11T03:00:01.000+00:00",
+        "last_charge_status": "Paid",
+        "next_charge_date": "2027-01-01T08:00:00.000+00:00",
+        "note": "Met at the show"
+      },
+      "relationships": {
+        "address": { "data": { "type": "address", "id": "77" } },
+        "campaign": { "data": { "type": "campaign", "id": "12345" } },
+        "currently_entitled_tiers": {
+          "data": [{ "type": "tier", "id": "901" }]
+        },
+        "user": { "data": { "type": "user", "id": "55501" } }
+      }
+    },
+    "included": [
+      {
+        "type": "campaign",
+        "id": "12345",
+        "attributes": { "currency": "USD", "vanity": "castwright", "patron_count": 3 }
+      },
+      {
+        "type": "tier",
+        "id": "901",
+        "attributes": { "title": "Signed builds", "amount_cents": 500, "published": true }
+      },
+      {
+        "type": "user",
+        "id": "55501",
+        "attributes": { "full_name": "Pat Ron", "email": "pat@example.com", "vanity": "patron" }
+      },
+      {
+        "type": "address",
+        "id": "77",
+        "attributes": { "addressee": "Pat Ron", "line_1": "1 Main St", "city": "Springfield" }
+      }
+    ],
+    "links": { "self": "https://www.patreon.com/api/oauth2/v2/members/0b1a2c3d-1111-4a4a-9b9b-000000000001" }
+  },
+  "follower": {
+    "data": {
+      "type": "member",
+      "id": "0b1a2c3d-1111-4a4a-9b9b-000000000002",
+      "attributes": {
+        "full_name": "Free Follower",
+        "email": "free@example.com",
+        "is_follower": false,
+        "patron_status": null,
+        "currently_entitled_amount_cents": 0,
+        "will_pay_amount_cents": 0,
+        "note": ""
+      },
+      "relationships": {
+        "campaign": { "data": { "type": "campaign", "id": "12345" } },
+        "currently_entitled_tiers": { "data": [] },
+        "user": { "data": { "type": "user", "id": "55502" } }
+      }
+    },
+    "included": [
+      { "type": "campaign", "id": "12345", "attributes": { "currency": "USD" } }
+    ]
+  },
+  "pledge_delete": {
+    "data": {
+      "type": "member",
+      "id": "0b1a2c3d-1111-4a4a-9b9b-000000000001",
+      "attributes": {
+        "full_name": "Pat Ron",
+        "email": "pat@example.com",
+        "patron_status": "former_patron",
+        "pledge_relationship_start": "2026-12-11T03:00:00.000+00:00",
+        "currently_entitled_amount_cents": 0,
+        "will_pay_amount_cents": 0,
+        "campaign_lifetime_support_cents": 500,
+        "last_charge_date": "2026-12-11T03:00:01.000+00:00",
+        "last_charge_status": "Paid",
+        "note": "Met at the show"
+      },
+      "relationships": {
+        "campaign": { "data": { "type": "campaign", "id": "12345" } },
+        "currently_entitled_tiers": { "data": [] },
+        "user": { "data": { "type": "user", "id": "55501" } }
+      }
+    },
+    "included": [
+      { "type": "campaign", "id": "12345", "attributes": { "currency": "USD" } }
+    ]
+  }
+}

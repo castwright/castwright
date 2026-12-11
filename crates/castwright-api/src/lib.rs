@@ -1504,6 +1504,21 @@ impl Api {
         self.state.record(e)
     }
 
+    /// Records a stream event like [`Api::record_stream_event`], but never queues an alert:
+    /// it lands on the hit list, in the totals and in the credits, not on the alert box. For a
+    /// Patreon pledge that came in off air and is recorded on go-live (#434).
+    pub fn record_stream_event_quietly(
+        &self,
+        e: castwright_core::stream_events::StreamEvent,
+    ) -> Result<serde_json::Value, ApiError> {
+        if let Some(slot) = stream_events::events_slot(e.platform)
+            && !self.state.engine_provides(slot)
+        {
+            return Ok(serde_json::json!({ "dropped": "not-provider" }));
+        }
+        self.state.record_with(e, false)
+    }
+
     /// A platform's own goals changed (#279: Twitch's `channel.goal.*` and its seed from
     /// `GET /helix/goals`). They're kept in memory and shown read-only in `goals.get`, and a
     /// `goals` event goes out.

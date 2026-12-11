@@ -2,19 +2,20 @@
 //! `castwright-relay` (#243): a small public service that takes tip webhooks and holds them for
 //! the engine.
 //!
-//! The engine never listens on the internet. Ko-fi and Buy Me a Coffee only talk webhooks, so
-//! they post here instead, and the engine connects out to the relay.
+//! The engine never listens on the internet. Ko-fi, Buy Me a Coffee and Patreon only talk
+//! webhooks, so they post here instead, and the engine connects out to the relay.
 //!
 //! - **In:** `POST /hooks/kofi`, checked against Ko-fi's verification token ([`kofi`]), and
-//!   `POST /hooks/bmac`, checked against BMAC's HMAC signature ([`bmac`], #244). A refused post
-//!   gets `401` and the log says only "refused".
+//!   `POST /hooks/bmac`, checked against BMAC's HMAC signature ([`bmac`], #244), and
+//!   `POST /hooks/patreon`, checked against Patreon's HMAC-MD5 signature ([`patreon`], #434).
+//!   A refused post gets `401` and the log says only "refused".
 //! - **Held:** each event is written to a small queue on disk (`queue.json` in the data
 //!   folder, replaced atomically) and kept until the engine acks it, or for 24 h.
 //!   A redelivered post (same source and transaction id) is taken once, also for 24 h after
 //!   the engine acked it.
 //! - **Out:** `GET /engine` is a WebSocket for the engine, with `Authorization: Bearer
 //!   <engine token>`. The relay sends every held event in order as
-//!   `{"type":"event","seq":…,"source":"kofi"|"bmac","id":…,"received_at":…,"data":{…}}`, and the
+//!   `{"type":"event","seq":…,"source":"kofi"|"bmac"|"patreon","id":…,"received_at":…,"data":{…}}`, and the
 //!   engine answers `{"type":"ack","seq":…}` once it has it. An event isn't dropped before its
 //!   ack, so one that was in flight when the socket dropped comes again on the next one; the
 //!   engine de-dups by the source's id. One engine at a time: a new connection replaces the
@@ -25,6 +26,7 @@
 
 pub mod bmac;
 pub mod kofi;
+pub mod patreon;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -81,6 +83,8 @@ pub struct Config {
     pub kofi_token: Option<String>,
     /// Buy Me a Coffee's signing secret. Without one, `/hooks/bmac` is `404`.
     pub bmac_secret: Option<String>,
+    /// Patreon's webhook secret. Without one, `/hooks/patreon` is `404`.
+    pub patreon_secret: Option<String>,
     /// How long events are held (24 h).
     pub hold: Duration,
     /// How often the engine socket is pinged, to keep proxies from closing it.
@@ -94,6 +98,7 @@ impl std::fmt::Debug for Config {
             .field("engine_token", &"…")
             .field("kofi_token", &self.kofi_token.as_ref().map(|_| "…"))
             .field("bmac_secret", &self.bmac_secret.as_ref().map(|_| "…"))
+            .field("patreon_secret", &self.patreon_secret.as_ref().map(|_| "…"))
             .field("hold", &self.hold)
             .field("ping", &self.ping)
             .finish()
@@ -107,6 +112,7 @@ impl Config {
             engine_token: engine_token.into(),
             kofi_token: None,
             bmac_secret: None,
+            patreon_secret: None,
             hold: HOLD,
             ping: Duration::from_secs(30),
         }
@@ -119,10 +125,11 @@ impl Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Held {
     pub seq: u64,
-    /// `kofi` or `bmac`.
+    /// `kofi`, `bmac` or `patreon`.
     pub source: String,
     /// The source's own id for it (Ko-fi's `kofi_transaction_id`; for BMAC, the event type
-    /// and the payment's or membership's id).
+    /// and the payment's or membership's id; for Patreon, `create:` or `delete:` and the
+    /// member's id).
     pub id: String,
     /// When the relay took it, in seconds since the Unix epoch.
     pub received_at: u64,
@@ -316,6 +323,7 @@ impl Relay {
             .route("/healthz", get(|| async { "ok" }))
             .route("/hooks/kofi", post(kofi_hook))
             .route("/hooks/bmac", post(bmac_hook))
+            .route("/hooks/patreon", post(patreon_hook))
             .route("/engine", get(engine_socket))
             .with_state(self.clone())
     }
@@ -385,6 +393,48 @@ async fn bmac_hook(State(relay): State<Relay>, headers: HeaderMap, body: Bytes) 
             Err(e) => {
                 warn!("bmac: couldn't write the queue: {e}");
                 // BMAC tries again later.
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        },
+    }
+}
+
+async fn patreon_hook(State(relay): State<Relay>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(secret) = relay.shared.cfg.patreon_secret.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let header = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
+    let checked = patreon::check(
+        &body,
+        header(patreon::EVENT),
+        header(patreon::SIGNATURE),
+        secret,
+    );
+    match checked {
+        patreon::Checked::Refused => {
+            info!("patreon: refused");
+            (StatusCode::UNAUTHORIZED, "refused").into_response()
+        }
+        patreon::Checked::Bad(why) => {
+            info!("patreon: not taken: {why}");
+            (StatusCode::BAD_REQUEST, why).into_response()
+        }
+        patreon::Checked::Ignored(why) => {
+            info!(%why, "patreon: not an event the engine shows");
+            StatusCode::OK.into_response()
+        }
+        patreon::Checked::Kept { id, data } => match relay.add("patreon", &id, data) {
+            Ok(Added::New(seq)) => {
+                info!(seq, "patreon: held");
+                StatusCode::OK.into_response()
+            }
+            Ok(Added::Duplicate) => {
+                info!("patreon: a repeat, already taken");
+                StatusCode::OK.into_response()
+            }
+            Err(e) => {
+                warn!("patreon: couldn't write the queue: {e}");
+                // Patreon tries again later.
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
         },
@@ -572,11 +622,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Posts a fixture to `/hooks/patreon`'s handler, as Patreon would.
+    async fn post_patreon(relay: &Relay, name: &str, event: &str, secret: &str) -> StatusCode {
+        let all: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/patreon.json")).unwrap();
+        let body = serde_json::to_vec(&all[name]).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(patreon::EVENT, event.parse().unwrap());
+        h.insert(
+            patreon::SIGNATURE,
+            patreon::sign(&body, secret).parse().unwrap(),
+        );
+        patreon_hook(State(relay.clone()), h, Bytes::from(body))
+            .await
+            .status()
+    }
+
+    #[tokio::test]
+    async fn patreon_posts_are_checked_held_once_and_deleted_apart() {
+        let d = dir("patreon");
+        let mut cfg = Config::new(&d, "engine-token-engine-token");
+        let none = Relay::open(cfg.clone()).unwrap();
+        assert_eq!(
+            post_patreon(&none, "pledge_create", "members:pledge:create", "s").await,
+            StatusCode::NOT_FOUND,
+            "no secret, no hook"
+        );
+        drop(none);
+        cfg.patreon_secret = Some("made-up-patreon-webhook-secret".into());
+        let relay = Relay::open(cfg).unwrap();
+        let ok = "made-up-patreon-webhook-secret";
+        // A bad signature is refused and nothing is held.
+        assert_eq!(
+            post_patreon(&relay, "pledge_create", "members:pledge:create", "wrong").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(relay.held(), 0);
+        // A signed create is held.
+        assert_eq!(
+            post_patreon(&relay, "pledge_create", "members:pledge:create", ok).await,
+            StatusCode::OK
+        );
+        assert_eq!(relay.held(), 1);
+        // Patreon's retry, and `members:create` for the same new patron, are repeats.
+        for ev in ["members:pledge:create", "members:create"] {
+            assert_eq!(
+                post_patreon(&relay, "pledge_create", ev, ok).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(relay.held(), 1, "one new patron, one event");
+        // A tier change is answered and dropped.
+        assert_eq!(
+            post_patreon(&relay, "pledge_create", "members:pledge:update", ok).await,
+            StatusCode::OK
+        );
+        assert_eq!(relay.held(), 1);
+        // A delete is its own event, once.
+        for _ in 0..2 {
+            assert_eq!(
+                post_patreon(&relay, "pledge_delete", "members:pledge:delete", ok).await,
+                StatusCode::OK
+            );
+        }
+        let held = relay.shared.queue.lock().unwrap().after(0);
+        assert_eq!(
+            held.iter()
+                .map(|h| (h.source.as_str(), h.id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("patreon", "create:0b1a2c3d-1111-4a4a-9b9b-000000000001"),
+                ("patreon", "delete:0b1a2c3d-1111-4a4a-9b9b-000000000001"),
+            ]
+        );
+        // Nothing personal reached the disk.
+        let disk = std::fs::read_to_string(d.join("queue.json")).unwrap();
+        assert!(
+            !disk.contains("pat@example.com") && !disk.contains("Main St"),
+            "{disk}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn debug_hides_the_tokens() {
         let mut c = Config::new("/tmp/x", "engine-value");
         c.kofi_token = Some("kofi-value".into());
         c.bmac_secret = Some("bmac-value".into());
+        c.patreon_secret = Some("patreon-value".into());
         let s = format!("{c:?}");
         assert!(!s.contains("-value"), "{s}");
     }
