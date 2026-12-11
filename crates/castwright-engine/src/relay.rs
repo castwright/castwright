@@ -20,6 +20,10 @@
 //!   `refund`: a note on the hit list that's never counted (the original stays in the totals).
 //!   A private supporter shows as "Anonymous" with no message, and a dashboard test (`live_mode:
 //!   false`) is a test event: shown, never counted.
+//! - **Patreon** (#434): `members:pledge:create` (or `members:create` with an active pledge;
+//!   the relay gives both one id) becomes `kind: member`, the tier's title in the amount and a
+//!   US dollar pledge in the dollar total. `members:pledge:delete` comes in as a `refund` note,
+//!   "Pledge cancelled", never counted.
 //! - **Drops:** a new socket after a backoff (1 s, doubling to a minute). A refused token
 //!   waits for a new one.
 //!
@@ -79,6 +83,7 @@ pub fn to_event(
     match source {
         "kofi" => kofi_event(id, data, received_at),
         "bmac" => bmac_event(id, data, received_at),
+        "patreon" => patreon_event(id, data, received_at),
         other => Err(format!("unknown source `{}`", clip(other, 20))),
     }
 }
@@ -198,6 +203,54 @@ pub fn bmac_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, 
         gift_platform_id: None,
         gift_of: None,
         test: d["live_mode"].as_bool() == Some(false),
+        ack: false,
+        hidden: false,
+        message_removed: false,
+        refund,
+    })
+}
+
+/// A Patreon webhook's fields (as the relay kept them) as a stream event.
+pub fn patreon_event(id: &str, d: &Value, received_at: u64) -> Result<StreamEvent, String> {
+    let ty = d["type"].as_str().unwrap_or_default();
+    let (refund, message) = match ty {
+        "members:pledge:create" | "members:create" => (false, None),
+        "members:pledge:delete" => (true, Some("Pledge cancelled".to_string())),
+        other => return Err(format!("unknown Patreon trigger `{}`", clip(other, 40))),
+    };
+    let name = text(&d["full_name"]).map(|s| clip(&s, MAX_NAME));
+    let tier = text(&d["tier_title"]).map(|s| clip(&s, 40));
+    let usd_cents = (!refund && currency(&d["currency"]).as_deref() == Some("USD"))
+        .then(|| d["amount_cents"].as_u64())
+        .flatten();
+    // A new pledge is dated by when it started; a cancellation by when the relay heard of it.
+    let at = (!refund)
+        .then(|| text(&d["pledge_relationship_start"]))
+        .flatten()
+        .and_then(|t| parse_rfc3339(&t))
+        .filter(|s| *s > 0)
+        .map(|s| rfc3339(s as u64))
+        .unwrap_or_else(|| rfc3339(received_at));
+    Ok(StreamEvent {
+        id: 0,
+        platform_id: Some(clip(&format!("patreon:{id}"), MAX_PLATFORM_ID)),
+        at,
+        platform: Platform::External,
+        kind: Kind::Member,
+        user: User {
+            id: None,
+            login: None,
+            anonymous: name.is_none(),
+            display: name.unwrap_or_else(|| "Anonymous".into()),
+        },
+        amount: Some(Amount::Subs { count: 1, tier }),
+        usd_cents,
+        message,
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        test: false,
         ack: false,
         hidden: false,
         message_removed: false,
@@ -846,6 +899,79 @@ mod tests {
         assert!(bmac_event(&id, &d, 0).is_err());
         d["type"] = "wishlist_payment.created".into();
         assert!(bmac_event(&id, &d, 0).is_err());
+    }
+
+    const PATREON_SECRET: &str = "made-up-patreon-webhook-secret";
+
+    /// A Patreon fixture as the relay passes it on: signed, checked and trimmed.
+    fn patreon(name: &str, trigger: &str) -> (String, Value) {
+        let all: Value = serde_json::from_str(include_str!(
+            "../../castwright-relay/tests/fixtures/patreon.json"
+        ))
+        .unwrap();
+        let body = serde_json::to_vec(&all[name]).unwrap();
+        let sig = castwright_relay::patreon::sign(&body, PATREON_SECRET);
+        match castwright_relay::patreon::check(&body, Some(trigger), Some(&sig), PATREON_SECRET) {
+            castwright_relay::patreon::Checked::Kept { id, data } => (id, data),
+            other => panic!("fixture {name}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_patron_is_an_external_member_with_the_tier() {
+        for trigger in ["members:pledge:create", "members:create"] {
+            let (id, d) = patreon("pledge_create", trigger);
+            let e = to_event("patreon", &id, &d, 0).unwrap();
+            e.validate().unwrap();
+            assert_eq!((e.platform, e.kind), (Platform::External, Kind::Member));
+            assert_eq!(
+                e.platform_id.as_deref(),
+                Some("patreon:create:0b1a2c3d-1111-4a4a-9b9b-000000000001"),
+                "{trigger}: both create triggers are one event"
+            );
+            assert_eq!(e.user.display, "Pat Ron");
+            assert!(!e.user.anonymous);
+            assert_eq!(
+                e.amount,
+                Some(Amount::Subs {
+                    count: 1,
+                    tier: Some("Signed builds".into())
+                })
+            );
+            assert_eq!(e.usd_cents, Some(500));
+            assert_eq!(e.message, None, "the creator's note never shows");
+            assert_eq!(e.at, "2026-12-11T03:00:00Z");
+            assert!(!e.refund && !e.test);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_pledge_is_an_uncounted_refund_note() {
+        let (id, d) = patreon("pledge_delete", "members:pledge:delete");
+        let e = to_event("patreon", &id, &d, 1_796_700_000).unwrap();
+        e.validate().unwrap();
+        assert_eq!(e.kind, Kind::Member);
+        assert!(e.refund);
+        assert_eq!(e.message.as_deref(), Some("Pledge cancelled"));
+        assert_eq!(e.usd_cents, None);
+        assert_eq!(e.at, rfc3339(1_796_700_000));
+        assert_eq!(
+            e.platform_id.as_deref(),
+            Some("patreon:delete:0b1a2c3d-1111-4a4a-9b9b-000000000001")
+        );
+    }
+
+    #[test]
+    fn a_patreon_pledge_in_another_currency_isnt_counted_as_dollars() {
+        let (id, mut d) = patreon("pledge_create", "members:pledge:create");
+        d["currency"] = "EUR".into();
+        assert_eq!(patreon_event(&id, &d, 0).unwrap().usd_cents, None);
+        d.as_object_mut().unwrap().remove("currency");
+        assert_eq!(patreon_event(&id, &d, 0).unwrap().usd_cents, None);
+        d.as_object_mut().unwrap().remove("full_name");
+        assert!(patreon_event(&id, &d, 0).unwrap().user.anonymous);
+        d["type"] = "members:pledge:update".into();
+        assert!(patreon_event(&id, &d, 0).is_err());
     }
 
     #[test]
