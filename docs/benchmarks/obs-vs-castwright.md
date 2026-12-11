@@ -2,18 +2,20 @@
 
 Castwright exists because OBS kept falling over mid-stream. "It's better" needs more than a feeling, so we ran both apps on the same machine, with the same scenes and the same encode, and measured both the same way.
 
-**Short version:** we've run it twice. The first run found that Castwright held its camera frames where OBS didn't, but at almost twice OBS's CPU and encoder time. We fixed what it found, then ran it again with three rounds per app. **Castwright now uses the same CPU as OBS** (1.40 cores against 1.43), less VRAM, and a little more encoder time. Neither app repeated a camera frame in the second run. Castwright still drops 10–16 single frames per five-minute round, and that's the open item.
+**Short version:** we've run it three times. The first run found that Castwright held its camera frames where OBS didn't, but at almost twice OBS's CPU and encoder time. We fixed what it found and ran it again, which turned up one more problem: a handful of dropped frames per round. We fixed that too. **In the third run, Castwright matched OBS on what viewers get and on CPU, while using less VRAM and leaving the rest of the bench lighter.** It still spends a little more encoder time.
 
-| | First run (12-09) | Second run (12-10) |
-|---|---|---|
-| Castwright CPU, cores | 2.30 | **1.40** |
-| OBS CPU, cores | 1.31 | 1.43 |
-| Castwright encoder time, % of wall | 38.8 | **24.2** |
-| OBS encoder time, % of wall | 19.5 | 20.1 |
-| Castwright VRAM | 282 MiB | 367 MiB |
-| OBS VRAM | 450 MiB | 462 MiB |
+| | First run (12-09) | Second run (12-10) | Third run (12-10) |
+|---|---|---|---|
+| Castwright frames lost, per 5½-min round | 3–8 gaps | 11–16 | **0, 1, 1** |
+| OBS frames lost, per round | 0 (one round repeating 20% of camera frames) | 0 | 0 |
+| Castwright CPU, cores | 2.30 | 1.40 | **1.40** |
+| OBS CPU, cores | 1.31 | 1.43 | 1.41 |
+| Whole bench, % of all cores (Castwright / OBS) | 66 / 69 | 52 / 67 | **52 / 67** |
+| Castwright encoder time, % of wall | 38.8 | 24.2 | 24.1 |
+| OBS encoder time, % of wall | 19.5 | 20.1 | 20.1 |
+| VRAM (Castwright / OBS) | 282 / 450 MiB | 367 / 462 MiB | **367 / 457 MiB** |
 
-Everything here is reproducible. The harness is in [`scripts/bench/obs-ab/`](../../scripts/bench/obs-ab/), and the raw data is in [`data/2026-12-09-obs-ab/`](data/2026-12-09-obs-ab/) and [`data/2026-12-10-obs-ab/`](data/2026-12-10-obs-ab/).
+Everything here is reproducible. The harness is in [`scripts/bench/obs-ab/`](../../scripts/bench/obs-ab/), and the raw data is in [`data/2026-12-09-obs-ab/`](data/2026-12-09-obs-ab/), [`data/2026-12-10-obs-ab/`](data/2026-12-10-obs-ab/) and [`data/2026-12-10b-obs-ab/`](data/2026-12-10b-obs-ab/).
 
 ## Why bother
 
@@ -22,7 +24,7 @@ Until this run, the only comparison we had was from Phase 1: Castwright measured
 ## The rig
 
 - **Machine:** the repair bench, a GMKtec G11 mini PC (AMD Ryzen with integrated Vega 8 graphics, 8 cores), Ubuntu 26.04, KDE Plasma on Wayland, kernel 7.0. The desktop runs on a 4K screen and stays awake the whole time.
-- **Versions:** OBS Studio 33.0.0 both times. Castwright 0.1.35 in the first run, and a build of main at 0.1.39 (`beda040`) in the second.
+- **Versions:** OBS Studio 33.0.0 every time. Castwright 0.1.35 in the first run, a build of main at 0.1.39 (`beda040`) in the second, and the same plus [#424](https://github.com/castwright/castwright/pull/424) in the third.
 - **Sources:** the real stream setup. A Mevo camera pulled over SRT (HEVC), a PIXY USB camera (MJPEG), the benchhud v4l2loopback feed, screen captures of the bench tools, browser overlays (chat, alerts, meters, the now-playing panel) and two logo images.
 - **Scenes:** all 10 BENCH scenes. Castwright's copy was imported from OBS's scene collection, so the layouts match.
 - **Background load:** benchhud runs the whole time (about 1.5 cores on its own) along with the desktop compositor. Both apps share the bench with them, as they would on a real stream.
@@ -134,12 +136,55 @@ Run `2026-12-10`, 13:46–14:26, three rounds per app, alternating, with the sam
 
 **OBS didn't fall over this time.** It ran three clean rounds: no lost frames, no meaningful repeats, even with the bench busy at the start. It did report skipping 17–60 rendered frames per round and covered for them without a visible repeat. The first run's bad round didn't happen again in three tries, so that kind of failure is rare, not routine. That makes sense: if it happened every time, nobody would use OBS.
 
-**Castwright still drops single frames.** It lost 11–16 frames per five-minute round, each one alone, with a worst 3-second window of 26–28 fps. It never repeated a camera frame. Nobody watching would notice a single missing frame, but a stream should lose none, and OBS lost none here. That's [#406](https://github.com/castwright/castwright/issues/406), and it's the next thing to fix.
+**Castwright still dropped single frames.** It lost 11–16 frames per five-minute round, each one alone, with a worst 3-second window of 26–28 fps. It never repeated a camera frame. Nobody watching would notice a single missing frame, but a stream should lose none, and OBS lost none here.
+
+## The dropped frames
+
+GStreamer's `appsrc`, the element that takes each finished frame into the encoder, caps its queue by size as well as by count. The size cap defaults to 200,000 bytes, and one 720p frame is 1.4 MB. We'd set it to hold 2 frames, so it really held 1. Every time the compositor handed over two frames back to back (after a late render), the first was still waiting and got thrown away. The encoder sat idle the whole time. GStreamer's own debug log gave it away: "queue filled (queued 1384448 bytes, max 200000 bytes…)".
+
+The fix is one setting, `max-bytes=0` ([#406](https://github.com/castwright/castwright/issues/406), [#424](https://github.com/castwright/castwright/pull/424)). We got there by measuring, not guessing: a deeper queue behind it changed nothing, which is what pointed at `appsrc`.
+
+## Third run: 2026-12-10
+
+Run `2026-12-10b`, 15:59–16:39, three rounds per app, on a quiet bench (load average 3.6 at the start). The build is the second run's plus the `appsrc` fix.
+
+### What viewers get
+
+| | OBS r1 | OBS r2 | OBS r3 | Castwright r1 | Castwright r2 | Castwright r3 |
+|---|---|---|---|---|---|---|
+| Received fps, average | 30.0 | 30.0 | 30.0 | 30.0 | 30.0 | 30.0 |
+| Received fps, worst 3 s | 30.0 | 30.0 | 30.0 | 30.0 | 29.7 | 29.7 |
+| Frames lost (gaps of 60 ms or more) | 0 | 0 | 0 | 0 | 1 | 1 |
+| Longest gap | 34 ms | 34 ms | 34 ms | 49 ms | 66 ms | 66 ms |
+| Repeated frames on camera scenes | 0.0% | 0.0% | 0.12% | 0.0% | 0.0% | 0.0% |
+| Self-reported skipped (render / output) | 39 / 62 | 29 / 42 | 46 / 59 | 0 / 0 | 0 / 1 | 0 / 0 |
+
+### What it costs
+
+| | OBS r1 | OBS r2 | OBS r3 | Castwright r1 | Castwright r2 | Castwright r3 |
+|---|---|---|---|---|---|---|
+| App CPU, % of one core | 142 | 141 | 141 | 140 | 140 | 140 |
+| App CPU, p95 | 167 | 160 | 161 | 199 | 196 | 199 |
+| System CPU, % of all 8 cores | 66 | 66 | 67 | 52 | 52 | 52 |
+| App video-encoder time, % of wall | 20.1 | 20.0 | 20.1 | 24.2 | 24.1 | 24.1 |
+| App GPU (GFX) time, % of wall | 19.2 | 19.2 | 19.2 | 18.0 | 18.0 | 18.1 |
+| App memory (PSS) | 1047 MiB | 1049 MiB | 1087 MiB | 1150 MiB | 1150 MiB | 1144 MiB |
+| App VRAM | 457 MiB | 457 MiB | 457 MiB | 367 MiB | 367 MiB | 367 MiB |
+| Processes | 19 | 19 | 19 | 30 | 30 | 30 |
+
+### What it means
+
+**What viewers get is now a match.** Castwright lost 2 frames in three rounds, against 11–16 per round before the fix. OBS lost none, but it reported skipping 29–62 frames per round internally and covered each one with a repeat. Castwright reported skipping none.
+
+**Everything else held from the second run.** Same CPU as OBS, the whole bench 15 points lighter, about 90 MiB less VRAM, and about 4 points more encoder time.
+
+**The last two lost frames came from somewhere else.** Neither was counted at the encoder's input, so they're upstream of it, most likely in how frames are paced onto the 30 fps grid. One a round is rare enough to leave for now.
 
 ## What's next
 
-- **Castwright's single-frame drops** ([#406](https://github.com/castwright/castwright/issues/406)). The engine counts every one as a skipped output frame, so they're dropped between the compositor and the encoder, not lost on the wire.
-- **More OBS rounds** to put a number on how often it falls over. One bad round in five so far.
+- **The encoder-time gap that's left:** 24% against OBS's 20%, with the same encode on the same video block.
+- **Castwright's spikier CPU:** a higher p95 than OBS at the same average.
+- **More OBS rounds** to put a number on how often it falls over. One bad round in eight so far.
 
 ## Running it yourself
 
