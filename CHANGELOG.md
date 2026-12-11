@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.44](https://github.com/castwright/castwright/compare/v0.1.43...v0.1.44) (2026-12-11)
+
+
+### Features
+
+* **engine:** Streamlabs tips into stream events ([#433](https://github.com/castwright/castwright/issues/433)) ([d1249a6](https://github.com/castwright/castwright/commit/d1249a6dad933752f165fb81e8ae3737ca5418c1))
+* **relay:** Patreon pledges into stream events ([#434](https://github.com/castwright/castwright/issues/434)) ([0024b9d](https://github.com/castwright/castwright/commit/0024b9d3194b98aceb1f20368c54d710aec430ed))
+* **relay:** Patreon pledges made off air reach the hit list without an alert ([#434](https://github.com/castwright/castwright/issues/434)) ([c089248](https://github.com/castwright/castwright/commit/c0892483b129b47325910c81a7564ac4fa93f72a))
+
+
+### Bug Fixes
+
+* **mevo:** a refused crop skips zoom instead of failing, and changes no camera setting ([#444](https://github.com/castwright/castwright/issues/444)) ([3484d80](https://github.com/castwright/castwright/commit/3484d809de1b5d693ac12d24046a2a60b8ede654))
+* **mevo:** open a preview session before cropping, and find the camera by its IPv4 address ([#444](https://github.com/castwright/castwright/issues/444)) ([818a5fb](https://github.com/castwright/castwright/commit/818a5fbcad625d4a67a9e4ed2cd76bd17f2be98f))
+* **mevo:** zoom and pan work on the real camera ([3bf7563](https://github.com/castwright/castwright/commit/3bf75632a9e4e7ca559379c8709a5b27a3ed802b))
+
 ## [0.1.43](https://github.com/castwright/castwright/compare/v0.1.42...v0.1.43) (2026-12-11)
 
 
