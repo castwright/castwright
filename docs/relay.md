@@ -52,6 +52,11 @@ A new patron pops up like a sub: alert box, hit list, credits.
 - **One patron, one alert:** Patreon can fire `members:create` and `members:pledge:create`
   for the same new patron, and it retries. The relay files both create triggers under
   `create:<member id>` and takes it once; a cancellation is `delete:<member id>`.
+- **Off air:** a pledge made while you're off air (a 3 a.m. patron) waits like a tip and lands
+  on the hit list when the show starts. It counts in the totals and the credits, but it never
+  pops on the alert box: only a pledge that comes in while you're live does. A tip held from
+  off air still alerts at go-live, as before. One gap: if the relay socket happens to be down
+  when you go live and reconnects after, a held pledge arrives on air and alerts.
 - **Cancellations** are notes on the hit list, like BMAC's: never counted, alerted, credited or
   shown in a ticker.
 - **Not shown:** tier changes (`members:pledge:update`, `members:update`), `members:delete`,

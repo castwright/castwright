@@ -425,6 +425,12 @@ impl AppState {
     /// Records `e` and tells everyone: `{"event": …}`, or `{"duplicate": true}` for a
     /// redelivery.
     pub(crate) fn record(&self, e: StreamEvent) -> Reply {
+        self.record_with(e, true)
+    }
+
+    /// [`Self::record`], with or without its alert. Without, it's on the hit list and counted
+    /// but never on the alert box (#434).
+    pub(crate) fn record_with(&self, e: StreamEvent, alert: bool) -> Reply {
         let (recorded, recipients) = {
             let mut store = self.event_store()?.lock().unwrap();
             let recorded = store.record(e).map_err(store_error)?;
@@ -450,7 +456,9 @@ impl AppState {
                 } else {
                     self.totals_changed();
                 }
-                self.alert_event(&e);
+                if alert {
+                    self.alert_event(&e);
+                }
                 Ok(json!({ "event": event_json(&e, &Role::admin()) }))
             }
         }

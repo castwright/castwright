@@ -396,3 +396,39 @@ async fn overlays_read_alerts_without_messages_and_cant_control_them() {
     let (code, _) = http(s.addr, "GET", "/overlays/alerts?text=on", None, OVERLAY).await;
     assert_eq!(code, 200);
 }
+
+#[tokio::test]
+async fn a_quiet_event_is_on_the_hit_list_but_never_alerted() {
+    // A Patreon pledge that came in off air is recorded on go-live without an alert (#434).
+    let s = serve("quiet").await;
+    go_live(&s, true, true).await;
+    post(&s, "/stream-events/alerts", json!({"pause": true})).await;
+    let pledge = || -> castwright_core::stream_events::StreamEvent {
+        serde_json::from_value(json!({
+            "id": 0, "platform_id": "patreon:create:m1", "at": "2026-12-11T03:00:00Z",
+            "platform": "external", "kind": "follow",
+            "user": {"display": "Overnight", "anonymous": false},
+        }))
+        .unwrap()
+    };
+    let r = s.api.record_stream_event_quietly(pledge()).unwrap();
+    assert_eq!(r["event"]["user"]["display"], "Overnight");
+    let (_, st) = http(s.addr, "GET", "/stream-events/alerts", None, TOKEN).await;
+    assert_eq!(st["queued"], 0, "a quiet event queues no alert: {st}");
+    // A redelivery is still a duplicate, quiet or not.
+    assert_eq!(
+        s.api.record_stream_event_quietly(pledge()).unwrap()["duplicate"],
+        true
+    );
+    post(&s, "/stream-events", follow("Live")).await;
+    let (_, st) = http(s.addr, "GET", "/stream-events/alerts", None, TOKEN).await;
+    assert_eq!(st["queued"], 1, "a live one still does: {st}");
+    let (_, list) = http(s.addr, "GET", "/stream-events", None, TOKEN).await;
+    let names: Vec<&str> = list["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["user"]["display"].as_str())
+        .collect();
+    assert_eq!(names, ["Overnight", "Live"]);
+}
