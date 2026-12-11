@@ -27,10 +27,8 @@ use std::time::{Duration, Instant};
 use castwright_core::stream_events::{
     Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User,
 };
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 /// StreamElements' Socket API.
@@ -345,11 +343,7 @@ impl Config {
 
     /// The socket URL.
     pub fn url(&self) -> String {
-        format!(
-            "{}/socket.io/?EIO={}&transport=websocket",
-            self.base_url.trim_end_matches('/'),
-            self.eio
-        )
+        crate::socketio::url(&self.base_url, self.eio, "")
     }
 }
 
@@ -499,112 +493,17 @@ async fn supervise(ctx: Arc<Ctx>) {
 
 const REFUSED: &str = "StreamElements refused the token; store a new one with `castwright-engine streamelements-login`";
 
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+use crate::socketio::{Packet, Ws};
 
-/// One Engine.IO packet, as far as the client cares.
-#[derive(Debug, PartialEq)]
-enum Packet {
-    Open {
-        ping_interval: Duration,
-        ping_timeout: Duration,
-    },
-    Close,
-    Ping(String),
-    Pong,
-    /// A socket.io `CONNECT` on the default namespace.
-    Connected,
-    /// A socket.io `CONNECT_ERROR` (v3+) or `ERROR` (v2), or `DISCONNECT`.
-    Refused(String),
-    /// A socket.io `EVENT`: its name and first argument.
-    Event(String, Value),
-    Other,
-}
+/// Names StreamElements in socket errors.
+const WHO: &str = "StreamElements";
 
-fn packet(t: &str) -> Packet {
-    let mut chars = t.chars();
-    match chars.next() {
-        Some('0') => {
-            let v: Value = serde_json::from_str(chars.as_str()).unwrap_or(Value::Null);
-            let ms = |k: &str, d: u64| Duration::from_millis(v[k].as_u64().unwrap_or(d));
-            Packet::Open {
-                ping_interval: ms("pingInterval", 25_000),
-                ping_timeout: ms("pingTimeout", 20_000),
-            }
-        }
-        Some('1') => Packet::Close,
-        Some('2') => Packet::Ping(chars.as_str().to_string()),
-        Some('3') => Packet::Pong,
-        Some('4') => {
-            let rest = chars.as_str();
-            let mut sio = rest.chars();
-            let ty = sio.next();
-            let body = sio.as_str();
-            // A namespace other than `/` (`/nsp,…`) isn't ours.
-            if body.starts_with('/') {
-                return Packet::Other;
-            }
-            // An event may carry an ack id before its array.
-            let body = body.trim_start_matches(|c: char| c.is_ascii_digit());
-            match ty {
-                Some('0') => Packet::Connected,
-                Some('1') => Packet::Refused("StreamElements disconnected the socket".into()),
-                Some('4') => {
-                    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-                    let why = v["message"]
-                        .as_str()
-                        .or(v.as_str())
-                        .map(|s| clip(s, 200))
-                        .unwrap_or_else(|| "socket.io error".into());
-                    Packet::Refused(why)
-                }
-                Some('2') => match serde_json::from_str::<Value>(body) {
-                    Ok(Value::Array(mut a)) if !a.is_empty() => match a.remove(0) {
-                        Value::String(name) => {
-                            let arg = if a.is_empty() {
-                                Value::Null
-                            } else {
-                                a.remove(0)
-                            };
-                            Packet::Event(name, arg)
-                        }
-                        _ => Packet::Other,
-                    },
-                    _ => Packet::Other,
-                },
-                _ => Packet::Other,
-            }
-        }
-        _ => Packet::Other,
-    }
-}
-
-/// The next packet, waiting until `deadline`.
 async fn next(ws: &mut Ws, deadline: tokio::time::Instant) -> Result<Packet, String> {
-    loop {
-        let msg = match tokio::time::timeout_at(deadline, ws.next()).await {
-            Err(_) => return Err("StreamElements went quiet (no ping)".into()),
-            Ok(None) => return Err("the socket ended".into()),
-            Ok(Some(Err(e))) => return Err(format!("StreamElements socket: {e}")),
-            Ok(Some(Ok(m))) => m,
-        };
-        match msg {
-            Message::Text(t) => return Ok(packet(&t)),
-            Message::Close(c) => {
-                return Err(c.map_or_else(
-                    || "StreamElements closed the socket".into(),
-                    |c| format!("StreamElements closed the socket ({})", u16::from(c.code)),
-                ));
-            }
-            _ => {}
-        }
-    }
+    crate::socketio::next(ws, deadline, WHO).await
 }
 
 async fn send(ws: &mut Ws, t: String) -> Result<(), String> {
-    ws.send(Message::Text(t.into()))
-        .await
-        .map_err(|e| format!("StreamElements socket: {e}"))
+    crate::socketio::send(ws, t, WHO).await
 }
 
 /// One socket: open, connect, authenticate, then read until it drops.
@@ -858,35 +757,6 @@ mod tests {
         let e = tip(json!({"type": "tip", "_id": long,
                            "data": {"amount": 1, "currency": "USD", "username": long, "message": long}}));
         e.validate().unwrap();
-    }
-
-    #[test]
-    fn engine_io_packets_parse() {
-        assert_eq!(
-            packet(r#"0{"sid":"s","pingInterval":100,"pingTimeout":50}"#),
-            Packet::Open {
-                ping_interval: Duration::from_millis(100),
-                ping_timeout: Duration::from_millis(50)
-            }
-        );
-        assert_eq!(packet("2"), Packet::Ping(String::new()));
-        assert_eq!(packet("2probe"), Packet::Ping("probe".into()));
-        assert_eq!(packet("40"), Packet::Connected);
-        assert_eq!(packet(r#"40{"sid":"x"}"#), Packet::Connected);
-        assert_eq!(packet("40/admin,"), Packet::Other);
-        assert_eq!(
-            packet(r#"42["event",{"type":"tip"}]"#),
-            Packet::Event("event".into(), json!({"type": "tip"}))
-        );
-        assert_eq!(
-            packet(r#"4212["authenticated"]"#),
-            Packet::Event("authenticated".into(), Value::Null)
-        );
-        assert_eq!(
-            packet(r#"44{"message":"nope"}"#),
-            Packet::Refused("nope".into())
-        );
-        assert_eq!(packet("1"), Packet::Close);
     }
 
     #[test]

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.43](https://github.com/castwright/castwright/compare/v0.1.42...v0.1.43) (2026-12-11)
+
+
+### Features
+
+* **engine:** camera controls on V4L2 sources ([#439](https://github.com/castwright/castwright/issues/439)) ([608305b](https://github.com/castwright/castwright/commit/608305b87f6263058ab1ee4c281dac978c64ad85))
+* **engine:** camera controls on V4L2 sources, applied live and on every start ([#439](https://github.com/castwright/castwright/issues/439)) ([df41fac](https://github.com/castwright/castwright/commit/df41fac4ca5d21f73f5df3d287d0035a6d5c58d5))
+* **mevo:** Mevo camera controls and mDNS status, plus mevo-ctl ([#444](https://github.com/castwright/castwright/issues/444)) ([df33413](https://github.com/castwright/castwright/commit/df33413de48e8026629ca7ab12072a040886e6e9))
+* **mevo:** Mevo camera controls and mDNS status, plus mevo-ctl ([#444](https://github.com/castwright/castwright/issues/444)) ([7bde737](https://github.com/castwright/castwright/commit/7bde737fa196137528c18ae8f334f585fda5242d))
+
+
+### Bug Fixes
+
+* **api:** never save a button control, or it fires on every start ([#439](https://github.com/castwright/castwright/issues/439)) ([620497a](https://github.com/castwright/castwright/commit/620497aef0be36fc6f540328513b0d34d5f344d7))
+
 ## [0.1.42](https://github.com/castwright/castwright/compare/v0.1.41...v0.1.42) (2026-12-11)
 
 
