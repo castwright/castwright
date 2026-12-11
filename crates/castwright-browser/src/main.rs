@@ -19,8 +19,9 @@
 //! every view's heartbeat twice a second and exits when stdin closes, so it never outlives the
 //! engine. CEF re-executes this same binary for its renderer and GPU subprocesses.
 //!
-//! GPU paint (castwright/castwright#431): with `CASTWRIGHT_BROWSER_GPU=1` (the engine sets it)
-//! and an X display, CEF paints on the GPU through X11 and hands each paint over as a DMA-BUF.
+//! GPU paint (castwright/castwright#431): the engine runs a second helper for sources with
+//! `paint = "gpu"`, with `CASTWRIGHT_BROWSER_GPU=1` (and `0` for the CPU one). With that and
+//! an X display, CEF paints on the GPU through X11 and hands each paint over as a DMA-BUF.
 //! An `open` then carries a `"gpu"` socket path: the helper passes each paint's buffer to the
 //! engine there and waits (up to 100 ms) for the engine to copy it before CEF reuses it
 //! ([`castwright_core::browser_gpu`]). The frame file is still made and beaten. Without a
@@ -275,6 +276,10 @@ impl ViewPainter {
             size: p.size,
             modifier: info.modifier,
             fourcc,
+            // CEF rounds small views' buffers up (400 px → 512); the engine logs it with any
+            // import that fails.
+            coded_width: u32::try_from(info.extra.coded_size.width).unwrap_or(0),
+            coded_height: u32::try_from(info.extra.coded_size.height).unwrap_or(0),
         };
         // SAFETY: CEF owns the fd and keeps it open for the duration of this callback; it's
         // only borrowed here, to send a duplicate to the engine.
@@ -284,8 +289,15 @@ impl ViewPainter {
                 l.copied += 1;
                 if l.copied == 1 {
                     eprintln!(
-                        "castwright-browser: view {}: GPU paint on: {}×{} BGRA, stride {}, offset {}, modifier {:#018x}",
-                        self.id, width, height, p.stride, p.offset, info.modifier
+                        "castwright-browser: view {}: GPU paint on: {}×{} BGRA (buffer {}×{}), stride {}, offset {}, modifier {:#018x}",
+                        self.id,
+                        width,
+                        height,
+                        info.extra.coded_size.width,
+                        info.extra.coded_size.height,
+                        p.stride,
+                        p.offset,
+                        info.modifier
                     );
                 }
                 debug(|| format!("view {}: GPU frame {} copied", self.id, l.copied));

@@ -17,7 +17,7 @@
 //! engine starts it again on the CPU.
 //!
 //! The wire format is fixed-size little-endian records: a 64-byte [`GpuFrame`] one way, a
-//! 16-byte ack the other.
+//! 16-byte ack the other. Both processes come from the same build, so there's one version.
 
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
@@ -81,6 +81,10 @@ pub struct GpuFrame {
     pub modifier: u64,
     /// A DRM fourcc ([`DRM_FORMAT_ARGB8888`] or [`DRM_FORMAT_ABGR8888`]).
     pub fourcc: u32,
+    /// The buffer's size as CEF allocated it (0 if it didn't say): for diagnosing imports.
+    /// CEF rounds small views' buffers up (400 px wide → stride 2048, 512 px).
+    pub coded_width: u32,
+    pub coded_height: u32,
 }
 
 impl GpuFrame {
@@ -96,6 +100,8 @@ impl GpuFrame {
         b[32..40].copy_from_slice(&self.size.to_le_bytes());
         b[40..48].copy_from_slice(&self.modifier.to_le_bytes());
         b[48..52].copy_from_slice(&self.fourcc.to_le_bytes());
+        b[52..56].copy_from_slice(&self.coded_width.to_le_bytes());
+        b[56..60].copy_from_slice(&self.coded_height.to_le_bytes());
         b
     }
 
@@ -117,6 +123,8 @@ impl GpuFrame {
             size: u64_at(32),
             modifier: u64_at(40),
             fourcc: u32_at(48),
+            coded_width: u32_at(52),
+            coded_height: u32_at(56),
         })
     }
 }
@@ -402,6 +410,8 @@ mod tests {
             size: 1920 * 1080 * 4,
             modifier: MOD_INVALID,
             fourcc: DRM_FORMAT_ARGB8888,
+            coded_width: 1920,
+            coded_height: 1080,
         }
     }
 
