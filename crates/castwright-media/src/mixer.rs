@@ -52,6 +52,10 @@ pub struct StripStatus {
     pub strip: Strip,
     /// Peak level over the last ~300 ms, dBFS (-inf when silent or down).
     pub peak_db: f64,
+    /// How long its source has sent nothing but exact digital zero, before volume and mute;
+    /// `None` while the strip isn't running. A real mic's noise floor is never exact zero, so
+    /// this growing on a live mic means its signal is gone (#423).
+    pub silent_for: Option<Duration>,
 }
 
 const MAX_VOLUME: f64 = 4.0;
@@ -74,6 +78,8 @@ struct Entry {
     on_air: bool,
     /// Peak over the current window, written by the strip's meter probe.
     peak: Arc<Mutex<(f32, Instant)>>,
+    /// When the strip last heard a sample that wasn't exact zero (or attached, if never).
+    heard: Arc<Mutex<Instant>>,
     live: Option<LiveStrip>,
 }
 
@@ -83,6 +89,7 @@ impl Entry {
             strip,
             on_air: true,
             peak: Arc::new(Mutex::new((0.0, Instant::now()))),
+            heard: Arc::new(Mutex::new(Instant::now())),
             live: None,
         }
     }
@@ -222,6 +229,7 @@ impl MixerControl {
                 let (p, at) = *e.peak.lock().unwrap();
                 let p = if at.elapsed() > PEAK_WINDOW { 0.0 } else { p };
                 StripStatus {
+                    silent_for: e.live.as_ref().map(|_| e.heard.lock().unwrap().elapsed()),
                     strip: e.strip.clone(),
                     peak_db: if p > 0.0 {
                         20.0 * f64::from(p).log10()
@@ -232,6 +240,13 @@ impl MixerControl {
             })
             .collect()
     }
+}
+
+/// Whether every byte is zero: exact digital silence. Stops at the first sound, so real audio
+/// costs a few bytes; silence costs one pass over a buffer of a few KB.
+fn all_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<8>();
+    words.iter().all(|w| u64::from_ne_bytes(*w) == 0) && rest.iter().all(|&b| b == 0)
 }
 
 fn record_peak(peak: &Mutex<(f32, Instant)>, value: f32) {
@@ -245,7 +260,7 @@ fn record_peak(peak: &Mutex<(f32, Instant)>, value: f32) {
 fn strip_description(strip: &Strip, silent: bool) -> String {
     format!(
         "interaudiosrc channel={} ! audioconvert ! audioresample ! {MIX_CAPS} \
-         ! volume name=vol volume={} mute={silent} ! identity name=meter silent=true \
+         ! identity name=hear silent=true ! volume name=vol volume={} mute={silent} ! identity name=meter silent=true \
          ! queue name=delay max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time={}",
         audio_channel(&strip.source),
         strip.volume,
@@ -267,7 +282,21 @@ fn attach(mix: &gst::Element, e: &Entry) -> Result<LiveStrip, String> {
         bin.by_name(n)
             .ok_or_else(|| format!("audio strip `{source}` has no {n}"))
     };
-    let (vol, delay, meter) = (get("vol")?, get("delay")?, get("meter")?);
+    let (vol, delay, meter, hear) = (get("vol")?, get("delay")?, get("meter")?, get("hear")?);
+    // Signal before volume and mute: a muted mic still counts as heard.
+    *e.heard.lock().unwrap() = Instant::now();
+    if let Some(src) = hear.static_pad("src") {
+        let heard = e.heard.clone();
+        src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buf) = info.buffer()
+                && let Ok(map) = buf.map_readable()
+                && !all_zero(&map)
+            {
+                *heard.lock().unwrap() = Instant::now();
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
     if let Some(src) = meter.static_pad("src") {
         let peak = e.peak.clone();
         src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
@@ -483,6 +512,24 @@ mod tests {
         let s = ctl.set("mic", None, Some(false), None).unwrap();
         assert_eq!((s.volume, s.mute), (4.0, false), "unset fields are kept");
         assert!(ctl.set("ghost", Some(1.0), None, None).is_err());
+    }
+
+    #[test]
+    fn exact_zero_is_silence_and_anything_else_is_signal() {
+        assert!(all_zero(&[0; 3843]));
+        assert!(all_zero(&[]));
+        let mut b = vec![0u8; 3843];
+        b[3842] = 1; // in the tail past the last whole word
+        assert!(!all_zero(&b));
+        b[3842] = 0;
+        b[17] = 0x80; // -0.0 as f32 is a sign bit, not silence's zero bytes: counts as signal
+        assert!(!all_zero(&b));
+    }
+
+    #[test]
+    fn a_strip_that_isnt_running_has_no_silence_figure() {
+        let ctl = MixerControl::new(vec![Strip::new("mic")]);
+        assert_eq!(ctl.status()[0].silent_for, None);
     }
 
     #[test]

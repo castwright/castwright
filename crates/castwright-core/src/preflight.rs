@@ -14,11 +14,12 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::model::{AudioPolicy, Id, OutputKind};
+use crate::model::{AudioPolicy, Id, OutputKind, SourceKind};
 
 /// `[preflight]` in the config.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -26,11 +27,27 @@ pub struct PreflightConfig {
     /// Go live despite fatal problems, only warning about them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warn_only: bool,
+    /// Seconds of exact digital silence from a live mic before warning about it (#423): the
+    /// device is there but its signal isn't, like a wireless receiver whose transmitter is off.
+    /// Unset is [`DEFAULT_MIC_SILENCE_S`]; 0 turns the check off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_silence_s: Option<u32>,
 }
+
+/// How long a live mic may send exact zero before preflight warns.
+pub const DEFAULT_MIC_SILENCE_S: u32 = 15;
 
 impl PreflightConfig {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// The silence before warning, or `None` when the check is off.
+    pub fn mic_silence(&self) -> Option<Duration> {
+        match self.mic_silence_s.unwrap_or(DEFAULT_MIC_SILENCE_S) {
+            0 => None,
+            s => Some(Duration::from_secs(u64::from(s))),
+        }
     }
 }
 
@@ -113,6 +130,10 @@ pub trait Facts {
     fn free_bytes(&self, dir: &Path) -> Result<u64, String>;
     /// GPU memory used and total, in bytes, if the GPU says.
     fn vram(&self) -> Option<(u64, u64)>;
+    /// How long a source's audio has been exact digital zero, if the mixer hears it.
+    fn silent_for(&self, _id: &str) -> Option<Duration> {
+        None
+    }
 }
 
 /// Hours of recording to have room for before warning.
@@ -152,7 +173,30 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
         }
         let name = &src.name;
         match facts.source(src.id.as_str()) {
-            Some(SourceState::Live) => {}
+            // A live mic that sends exact zero: the device is up but nothing reaches it. A
+            // real mic's noise floor is never exact zero; music files can be, so only inputs.
+            Some(SourceState::Live) => {
+                let input = matches!(
+                    src.kind,
+                    SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. }
+                );
+                if let (true, Some(limit), Some(quiet)) = (
+                    input,
+                    config.preflight.mic_silence(),
+                    facts.silent_for(src.id.as_str()),
+                ) && quiet >= limit
+                {
+                    add(
+                        Severity::Warning,
+                        Area::Source,
+                        src.id.as_str(),
+                        format!(
+                            "{name} has sent pure silence for {} s, not even background noise: is its transmitter on?",
+                            quiet.as_secs()
+                        ),
+                    );
+                }
+            }
             Some(SourceState::Starting) => add(
                 Severity::Warning,
                 Area::Source,
@@ -406,6 +450,7 @@ dir = "/rec"
         down_hosts: Vec<&'static str>,
         free: Option<u64>,
         vram: Option<(u64, u64)>,
+        silent: BTreeMap<&'static str, Duration>,
     }
 
     impl Facts for Fake {
@@ -432,6 +477,9 @@ dir = "/rec"
         fn vram(&self) -> Option<(u64, u64)> {
             self.vram
         }
+        fn silent_for(&self, id: &str) -> Option<Duration> {
+            self.silent.get(id).copied()
+        }
     }
 
     fn config() -> Config {
@@ -450,6 +498,50 @@ dir = "/rec"
             vram: Some((2 << 30, 8 << 30)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_live_mic_sending_pure_silence_is_a_warning() {
+        let mut f = all_well();
+        f.silent = [("mic", Duration::from_secs(20))].into();
+        let r = check(&config(), &Id::new("main"), &f);
+        assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+        let p = &r.problems[0];
+        assert_eq!((p.severity, p.subject.as_str()), (Severity::Warning, "mic"));
+        assert_eq!(
+            p.message,
+            "Mic has sent pure silence for 20 s, not even background noise: is its transmitter on?"
+        );
+        assert!(r.clear(), "a warning doesn't stop going live");
+    }
+
+    #[test]
+    fn mic_silence_waits_its_time_and_can_be_turned_off() {
+        let mut f = all_well();
+        f.silent = [("mic", Duration::from_secs(14))].into();
+        assert_eq!(check(&config(), &Id::new("main"), &f).problems, vec![]);
+
+        f.silent = [("mic", Duration::from_secs(600))].into();
+        let mut off = config();
+        off.preflight.mic_silence_s = Some(0);
+        assert_eq!(check(&off, &Id::new("main"), &f).problems, vec![]);
+
+        let mut short = config();
+        short.preflight.mic_silence_s = Some(5);
+        f.silent = [("mic", Duration::from_secs(6))].into();
+        assert_eq!(check(&short, &Id::new("main"), &f).problems.len(), 1);
+    }
+
+    #[test]
+    fn silence_from_a_mic_the_mix_drops_or_a_non_input_is_not_checked() {
+        let mut f = all_well();
+        // `hum` has audio = "drop" (nobody hears it); `cam` is a picture.
+        f.silent = [
+            ("hum", Duration::from_secs(600)),
+            ("cam", Duration::from_secs(600)),
+        ]
+        .into();
+        assert_eq!(check(&config(), &Id::new("main"), &f).problems, vec![]);
     }
 
     #[test]

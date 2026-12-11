@@ -700,6 +700,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             youtube_chat: Arc::default(),
             youtube_counts: Arc::default(),
             data: data.clone(),
+            mix: mix_control.clone(),
         })
     });
     #[cfg(media)]
@@ -2211,6 +2212,8 @@ struct LiveControl {
     youtube_counts: Arc<Mutex<Option<castwright_engine::youtube_counts::Reader>>>,
     /// The data channel, where the counts go.
     data: Arc<castwright_core::data::DataStore>,
+    /// The mixer, for how long each mic has been silent (#423).
+    mix: Arc<castwright_media::mixer::MixerControl>,
 }
 
 /// What going live and recording each started: their output units, and the encoders they use.
@@ -2810,12 +2813,18 @@ impl castwright_api::Live for LiveControl {
             },
         };
         let units = self.supervisor.lock().unwrap().snapshot(Instant::now());
+        let silence = self
+            .mix
+            .status()
+            .into_iter()
+            .filter_map(|s| Some((s.strip.source, s.silent_for?)))
+            .collect();
         // Sources, destinations and keys all come from the running profile.
         let check = (*config).clone();
         let mut report = castwright_core::preflight::check(
             &check,
             &scene,
-            &castwright_engine::preflight::EngineFacts { units },
+            &castwright_engine::preflight::EngineFacts { units, silence },
         );
         report
             .problems
