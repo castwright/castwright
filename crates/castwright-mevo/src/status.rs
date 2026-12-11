@@ -128,6 +128,37 @@ impl Status {
 
 type OnChange = Box<dyn Fn(&Status, Option<&Status>) + Send + Sync>;
 
+/// Adds `hostname`'s addresses to `instance`'s status as they're found (in the background).
+fn lookup(
+    daemon: &ServiceDaemon,
+    hostname: &str,
+    instance: &str,
+    seen: &Arc<Mutex<HashMap<String, Status>>>,
+) {
+    let Ok(rx) = daemon.resolve_hostname(hostname, Some(5000)) else {
+        return;
+    };
+    let (instance, seen) = (instance.to_string(), seen.clone());
+    let _ = std::thread::Builder::new()
+        .name("mevo-mdns-host".into())
+        .spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    mdns_sd::HostnameResolutionEvent::AddressesFound(_, found) => {
+                        if let Some(s) = seen.lock().unwrap().get_mut(&instance) {
+                            s.addresses.extend(found);
+                            s.addresses.sort();
+                            s.addresses.dedup();
+                        }
+                    }
+                    mdns_sd::HostnameResolutionEvent::SearchTimeout(_)
+                    | mdns_sd::HostnameResolutionEvent::SearchStopped(_) => break,
+                    _ => {}
+                }
+            }
+        });
+}
+
 /// Every Mevo on the LAN, as last announced.
 pub struct Watcher {
     cameras: Arc<Mutex<HashMap<String, Status>>>,
@@ -142,6 +173,7 @@ impl Watcher {
         let rx = daemon.browse(SERVICE).map_err(|e| format!("mDNS: {e}"))?;
         let cameras: Arc<Mutex<HashMap<String, Status>>> = Arc::default();
         let seen = cameras.clone();
+        let resolver = daemon.clone();
         std::thread::Builder::new()
             .name("mevo-mdns".into())
             .spawn(move || {
@@ -159,11 +191,26 @@ impl Watcher {
                             .collect();
                         let mut addresses: Vec<IpAddr> =
                             info.get_addresses().iter().copied().collect();
+                        // Keep what earlier answers and the hostname lookup found: one
+                        // answer can carry only some of the camera's addresses.
+                        if let Some(before) = seen.lock().unwrap().get(&instance) {
+                            addresses.extend(before.addresses.iter().copied());
+                        }
                         addresses.sort();
+                        addresses.dedup();
+                        let has_v4 = addresses.iter().any(IpAddr::is_ipv4);
                         let status = Status::from_txt(&instance, addresses, txt);
-                        let old = seen.lock().unwrap().insert(instance, status.clone());
+                        let old = seen
+                            .lock()
+                            .unwrap()
+                            .insert(instance.clone(), status.clone());
                         if old.as_ref() != Some(&status) {
                             on_change(&status, old.as_ref());
+                        }
+                        // The Mevo answered with only its IPv6 address (2026-12-11), and a
+                        // stream's `uri` has the IPv4 one: ask for the host's addresses.
+                        if !has_v4 {
+                            lookup(&resolver, info.get_hostname(), &instance, &seen);
                         }
                     }
                 }
