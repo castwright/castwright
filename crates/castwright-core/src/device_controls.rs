@@ -36,6 +36,13 @@ pub struct Control {
     pub inactive: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only: bool,
+    /// For showing an int: the value is in tenths (1) or hundredths (2) of [`Self::unit`].
+    /// Exposure compensation is kept as -30..30 and shown as -3.0..3.0 EV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u8>,
+    /// For showing: `EV`, `%`, `°C`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -277,6 +284,8 @@ fn parse_control_line(line: &str, group: &str) -> Option<Control> {
         },
         inactive: flags.contains(&"inactive"),
         read_only: flags.contains(&"read-only"),
+        decimals: None,
+        unit: None,
     })
 }
 

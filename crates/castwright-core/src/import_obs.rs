@@ -326,6 +326,8 @@ impl Importer<'_> {
                             codec: Codec::Hevc,
                             latency_ms: 300,
                             stall_timeout_s: crate::model::DEFAULT_STALL_TIMEOUT_S,
+                            camera: None,
+                            controls: Default::default(),
                         }
                     } else {
                         self.note(format!(

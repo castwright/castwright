@@ -163,3 +163,40 @@ fn reads_a_quirky_webcam() {
     assert!(ae.check(0).is_err(), "0 isn't a mode it offers");
     assert!(ae.check(1).is_ok());
 }
+
+/// A Mevo's SRT source with `camera = "mevo"` keeps controls; a plain SRT stream has none, and
+/// a controls-only change to it is a retune, not a restart (castwright/castwright#444).
+#[test]
+fn a_mevo_source_keeps_controls() {
+    use castwright_core::model::{CameraKind, Source, SourceKind};
+    let text = r#"
+id = "mevo-srt"
+name = "Mevo SRT"
+kind = "srt"
+uri = "srt://192.168.7.33:4201"
+camera = "mevo"
+controls = { zoom = 150, ev_correction = -6 }
+"#;
+    let s: Source = toml::from_str(text).unwrap();
+    assert!(matches!(
+        s.kind,
+        SourceKind::Srt {
+            camera: Some(CameraKind::Mevo),
+            ..
+        }
+    ));
+    assert_eq!(s.kind.controls().unwrap()["zoom"], 150);
+    let mut next = s.clone();
+    next.kind.controls_mut().unwrap().insert("zoom".into(), 200);
+    assert!(s.controls_only_change(&next));
+
+    let plain: Source =
+        toml::from_str("id = \"r\"\nname = \"R\"\nkind = \"srt\"\nuri = \"srt://h:1\"\n").unwrap();
+    assert!(plain.kind.controls().is_none());
+    // Written back out, a plain stream doesn't grow the new keys.
+    let out = toml::to_string(&plain).unwrap();
+    assert!(
+        !out.contains("camera") && !out.contains("controls"),
+        "{out}"
+    );
+}

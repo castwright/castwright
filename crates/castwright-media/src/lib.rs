@@ -1113,6 +1113,8 @@ mod tests {
             codec: Codec::Hevc,
             latency_ms: 300,
             stall_timeout_s: 3,
+            camera: None,
+            controls: Default::default(),
         });
         let d = source_pipeline(&mevo, VA).unwrap();
         assert!(
@@ -1148,6 +1150,8 @@ mod tests {
             codec: Codec::H264,
             latency_ms: 120,
             stall_timeout_s: 3,
+            camera: None,
+            controls: Default::default(),
         });
         let d = source_pipeline(&h264, VA).unwrap();
         assert!(
@@ -1160,6 +1164,8 @@ mod tests {
             codec: Codec::Hevc,
             latency_ms: 300,
             stall_timeout_s: 3,
+            camera: None,
+            controls: Default::default(),
         });
         let d = source_pipeline(&relay, VA).unwrap();
         assert!(

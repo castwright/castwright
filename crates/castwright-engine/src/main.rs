@@ -1054,6 +1054,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(cfg) = config.auto_switch.clone() {
         start_auto_switch(cfg, &api);
     }
+    // Mevos' status over mDNS, then every camera's controls (#439, #444).
+    castwright_engine::camera_controls::start_mevo();
     api.set_device_controls(Arc::new(castwright_engine::camera_controls::Cameras::new()));
     // Ctrl-C and SIGTERM both stop the engine the same way: units stop, and the program's
     // shared-memory file goes with the compositor (castwright/castwright#207).
@@ -1967,14 +1969,11 @@ impl Editor {
             sup.remove(id.as_str());
             info!(source = %id, "source removed");
         }
-        // Camera controls alone changed: set them on the running camera (#439).
+        // Camera controls alone changed: set them on the running camera (#439, #444).
+        let cameras = castwright_engine::camera_controls::Cameras::new();
         for id in &plan.retune {
             if let (Some(before), Some(after)) = (old.source(id), next.source(id)) {
-                castwright_engine::camera_controls::retune_change(
-                    &castwright_media::v4l2_controls::V4l2Ctl,
-                    before,
-                    after,
-                );
+                cameras.retune_change(before, after);
             }
         }
         if switching {
