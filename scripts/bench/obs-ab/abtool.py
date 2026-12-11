@@ -11,6 +11,7 @@
   abtool.py drive     <ws port> <ws password> <out.jsonl> --warmup S --dwell S [--scenes a,b,c]
                       [--duration S | --cycles N] [--dests 2] [--faults JSON] ...
   abtool.py received  <round dir> [--sub dest2]
+  abtool.py renderers <app pid>                    # read-only: what the browser fault would pick
   abtool.py mevo-check | mevo-block <ip> <port> | mevo-unblock   # the fault's nftables table
   abtool.py report    <run dir>
 
@@ -321,8 +322,8 @@ def tree(root, proc="/proc"):
     return seen
 
 
-def proc_ticks(pid):
-    st = read(f"/proc/{pid}/stat")
+def proc_ticks(pid, proc="/proc"):
+    st = read(f"{proc}/{pid}/stat")
     if not st:
         return 0
     f = st.rsplit(")", 1)[1].split()
@@ -495,10 +496,6 @@ def proc_type(pid, proc="/proc"):
     return next((a.split("=", 1)[1] for a in cmdline(pid, proc) if a.startswith("--type=")), None)
 
 
-# What a browser helper's zygote forks that isn't a page: never killed as a renderer.
-NOT_RENDERERS = {"zygote", "utility", "gpu-process", "broker", "crashpad-handler"}
-
-
 def ppid_map(proc="/proc"):
     out = {}
     for d in os.listdir(proc):
@@ -509,32 +506,46 @@ def ppid_map(proc="/proc"):
     return out
 
 
-def renderers(root, proc="/proc"):
-    """Chromium renderer subprocesses under the app, descended from it by parent links. One
-    counts when it says --type=renderer and runs from a browser helper (obs-browser-page,
-    castwright-browser), or when it was forked by such a helper's zygote and isn't a zygote,
-    utility or GPU process itself. The second rule is Castwright's case: its helper re-runs
-    itself as /proc/self/exe, and a sandboxed renderer's exe link can't be read, so the
-    renderer's own name says nothing (smoke run 2, 2026-12-10). Never matched by name alone."""
+def renderer_candidates(root, proc="/proc"):
+    """{pid: what found it} for every Chromium renderer under the app, by parent links:
+
+    - OBS: a process with --type=renderer whose executable is obs-browser-page (or
+      castwright-browser).
+    - Castwright: a direct child of a page zygote. That's a process with --type=zygote and
+      without --no-zygote-sandbox, run from castwright-browser, whose parent is a helper's
+      main process (castwright-browser with no --type). Its children keep its argv, so they
+      say --type=zygote too; they're the pages. The other zygote, --no-zygote-sandbox, has
+      one child, the GPU process, which is never a candidate. (Mapped on the bench's live
+      engine, smoke run 3, 2026-12-10.)
+
+    Never matched by name alone: everything here is in the app's tree first."""
+    members = tree(root, proc)
     pp = ppid_map(proc)
-    members = set(tree(root, proc))
-
-    def helper_zygote_above(p):
-        q = pp.get(p)
-        while q and q in members and q != int(root):
-            if proc_type(q, proc) == "zygote" and exe_name(q, proc) in RENDERER_EXES:
-                return True
-            q = pp.get(q)
-        return False
-
-    out = []
-    for p in sorted(members - {int(root)}):
-        t = proc_type(p, proc)
-        if t == "renderer" and exe_name(p, proc) in RENDERER_EXES:
-            out.append(p)
-        elif t not in NOT_RENDERERS and helper_zygote_above(p):
-            out.append(p)
+    out = {}
+    for p in members:
+        if p == int(root):
+            continue
+        if proc_type(p, proc) == "renderer" and exe_name(p, proc) in RENDERER_EXES:
+            out[p] = "--type=renderer"
+    for z in members:
+        args = cmdline(z, proc)
+        h = pp.get(z)
+        if (z != int(root) and proc_type(z, proc) == "zygote" and "--no-zygote-sandbox" not in args
+                and exe_name(z, proc) == "castwright-browser" and h in members and h != int(root)
+                and exe_name(h, proc) == "castwright-browser" and proc_type(h, proc) is None):
+            for c in members:
+                if pp.get(c) == z:
+                    out.setdefault(c, f"child of page zygote {z} (helper {h})")
     return out
+
+
+def renderers(root, proc="/proc"):
+    return sorted(renderer_candidates(root, proc))
+
+
+def busiest(cands, before, after):
+    """The candidate that used the most CPU between two tick readings."""
+    return max(cands, key=lambda p: after.get(p, 0) - before.get(p, 0))
 
 
 def tree_summary(root, proc="/proc"):
@@ -548,19 +559,39 @@ def tree_summary(root, proc="/proc"):
 
 async def kill_renderer(root):
     """SIGKILL the busiest renderer in the app's tree, as a page crash would."""
-    cands = renderers(root)
+    found = renderer_candidates(root)
+    cands = sorted(found)
     if not cands:
         return {"error": "no renderer subprocess in the app's tree", "tree": tree_summary(root)}
     t0 = {p: proc_ticks(p) for p in cands}
     await asyncio.sleep(1)
-    busy = sorted(cands, key=lambda p: proc_ticks(p) - t0[p], reverse=True)
-    pid = busy[0]
+    t1 = {p: proc_ticks(p) for p in cands}
+    pid = busiest(cands, t0, t1)
     if pid not in tree(int(root)):
         return {"error": f"renderer {pid} left the tree before the kill"}
     exe = exe_name(pid)
-    cpu = round(100 * (proc_ticks(pid) - t0[pid]) / CLK, 1)
+    cpu = round(100 * (t1[pid] - t0[pid]) / CLK, 1)
     os.kill(pid, signal.SIGKILL)
-    return {"pid": pid, "exe": exe, "cpu_core_pct": cpu, "renderers_before": len(cands)}
+    return {"pid": pid, "exe": exe, "found_as": found[pid], "cpu_core_pct": cpu,
+            "renderers_before": len(cands)}
+
+
+def list_renderers(root, secs=1.0):
+    """The read-only check: what the browser fault would pick from, and which one. Kills nothing."""
+    found = renderer_candidates(root)
+    print(f"app {root}: {len(found)} renderer candidate(s)")
+    if not found:
+        print("  the tree holds: " + json.dumps(tree_summary(root)))
+        return
+    t0 = {p: proc_ticks(p) for p in found}
+    time.sleep(secs)
+    t1 = {p: proc_ticks(p) for p in found}
+    pick = busiest(list(found), t0, t1)
+    for p in sorted(found):
+        cpu = round(100 * (t1[p] - t0[p]) / CLK / secs, 1)
+        print(f"  {'*' if p == pick else ' '} pid {p:>7}  {exe_name(p):<18} cpu {cpu:>5}%  "
+              f"ppid {ppid_map().get(p, '?'):>7}  {found[p]}")
+    print("  * = the busiest, the one the fault would kill")
 
 
 def fault_schedule(duration, every=1800, spec="", block=30, mevo_scene="overhead-camera",
@@ -1584,6 +1615,8 @@ def main():
     p = sub.add_parser("mevo-check")
     p = sub.add_parser("mevo-block"); p.add_argument("ip"); p.add_argument("port", type=int)
     p = sub.add_parser("mevo-unblock")
+    p = sub.add_parser("renderers", help="read-only: list the renderer candidates under an app PID")
+    p.add_argument("pid", type=int); p.add_argument("--secs", type=float, default=1.0)
     p = sub.add_parser("sample"); [p.add_argument(x) for x in ("root", "out")]
     p = sub.add_parser("drive"); [p.add_argument(x) for x in ("port", "password", "out")]
     p.add_argument("--warmup", type=float, default=30)
@@ -1641,6 +1674,8 @@ def run(a):
     elif a.cmd == "mevo-unblock":
         if not nft_unblock():
             sys.exit(f"abtool mevo-unblock: table inet {NFT_TABLE} is STILL there: sudo nft delete table inet {NFT_TABLE}")
+    elif a.cmd == "renderers":
+        list_renderers(a.pid, a.secs)
     elif a.cmd == "sample":
         sample(a.root, a.out)
     elif a.cmd == "drive":

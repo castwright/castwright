@@ -1,5 +1,5 @@
 {
- "_about": "A fake /proc for the renderer lookup: OBS with CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv), a second OBS's renderer that isn't ours, and a Castwright engine with two browser helpers (CPU and GPU, #432) that re-run themselves as /proc/self/exe, whose sandboxed renderers have no readable exe link, one with its title rewritten and one with no --type at all.",
+ "_about": "A fake /proc for the renderer lookup. OBS: CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv) and a second OBS's renderer that isn't ours. Castwright: the layout mapped on the bench's live engine (smoke run 3): two helpers (CPU and GPU), each with a --no-zygote-sandbox zygote whose one child is the GPU process, a page zygote whose children are the renderers (their argv is the zygote's, --type=zygote), and utility processes. 'ticks' is utime; the GPU processes are the busiest on purpose.",
  "procs": [
   {
    "pid": 1,
@@ -129,6 +129,18 @@
   },
   {
    "pid": 303,
+   "ppid": 302,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote",
+    "--no-zygote-sandbox"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 900
+  },
+  {
+   "pid": 304,
    "ppid": 301,
    "comm": "castwright-brow",
    "argv": [
@@ -138,38 +150,57 @@
    "exe": "castwright-browser"
   },
   {
-   "pid": 304,
-   "ppid": 303,
-   "comm": "castwright-brow",
-   "argv": [
-    "/proc/self/exe",
-    "--type=zygote"
-   ]
-  },
-  {
    "pid": 305,
    "ppid": 304,
    "comm": "castwright-brow",
    "argv": [
     "/proc/self/exe",
-    "--type=renderer",
-    "--renderer-client-id=4"
-   ]
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 40
   },
   {
    "pid": 306,
    "ppid": 304,
    "comm": "castwright-brow",
-   "title": "/proc/self/exe --type=renderer --renderer-client-id=5"
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 120
   },
   {
    "pid": 307,
+   "ppid": 304,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 10
+  },
+  {
+   "pid": 308,
    "ppid": 301,
    "comm": "castwright-brow",
    "argv": [
     "/proc/self/exe",
     "--type=utility",
     "--utility-sub-type=network.mojom.NetworkService"
+   ],
+   "exe": "castwright-browser"
+  },
+  {
+   "pid": 309,
+   "ppid": 301,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=utility",
+    "--utility-sub-type=audio.mojom.AudioService"
    ],
    "exe": "castwright-browser"
   },
@@ -190,7 +221,8 @@
    "comm": "castwright-brow",
    "argv": [
     "/proc/self/exe",
-    "--type=zygote"
+    "--type=zygote",
+    "--no-zygote-sandbox"
    ],
    "exe": "castwright-browser"
   },
@@ -200,33 +232,32 @@
    "comm": "castwright-brow",
    "argv": [
     "/proc/self/exe",
-    "--type=zygote"
-   ]
+    "--type=zygote",
+    "--no-zygote-sandbox"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 1500
   },
   {
    "pid": 314,
-   "ppid": 313,
-   "comm": "castwright-brow",
-   "title": "castwright-browser"
-  },
-  {
-   "pid": 315,
    "ppid": 311,
    "comm": "castwright-brow",
    "argv": [
     "/proc/self/exe",
-    "--type=gpu-process"
+    "--type=zygote"
    ],
    "exe": "castwright-browser"
   },
   {
-   "pid": 316,
-   "ppid": 313,
+   "pid": 315,
+   "ppid": 314,
    "comm": "castwright-brow",
    "argv": [
     "/proc/self/exe",
-    "--type=utility"
-   ]
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 60
   },
   {
    "pid": 320,
@@ -237,6 +268,17 @@
     "--type=renderer"
    ],
    "exe": "castwright-source"
+  },
+  {
+   "pid": 330,
+   "ppid": 305,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=zygote"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 5
   }
  ]
 }

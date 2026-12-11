@@ -197,8 +197,10 @@ class ProcTree(unittest.TestCase):
             d = os.path.join(self.proc, str(p["pid"]))
             os.makedirs(d)
             # fields 3..: state, ppid, then enough zeros to reach starttime (field 22)
+            fields = ["0"] * 20
+            fields[10] = str(p.get("ticks", 0))  # utime, field 14
             open(os.path.join(d, "stat"), "w").write(
-                f"{p['pid']} ({p['comm']}) S {p['ppid']} " + " ".join(["0"] * 20) + "\n")
+                f"{p['pid']} ({p['comm']}) S {p['ppid']} " + " ".join(fields) + "\n")
             argv = p.get("argv") or [p["title"]]
             open(os.path.join(d, "cmdline"), "w").write("\0".join(argv) + "\0")
             if p.get("exe"):
@@ -218,11 +220,21 @@ class ProcTree(unittest.TestCase):
         # --type=renderer from some other executable, and the zygotes and utility don't
         self.assertEqual(sorted(abtool.renderers(100, self.proc)), [110, 111])
 
-    def test_castwright_renderers_under_both_helpers(self):
-        # /proc/self/exe with no readable exe link (305), a rewritten title (306), and no
-        # --type at all (314) count because a helper's zygote forked them; the zygotes, the
-        # utility and GPU processes, and a --type=renderer from something else (320) don't
-        self.assertEqual(abtool.renderers(300, self.proc), [305, 306, 314])
+    def test_castwright_pages_under_both_helpers(self):
+        # the page zygotes' children (argv --type=zygote, like their zygote) under both helpers;
+        # not the zygotes, the GPU processes under the --no-zygote-sandbox zygotes, the
+        # utilities, a grandchild (330), or a --type=renderer from another executable (320)
+        found = abtool.renderer_candidates(300, self.proc)
+        self.assertEqual(sorted(found), [305, 306, 307, 315])
+        self.assertIn("page zygote 304 (helper 301)", found[305])
+
+    def test_gpu_process_is_never_chosen(self):
+        cands = abtool.renderers(300, self.proc)
+        for gpu in (303, 313):
+            self.assertNotIn(gpu, cands)
+        ticks = {p: abtool.proc_ticks(p, self.proc) for p in (303, 313, *cands)}
+        self.assertEqual(max(ticks, key=ticks.get), 313)  # the GPU process is the busiest...
+        self.assertEqual(abtool.busiest(cands, {}, ticks), 306)  # ...and the busiest page is picked
 
     def test_summary_for_the_failure_case(self):
         summ = abtool.tree_summary(100, self.proc)
