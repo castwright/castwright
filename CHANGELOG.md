@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.42](https://github.com/castwright/castwright/compare/v0.1.41...v0.1.42) (2026-12-11)
+
+
+### Features
+
+* **browser:** paint on the GPU through X11 and hand DMA-BUFs to the engine ([1253497](https://github.com/castwright/castwright/commit/1253497abdf701d224c8f4ca7564d147c2d0f98c))
+* **browser:** per-source GPU paint for browser sources, in a helper of their own ([b6842d2](https://github.com/castwright/castwright/commit/b6842d2eddcc5678442f297c699df09c58dd0bd0))
+* **browser:** send CEF's coded buffer size with each GPU frame for import diagnostics ([a08a095](https://github.com/castwright/castwright/commit/a08a095451758ad0973e5fcfb2ea9b0a1efefa27))
+* **compositor:** import single-plane BGRA DMA-BUFs and copy them into engine-owned textures ([9bd95f8](https://github.com/castwright/castwright/commit/9bd95f800964737f1ee0f764d4d18ca76a5b63dc))
+* **core:** GPU browser frame hand-off over a Unix socket with SCM_RIGHTS and per-frame acks ([b81a70b](https://github.com/castwright/castwright/commit/b81a70b67f12a8a973d5758648222adce8b47385))
+* **core:** per-source browser paint setting, cpu by default ([6a2d3de](https://github.com/castwright/castwright/commit/6a2d3de765fd25b68115d690653a686ebb605391))
+* **engine:** log every source going down and coming back, and ping SRT cameras while down ([e84eafc](https://github.com/castwright/castwright/commit/e84eafccbc1040192d614833536628d21e69ed72))
+* **engine:** log every source going down and coming back, and ping SRT cameras while down ([ad6a016](https://github.com/castwright/castwright/commit/ad6a016fc933b8977d0a794f8d882b245f184553))
+* **media:** check each GPU browser source against a calibration pattern before showing its page ([955c4fc](https://github.com/castwright/castwright/commit/955c4fc5c65ab5adb72da044ec2b99fbb76bcd41))
+* **media:** feed GPU-painted browser views to the compositor with automatic CPU fallback ([da4e1ca](https://github.com/castwright/castwright/commit/da4e1cae8050e1d1c6675272576fb7f84c411dc2))
+* **media:** run paint = gpu browser sources in a GPU helper of their own ([5733659](https://github.com/castwright/castwright/commit/57336591f6bdf27fcd18acfd9d3c0db771531180))
+
+
+### Bug Fixes
+
+* **compositor:** import implicit-modifier DMA-BUFs with the driver's own layout instead of as linear ([e4f0189](https://github.com/castwright/castwright/commit/e4f01897663a2225c1e20c19916746b5b9d98fbf))
+* **compositor:** poll for frame copies, check DMA-BUF sizes and say why an import fails ([1b29d64](https://github.com/castwright/castwright/commit/1b29d64b0f53781df237fce158b81c9cffd6e0be))
+* **engine:** don't shadow tracing's display helper in the browser GPU log ([a457c7f](https://github.com/castwright/castwright/commit/a457c7f1370833aef507643a8548c50c412ea52e))
+* **media:** cache browser DMA-BUF imports per buffer and refuse GPU frames only after sustained failure ([88ecbe0](https://github.com/castwright/castwright/commit/88ecbe0ab54b857c230a1ef3ba76a0f044b9f202))
+* **media:** reopen browser views on the CPU after a GPU fallback instead of failing them ([395e720](https://github.com/castwright/castwright/commit/395e720f1a53502a923e3e49c464535e2160bf7d))
+
+
+### Performance Improvements
+
+* **media:** upload browser frames straight from shared memory ([2c839ff](https://github.com/castwright/castwright/commit/2c839ff296ab689f5e4a42f3cf4b575a37196515))
+
 ## [0.1.41](https://github.com/castwright/castwright/compare/v0.1.40...v0.1.41) (2026-12-11)
 
 
