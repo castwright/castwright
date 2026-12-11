@@ -22,8 +22,23 @@ pub const MOD_LINEAR: u64 = 0;
 
 /// A DMA-BUF's identity: the same buffer has the same inode whichever fd it arrives on.
 pub fn inode(fd: BorrowedFd<'_>) -> std::io::Result<u64> {
+    Ok(identity(fd)?.1)
+}
+
+/// A DMA-BUF's identity as (`st_dev`, `st_ino`): the same buffer gives the same pair on
+/// every fd it arrives on, and a live buffer's pair is never another's.
+pub fn identity(fd: BorrowedFd<'_>) -> std::io::Result<(u64, u64)> {
     let f = std::fs::File::from(fd.try_clone_to_owned()?);
-    Ok(f.metadata()?.ino())
+    let m = f.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+/// A DMA-BUF's size in bytes (a DMA-BUF seeks to its end to say), if it says.
+pub fn size(fd: BorrowedFd<'_>) -> Option<u64> {
+    // SAFETY: lseek on a borrowed, open fd. A DMA-BUF's file offset means nothing to anyone,
+    // so moving it (it's shared with every dup) is harmless.
+    let end = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
+    (end > 0).then_some(end as u64)
 }
 
 /// Wait (up to `timeout`) for the producer's pending writes to `fd` to land: a DMA-BUF polls
@@ -170,7 +185,18 @@ impl FrameCopier {
                 plane.stride
             )));
         }
-        let tex = import(
+        // The plane must fit in the buffer, at the producer's own stride (CEF pads small
+        // views' rows: 3584 bytes for 800 px, 2048 for 400 px).
+        let need = plane.offset + plane.stride * u64::from(height);
+        if let Some(have) = size(fd)
+            && have < need
+        {
+            return Err(Error::Invalid(format!(
+                "a {width}×{height} plane at offset {} stride {} needs {need} bytes; the buffer has {have}",
+                plane.offset, plane.stride
+            )));
+        }
+        import(
             &self.device,
             fd,
             width,
@@ -178,8 +204,96 @@ impl FrameCopier {
             wgpu::TextureFormat::Bgra8Unorm,
             plane,
             Usage::CopySource,
-        )?;
-        Ok(CopySource { tex })
+        )
+        .map(|tex| CopySource { tex })
+        .map_err(|e| match e {
+            // wgpu-hal says only "Unexpected": find out which step Vulkan balks at.
+            Error::Device(msg) => Error::Device(format!(
+                "{msg} ({})",
+                self.diagnose_bgra_import(fd, width, height, plane)
+            )),
+            e => e,
+        })
+    }
+
+    /// Redo the checks a BGRA DMA-BUF import makes, step by step, to say which one fails and
+    /// with what Vulkan result: the fd's memory types, the image the layout makes, the memory
+    /// that image needs, and the buffer's size.
+    fn diagnose_bgra_import(
+        &self,
+        fd: BorrowedFd<'_>,
+        width: u32,
+        height: u32,
+        plane: Plane,
+    ) -> String {
+        use ash::vk;
+        use wgpu::hal::api::Vulkan;
+        // SAFETY: only queries, and an image created and destroyed here; the fd is borrowed
+        // and never handed to Vulkan to own.
+        unsafe {
+            let Some(d) = self.device.as_hal::<Vulkan>() else {
+                return "not a Vulkan device".into();
+            };
+            let raw = d.raw_device();
+            let instance = d.shared_instance().raw_instance();
+            let ext = ash::khr::external_memory_fd::Device::new(instance, raw);
+            let mut props = vk::MemoryFdPropertiesKHR::default();
+            let fd_types = match ext.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                fd.as_raw_fd(),
+                &mut props,
+            ) {
+                Ok(()) => format!("fd memory types {:#x}", props.memory_type_bits),
+                Err(r) => format!("vkGetMemoryFdPropertiesKHR: {r:?}"),
+            };
+            let layout = vk::SubresourceLayout {
+                offset: plane.offset,
+                row_pitch: plane.stride,
+                size: 0,
+                array_pitch: 0,
+                depth_pitch: 0,
+            };
+            let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(MOD_LINEAR)
+                .plane_layouts(std::slice::from_ref(&layout));
+            let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::B8G8R8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut external)
+                .push_next(&mut modifier);
+            let image = match raw.create_image(&info, None) {
+                Ok(image) => {
+                    let req = raw.get_image_memory_requirements(image);
+                    raw.destroy_image(image, None);
+                    format!(
+                        "image needs {} bytes in memory types {:#x}",
+                        req.size, req.memory_type_bits
+                    )
+                }
+                Err(r) => format!("vkCreateImage: {r:?}"),
+            };
+            let buffer = size(fd).map_or("buffer size unknown".into(), |n| {
+                format!("buffer has {n} bytes")
+            });
+            format!(
+                "{fd_types}; {image}; {buffer}; offset {} stride {}",
+                plane.offset, plane.stride
+            )
+        }
     }
 }
 

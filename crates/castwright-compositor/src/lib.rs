@@ -1256,6 +1256,31 @@ impl Compositor {
     }
 }
 
+/// Wait up to `timeout` for everything submitted so far to finish on the GPU, without a
+/// blocking `poll(Wait)`: a thread waiting on the device fence holds wgpu-core's resource
+/// lock for the whole wait, and with several browser views copying at once on a busy GPU
+/// that held up the compositor's own submits. Polling (as the compositor does for its VA
+/// frames) never holds it for long. Whether the work finished in time.
+fn wait_done(device: &wgpu::Device, queue: &wgpu::Queue, timeout: std::time::Duration) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let done = done.clone();
+        queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let _ = device.poll(wgpu::PollType::Poll);
+        if done.load(Ordering::Acquire) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
+}
+
 /// Append `tex`'s texels to `out`, tightly packed (`bpp` bytes each), waiting for the GPU.
 fn read_texture(
     device: &wgpu::Device,
@@ -1286,19 +1311,24 @@ fn read_texture(
         },
         tex.size(),
     );
-    let index = queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
     buf.slice(..)
         .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
-            timeout: None,
-        })
-        .map_err(|e| Error::Readback(e.to_string()))?;
-    rx.recv()
-        .map_err(|e| Error::Readback(e.to_string()))?
-        .map_err(|e| Error::Readback(e.to_string()))?;
+    // Polled, not waited on (see `wait_done`): stills read browser frames back on the API's
+    // thread while the compositor renders.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mapped = loop {
+        let _ = device.poll(wgpu::PollType::Poll);
+        if let Ok(r) = rx.try_recv() {
+            break r;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Readback("the GPU didn't finish within 5 s".into()));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    };
+    mapped.map_err(|e| Error::Readback(e.to_string()))?;
     {
         let data = buf
             .slice(..)
@@ -1437,13 +1467,13 @@ impl FrameCopier {
         let t = dst.as_ref().expect("just filled");
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_texture(src.tex.as_image_copy(), t.a.as_image_copy(), src.tex.size());
-        let index = self.queue.submit([enc.finish()]);
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
-                timeout: Some(timeout),
-            })
-            .map_err(|e| Error::Device(format!("waiting for the frame copy: {e}")))?;
+        self.queue.submit([enc.finish()]);
+        if !wait_done(&self.device, &self.queue, timeout) {
+            return Err(Error::Device(format!(
+                "the frame copy didn't finish within {} ms",
+                timeout.as_millis()
+            )));
+        }
         Ok(())
     }
 

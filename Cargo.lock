@@ -553,6 +553,7 @@ dependencies = [
 name = "castwright-compositor"
 version = "0.1.41"
 dependencies = [
+ "ash",
  "libc",
  "pollster",
  "thiserror",
