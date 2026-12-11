@@ -102,13 +102,26 @@ wrap_app! {
             }
             // Overlays play alert sounds and videos without a click.
             cl.append_switch_with_value(Some(&"autoplay-policy".into()), Some(&"no-user-gesture-required".into()));
-            // No display connection needed: windowless rendering on a headless platform.
-            cl.append_switch_with_value(Some(&"ozone-platform".into()), Some(&"headless".into()));
+            // The GPU paint experiment (castwright/castwright#431): its own flags, no CPU-only
+            // switches, and an ozone platform only if the flags don't pick one.
+            let extra = gpu_experiment_flags();
+            if !extra.iter().any(|(k, _)| k == "ozone-platform") {
+                // No display connection needed: windowless rendering on a headless platform.
+                cl.append_switch_with_value(Some(&"ozone-platform".into()), Some(&"headless".into()));
+            }
+            for (k, v) in &extra {
+                match v {
+                    Some(v) => cl.append_switch_with_value(Some(&k.as_str().into()), Some(&v.as_str().into())),
+                    None => cl.append_switch(Some(&k.as_str().into())),
+                }
+            }
             // Phase 1 paints on the CPU (castwright/castwright#36). Without a display, ANGLE can't
             // start a GPU process anyway; software rendering also keeps the helper out of the
             // 4 GB VRAM budget. The GPU paint path comes with the wgpu compositor.
-            for s in ["disable-gpu", "disable-gpu-compositing"] {
-                cl.append_switch(Some(&s.into()));
+            if !gpu_experiment() {
+                for s in ["disable-gpu", "disable-gpu-compositing"] {
+                    cl.append_switch(Some(&s.into()));
+                }
             }
         }
 
@@ -170,6 +183,34 @@ wrap_render_handler! {
             // duration of this call; we copy it out before returning.
             let pixels = unsafe { std::slice::from_raw_parts(buffer, len) };
             self.painter.writer.borrow_mut().write(pixels, w, h, w as usize * 4);
+        }
+
+        // The GPU paint experiment (#431): log what a GPU paint hands over. Nothing is drawn.
+        #[cfg(target_os = "linux")]
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            if type_ != PaintElementType::default() {
+                return;
+            }
+            let Some(info) = info else { return };
+            let planes: Vec<String> = info
+                .planes
+                .iter()
+                .take(info.plane_count.clamp(0, 4) as usize)
+                .map(|p| format!("fd {} stride {} offset {} size {}", p.fd, p.stride, p.offset, p.size))
+                .collect();
+            gpu_paint_seen(format!(
+                "planes {} [{}] modifier {:#018x} format {:?}",
+                info.plane_count,
+                planes.join("; "),
+                info.modifier,
+                info.format
+            ));
         }
     }
 }
@@ -297,6 +338,7 @@ fn open_view(
     };
     let window_info = WindowInfo {
         windowless_rendering_enabled: true as _,
+        shared_texture_enabled: gpu_experiment() as _,
         // Windowless rendering is only supported in Alloy style; Chrome style (the default)
         // loads pages but never composites them into off-screen paints.
         runtime_style: RuntimeStyle::ALLOY,
@@ -465,6 +507,48 @@ fn main() -> ExitCode {
 }
 
 /// `CASTWRIGHT_BROWSER_DEBUG=1` logs view and paint events to stderr.
+/// The GPU paint experiment (#431) is on: `CASTWRIGHT_BROWSER_GPU=1`. Off, nothing changes.
+fn gpu_experiment() -> bool {
+    std::env::var("CASTWRIGHT_BROWSER_GPU").as_deref() == Ok("1")
+}
+
+/// The experiment's Chromium switches, from `CASTWRIGHT_BROWSER_FLAGS`
+/// (`--use-angle=gl --ignore-gpu-blocklist …`). Empty unless the experiment is on.
+fn gpu_experiment_flags() -> Vec<(String, Option<String>)> {
+    if !gpu_experiment() {
+        return Vec::new();
+    }
+    std::env::var("CASTWRIGHT_BROWSER_FLAGS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|f| {
+            let f = f.trim_start_matches('-');
+            match f.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (f.to_string(), None),
+            }
+        })
+        .collect()
+}
+
+/// Count GPU paints: the first in full, then the rate and the latest every 5 s.
+fn gpu_paint_seen(what: String) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<(u64, Instant, u64)>> = Mutex::new(None);
+    let mut s = SEEN.lock().unwrap();
+    let (n, since, at_last) = s.get_or_insert((0, Instant::now(), 0));
+    *n += 1;
+    if *n == 1 {
+        eprintln!("castwright-browser: gpu paint 1: {what}");
+    }
+    if since.elapsed() >= Duration::from_secs(5) {
+        let fps = (*n - *at_last) as f64 / since.elapsed().as_secs_f64();
+        eprintln!("castwright-browser: gpu paints {n} total, {fps:.1}/s: {what}");
+        *since = Instant::now();
+        *at_last = *n;
+    }
+}
+
 fn debug(msg: impl FnOnce() -> String) {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
