@@ -4,7 +4,7 @@ Castwright is a streaming app that runs on your own computer. There's no Castwri
 
 ## What it signs in to
 
-When you sign in to Twitch, YouTube or StreamElements, Castwright stores the sign-in token in your operating system's keyring on that machine. It uses the token only to talk to that platform's own API, for things like starting a broadcast, reading chat and showing alerts on your stream.
+When you sign in to Twitch, YouTube, StreamElements or Streamlabs, Castwright stores the sign-in token in your operating system's keyring on that machine. It uses the token only to talk to that platform's own API, for things like starting a broadcast, reading chat and showing alerts on your stream.
 
 ## YouTube and Google
 
