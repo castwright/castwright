@@ -467,24 +467,38 @@ fn a_gpu_view_goes_live_on_frames_over_its_socket() {
 
 #[cfg(unix)]
 #[test]
-fn a_refused_gpu_frame_restarts_the_helper_on_the_cpu() {
+fn a_refused_gpu_frame_reopens_every_view_on_the_cpu_without_failing() {
     let host = gpu_host();
     let sink = Arc::new(Sink {
         refuse: true,
         ..Default::default()
     });
-    let mut u = BrowserUnit::new("gpu-refused", "about:blank", 32, 16, 30, host.clone())
+    let mut a = BrowserUnit::new("gpu-refused", "about:blank", 32, 16, 30, host.clone())
         .with_gpu(sink.clone());
-    u.start().unwrap();
-    let h = settle(&mut u, 10, |h| matches!(h, UnitHealth::Failed(_)));
-    assert_eq!(h, UnitHealth::Failed("browser helper exited".into()));
-    // What the supervisor does next: the restart brings the helper back on the CPU.
-    u.stop();
-    u.start().unwrap();
+    // A second view on the same helper that never sends a GPU frame of its own.
+    let mut b = BrowserUnit::new("gpu-other", "about:blank", 32, 16, 30, host.clone())
+        .with_gpu(Arc::new(Sink::default()));
+    a.start().unwrap();
+    b.start().unwrap();
+    let gpu_pid = host.pid();
+    // No restart from the supervisor: each view notices the fallback and reopens on its own,
+    // never reporting Failed (which would show its fallback slate and back off).
+    for u in [&mut a, &mut b] {
+        let t0 = Instant::now();
+        let h = loop {
+            let h = u.health();
+            assert!(!matches!(h, UnitHealth::Failed(_)), "{h:?}");
+            if matches!(h, UnitHealth::Live { .. }) && !host.gpu() {
+                let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
+                if r.seq() > 0 {
+                    break h;
+                }
+            }
+            assert!(t0.elapsed() < Duration::from_secs(15), "last {h:?}");
+            sleep(Duration::from_millis(50));
+        };
+        assert!(matches!(h, UnitHealth::Live { .. }));
+    }
     assert!(!host.gpu(), "the host paints on the CPU from now on");
-    let h = settle(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. }));
-    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
-    let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
-    assert!(r.seq() > 0, "frames through shared memory");
-    assert_eq!(sink.frames.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_ne!(host.pid(), gpu_pid, "a new helper, on the CPU");
 }

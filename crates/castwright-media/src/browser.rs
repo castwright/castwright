@@ -41,6 +41,10 @@ pub struct BrowserHost {
     gpu: AtomicBool,
     /// Whether the running helper has had a GPU frame copied yet.
     gpu_delivered: Arc<AtomicBool>,
+    /// Counts helper starts; and which start was the one back on the CPU after a GPU
+    /// fallback (0: none yet), so views opened on the GPU helper know to reopen.
+    generation: std::sync::atomic::AtomicU64,
+    fallback_generation: std::sync::atomic::AtomicU64,
 }
 
 /// Whether `CASTWRIGHT_BROWSER_GPU=1` asks for GPU paint, on an OS that has it (Linux).
@@ -79,6 +83,8 @@ impl BrowserHost {
             child: Mutex::new(None),
             gpu: AtomicBool::new(false),
             gpu_delivered: Arc::default(),
+            generation: Default::default(),
+            fallback_generation: Default::default(),
         }
     }
 
@@ -120,6 +126,7 @@ impl BrowserHost {
     /// Start the helper unless it's already running.
     fn ensure(&self) -> Result<(), String> {
         let mut guard = self.child.lock().unwrap();
+        let mut fell_back = false;
         if let Some((child, _)) = guard.as_mut() {
             match child.try_wait() {
                 Ok(None) => return Ok(()),
@@ -127,6 +134,7 @@ impl BrowserHost {
                     let delivered = self.gpu_delivered.load(Ordering::Relaxed);
                     if let Some(why) = gpu_fallback_reason(status.code(), delivered) {
                         self.gpu.store(false, Ordering::Relaxed);
+                        fell_back = true;
                         eprintln!(
                             "castwright-media: browser sources fall back to CPU paint: {why} \
                              ({status}); restarting the helper on the CPU"
@@ -164,7 +172,43 @@ impl BrowserHost {
             })?;
         let stdin = child.stdin.take().ok_or("browser helper has no stdin")?;
         *guard = Some((child, stdin));
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if fell_back {
+            self.fallback_generation
+                .store(generation, Ordering::Relaxed);
+        }
         Ok(())
+    }
+
+    /// Which helper start this is (0: none yet).
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Whether a view opened on helper start `opened_on` should reopen itself on the CPU: the
+    /// GPU-mode helper exited asking for the CPU (or died before a single GPU frame), or it
+    /// already has and the CPU helper is running. Views reopen themselves rather than fail, so
+    /// a fallback costs no fallback slates and no restart backoff: each view keeps its last
+    /// frame on screen until the CPU helper paints it.
+    fn falls_back(&self, opened_on: u64) -> bool {
+        let fallback = self.fallback_generation.load(Ordering::Relaxed);
+        if fallback != 0 && fallback == self.generation() && opened_on < fallback {
+            return true;
+        }
+        if !self.gpu() {
+            return false;
+        }
+        let mut guard = self.child.lock().unwrap();
+        let Some((child, _)) = guard.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                gpu_fallback_reason(status.code(), self.gpu_delivered.load(Ordering::Relaxed))
+                    .is_some()
+            }
+            _ => false,
+        }
     }
 
     fn send(&self, cmd: &serde_json::Value) -> Result<(), String> {
@@ -239,6 +283,8 @@ pub struct BrowserUnit {
     /// The view's GPU frame socket while it's open on the GPU.
     #[cfg(unix)]
     gpu_link: Option<gpu_link::GpuLink>,
+    /// The helper start this view was opened on.
+    host_generation: u64,
 }
 
 /// How long a view may go without a heartbeat before it's stalled.
@@ -273,6 +319,7 @@ impl BrowserUnit {
             gpu_sink: None,
             #[cfg(unix)]
             gpu_link: None,
+            host_generation: 0,
         }
     }
 
@@ -299,6 +346,8 @@ impl BrowserUnit {
         let Some(sink) = self.gpu_sink.clone() else {
             return Ok(None);
         };
+        // Frames from before this start are stale, wherever the next ones come from.
+        sink.reset();
         if !self.host.gpu() {
             return Ok(None);
         }
@@ -426,7 +475,6 @@ mod gpu_link {
             let _ = std::fs::remove_file(path);
             let listener = UnixListener::bind(path)?;
             listener.set_nonblocking(true)?;
-            sink.reset();
             let stop = Arc::new(AtomicBool::new(false));
             let frames = Arc::new(AtomicU64::new(0));
             let thread = {
@@ -521,6 +569,7 @@ impl Unit for BrowserUnit {
         // A plugin that's down fails the start: the supervisor shows the fallback and retries.
         let url = self.resolve()?;
         self.host.ensure()?;
+        self.host_generation = self.host.generation();
         let _ = std::fs::remove_file(&self.shm);
         let mut open = serde_json::json!({
             "op": "open", "id": self.id, "url": url,
@@ -553,6 +602,15 @@ impl Unit for BrowserUnit {
     }
 
     fn health(&mut self) -> UnitHealth {
+        if self.host.falls_back(self.host_generation) {
+            // The helper gave up on the GPU: reopen on the CPU helper (the first view to get
+            // here starts it). Starting, not failed: the compositor keeps this view's last
+            // frame up until the CPU helper paints.
+            return match self.start() {
+                Ok(()) => UnitHealth::Starting,
+                Err(e) => UnitHealth::Failed(e),
+            };
+        }
         if !self.host.alive() {
             return UnitHealth::Failed("browser helper exited".into());
         }
