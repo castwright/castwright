@@ -1285,15 +1285,15 @@ fn browser_host() -> castwright_media::browser::BrowserHost {
     use castwright_media::browser::{self, BrowserHost};
     let mut gpu = browser::gpu_asked();
     if gpu {
-        let display = std::env::var("DISPLAY").unwrap_or_default();
-        if display.is_empty() {
+        let x_display = std::env::var("DISPLAY").unwrap_or_default();
+        if x_display.is_empty() {
             gpu = false;
             warn!(
                 "CASTWRIGHT_BROWSER_GPU=1, but DISPLAY isn't set: browser sources paint on the CPU (GPU paint goes through X11)"
             );
         } else {
             info!(
-                display = %display,
+                display = %x_display,
                 xauthority = %std::env::var("XAUTHORITY").unwrap_or_default(),
                 "browser sources paint on the GPU (CASTWRIGHT_BROWSER_GPU=1), falling back to the CPU on their own"
             );
