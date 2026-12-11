@@ -553,6 +553,7 @@ dependencies = [
 name = "castwright-compositor"
 version = "0.1.41"
 dependencies = [
+ "ash",
  "libc",
  "pollster",
  "thiserror",
@@ -569,6 +570,7 @@ dependencies = [
  "memmap2",
  "pretty_assertions",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

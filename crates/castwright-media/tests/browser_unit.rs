@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The browser unit and helper lifecycle against a fake helper that speaks the same protocol.
 //! The fake is this test binary re-run with `CW_FAKE_BROWSER_HELPER=1`, so no CEF is needed.
+//! In GPU mode (castwright/castwright#431) the fake sends its frames over the view's GPU socket
+//! the way the real helper does, a file standing in for the DMA-BUF.
 
 use std::io::BufRead;
 use std::sync::Arc;
@@ -12,12 +14,32 @@ use castwright_core::plugin_url::BaseUrls;
 use castwright_core::unit::{Unit, UnitHealth};
 use castwright_media::browser::{BrowserHost, BrowserUnit};
 
-/// Run as the fake helper: on `open`, write a 30 fps test pattern into the frame file.
+/// One view of the fake helper: its frame file, and its GPU link in GPU mode.
+struct FakeView {
+    id: String,
+    writer: FrameWriter,
+    width: u32,
+    height: u32,
+    #[cfg(unix)]
+    gpu: Option<castwright_core::browser_gpu::GpuSender>,
+}
+
+/// Run as the fake helper: on `open`, write a 30 fps test pattern into the frame file, or in
+/// GPU mode send it over the view's GPU socket.
 #[test]
 fn fake_helper_entry() {
     if std::env::var("CW_FAKE_BROWSER_HELPER").is_err() {
         return;
     }
+    let gpu_mode = std::env::var("CASTWRIGHT_BROWSER_GPU").as_deref() == Ok("1");
+    // The "DMA-BUF" every GPU frame hands over.
+    #[cfg(unix)]
+    let buffer = {
+        let path = std::env::temp_dir().join(format!("cw-fake-dmabuf-{}", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        f
+    };
     let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -26,7 +48,7 @@ fn fake_helper_entry() {
             }
         }
     });
-    let mut views: Vec<(String, FrameWriter, u32, u32)> = vec![];
+    let mut views: Vec<FakeView> = vec![];
     let mut frame = 0u8;
     loop {
         loop {
@@ -42,15 +64,27 @@ fn fake_helper_entry() {
                         format!("{}.url", path.display()),
                         cmd["url"].as_str().unwrap_or_default(),
                     );
-                    views.push((
-                        cmd["id"].as_str().unwrap().into(),
-                        FrameWriter::create(&path, w, h).unwrap(),
-                        w,
-                        h,
-                    ));
+                    #[cfg(unix)]
+                    // A view the test already closed has no socket left: no GPU link then.
+                    let gpu = cmd["gpu"].as_str().filter(|_| gpu_mode).and_then(|p| {
+                        castwright_core::browser_gpu::GpuSender::connect(std::path::Path::new(p))
+                            .ok()
+                    });
+                    #[cfg(not(unix))]
+                    let _ = gpu_mode;
+                    // Opening an id again replaces its view, as the real helper does.
+                    views.retain(|v| v.id != cmd["id"].as_str().unwrap());
+                    views.push(FakeView {
+                        id: cmd["id"].as_str().unwrap().into(),
+                        writer: FrameWriter::create(&path, w, h).unwrap(),
+                        width: w,
+                        height: h,
+                        #[cfg(unix)]
+                        gpu,
+                    });
                 }
                 Ok(cmd) if cmd["op"] == "close" => {
-                    views.retain(|v| v.0 != cmd["id"].as_str().unwrap())
+                    views.retain(|v| v.id != cmd["id"].as_str().unwrap())
                 }
                 Ok(_) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -58,9 +92,31 @@ fn fake_helper_entry() {
             }
         }
         frame = frame.wrapping_add(1);
-        for (_, w, width, height) in &mut views {
-            let buf = vec![frame; (*width * *height * 4) as usize];
-            w.write(&buf, *width, *height, *width as usize * 4);
+        for v in &mut views {
+            #[cfg(unix)]
+            if let Some(gpu) = &mut v.gpu {
+                use castwright_core::browser_gpu::{self as g, AckStatus, GpuFrame};
+                use std::os::fd::AsFd;
+                let f = GpuFrame {
+                    width: v.width,
+                    height: v.height,
+                    stride: v.width * 4,
+                    size: u64::from(v.width * v.height * 4),
+                    modifier: g::MOD_INVALID,
+                    fourcc: g::DRM_FORMAT_ARGB8888,
+                    ..Default::default()
+                };
+                match gpu.send(f, buffer.as_fd(), g::ACK_TIMEOUT) {
+                    Ok(Some(AckStatus::Refused)) => std::process::exit(g::FALLBACK_EXIT.into()),
+                    Ok(_) => {}
+                    Err(_) => v.gpu = None,
+                }
+                v.writer.beat();
+                continue;
+            }
+            let buf = vec![frame; (v.width * v.height * 4) as usize];
+            v.writer
+                .write(&buf, v.width, v.height, v.width as usize * 4);
         }
         sleep(Duration::from_millis(33));
     }
@@ -353,4 +409,256 @@ fn a_plugin_going_down_fails_only_its_own_source() {
         settle(&mut cam, 1, |_| false),
         UnitHealth::Live { .. }
     ));
+}
+
+/// Takes GPU frames the way the engine's copier would, or refuses them all.
+#[cfg(unix)]
+#[derive(Default)]
+struct Sink {
+    refuse: bool,
+    /// Fail the calibration step, as a misread buffer layout would.
+    wrong_picture: bool,
+    frames: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(unix)]
+impl castwright_media::browser::GpuFrameSink for Sink {
+    fn frame(
+        &self,
+        f: &castwright_core::browser_gpu::GpuFrame,
+        _fd: std::os::fd::BorrowedFd<'_>,
+    ) -> castwright_core::browser_gpu::AckStatus {
+        use castwright_core::browser_gpu::AckStatus;
+        assert_eq!((f.width, f.height, f.stride), (32, 16, 128));
+        self.frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.refuse {
+            AckStatus::Refused
+        } else {
+            AckStatus::Copied
+        }
+    }
+
+    fn calibration(&self) -> castwright_media::browser::Calibration {
+        use castwright_media::browser::Calibration;
+        if !self.wrong_picture {
+            Calibration::Passed
+        } else if self.frames.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            Calibration::Waiting
+        } else {
+            Calibration::Failed("the picture came out scrambled".into())
+        }
+    }
+}
+
+/// What the fake helper was last told to open for `u`.
+#[cfg(unix)]
+fn last_opened(u: &BrowserUnit) -> String {
+    std::fs::read_to_string(format!("{}.url", u.frame_path().display())).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn gpu_host() -> Arc<BrowserHost> {
+    let host = Arc::into_inner(host()).unwrap();
+    Arc::new(host.with_gpu(true))
+}
+
+/// Health until `want`, failing the test if the unit ever reports Failed.
+#[cfg(unix)]
+fn settle_never_failing(
+    u: &mut dyn Unit,
+    secs: u64,
+    want: impl Fn(&UnitHealth) -> bool,
+) -> UnitHealth {
+    let t0 = Instant::now();
+    loop {
+        let h = u.health();
+        assert!(!matches!(h, UnitHealth::Failed(_)), "{h:?}");
+        if want(&h) || t0.elapsed() > Duration::from_secs(secs) {
+            return h;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gpu_source_goes_live_on_frames_over_its_socket_in_the_gpu_helper() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let sink = Arc::new(Sink::default());
+    let mut u = BrowserUnit::new("gpu-page", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), sink.clone());
+    assert!(u.on_gpu_helper());
+    u.start().unwrap();
+    let h = settle(
+        &mut u,
+        10,
+        |h| matches!(h, UnitHealth::Live { fps: Some(f) } if *f >= MIN_FPS),
+    );
+    assert!(
+        matches!(h, UnitHealth::Live { fps: Some(f) } if f >= MIN_FPS),
+        "{h:?}"
+    );
+    assert!(sink.frames.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    // Nothing went through shared memory: the frames all came over the socket.
+    let r = castwright_core::frame_shm::FrameReader::open(u.frame_path()).unwrap();
+    assert_eq!(r.seq(), 0);
+    assert!(gpu.gpu() && gpu.started());
+    assert!(
+        !cpu.started(),
+        "no CPU helper for a config with only GPU sources"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_gpu_helper_starts_only_when_a_gpu_source_does() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let mut a = BrowserUnit::new("cpu-page", "about:blank", 32, 16, 30, cpu.clone());
+    assert!(!a.on_gpu_helper());
+    a.start().unwrap();
+    assert!(matches!(
+        settle(&mut a, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    assert!(cpu.started());
+    assert!(
+        !gpu.started(),
+        "CPU sources alone never start the GPU helper"
+    );
+    let mut b = BrowserUnit::new("gpu-page2", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    b.start().unwrap();
+    assert!(gpu.started());
+    assert_ne!(gpu.pid(), cpu.pid(), "a helper of its own");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gpu_helper_fallback_moves_only_its_own_sources_and_none_fails() {
+    let (cpu, gpu) = (host(), gpu_host());
+    // On the CPU helper from the start: must never notice.
+    let mut plain = BrowserUnit::new("overlay", "about:blank", 32, 16, 30, cpu.clone());
+    plain.start().unwrap();
+    assert!(matches!(
+        settle(&mut plain, 10, |h| matches!(h, UnitHealth::Live { .. })),
+        UnitHealth::Live { .. }
+    ));
+    let cpu_pid = cpu.pid();
+    // Two GPU sources: one whose frames the engine refuses, and one that never sends any.
+    let mut refused = BrowserUnit::new("gpu-refused", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(
+            gpu.clone(),
+            Arc::new(Sink {
+                refuse: true,
+                ..Default::default()
+            }),
+        );
+    let mut other = BrowserUnit::new("gpu-other", "about:blank", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    refused.start().unwrap();
+    other.start().unwrap();
+    // No restart from the supervisor: each GPU source notices and reopens on the CPU helper,
+    // never reporting Failed (which would show its fallback slate and back off).
+    for u in [&mut refused, &mut other] {
+        let t0 = Instant::now();
+        loop {
+            let h = settle_never_failing(u, 1, |h| matches!(h, UnitHealth::Live { .. }));
+            if !u.on_gpu_helper()
+                && matches!(h, UnitHealth::Live { .. })
+                && castwright_core::frame_shm::FrameReader::open(u.frame_path())
+                    .is_ok_and(|r| r.seq() > 0)
+            {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(15), "last {h:?}");
+        }
+        // The plain overlay carries on throughout.
+        assert!(!matches!(plain.health(), UnitHealth::Failed(_)));
+    }
+    assert!(gpu.gave_up());
+    assert_eq!(cpu.pid(), cpu_pid, "the CPU helper wasn't restarted");
+    let h = settle_never_failing(&mut plain, 5, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gpu_source_shows_the_calibration_pattern_first_then_its_page() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let mut u = BrowserUnit::new(
+        "calibrated",
+        "https://example.invalid/intro",
+        32,
+        16,
+        30,
+        cpu.clone(),
+    )
+    .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    u.start().unwrap();
+    // The helper's first open is the pattern...
+    let t0 = Instant::now();
+    while !last_opened(&u).starts_with("data:text/html,") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "never opened the pattern"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    // ...and once it checks out, the page.
+    let h = settle_never_failing(&mut u, 10, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+    let t0 = Instant::now();
+    while last_opened(&u) != "https://example.invalid/intro" {
+        assert!(t0.elapsed() < Duration::from_secs(5), "{}", last_opened(&u));
+        sleep(Duration::from_millis(20));
+    }
+    assert!(u.on_gpu_helper());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrong_picture_moves_only_that_source_to_the_cpu_and_the_gpu_helper_carries_on() {
+    let (cpu, gpu) = (host(), gpu_host());
+    let mut bad = BrowserUnit::new(
+        "scrambled",
+        "https://example.invalid/a",
+        32,
+        16,
+        30,
+        cpu.clone(),
+    )
+    .on_gpu(
+        gpu.clone(),
+        Arc::new(Sink {
+            wrong_picture: true,
+            ..Default::default()
+        }),
+    );
+    let mut good = BrowserUnit::new("fine", "https://example.invalid/b", 32, 16, 30, cpu.clone())
+        .on_gpu(gpu.clone(), Arc::new(Sink::default()));
+    bad.start().unwrap();
+    good.start().unwrap();
+    let t0 = Instant::now();
+    loop {
+        let h = settle_never_failing(&mut bad, 1, |h| matches!(h, UnitHealth::Live { .. }));
+        if !bad.on_gpu_helper()
+            && matches!(h, UnitHealth::Live { .. })
+            && castwright_core::frame_shm::FrameReader::open(bad.frame_path())
+                .is_ok_and(|r| r.seq() > 0)
+        {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "last {h:?}");
+    }
+    assert_eq!(
+        last_opened(&bad),
+        "https://example.invalid/a",
+        "its page, on the CPU"
+    );
+    // The GPU helper didn't give up, and its other source stays on it.
+    assert!(!gpu.gave_up() && gpu.gpu());
+    let h = settle_never_failing(&mut good, 10, |h| matches!(h, UnitHealth::Live { .. }));
+    assert!(matches!(h, UnitHealth::Live { .. }), "{h:?}");
+    assert!(good.on_gpu_helper());
 }

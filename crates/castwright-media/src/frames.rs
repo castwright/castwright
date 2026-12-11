@@ -24,18 +24,36 @@ pub enum FrameSource {
     Mailbox(Mailbox),
     /// A browser view's shared-memory frame file.
     Shm(PathBuf),
+    /// A browser view painted on the GPU (castwright/castwright#431): frames copied on the
+    /// compositor's GPU, or through the frame file when the helper paints on the CPU.
+    #[cfg(unix)]
+    BrowserGpu {
+        shm: PathBuf,
+        feed: Arc<crate::browser_gpu::GpuFeed>,
+    },
 }
 
 /// Source id → where its frames are. Filled as source units are built.
 #[derive(Default)]
-pub struct FrameRegistry(Mutex<BTreeMap<String, FrameSource>>);
+pub struct FrameRegistry {
+    sources: Mutex<BTreeMap<String, FrameSource>>,
+    /// The running compositor's GPU, lent to GPU-painted browser views.
+    #[cfg(unix)]
+    copier: Arc<crate::browser_gpu::CopierSlot>,
+}
 
 impl FrameRegistry {
     pub fn insert(&self, id: &str, src: FrameSource) {
-        self.0.lock().unwrap().insert(id.into(), src);
+        self.sources.lock().unwrap().insert(id.into(), src);
     }
     pub fn get(&self, id: &str) -> Option<FrameSource> {
-        self.0.lock().unwrap().get(id).cloned()
+        self.sources.lock().unwrap().get(id).cloned()
+    }
+
+    /// Where the running compositor lends out its GPU, for GPU-painted browser views.
+    #[cfg(unix)]
+    pub fn copier(&self) -> Arc<crate::browser_gpu::CopierSlot> {
+        self.copier.clone()
     }
 }
 

@@ -10,6 +10,8 @@ use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color}
 
 pub mod audio_devices;
 pub mod browser;
+#[cfg(all(feature = "gst", unix))]
+pub mod browser_gpu;
 #[cfg(feature = "gst")]
 pub mod compositor;
 pub mod drift;
@@ -591,8 +593,12 @@ pub struct Context {
     pub caps: MediaCaps,
     /// Keeps window-capture restore tokens across runs.
     pub tokens: std::sync::Arc<dyn window_capture::TokenStore>,
-    /// The browser helper every browser source shares.
+    /// The browser helper browser sources share: the one that paints on the CPU.
     pub browser: std::sync::Arc<browser::BrowserHost>,
+    /// The browser helper that paints on the GPU, for `paint = "gpu"` sources, where GPU
+    /// paint is available (castwright/castwright#431). Started by the first source that uses
+    /// it.
+    pub browser_gpu: Option<std::sync::Arc<browser::BrowserHost>>,
     /// Where each source's latest frame lives — the compositor reads from here.
     pub frames: std::sync::Arc<frames::FrameRegistry>,
     /// The program for encoders, per size, from the wgpu compositor.
@@ -615,6 +621,7 @@ impl Context {
             browser: std::sync::Arc::new(browser::BrowserHost::new(
                 browser::BrowserHost::default_program(),
             )),
+            browser_gpu: None,
             frames: Default::default(),
             program: Default::default(),
             on_frame: None,
@@ -724,6 +731,7 @@ pub fn source_unit_in(
             width,
             height,
             fps,
+            paint,
         } => {
             let unit = browser::BrowserUnit::new(
                 source.id.as_str(),
@@ -734,6 +742,35 @@ pub fn source_unit_in(
                 ctx.browser.clone(),
             )
             .with_plugin_urls(ctx.plugin_urls.clone());
+            // `paint = "gpu"`: on the GPU helper (castwright/castwright#431). Everything else,
+            // and a GPU source where there's no GPU helper, takes the shared-memory path.
+            #[cfg(unix)]
+            if paint.is_gpu() {
+                match &ctx.browser_gpu {
+                    Some(gpu_host) => {
+                        let feed = std::sync::Arc::new(browser_gpu::GpuFeed::new(
+                            source.id.as_str(),
+                            ctx.frames.copier(),
+                        ));
+                        let unit = unit.on_gpu(gpu_host.clone(), feed.clone());
+                        ctx.frames.insert(
+                            source.id.as_str(),
+                            frames::FrameSource::BrowserGpu {
+                                shm: unit.frame_path().into(),
+                                feed,
+                            },
+                        );
+                        return Some(Box::new(unit));
+                    }
+                    None => eprintln!(
+                        "castwright-media: browser source {} asks for GPU paint, but {}; painting on the CPU",
+                        source.id.as_str(),
+                        browser::gpu_unavailable().unwrap_or("there's no GPU browser helper")
+                    ),
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = paint;
             ctx.frames.insert(
                 source.id.as_str(),
                 frames::FrameSource::Shm(unit.frame_path().into()),
@@ -781,6 +818,52 @@ pub fn source_unit_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "gst", unix))]
+    fn browser_source(id: &str, paint: Option<&str>) -> Source {
+        let mut v = serde_json::json!({
+            "id": id, "name": id, "kind": "browser", "url": "about:blank", "width": 64, "height": 32,
+        });
+        if let Some(p) = paint {
+            v["paint"] = p.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Which way a source's frames come: `true` for the GPU helper's path.
+    #[cfg(all(feature = "gst", unix))]
+    fn routed_to_gpu(ctx: &Context, source: &Source) -> bool {
+        // Built, never started: no helper runs.
+        let _unit = source_unit_in(source, ctx).unwrap();
+        match ctx.frames.get(source.id.as_str()).unwrap() {
+            frames::FrameSource::BrowserGpu { .. } => true,
+            frames::FrameSource::Shm(_) => false,
+            frames::FrameSource::Mailbox(_) => panic!("a browser source in a mailbox"),
+        }
+    }
+
+    #[cfg(all(feature = "gst", unix))]
+    #[test]
+    fn a_browser_source_goes_to_the_gpu_helper_only_when_it_asks_and_there_is_one() {
+        let gpu = std::sync::Arc::new(
+            browser::BrowserHost::new("/nonexistent/castwright-browser").with_gpu(true),
+        );
+        let ctx = Context {
+            browser_gpu: Some(gpu.clone()),
+            ..Context::detect()
+        };
+        assert!(!routed_to_gpu(&ctx, &browser_source("overlay", None)));
+        assert!(!routed_to_gpu(&ctx, &browser_source("chat", Some("cpu"))));
+        assert!(routed_to_gpu(&ctx, &browser_source("intro", Some("gpu"))));
+        // Building units starts nothing.
+        assert!(!gpu.started() && !ctx.browser.started());
+        // No GPU helper here (no display, not Linux, or turned off): on the CPU after all.
+        let ctx = Context {
+            browser_gpu: None,
+            ..Context::detect()
+        };
+        assert!(!routed_to_gpu(&ctx, &browser_source("intro2", Some("gpu"))));
+    }
 
     #[cfg(feature = "gst")]
     #[test]

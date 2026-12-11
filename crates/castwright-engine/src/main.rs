@@ -1279,8 +1279,36 @@ fn media_context() -> &'static castwright_media::Context {
         info!(path = %path.display(), "window-capture restore tokens");
         let ctx = castwright_media::Context::detect();
         info!(helper = %castwright_media::browser::BrowserHost::default_program().display(), va = ctx.caps.va, va_jpeg = ctx.caps.va_jpeg, va_dmabuf = va_dmabuf(ctx.caps), source_va = castwright_media::source_caps(ctx.caps).va, compositor_va = castwright_media::compositor_va(ctx.caps), "media");
-        castwright_media::Context { tokens: Arc::new(Tokens(FileTokenStore::open(path))), ..ctx }
+        castwright_media::Context {
+            tokens: Arc::new(Tokens(FileTokenStore::open(path))),
+            browser_gpu: gpu_browser_host(),
+            ..ctx
+        }
     })
+}
+
+/// The second browser helper, which paints on the GPU, for sources with `paint = "gpu"`
+/// (castwright/castwright#431). Only where GPU paint can work: Linux, an X display (it goes
+/// through X11; Xwayland on the bench), and not turned off with `CASTWRIGHT_BROWSER_GPU=0`.
+/// It starts with the first source that uses it, so a config without one never runs it.
+#[cfg(media)]
+fn gpu_browser_host() -> Option<Arc<castwright_media::browser::BrowserHost>> {
+    use castwright_media::browser::{self, BrowserHost};
+    match browser::gpu_unavailable() {
+        Some(why) => {
+            info!("browser sources with paint = \"gpu\" paint on the CPU here: {why}");
+            None
+        }
+        None => {
+            info!(
+                display = %std::env::var("DISPLAY").unwrap_or_default(),
+                "browser sources with paint = \"gpu\" paint on the GPU, in a helper of their own"
+            );
+            Some(Arc::new(
+                BrowserHost::new(BrowserHost::default_program()).with_gpu(true),
+            ))
+        }
+    }
 }
 
 /// `#rrggbb` as 0–1 RGB.
@@ -1478,7 +1506,11 @@ async fn follow_program(
     mix: Arc<castwright_media::mixer::MixerControl>,
 ) {
     const RESEND: Duration = Duration::from_secs(5);
-    let host = media_context().browser.clone();
+    // Both helpers: each knows only its own pages and ignores the rest, and one that isn't
+    // running ignores it all.
+    let hosts: Vec<_> = std::iter::once(media_context().browser.clone())
+        .chain(media_context().browser_gpu.clone())
+        .collect();
     let mut sent: Vec<(String, bool)> = Vec::new();
     let mut last_full = Instant::now();
     let mut interval = tokio::time::interval(TICK);
@@ -1510,10 +1542,12 @@ async fn follow_program(
         let full = now.duration_since(last_full) >= RESEND;
         for (i, (id, on)) in pages.iter().enumerate() {
             let changed = sent.get(i).is_none_or(|(s, o)| s != id || o != on);
-            if (full || changed)
-                && let Err(e) = host.set_active(id, *on)
-            {
-                tracing::debug!(page = %id, "set_active: {e}");
+            if full || changed {
+                for host in &hosts {
+                    if let Err(e) = host.set_active(id, *on) {
+                        tracing::debug!(page = %id, "set_active: {e}");
+                    }
+                }
             }
         }
         if full {

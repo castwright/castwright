@@ -83,25 +83,38 @@ pub fn rgb(src: &FrameSource, width: u32, height: u32) -> Result<Vec<u8>, String
 fn sample_of(src: &FrameSource) -> Result<gst::Sample, String> {
     Ok(match src {
         FrameSource::Mailbox(mb) => latest(mb)?,
-        FrameSource::Shm(path) => {
-            let r = FrameReader::open(path).map_err(|e| format!("no frame: {e}"))?;
-            let mut pixels = Vec::new();
-            // A writer that laps the read mid-copy leaves it torn: try again.
-            if !(0..3).any(|_| r.read(&mut pixels).is_some()) {
-                return Err("no frame yet".into());
-            }
-            let caps = gst::Caps::builder("video/x-raw")
-                .field("format", "BGRA")
-                .field("width", r.width as i32)
-                .field("height", r.height as i32)
-                .field("framerate", gst::Fraction::new(0, 1))
-                .build();
-            gst::Sample::builder()
-                .buffer(&gst::Buffer::from_mut_slice(pixels))
-                .caps(&caps)
-                .build()
-        }
+        FrameSource::Shm(path) => shm_sample(path)?,
+        // A GPU-painted view's frame, read back from the engine's copy; before it has one
+        // (or once its helper is on the CPU), its frame file.
+        #[cfg(unix)]
+        FrameSource::BrowserGpu { shm, feed } => match feed.still() {
+            Some((w, h, pixels)) => bgra_sample(w, h, pixels),
+            None => shm_sample(shm)?,
+        },
     })
+}
+
+fn shm_sample(path: &std::path::Path) -> Result<gst::Sample, String> {
+    let r = FrameReader::open(path).map_err(|e| format!("no frame: {e}"))?;
+    let mut pixels = Vec::new();
+    // A writer that laps the read mid-copy leaves it torn: try again.
+    if !(0..3).any(|_| r.read(&mut pixels).is_some()) {
+        return Err("no frame yet".into());
+    }
+    Ok(bgra_sample(r.width, r.height, pixels))
+}
+
+fn bgra_sample(width: u32, height: u32, pixels: Vec<u8>) -> gst::Sample {
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "BGRA")
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("framerate", gst::Fraction::new(0, 1))
+        .build();
+    gst::Sample::builder()
+        .buffer(&gst::Buffer::from_mut_slice(pixels))
+        .caps(&caps)
+        .build()
 }
 
 /// The size of `src`'s latest frame, before any crop or rotation; `None` until it has one.
@@ -115,11 +128,15 @@ pub fn frame_size(src: &FrameSource) -> Option<(u32, u32)> {
             let h = st.get::<i32>("height").ok()?;
             (w > 0 && h > 0).then_some((w as u32, h as u32))
         }
-        FrameSource::Shm(path) => {
-            let r = FrameReader::open(path).ok()?;
-            (r.width > 0 && r.height > 0).then_some((r.width, r.height))
-        }
+        FrameSource::Shm(path) => shm_size(path),
+        #[cfg(unix)]
+        FrameSource::BrowserGpu { shm, feed } => feed.size().or_else(|| shm_size(shm)),
     }
+}
+
+fn shm_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let r = FrameReader::open(path).ok()?;
+    (r.width > 0 && r.height > 0).then_some((r.width, r.height))
 }
 
 fn latest(mb: &Mailbox) -> Result<gst::Sample, String> {

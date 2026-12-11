@@ -349,6 +349,7 @@ pub fn serve() -> i32 {
         browser: Arc::new(crate::browser::BrowserHost::new(
             crate::browser::BrowserHost::default_program(),
         )),
+        browser_gpu: None,
         frames: Default::default(),
         program: Default::default(),
         on_frame: Some(hook),

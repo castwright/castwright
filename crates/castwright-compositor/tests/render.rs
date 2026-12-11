@@ -526,3 +526,56 @@ fn a_bgra_readback_is_the_canvas_scaled_and_skips_while_in_flight() {
     // Collected: the next one can start.
     assert!(c.start_read_bgra(&mut t));
 }
+
+/// A frame from someone else's GPU memory (a browser view's DMA-BUF in the engine) is copied
+/// into a texture of the compositor's own, which draws like an upload and reads back for
+/// stills. The DMA-BUF import itself needs Vulkan on Linux; this covers what follows it.
+#[test]
+fn a_copied_frame_draws_and_reads_back() {
+    let Some(gpu) = gpu() else { return };
+    let copier = gpu.frame_copier();
+    let bgra: Vec<u8> = image(W, H, |x, _| {
+        if x < W / 2 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    });
+    let src = copier.source_from_bgra(W, H, &bgra).unwrap();
+    let mut dst = None;
+    copier
+        .copy_bgra(&src, &mut dst, std::time::Duration::from_secs(5))
+        .unwrap();
+    let t = dst.clone().unwrap();
+    assert_eq!((t.width(), t.height()), (W, H));
+    assert_eq!(copier.read_bgra(&t).unwrap(), bgra);
+    // The same size again lands in the same texture.
+    copier
+        .copy_bgra(&src, &mut dst, std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&t, dst.as_ref().unwrap()));
+    // BGRA blue-then-red reads as RGBA blue-then-red on the canvas.
+    let mut c = Compositor::new(&gpu, W, H).unwrap();
+    c.render(&[Draw::new(
+        &t,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+        },
+    )])
+    .unwrap();
+    let px = c.read_canvas().unwrap();
+    assert_eq!(&px[0..4], &[0, 0, 255, 255]);
+    let right = ((W - 1) * 4) as usize;
+    assert_eq!(&px[right..right + 4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn only_copied_frames_read_back() {
+    let Some(gpu) = gpu() else { return };
+    let c = Compositor::new(&gpu, W, H).unwrap();
+    let t = rgba(&c, 2, 2, |_, _| [1, 2, 3, 255]);
+    assert!(gpu.frame_copier().read_bgra(&t).is_err());
+}

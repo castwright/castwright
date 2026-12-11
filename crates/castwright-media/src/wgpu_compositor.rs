@@ -28,8 +28,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use castwright_compositor::{
-    ChromaKey, Color, Compositor, Draw, Gpu, Lut, Nv12Target, Pixels, Rect, SourceTexture,
-    YuvMatrix,
+    ChromaKey, Color, Compositor, Draw, FrameCopier, Gpu, Lut, Nv12Target, Pixels, Rect,
+    SourceTexture, YuvMatrix,
 };
 use castwright_core::frame_shm::FrameReader;
 use castwright_core::unit::{Unit, UnitHealth};
@@ -360,6 +360,11 @@ struct Slot {
     last_buffer: Option<gst::Buffer>,
     shm: Option<FrameReader>,
     shm_seq: u64,
+    /// A GPU-painted browser view's latest frame (castwright/castwright#431), the number it
+    /// came with, and whether it's the current frame (rather than one from shared memory).
+    gpu: Option<Arc<SourceTexture>>,
+    gpu_seq: u64,
+    on_gpu: bool,
 }
 
 /// Imported buffers kept per source before the cache is dropped and rebuilt (a decoder that
@@ -369,6 +374,9 @@ const MAX_IMPORTED: usize = 16;
 impl Slot {
     /// The source's current frame on the GPU.
     fn texture(&self) -> Option<&SourceTexture> {
+        if self.on_gpu {
+            return self.gpu.as_deref();
+        }
         match self.current {
             Some(key) => self.imported.get(&key),
             None => self.texture.as_ref(),
@@ -438,7 +446,14 @@ impl Slot {
 
     /// Upload the source's latest frame if it changed. Errors are logged once per kind by the
     /// caller; a source with a bad frame just keeps its last good one.
-    fn update(&mut self, comp: &Compositor, src: FrameSource) -> Result<(), String> {
+    fn update(
+        &mut self,
+        comp: &Compositor,
+        src: FrameSource,
+        copier: &Arc<FrameCopier>,
+    ) -> Result<(), String> {
+        #[cfg(not(unix))]
+        let _ = copier;
         match src {
             FrameSource::Mailbox(mb) => {
                 let Some(sample) = mb.lock().unwrap().clone() else {
@@ -468,43 +483,66 @@ impl Slot {
                 self.last_buffer = Some(buf);
             }
             FrameSource::Shm(path) => {
-                if self.shm.is_none() {
-                    self.shm = FrameReader::open(&path).ok();
-                    self.shm_seq = 0;
+                self.update_shm(comp, &path)?;
+            }
+            // Whichever frame is newer: one copied on the GPU, or one through the frame file
+            // (the helper fell back to the CPU, or CEF painted on it).
+            #[cfg(unix)]
+            FrameSource::BrowserGpu { shm, feed } => {
+                if let Some((tex, seq)) = feed.latest_on(copier)
+                    && seq != self.gpu_seq
+                {
+                    self.gpu = Some(tex);
+                    self.gpu_seq = seq;
+                    self.on_gpu = true;
                 }
-                let Some(r) = &self.shm else { return Ok(()) };
-                let seq = r.seq();
-                if seq != self.shm_seq && seq > 0 {
-                    // Uploaded straight from the shared mapping: no copy into the engine first
-                    // (8 MB a frame for a 1080p page, #403's follow-up). A frame the helper
-                    // lapped mid-upload is uploaded again next time.
-                    let (width, height) = (r.width, r.height);
-                    let texture = &mut self.texture;
-                    match r.with_latest(|data| {
-                        comp.upload(
-                            texture,
-                            width,
-                            height,
-                            Pixels::Bgra {
-                                data,
-                                stride: width * 4,
-                            },
-                        )
-                    }) {
-                        Some((seq, done)) => {
-                            done.map_err(|e| e.to_string())?;
-                            self.shm_seq = seq;
-                        }
-                        None => self.shm_seq = 0,
-                    }
-                    self.current = None;
-                }
-                if r.heartbeat_age_ms() > 2000 {
-                    self.shm = None; // the helper is gone or restarting: reopen next time
+                if self.update_shm(comp, &shm)? {
+                    self.on_gpu = false;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Upload a frame file's latest frame if it changed; whether it did.
+    fn update_shm(&mut self, comp: &Compositor, path: &std::path::Path) -> Result<bool, String> {
+        if self.shm.is_none() {
+            self.shm = FrameReader::open(path).ok();
+            self.shm_seq = 0;
+        }
+        let Some(r) = &self.shm else { return Ok(false) };
+        let seq = r.seq();
+        let mut uploaded = false;
+        if seq != self.shm_seq && seq > 0 {
+            // Uploaded straight from the shared mapping: no copy into the engine first
+            // (8 MB a frame for a 1080p page, #403's follow-up). A frame the helper
+            // lapped mid-upload is uploaded again next time.
+            let (width, height) = (r.width, r.height);
+            let texture = &mut self.texture;
+            match r.with_latest(|data| {
+                comp.upload(
+                    texture,
+                    width,
+                    height,
+                    Pixels::Bgra {
+                        data,
+                        stride: width * 4,
+                    },
+                )
+            }) {
+                Some((seq, done)) => {
+                    done.map_err(|e| e.to_string())?;
+                    self.shm_seq = seq;
+                    uploaded = true;
+                }
+                None => self.shm_seq = 0,
+            }
+            self.current = None;
+        }
+        if r.heartbeat_age_ms() > 2000 {
+            self.shm = None; // the helper is gone or restarting: reopen next time
+        }
+        Ok(uploaded)
     }
 }
 
@@ -936,10 +974,42 @@ fn load_extras(
     }
 }
 
+/// The compositor's GPU, lent to GPU-painted browser views until the render loop ends.
+#[cfg(unix)]
+struct LentCopier {
+    slot: Arc<crate::browser_gpu::CopierSlot>,
+    copier: Arc<FrameCopier>,
+}
+
+#[cfg(unix)]
+impl LentCopier {
+    fn lend(slot: Arc<crate::browser_gpu::CopierSlot>, copier: &Arc<FrameCopier>) -> Self {
+        *slot.lock().unwrap() = Some(copier.clone());
+        Self {
+            slot,
+            copier: copier.clone(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LentCopier {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.copier)) {
+            *slot = None;
+        }
+    }
+}
+
 fn render_loop(r: &Render) -> Result<(), String> {
     let gpu = Gpu::new().map_err(|e| e.to_string())?;
     let mut comp =
         Compositor::new(&gpu, r.canvas.width, r.canvas.height).map_err(|e| e.to_string())?;
+    // GPU-painted browser views copy their frames on this GPU while it runs (#431).
+    let copier = Arc::new(comp.frame_copier());
+    #[cfg(unix)]
+    let _lent = LentCopier::lend(r.frames.copier(), &copier);
     let mut outs = outputs(
         &comp,
         r,
@@ -1070,7 +1140,7 @@ fn render_loop(r: &Render) -> Result<(), String> {
                 }
                 let slot = slots.entry(id.to_string()).or_default();
                 if let Some(src) = r.frames.get(id) {
-                    match slot.update(&comp, src) {
+                    match slot.update(&comp, src, &copier) {
                         Ok(()) => {
                             complained.remove(id);
                         }

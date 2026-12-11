@@ -24,6 +24,10 @@ toml_edit = "0.25"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
+[target.'cfg(unix)'.dependencies]
+# Handing GPU-painted browser frames (DMA-BUF fds) from the helper to the engine (#431).
+rustix = { version = "1", features = ["net"] }
+
 [dev-dependencies]
 # The plugin API spec check (#232): every JSON example in docs/plugin-api.md against its schema.
 boon = "0.6"
