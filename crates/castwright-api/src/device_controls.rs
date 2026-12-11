@@ -98,7 +98,7 @@ impl AppState {
         let mut edit = serde_json::Value::Null;
         if p.save {
             let mut next = source.clone();
-            if let castwright_core::model::SourceKind::V4l2 { controls, .. } = &mut next.kind {
+            if let Some(controls) = next.kind.controls_mut() {
                 controls.extend(device_controls::savable(&applied.controls, &p.values));
                 saved = controls.clone();
             }

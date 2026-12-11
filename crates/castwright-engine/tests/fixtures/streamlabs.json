@@ -1,0 +1,100 @@
+{
+  "_comment": "Streamlabs Socket API frames (socket.io `event`), in the shapes Streamlabs publishes for sockets.streamlabs.com. Names, ids and accounts are made up; no real account was used.",
+  "donation": ["event", {
+    "type": "donation",
+    "for": "streamlabs",
+    "event_id": "8f3a6c2e-0d1b-4e55-9a3e-1c2b3d4e5f60",
+    "message": [{
+      "id": 96164121,
+      "name": "SaraRira",
+      "amount": "4.1000000000",
+      "formatted_amount": "$4.10",
+      "formattedAmount": "$4.10",
+      "message": "for the coffee fund",
+      "currency": "USD",
+      "emotes": null,
+      "iconClassName": "fab paypal",
+      "to": {"name": "castwright"},
+      "from": "SaraRira",
+      "from_user_id": null,
+      "created_at": 1765454563,
+      "_id": "c1d9a4bb2a2b7a7e3f0c8c5f0f3d1e2a"
+    }]
+  }],
+  "donation_again": ["event", {
+    "type": "donation",
+    "for": "streamlabs",
+    "event_id": "8f3a6c2e-0d1b-4e55-9a3e-1c2b3d4e5f60",
+    "message": [{
+      "id": 96164121,
+      "name": "SaraRira",
+      "amount": 4.1,
+      "currency": "USD",
+      "created_at": 1765454563,
+      "_id": "c1d9a4bb2a2b7a7e3f0c8c5f0f3d1e2a"
+    }]
+  }],
+  "donation_eur": ["event", {
+    "type": "donation",
+    "message": [{
+      "id": 96164177,
+      "name": "know1",
+      "amount": 20,
+      "formatted_amount": "€20.00",
+      "message": "",
+      "currency": "EUR",
+      "from": "know1",
+      "created_at": 1765454710,
+      "_id": "0a8f2b4c6d8e0f1a2b3c4d5e6f708192"
+    }]
+  }],
+  "test_donation": ["event", {
+    "type": "donation",
+    "for": "streamlabs",
+    "event_id": "evt-test-1",
+    "message": [{
+      "name": "Tester",
+      "isTest": true,
+      "formatted_amount": "$25.00",
+      "amount": 25,
+      "message": "This is a test donation",
+      "currency": "",
+      "to": {"name": "castwright"},
+      "from": "Tester",
+      "_id": "f00dfacecafe0000"
+    }]
+  }],
+  "twitch_follow": ["event", {
+    "type": "follow",
+    "for": "twitch_account",
+    "event_id": "evt-follow-1",
+    "message": [{"name": "newviewer", "id": "123456789", "_id": "a1b2c3"}]
+  }],
+  "twitch_sub": ["event", {
+    "type": "subscription",
+    "for": "twitch_account",
+    "event_id": "evt-sub-1",
+    "message": [{"name": "subber", "months": 3, "message": "hi", "sub_plan": "1000", "_id": "d4e5f6"}]
+  }],
+  "twitch_bits": ["event", {
+    "type": "bits",
+    "for": "twitch_account",
+    "event_id": "evt-bits-1",
+    "message": [{"name": "cheerer", "amount": "500", "currency": "USD", "message": "cheer500", "_id": "b1t5"}]
+  }],
+  "youtube_superchat": ["event", {
+    "type": "superchat",
+    "for": "youtube_account",
+    "event_id": "evt-sc-1",
+    "message": [{"name": "ytviewer", "amount": "5000000", "currency": "USD", "displayString": "$5.00", "comment": "hello", "_id": "s0c"}]
+  }],
+  "streamlabels": ["event", {
+    "type": "streamlabels",
+    "message": {"data": {"total_donation_amount": {"amount": "4.10"}}}
+  }],
+  "alert_playing": ["event", {
+    "type": "alertPlaying",
+    "for": "streamlabs",
+    "message": {"type": "donation", "name": "SaraRira", "amount": "4.10"}
+  }]
+}

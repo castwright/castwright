@@ -84,8 +84,7 @@ impl SignIns {
 }
 
 /// What a sign-in read or write says with `CASTWRIGHT_PLATFORMS=off`.
-pub const PLATFORMS_OFF: &str =
-    "Twitch, YouTube and StreamElements are off on this engine (CASTWRIGHT_PLATFORMS=off)";
+pub const PLATFORMS_OFF: &str = "Twitch, YouTube, StreamElements and Streamlabs are off on this engine (CASTWRIGHT_PLATFORMS=off)";
 
 /// Where keyring entries are read and written: the system keyring, or a test's own.
 pub trait Store: Send + Sync {

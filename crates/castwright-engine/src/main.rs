@@ -58,6 +58,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["twitch-status"] => return twitch_status(),
         ["streamelements-login"] => return streamelements_login(None),
         ["streamelements-login", method] => return streamelements_login(Some(method)),
+        ["streamlabs-login"] => return streamlabs_login(),
         ["relay-login"] => return relay_login(),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
@@ -75,7 +76,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | relay-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -521,6 +522,31 @@ fn streamelements_login(method: Option<&str>) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// `castwright-engine streamlabs-login`: store the Streamlabs socket API token (#433) as
+/// `<service>/streamlabs` in the keyring, under the sign-in service, so it follows
+/// `CASTWRIGHT_KEYRING_SERVICE`. Reads it with echo off, or one line from a pipe; never prints it.
+fn streamlabs_login() -> Result<(), Box<dyn std::error::Error>> {
+    use castwright_engine::streamlabs as sl;
+    use std::io::{BufRead, IsTerminal};
+    let raw = if std::io::stdin().is_terminal() {
+        eprintln!(
+            "Paste the Streamlabs socket API token (dashboard → settings → API settings → API tokens) and press Enter (it won't be shown):"
+        );
+        rpassword_line()?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let token = sl::Token::new(&raw)?;
+    sl::store_token(&token)?;
+    eprintln!(
+        "stored as {} — a running engine picks it up within a minute",
+        castwright_engine::secrets::sign_in_ref(sl::KEYRING_ACCOUNT),
+    );
+    Ok(())
+}
+
 /// `castwright-engine relay-login`: store the castwright-relay engine token (#243) as
 /// `<service>/relay` in the keyring, under the sign-in service. Reads it with echo off, or one
 /// line from a pipe; never prints it.
@@ -557,7 +583,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let sign_ins = castwright_engine::secrets::sign_ins();
     if sign_ins.platforms_off {
         warn!(
-            "Twitch, YouTube and StreamElements are off (CASTWRIGHT_PLATFORMS=off): no sign-in is read or written"
+            "Twitch, YouTube, StreamElements and Streamlabs are off (CASTWRIGHT_PLATFORMS=off): no sign-in is read or written"
         );
     } else if sign_ins.overridden() {
         warn!(service = %sign_ins.service, "platform sign-ins use another keyring service (CASTWRIGHT_KEYRING_SERVICE); the Twitch client ID comes only from the config");
@@ -751,6 +777,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let streamelements: Arc<
         std::sync::OnceLock<castwright_engine::streamelements::StreamElements>,
     > = Arc::default();
+    // The Streamlabs tips client (#433), once started (with the stream events store).
+    let streamlabs: Arc<std::sync::OnceLock<castwright_engine::streamlabs::Streamlabs>> =
+        Arc::default();
     // The castwright-relay client (#243: Ko-fi), once started.
     let relay: Arc<std::sync::OnceLock<castwright_engine::relay::RelayClient>> = Arc::default();
     // The Twitch counts reader (#218): viewers, subs and followers into the data channel.
@@ -760,6 +789,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let platforms = platforms.clone();
         let eventsub = eventsub.clone();
         let streamelements = streamelements.clone();
+        let streamlabs = streamlabs.clone();
         let relay = relay.clone();
         let twitch_counts = twitch_counts.clone();
         let accounts = accounts.clone();
@@ -828,6 +858,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         castwright_engine::secrets::PLATFORMS_OFF,
                     ),
                     None => castwright_engine::streamelements::off_json(
+                        "stream events are off on this engine",
+                    ),
+                };
+                // Streamlabs tips (#433): the same, for its socket.
+                report["platforms"]["streamlabs"] = match streamlabs.get() {
+                    Some(client) => client.status_json(),
+                    None if platforms.off() => castwright_engine::streamlabs::off_json(
+                        castwright_engine::secrets::PLATFORMS_OFF,
+                    ),
+                    None => castwright_engine::streamlabs::off_json(
                         "stream events are off on this engine",
                     ),
                 };
@@ -1024,6 +1064,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         let _ = streamelements.set(client);
     }
+    // Streamlabs tips into the store (#433), the same way: its own task, waiting for a token.
+    if events_on && !sign_ins.platforms_off {
+        let (cfg, problems) = castwright_engine::streamlabs::Config::from_extra(&config.extra);
+        for p in problems {
+            warn!("streamlabs: {p}");
+        }
+        let recorder = api.clone();
+        let client = castwright_engine::streamlabs::Streamlabs::new();
+        client.spawn(
+            cfg,
+            Arc::new(castwright_engine::streamlabs::stored_token),
+            Arc::new(move |e| {
+                if let Err(err) = recorder.record_stream_event(e) {
+                    tracing::debug!("Streamlabs tip not recorded: {}", err.message);
+                }
+            }),
+        );
+        let _ = streamlabs.set(client);
+    }
     // Ko-fi through castwright-relay (#243): the engine connects out and acks each event.
     if events_on && !sign_ins.platforms_off {
         let (cfg, problems) = castwright_engine::relay::Config::from_extra(&config.extra);
@@ -1060,6 +1119,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(cfg) = config.auto_switch.clone() {
         start_auto_switch(cfg, &api);
     }
+    // Mevos' status over mDNS, then every camera's controls (#439, #444).
+    castwright_engine::camera_controls::start_mevo();
     api.set_device_controls(Arc::new(castwright_engine::camera_controls::Cameras::new()));
     // Ctrl-C and SIGTERM both stop the engine the same way: units stop, and the program's
     // shared-memory file goes with the compositor (castwright/castwright#207).
@@ -1973,14 +2034,11 @@ impl Editor {
             sup.remove(id.as_str());
             info!(source = %id, "source removed");
         }
-        // Camera controls alone changed: set them on the running camera (#439).
+        // Camera controls alone changed: set them on the running camera (#439, #444).
+        let cameras = castwright_engine::camera_controls::Cameras::new();
         for id in &plan.retune {
             if let (Some(before), Some(after)) = (old.source(id), next.source(id)) {
-                castwright_engine::camera_controls::retune_change(
-                    &castwright_media::v4l2_controls::V4l2Ctl,
-                    before,
-                    after,
-                );
+                cameras.retune_change(before, after);
             }
         }
         if switching {
