@@ -1,0 +1,528 @@
+"""Local checks of the A/B harness: config prep and its refusals, the fault schedule, the long
+run's analysis and report, and the driver against a fake obs-websocket. Nothing here starts an
+app, touches the network beyond 127.0.0.1, or needs sudo.
+
+    python3 -m unittest discover -s scripts/bench/obs-ab/tests -v
+
+The driver test needs `websockets` and is skipped without it.
+"""
+import asyncio
+import glob
+import json
+import os
+import shutil
+import sys
+import tempfile
+import tomllib
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIX = os.path.join(HERE, "fixtures")
+sys.path.insert(0, os.path.dirname(HERE))
+import abtool  # noqa: E402
+
+FAKE_KEYS = ["FAKE-TWITCH-KEY", "FAKE-YOUTUBE-KEY", "FAKE-ws-password"]
+
+
+def all_text(root):
+    out = ""
+    for p in glob.glob(os.path.join(root, "**", "*"), recursive=True):
+        if os.path.isfile(p):
+            out += open(p, errors="replace").read()
+    return out
+
+
+class PrepObs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.dst = os.path.join(self.tmp, "xdg", "obs-studio")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def prep(self, src=os.path.join(FIX, "obs-studio"), **kw):
+        abtool.prep_obs(src, self.dst, "rtmp://127.0.0.1:19350/ab", 4475, "pw",
+                        abtool.mevo_from(os.path.join(FIX, "bench.toml")), **kw)
+
+    def test_two_destinations(self):
+        self.prep(aitum_server="rtmp://127.0.0.1:19351/ab")
+        svc = json.load(open(os.path.join(self.dst, "basic/profiles/Bench/service.json")))
+        self.assertEqual(svc["settings"]["server"], "rtmp://127.0.0.1:19350/ab")
+        ait = json.load(open(os.path.join(self.dst, "plugin_config/aitum-multistream/config.json")))
+        o = ait["profiles"][0]["outputs"][0]
+        self.assertEqual(o["stream_server"], "rtmp://127.0.0.1:19351/ab")
+        self.assertEqual(o["stream_key"], "ab2")
+        # the structure stays: shared video encoder, its own AAC audio
+        self.assertEqual((o["name"], o["video_encoder"], o["audio_encoder"], o["audio_bitrate"]),
+                         ("YouTube", "", "ffmpeg_aac", 128))
+        text = all_text(self.dst)
+        for k in FAKE_KEYS:
+            self.assertNotIn(k, text)
+        self.assertEqual(abtool.check_obs(self.dst, {19350, 19351}), [])
+        # the wrong port is still refused
+        self.assertTrue(abtool.check_obs(self.dst, {19350}))
+        # global.ini points at the scratch copy, the Mevo is pulled over SRT
+        self.assertIn(f"Profiles={os.path.join(self.tmp, 'xdg')}", open(os.path.join(self.dst, "global.ini")).read())
+        scenes = json.load(open(os.path.join(self.dst, "basic/scenes/BENCH.json")))
+        mevo = next(s for s in scenes["sources"] if s["name"] == "Mevo")
+        self.assertEqual(mevo["settings"]["input"], "srt://192.168.7.33:4201?mode=caller&latency=150000")
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "logs")))
+
+    def test_one_destination_drops_aitum(self):
+        self.prep()
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "plugin_config/aitum-multistream")))
+        self.assertEqual(abtool.check_obs(self.dst, {19350}), [])
+
+    def test_aitum_refuses_a_destination_it_cant_rewrite(self):
+        src = os.path.join(self.tmp, "src", "obs-studio")
+        shutil.copytree(os.path.join(FIX, "obs-studio"), src)
+        p = os.path.join(src, "plugin_config/aitum-multistream/config.json")
+        cfg = json.load(open(p))
+        cfg["profiles"][0]["backup"] = {"server": "rtmps://backup.example.invalid:443/app/FAKE-BACKUP-KEY-123"}
+        json.dump(cfg, open(p, "w"))
+        with self.assertRaises(abtool.Unsafe) as e:
+            self.prep(src=src, aitum_server="rtmp://127.0.0.1:19351/ab")
+        self.assertIn("backup.example.invalid", str(e.exception))
+        self.assertNotIn("FAKE-BACKUP-KEY", str(e.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "plugin_config/aitum-multistream/config.json")))
+
+    def test_aitum_dict_profiles_and_nested_secrets(self):
+        p = os.path.join(self.tmp, "config.json")
+        json.dump({"profiles": {"Bench": {"outputs": [
+            {"name": "YT", "stream_server": "rtmp://x.example.invalid/live2", "stream_key": "FAKE-KEY-AAAAAAAAAAAA",
+             "settings": {"bearer_token": "FAKE-TOKEN-BBBBBBBBBBBB"}}]}}}, open(p, "w"))
+        self.assertEqual(abtool.prep_aitum(p, "rtmp://127.0.0.1:19351/ab", "ab2"), [("Bench", "YT")])
+        text = open(p).read()
+        self.assertNotIn("FAKE-KEY", text)
+        self.assertNotIn("FAKE-TOKEN", text)
+
+    def test_aitum_missing_is_refused(self):
+        with self.assertRaises(abtool.Unsafe):
+            abtool.prep_aitum(os.path.join(self.tmp, "nope.json"), "rtmp://127.0.0.1:19351/ab", "ab2")
+
+
+class PrepCw(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.dst = os.path.join(self.tmp, "cw.toml")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_two_outputs(self):
+        abtool.prep_cw(os.path.join(FIX, "bench.toml"), self.dst, "rtmp://127.0.0.1:19350/ab",
+                       "rtmp://127.0.0.1:19351/ab")
+        cfg = tomllib.load(open(self.dst, "rb"))
+        outs = {o["id"]: o for o in cfg["output"]}
+        self.assertEqual(set(outs), {"ab", "ab2"})
+        self.assertEqual(outs["ab"]["stream_key_ref"], "env:CW_AB_KEY")
+        self.assertEqual(outs["ab2"]["stream_key_ref"], "env:CW_AB_KEY2")
+        self.assertEqual(outs["ab2"]["url"], "rtmp://127.0.0.1:19351/ab")
+        self.assertEqual({o["encoder"] for o in outs.values()}, {"main"})
+        self.assertNotIn("relay", cfg)
+        self.assertNotIn("auto_switch", cfg)
+        self.assertEqual(cfg["encoder"][0]["fps"], 30)
+        self.assertEqual(abtool.check_cw(self.dst, {19350, 19351}), [])
+        self.assertTrue(abtool.check_cw(self.dst, {19350}))
+
+    def test_one_output_unchanged(self):
+        abtool.prep_cw(os.path.join(FIX, "bench.toml"), self.dst, "rtmp://127.0.0.1:19350/ab")
+        cfg = tomllib.load(open(self.dst, "rb"))
+        self.assertEqual([o["id"] for o in cfg["output"]], ["ab"])
+
+    def test_check_refuses_anything_else(self):
+        open(self.dst, "w").write('[[output]]\nid = "x"\nkind = "rtmp"\nurl = "rtmp://live.example.invalid/app"\n'
+                                  '[relay]\nurl = "wss://r.example.invalid"\n')
+        bad = abtool.check_cw(self.dst, {19350})
+        self.assertEqual(len(bad), 2)
+
+
+class Faults(unittest.TestCase):
+    def test_default_schedule_is_browser_only(self):
+        s = abtool.fault_schedule(7200)
+        self.assertEqual([(f["at"], f["kind"]) for f in s], [(1800, "browser"), (3600, "browser"), (5400, "browser")])
+        self.assertEqual(s[0]["block_s"], 0)
+        self.assertEqual(s[0]["scene"], "overhead-camera")
+
+    def test_mevo_needs_asking_for(self):
+        with self.assertRaises(abtool.Unsafe):
+            abtool.fault_schedule(600, spec="100:mevo")
+        s = abtool.fault_schedule(7200, allow_mevo=True)
+        self.assertEqual([(f["at"], f["kind"]) for f in s], [(1800, "mevo"), (3600, "browser"), (5400, "mevo")])
+        self.assertEqual(s[0]["block_s"], 30)
+
+    def test_spec(self):
+        s = abtool.fault_schedule(600, spec="5m:browser,100:mevo", block=20, mevo_scene="Scope Camera",
+                                  allow_mevo=True)
+        self.assertEqual([(f["id"], f["at"], f["kind"], f["scene"]) for f in s],
+                         [("f1", 100, "mevo", "scope-camera"), ("f2", 300, "browser", "overhead-camera")])
+
+    def test_short_run_gets_none(self):
+        self.assertEqual(abtool.fault_schedule(900), [])
+
+    def test_mevo_addr(self):
+        self.assertEqual(abtool.mevo_addr("srt://192.168.7.33:4201?mode=caller"), ("192.168.7.33", 4201))
+        with self.assertRaises(abtool.Unsafe):
+            abtool.mevo_addr("srt://127.0.0.1:4201")
+        with self.assertRaises(abtool.Unsafe):
+            abtool.mevo_addr("srt://192.168.7.33")
+        self.assertEqual(abtool.mevo_addr("srt://mevo.lan:4201", resolve=False), ("mevo.lan", 4201))
+
+    def test_redact(self):
+        self.assertEqual(abtool.redact("connecting to rtmp://live.example/app/SECRETKEY now"),
+                         "connecting to rtmp://live.example/app/… now")
+        self.assertEqual(abtool.redact("load https://x.invalid/chat?token=SECRET done"),
+                         "load https://x.invalid/chat?… done")
+
+    def test_log_excerpt(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("before error\n")
+            off = f.tell()
+            f.write("fine\nMP: Failed to open media: srt://x?passphrase=S\nrenderer crashed\n")
+        try:
+            self.assertEqual(abtool.log_excerpt(f.name, off),
+                             ["MP: Failed to open media: srt://x?…", "renderer crashed"])
+        finally:
+            os.remove(f.name)
+
+
+class ProcTree(unittest.TestCase):
+    """The renderer lookup on a fake /proc built from fixtures/proc-tree.json."""
+
+    def setUp(self):
+        self.proc = tempfile.mkdtemp()
+        bins = os.path.join(self.proc, "_bin")
+        os.makedirs(bins)
+        for p in json.load(open(os.path.join(FIX, "proc-tree.json")))["procs"]:
+            d = os.path.join(self.proc, str(p["pid"]))
+            os.makedirs(d)
+            # fields 3..: state, ppid, then enough zeros to reach starttime (field 22)
+            fields = ["0"] * 20
+            fields[10] = str(p.get("ticks", 0))  # utime, field 14
+            open(os.path.join(d, "stat"), "w").write(
+                f"{p['pid']} ({p['comm']}) S {p['ppid']} " + " ".join(fields) + "\n")
+            argv = p.get("argv") or [p["title"]]
+            open(os.path.join(d, "cmdline"), "w").write("\0".join(argv) + "\0")
+            if p.get("exe"):
+                target = os.path.join(bins, p["exe"])
+                open(target, "w").close()
+                os.symlink(target, os.path.join(d, "exe"))
+
+    def tearDown(self):
+        shutil.rmtree(self.proc)
+
+    def test_tree_follows_parent_links(self):
+        self.assertEqual(sorted(abtool.tree(100, self.proc)), [100, 101, 102, 103, 110, 111, 112, 113])
+        self.assertNotIn(200, abtool.tree(100, self.proc))
+
+    def test_obs_renderers(self):
+        # the rewritten title and the normal argv both count; a renderer of another OBS, a
+        # --type=renderer from some other executable, and the zygotes and utility don't
+        self.assertEqual(sorted(abtool.renderers(100, self.proc)), [110, 111])
+
+    def test_castwright_pages_under_both_helpers(self):
+        # the page zygotes' children (argv --type=zygote, like their zygote) under both helpers;
+        # not the zygotes, the GPU processes under the --no-zygote-sandbox zygotes, the
+        # utilities, a grandchild (330), or a --type=renderer from another executable (320)
+        found = abtool.renderer_candidates(300, self.proc)
+        self.assertEqual(sorted(found), [305, 306, 307, 315])
+        self.assertIn("page zygote 304 (helper 301)", found[305])
+
+    def test_gpu_process_is_never_chosen(self):
+        cands = abtool.renderers(300, self.proc)
+        for gpu in (303, 313):
+            self.assertNotIn(gpu, cands)
+        ticks = {p: abtool.proc_ticks(p, self.proc) for p in (303, 313, *cands)}
+        self.assertEqual(max(ticks, key=ticks.get), 313)  # the GPU process is the busiest...
+        self.assertEqual(abtool.busiest(cands, {}, ticks), 306)  # ...and the busiest page is picked
+
+    def test_summary_for_the_failure_case(self):
+        summ = abtool.tree_summary(100, self.proc)
+        self.assertEqual(summ["obs-browser-page/renderer"], 2)
+        self.assertEqual(summ["obs-browser-page/zygote"], 2)
+
+
+def framecrc(path, pts_ms, tb="1/1000"):
+    with open(path, "w") as f:
+        f.write(f"#tb 0: {tb}\n#media_type 0: video\n")
+        for p in pts_ms:
+            f.write(f"0, {p:10d}, {p:10d}, 33, 1000, 0x00000000\n")
+
+
+class LongRun(unittest.TestCase):
+    """A synthetic 25-minute run: a 2-frame hitch, a Mevo fault with a 1 s outage and a frozen
+    picture, and a second destination that reconnects."""
+
+    def setUp(self):
+        self.run = tempfile.mkdtemp()
+        rd = os.path.join(self.run, "castwright-long")
+        os.makedirs(os.path.join(rd, "dest2"))
+        t0 = 1000.0
+        meas, end = 1030.0, 2530.0
+        ev = [{"t": t0, "ev": "start"}, {"t": t0 + 3, "ev": "dest2_active",
+                                          "outputs": [{"name": "A/B loopback", "active": True},
+                                                      {"name": "A/B loopback 2", "active": True}]},
+              {"t": meas, "ev": "measure", "stats": {"renderSkippedFrames": 0, "outputSkippedFrames": 0}}]
+        t = meas
+        while t < end:
+            if t == 1690.0:  # the fault holds the camera scene
+                ev += [{"t": 1695.0, "ev": "scene", "scene": "overhead-camera", "fault": "f1"},
+                       {"t": 1700.0, "ev": "fault_start", "id": "f1", "kind": "mevo", "at": 660,
+                        "blocked": "192.168.7.33 udp 4201", "block_s": 30},
+                       {"t": 1730.0, "ev": "fault_end", "id": "f1", "observe_s": 60},
+                       {"t": 1790.0, "ev": "fault_observed", "id": "f1", "kind": "mevo",
+                        "timeline": [{"dt": 2.1, "units_not_live": {"mevo": "stalled"}},
+                                     {"dt": 34.0, "units_not_live": {}}],
+                        "before": {"stats": {"renderSkippedFrames": 0}},
+                        "after": {"stats": {"renderSkippedFrames": 0}}, "log": ["srt: connection lost"]},
+                       {"t": 1790.0, "ev": "scene_end", "scene": "overhead-camera", "stats": {}}]
+                t = 1790.0
+                continue
+            sc = "overhead-camera" if int((t - meas) // 60) % 2 == 0 else "ending"
+            ev += [{"t": t, "ev": "scene", "scene": sc},
+                   {"t": t + 60, "ev": "scene_end", "scene": sc,
+                    "stats": {"renderSkippedFrames": 0, "outputSkippedFrames": 3}}]
+            t += 60
+        ev.append({"t": end, "ev": "cycle", "n": 1, "outputs": [{"name": "A/B loopback", "active": True},
+                                                                  {"name": "A/B loopback 2", "active": True}]})
+        with open(os.path.join(rd, "drive.jsonl"), "w") as f:
+            for e in ev:
+                f.write(json.dumps(e) + "\n")
+        with open(os.path.join(rd, "samples.jsonl"), "w") as f:
+            for i in range(int(end - meas) + 1):
+                f.write(json.dumps({"t": meas + i, "cpu_core_pct": 140, "sys_cpu_pct": 52,
+                                    "pss_mib": 1000 + 36 * i / 3600, "vram_mib": 367, "gtt_mib": 80}) + "\n")
+        # destination 1: 30 fps from the start to past the end
+        wall = [t0 + n / 30 for n in range(int((end + 2 - t0) * 30))]
+        drop = lambda w: (1100.0 <= w < 1100.05) or (1705.0 <= w < 1706.0)  # noqa: E731
+        pk = [round((w - t0) * 1000) for w in wall if not drop(w)]
+        # repeats: every 10th frame on the first camera scene, everything while the Mevo is blocked
+        # and for 3 s after it comes back
+        rep = lambda w: (1030 <= w < 1090 and round((w - t0) * 30) % 10 == 0) or 1700 <= w < 1733  # noqa: E731
+        kept = [p for p in pk if not rep(t0 + p / 1000)]
+        framecrc(os.path.join(rd, "pkts-2.txt"), pk)
+        framecrc(os.path.join(rd, "kept-2.txt"), kept)
+        open(os.path.join(rd, "conns.log"), "w").write("2 1000.4\n")
+        # destination 2: one reconnect, no decode
+        d2 = os.path.join(rd, "dest2")
+        framecrc(os.path.join(d2, "pkts-1.txt"), [round(n * 1000 / 30) for n in range(int(397 * 30))])
+        framecrc(os.path.join(d2, "pkts-3.txt"), [round(n * 1000 / 30) for n in range(int((end + 2 - 1402) * 30))])
+        open(os.path.join(d2, "conns.log"), "w").write("1 1000.5\n3 1402.0\n")
+        self.rd = rd
+
+    def tearDown(self):
+        shutil.rmtree(self.run)
+
+    def test_summary(self):
+        s = abtool.long_summary(self.rd)
+        d1, d2 = s["dests"][1], s["dests"][2]
+        self.assertEqual(d1["frames_lost"], 2 + 30)
+        self.assertEqual(d1["frames_lost_steady"], 2)
+        # 10% on the first camera scene only, none on the others
+        self.assertTrue(0.5 < d1["camera_repeats_pct"] < 1.5)
+        self.assertAlmostEqual(s["windows"][0]["cam_rep_1"], 2.0, delta=0.3)
+        self.assertEqual(s["windows"][1]["cam_rep_1"], 0.0)
+        self.assertEqual(d1["connections"], 1)
+        self.assertEqual(d2["connections"], 2)
+        self.assertIsNone(d2["camera_repeats_pct"])
+        self.assertGreater(d2["frames_lost"], 50)  # the 2 s between connections
+        self.assertAlmostEqual(s["memory"]["pss_mib"]["per_hour"], 36, delta=0.5)
+        self.assertEqual([w["from_s"] for w in s["windows"]], [0, 600, 1200])
+        self.assertEqual(s["windows"][1]["lost_1"], 30)
+        self.assertEqual(s["worst_window"]["from_s"], 0)  # the reconnect is in the first window
+        f = s["faults"][0]
+        self.assertEqual((f["id"], f["kind"], f["at_s"], f["lost_1"]), ("f1", "mevo", 670, 30))
+        self.assertAlmostEqual(f["flowing_again_s_1"], 6.0, delta=0.1)
+        self.assertEqual(f["frozen_pct"], 100.0)
+        self.assertEqual(f["picture_back_s"], 3)
+        self.assertIn("mevo stalled at +2.1s", f["noticed"])
+        self.assertIn("1 log line(s)", f["noticed"])
+        self.assertEqual(s["dest2"]["active_checks"], "1/1")
+        self.assertEqual(s["output_skipped"], 3)
+
+    def test_report(self):
+        abtool.report(self.run)
+        text = open(os.path.join(self.run, "report.md")).read()
+        self.assertIn("## Long run", text)
+        self.assertIn("| Destination 1: frames lost, whole run | 32 |", text)
+        self.assertIn("### castwright: faults", text)
+        self.assertNotIn("Mean over rounds", text)  # no short rounds in this run
+        self.assertTrue(os.path.exists(os.path.join(self.run, "summary-long.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.run, "summary.json")) and
+                         json.load(open(os.path.join(self.run, "summary.json"))))
+
+
+class StopNotLoss(unittest.TestCase):
+    """Frames sit on the wall clock from the driver's "start", but the first one arrives later,
+    so the last ones map short of the stop. That isn't loss (smoke run 2)."""
+
+    def test_the_stop_isnt_counted(self):
+        run = tempfile.mkdtemp()
+        try:
+            rd = os.path.join(run, "obs-long")
+            os.makedirs(rd)
+            t0, meas, last = 1000.0, 1030.0, 1750.0
+            ev = [{"t": t0, "ev": "start"}, {"t": meas, "ev": "measure", "stats": {}},
+                  {"t": meas, "ev": "scene", "scene": "ending"},
+                  {"t": last, "ev": "scene_end", "scene": "ending", "stats": {}},
+                  {"t": last, "ev": "cycle", "n": 1, "outputs": []}, {"t": last + 0.4, "ev": "stop"}]
+            with open(os.path.join(rd, "drive.jsonl"), "w") as f:
+                f.write("".join(json.dumps(e) + "\n" for e in ev))
+            # the stream really started 2 s after "start" and ran without a gap to the stop
+            n = int((last + 0.4 - (t0 + 2)) * 30)
+            framecrc(os.path.join(rd, "pkts-1.txt"), [round(i * 1000 / 30) for i in range(n)])
+            s = abtool.long_summary(rd)
+            self.assertEqual(s["dests"][1]["frames_lost"], 0)
+            self.assertEqual(s["windows"][-1]["lost_1"], 0)
+            self.assertEqual((s["measured_to_s"], s["stop_at_s"]), (715, 720))
+            # a stream that really died before the end still counts
+            framecrc(os.path.join(rd, "pkts-1.txt"), [round(i * 1000 / 30) for i in range(n - 30 * 60)])
+            self.assertGreater(abtool.long_summary(rd)["dests"][1]["frames_lost"], 1000)
+            abtool.report(run)
+            text = open(os.path.join(run, "report.md")).read()
+            self.assertIn("| Stream stopped at | 0:12:00 |", text)
+            self.assertIn("| Measured window (ends 5 s before the last scene) | 0:00:00–0:11:55 |", text)
+        finally:
+            shutil.rmtree(run)
+
+
+class ShortReport(unittest.TestCase):
+    def test_unchanged(self):
+        """With one destination and no long run, the report is byte for byte what it was."""
+        tmp = tempfile.mkdtemp()
+        try:
+            run = os.path.join(tmp, "short-run")
+            shutil.copytree(os.path.join(FIX, "short-run"), run)
+            abtool.report(run)
+            self.assertEqual(open(os.path.join(run, "report.md")).read(),
+                             open(os.path.join(FIX, "short-report.expected.md")).read())
+            self.assertEqual(json.load(open(os.path.join(run, "summary.json"))),
+                             json.load(open(os.path.join(FIX, "short-summary.expected.json"))))
+            # a second destination adds rows and changes nothing above them
+            for rd in glob.glob(os.path.join(run, "*-r*")):
+                os.makedirs(os.path.join(rd, "dest2"))
+                shutil.copy(os.path.join(rd, "received.json"), os.path.join(rd, "dest2", "received.json"))
+            abtool.report(run)
+            new = open(os.path.join(run, "report.md")).read()
+            old = open(os.path.join(FIX, "short-report.expected.md")).read()
+            self.assertTrue(new.startswith(old))
+            self.assertIn("| Destination 2: received fps (avg) |", new)
+        finally:
+            shutil.rmtree(tmp)
+
+
+try:
+    import websockets  # noqa: F401
+except ImportError:
+    websockets = None
+
+
+@unittest.skipUnless(websockets, "needs websockets")
+class Driver(unittest.TestCase):
+    """The driver against a fake obs-websocket that plays OBS with Aitum Multistream."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.dst = os.path.join(self.tmp, "xdg", "obs-studio")
+        abtool.prep_obs(os.path.join(FIX, "obs-studio"), self.dst, "rtmp://127.0.0.1:19350/ab", 4475, "pw",
+                        None, "rtmp://127.0.0.1:19351/ab")
+        self.aitum = os.path.join(self.dst, "plugin_config/aitum-multistream/config.json")
+        self.calls = []
+        abtool.FAULT_LEAD = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    async def serve(self, server="rtmp://127.0.0.1:19350/ab"):
+        calls, live = self.calls, {"aitum": False}
+
+        async def handler(ws):
+            await ws.send(json.dumps({"op": 0, "d": {"obsWebSocketVersion": "5", "rpcVersion": 1}}))
+            await ws.recv()
+            await ws.send(json.dumps({"op": 2, "d": {"negotiatedRpcVersion": 1}}))
+            async for raw in ws:
+                d = json.loads(raw)["d"]
+                kind, data = d["requestType"], d.get("requestData") or {}
+                calls.append((kind, data.get("requestType") or data.get("sceneName")))
+                ok, resp = True, {}
+                if kind == "GetSceneList":
+                    resp = {"scenes": [{"sceneName": "Overhead Camera"}, {"sceneName": "Ending"}]}
+                elif kind == "GetStreamServiceSettings":
+                    resp = {"streamServiceType": "rtmp_custom", "streamServiceSettings": {"server": server}}
+                elif kind == "GetStats":
+                    resp = {"renderSkippedFrames": 1, "outputSkippedFrames": 2}
+                elif kind == "GetStreamStatus":
+                    resp = {"outputActive": True, "outputReconnecting": False}
+                elif kind == "GetOutputList":
+                    resp = {"outputs": [{"outputName": "adv_stream", "outputActive": True},
+                                        {"outputName": "aitum_multi_output_YouTube", "outputActive": live["aitum"]}]}
+                elif kind == "CallVendorRequest":
+                    vk = data["requestType"]
+                    if vk == "get_outputs":
+                        resp = {"responseData": {"outputs": [{"name": "YouTube"}]}}
+                    elif vk == "start_output":
+                        live["aitum"] = data["requestData"] == {"output": "YouTube", "name": "YouTube"}
+                    elif vk == "stop_output":
+                        live["aitum"] = False
+                elif kind in ("GetInputList", "GetMediaInputStatus"):
+                    ok = False
+                await ws.send(json.dumps({"op": 7, "d": {"requestType": kind, "requestId": d["requestId"],
+                                                         "requestStatus": {"result": ok, "code": 100 if ok else 204},
+                                                         "responseData": resp}}))
+        return await websockets.serve(handler, "127.0.0.1", 0)
+
+    def drive(self, server=None, **kw):
+        out = os.path.join(self.tmp, "drive.jsonl")
+
+        async def go():
+            srv = await self.serve(**({"server": server} if server else {}))
+            port = srv.sockets[0].getsockname()[1]
+            try:
+                await abtool.drive(port, "pw", out, 0.1, 0.05, ["overhead-camera", "ending"],
+                                   ports={19350, 19351}, aitum_config=self.aitum, aitum_delay=0.01, **kw)
+            finally:
+                srv.close()
+        asyncio.run(go())
+        return abtool.jl(out)
+
+    def test_long_with_aitum_and_a_fault(self):
+        faults = [{"id": "f1", "at": 0, "kind": "browser", "scene": "overhead-camera", "block_s": 0, "observe_s": 0.1},
+                  {"id": "f2", "at": 0, "kind": "mevo", "scene": "overhead-camera", "block_s": 30, "observe_s": 0.1}]
+        ev = self.drive(cycles=2, dests=2, faults=faults)
+        kinds = [c[0] if c[0] != "CallVendorRequest" else c[1] for c in self.calls]
+        self.assertLess(kinds.index("StartStream"), kinds.index("start_output"))
+        self.assertLess(kinds.index("stop_output"), kinds.index("StopStream"))
+        names = [e["ev"] for e in ev]
+        for n in ("start", "aitum_outputs", "dest2_start", "dest2_active", "measure", "fault_start",
+                  "fault_end", "fault_observed", "cycle", "dest2_stop", "stop"):
+            self.assertIn(n, names)
+        self.assertTrue(next(e for e in ev if e["ev"] == "dest2_active")["ok"])
+        self.assertEqual(names.count("cycle"), 2)
+        fs = [e for e in ev if e["ev"] == "fault_start"]
+        self.assertEqual(fs[0]["error"], "no app pid")  # no app here: nothing is killed
+        # the Mevo fault wasn't asked for (no allow_mevo): it's refused, nothing is blocked
+        self.assertIn("off", fs[1]["error"])
+        self.assertNotIn("FAKE", open(os.path.join(self.tmp, "drive.jsonl")).read())
+
+    def test_short_round_is_one_pass(self):
+        ev = self.drive()
+        self.assertEqual([e["ev"] for e in ev],
+                         ["scenes", "service", "start", "measure", "scene", "scene_end", "scene", "scene_end", "stop"])
+        self.assertNotIn("CallVendorRequest", [c[0] for c in self.calls])
+
+    def test_refuses_before_going_live(self):
+        with self.assertRaises(SystemExit):
+            self.drive(server="rtmp://127.0.0.1:1935/ab")
+        self.assertNotIn("StartStream", [c[0] for c in self.calls])
+        # an Aitum output that points anywhere else stops it too
+        cfg = json.load(open(self.aitum))
+        cfg["profiles"][0]["outputs"][0]["stream_server"] = "rtmp://a.rtmp.youtube.com/live2"
+        json.dump(cfg, open(self.aitum, "w"))
+        self.calls.clear()
+        with self.assertRaises(SystemExit):
+            self.drive(dests=2)
+        self.assertNotIn("StartStream", [c[0] for c in self.calls])
+
+
+if __name__ == "__main__":
+    unittest.main()

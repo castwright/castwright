@@ -1,0 +1,6 @@
+{"t": 1765402000.0, "ev": "start"}
+{"t": 1765402030.0, "ev": "measure", "stats": {"renderSkippedFrames": 10, "renderTotalFrames": 900, "outputSkippedFrames": 5, "outputTotalFrames": 900}}
+{"t": 1765402030.0, "ev": "scene", "scene": "overhead-camera"}
+{"t": 1765402060.0, "ev": "scene_end", "scene": "overhead-camera", "stats": {"renderSkippedFrames": 24, "renderTotalFrames": 1800, "outputSkippedFrames": 7, "outputTotalFrames": 2700}, "stream": {}}
+{"t": 1765402060.0, "ev": "scene", "scene": "ending"}
+{"t": 1765402090.0, "ev": "scene_end", "scene": "ending", "stats": {"renderSkippedFrames": 24, "renderTotalFrames": 2700, "outputSkippedFrames": 7, "outputTotalFrames": 2700}, "stream": {}}
