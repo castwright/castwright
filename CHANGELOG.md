@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.50](https://github.com/castwright/castwright/compare/v0.1.49...v0.1.50) (2026-12-12)
+
+
+### Bug Fixes
+
+* **media:** give the encoder four frames of room, not two ([ef51c64](https://github.com/castwright/castwright/commit/ef51c64904296c21c7ee141b6de5ae24cad42b5c))
+* **media:** keep late frames in their slot and repeat into holes ([6e67500](https://github.com/castwright/castwright/commit/6e675001d4de225c9297ffe48b1149f3deb9b2d1))
+
 ## [0.1.49](https://github.com/castwright/castwright/compare/v0.1.48...v0.1.49) (2026-12-12)
 
 
