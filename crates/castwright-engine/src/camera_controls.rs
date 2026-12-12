@@ -198,6 +198,16 @@ pub fn start_mevo() {
     let _ = MEVO.set(Arc::new(Mevo::new(Arc::new(w))));
 }
 
+/// The Mevo at `host`'s last announcement, for a drop-out report (castwright#457).
+pub fn mevo_last_heard(
+    host: &str,
+) -> Option<(
+    castwright_mevo::status::Status,
+    Option<castwright_mevo::status::Heard>,
+)> {
+    MEVO.get()?.status.last_heard(host)
+}
+
 /// `unit`, applying `source`'s saved controls each time it starts (a replug restarts it).
 /// Sources without saved controls are returned as they are.
 pub fn with_controls(source: &Source, unit: Box<dyn Unit>) -> Box<dyn Unit> {

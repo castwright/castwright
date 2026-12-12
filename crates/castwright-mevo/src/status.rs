@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use castwright_core::device_controls::{Control, ControlKind};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -76,6 +77,8 @@ impl Status {
             "srt_mode": self.flag("srt_mode"),
             "power_status": self.int("power_status"),
             "firmware": self.txt.get("fw_version"),
+            "state": self.int("camera_state"),
+            "recording": self.flag("recording"),
         })
     }
 
@@ -159,9 +162,41 @@ fn lookup(
         });
 }
 
+/// When a camera was last heard on mDNS, and when it left: a goodbye on a clean shutdown, or
+/// its records running out (mdns-sd reports both as a removal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heard {
+    pub at: Instant,
+    pub left: Option<Instant>,
+}
+
+impl Heard {
+    /// "last announced 4m 2s ago; left mDNS 3s before the drop" for a drop-out at `drop`.
+    pub fn describe(&self, drop: Instant) -> String {
+        let ago = |t: Instant| human(drop.saturating_duration_since(t));
+        let mut out = format!("last announced {} before the drop", ago(self.at));
+        match self.left {
+            Some(t) if t <= drop => out += &format!("; left mDNS {} before the drop", ago(t)),
+            Some(t) => out += &format!("; left mDNS {} after the drop", human(t - drop)),
+            None => out += "; still on mDNS (no goodbye)",
+        }
+        out
+    }
+}
+
+fn human(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}
+
 /// Every Mevo on the LAN, as last announced.
 pub struct Watcher {
     cameras: Arc<Mutex<HashMap<String, Status>>>,
+    heard: Arc<Mutex<HashMap<String, Heard>>>,
     _daemon: Option<ServiceDaemon>,
 }
 
@@ -172,12 +207,21 @@ impl Watcher {
         let daemon = ServiceDaemon::new().map_err(|e| format!("mDNS: {e}"))?;
         let rx = daemon.browse(SERVICE).map_err(|e| format!("mDNS: {e}"))?;
         let cameras: Arc<Mutex<HashMap<String, Status>>> = Arc::default();
+        let heard: Arc<Mutex<HashMap<String, Heard>>> = Arc::default();
         let seen = cameras.clone();
+        let heard_in = heard.clone();
         let resolver = daemon.clone();
         std::thread::Builder::new()
             .name("mevo-mdns".into())
             .spawn(move || {
                 while let Ok(ev) = rx.recv() {
+                    if let ServiceEvent::ServiceRemoved(_, fullname) = &ev {
+                        let instance = fullname.trim_end_matches(SERVICE).trim_end_matches('.');
+                        if let Some(h) = heard_in.lock().unwrap().get_mut(instance) {
+                            h.left = Some(Instant::now());
+                        }
+                        tracing::info!(camera = instance, "mevo left mDNS");
+                    }
                     if let ServiceEvent::ServiceResolved(info) = ev {
                         let instance = info
                             .get_fullname()
@@ -199,6 +243,13 @@ impl Watcher {
                         addresses.sort();
                         addresses.dedup();
                         let has_v4 = addresses.iter().any(IpAddr::is_ipv4);
+                        heard_in.lock().unwrap().insert(
+                            instance.clone(),
+                            Heard {
+                                at: Instant::now(),
+                                left: None,
+                            },
+                        );
                         let status = Status::from_txt(&instance, addresses, txt);
                         let old = seen
                             .lock()
@@ -218,6 +269,7 @@ impl Watcher {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             cameras,
+            heard,
             _daemon: Some(daemon),
         })
     }
@@ -226,6 +278,7 @@ impl Watcher {
     pub fn none() -> Self {
         Self {
             cameras: Arc::default(),
+            heard: Arc::default(),
             _daemon: None,
         }
     }
@@ -233,6 +286,18 @@ impl Watcher {
     /// Records an announcement by hand (tests).
     pub fn insert(&self, s: Status) {
         self.cameras.lock().unwrap().insert(s.instance.clone(), s);
+    }
+
+    /// Records when a camera was heard, by hand (tests).
+    pub fn insert_heard(&self, instance: &str, h: Heard) {
+        self.heard.lock().unwrap().insert(instance.into(), h);
+    }
+
+    /// The camera at `host`'s last announcement and when it was heard, for a drop-out report.
+    pub fn last_heard(&self, host: &str) -> Option<(Status, Option<Heard>)> {
+        let s = self.at(host)?;
+        let h = self.heard.lock().unwrap().get(&s.instance).copied();
+        Some((s, h))
     }
 
     /// The camera at `host` (an IP, as in the source's `uri`).
@@ -286,5 +351,36 @@ mod tests {
         assert_eq!(w.at("192.168.7.33").unwrap().instance, "mevo-255GY");
         assert!(w.at("192.168.7.34").is_none());
         assert!(w.at("mevo.local").is_none(), "names aren't resolved here");
+    }
+
+    #[test]
+    fn a_drop_reports_when_the_camera_was_last_heard_and_left() {
+        let drop = Instant::now() + Duration::from_secs(3600);
+        let at = drop - Duration::from_secs(242);
+        let h = Heard { at, left: None };
+        assert_eq!(
+            h.describe(drop),
+            "last announced 4m 2s before the drop; still on mDNS (no goodbye)"
+        );
+        let h = Heard {
+            at,
+            left: Some(drop - Duration::from_secs(3)),
+        };
+        assert_eq!(
+            h.describe(drop),
+            "last announced 4m 2s before the drop; left mDNS 3s before the drop"
+        );
+        let h = Heard {
+            at,
+            left: Some(drop + Duration::from_secs(4000)),
+        };
+        assert!(h.describe(drop).ends_with("left mDNS 1h 6m after the drop"));
+
+        let w = Watcher::none();
+        w.insert(mevo());
+        assert_eq!(w.last_heard("192.168.7.33").unwrap().1, None);
+        w.insert_heard("mevo-255GY", h);
+        assert_eq!(w.last_heard("192.168.7.33").unwrap().1, Some(h));
+        assert!(w.last_heard("192.168.7.34").is_none());
     }
 }
