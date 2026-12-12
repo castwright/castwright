@@ -1,0 +1,52 @@
+2026/12/06 00:52:19 Attempting to start WebSocket server on 127.0.0.1:18419
+2026/12/06 00:52:19 `Ctrl + C` to exit mock WebSocket servers.
+2026/12/06 00:52:19 Started WebSocket server on 127.0.0.1:18419
+2026/12/06 00:52:19 --require-subscription enabled. Clients will have 10 seconds to subscribe before being disconnected.
+
+2026/12/06 00:52:19 Simulate subscribing to events at: http://127.0.0.1:18419/eventsub/subscriptions
+2026/12/06 00:52:19 POST, GET, and DELETE are supported
+2026/12/06 00:52:19 For more info: https://dev.twitch.tv/docs/cli/websocket-event-command/#simulate-subscribing-to-mock-eventsub
+
+2026/12/06 00:52:19 Events can be forwarded to this server from another terminal with --transport=websocket
+Example: "twitch event trigger channel.ban --transport=websocket"
+
+2026/12/06 00:52:19 You can send to a specific client after its connected with --session
+Example: "twitch event trigger channel.ban --transport=websocket --session=e411cc1e_a2613d4e"
+
+2026/12/06 00:52:19 For further usage information, please see our official documentation:
+https://dev.twitch.tv/docs/cli/websocket-event-command/
+
+2026/12/06 00:52:19 Connect to the WebSocket server at: ws://127.0.0.1:18419/ws
+2026/12/06 00:52:21 Client connected [cba0850e]
+2026/12/06 00:52:21 [4b47a9c9] Connections: (1) [ cba0850e ]
+2026/12/06 00:52:25 Sent [channel.follow / 2] to client [cba0850e]
+2026/12/06 00:52:25 Sent [channel.subscribe / 1] to client [cba0850e]
+2026/12/06 00:52:26 Sent [channel.subscription.gift / 1] to client [cba0850e]
+2026/12/06 00:52:26 Sent [channel.cheer / 1] to client [cba0850e]
+2026/12/06 00:52:26 Sent [channel.raid / 1] to client [cba0850e]
+2026/12/06 00:52:26 Sent [stream.online / 1] to client [cba0850e]
+2026/12/06 00:52:26 Sent [channel.subscription.gift / 1] to client [cba0850e]
+2026/12/06 00:52:28 Initiating reconnect testing...
+2026/12/06 00:52:28 Reconnect notices sent for server [4b47a9c9]
+2026/12/06 00:52:28 Will disconnect all existing clients in 30 seconds...
+2026/12/06 00:52:28 Client connected [2b0df2af]
+2026/12/06 00:52:28 [8bdecc58] Connections: (1) [ 2b0df2af ]
+2026/12/06 00:52:28 read err [cba0850e]: websocket: close 1005 (no status)
+2026/12/06 00:52:28 Disconnected client [cba0850e] with code [1000]
+2026/12/06 00:52:28 [4b47a9c9] Connections: (0) [  ]
+2026/12/06 00:52:31 Sent [channel.follow / 2] to client [2b0df2af]
+2026/12/06 00:52:32 Sent [channel.cheer / 1] to client [2b0df2af]
+2026/12/06 00:52:32 Sent [stream.offline / 1] to client [2b0df2af]
+2026/12/06 00:52:58 All users disconnected from server [4b47a9c9]
+2026/12/06 00:52:58 Reconnect testing successful. Primary server is now [8bdecc58]
+You may now execute reconnect testing again.
+2026/12/06 00:53:06 read err [2b0df2af]: websocket: close 1006 (abnormal closure): unexpected EOF
+2026/12/06 00:53:06 Disconnected client [2b0df2af] with code [1000]
+2026/12/06 00:53:06 [8bdecc58] Connections: (0) [  ]
+2026/12/06 00:53:06 Client connected [a487a5c0]
+2026/12/06 00:53:06 [8bdecc58] Connections: (1) [ a487a5c0 ]
+2026/12/06 00:53:16 Disconnected client [a487a5c0] with code [4003]
+2026/12/06 00:53:16 [8bdecc58] Connections: (0) [  ]
+2026/12/06 00:53:16 read err [a487a5c0]: websocket: close 1006 (abnormal closure): unexpected EOF
+2026/12/06 00:53:16 Disconnected client [a487a5c0] with code [1000]
+2026/12/06 00:53:16 [8bdecc58] Connections: (0) [  ]
