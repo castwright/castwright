@@ -36,9 +36,17 @@ jobs:
         id: release_pr
         env:
           GH_TOKEN: ${{ github.token }}
+          RP_PR: ${{ steps.rp.outputs.pr }}
         run: |
-          pr=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --label "autorelease: pending" \
-            --json number,headRefName --jq '.[0] // empty')
+          # A PR release-please opened in this very run isn't in the label search yet, and with
+          # no later push to main nothing would come back for it. Take the one it reported first.
+          pr=$(jq -c 'select(.number != null) | {number, headRefName: .headBranchName}' <<<"${RP_PR:-null}" 2>/dev/null || true)
+          for _ in 1 2 3; do
+            [[ -n "$pr" ]] && break
+            pr=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --label "autorelease: pending" \
+              --json number,headRefName --jq '.[0] // empty')
+            [[ -n "$pr" ]] || sleep 10
+          done
           [[ -n "$pr" ]] || exit 0
           # release-please rebuilds its branch only when there's something new to release. Bring
           # it up to date with main so the checks dispatched below run today's workflows.
