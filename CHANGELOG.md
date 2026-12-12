@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.46](https://github.com/castwright/castwright/compare/v0.1.45...v0.1.46) (2026-12-12)
+
+
+### Features
+
+* **engine:** log the Mevo's last announced status when its stream drops ([68acd23](https://github.com/castwright/castwright/commit/68acd233241cbd3354c785f36f64186a38dabd79))
+* **engine:** log the Mevo's last announced status when its stream drops ([#457](https://github.com/castwright/castwright/issues/457)) ([d92b967](https://github.com/castwright/castwright/commit/d92b967326699b2c7d2a7f4d2e08691c10beaf6b))
+
 ## [0.1.45](https://github.com/castwright/castwright/compare/v0.1.44...v0.1.45) (2026-12-11)
 
 
