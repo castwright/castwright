@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.48](https://github.com/castwright/castwright/compare/v0.1.47...v0.1.48) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ci:** merge a release PR opened in the same run ([c81c998](https://github.com/castwright/castwright/commit/c81c998d803479b97ca5b2e6b4d640e740fd8d3b))
+* **ci:** merge a release PR opened in the same run ([b33b2b2](https://github.com/castwright/castwright/commit/b33b2b22a3c01843d46c1068ffae60fd60706b33))
+
 ## [0.1.47](https://github.com/castwright/castwright/compare/v0.1.46...v0.1.47) (2026-12-12)
 
 
