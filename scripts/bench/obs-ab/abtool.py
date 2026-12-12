@@ -4,6 +4,7 @@
   abtool.py prep-obs  <src obs-studio dir> <dst obs-studio dir> <rtmp server> <ws port> <ws password>
                       [--aitum-server URL]      # keep Aitum Multistream, pointed at loopback
   abtool.py prep-cw   <src bench.toml> <dst toml> <rtmp url> [--url2 URL]
+                      [--overlays API_PORT]    # native alert + poll pages for the alert browsers
   abtool.py check     [--obs DIR] [--cw TOML] --ports P,P   # refuse anything that isn't loopback
   abtool.py schedule  <duration s> [--every S] [--plan SPEC] [--block S] ...  # fault schedule JSON
   abtool.py plan      ...                                   # the dry run's summary
@@ -249,11 +250,61 @@ def check_cw(path, ports):
     return bad
 
 
-def prep_cw(src, dst, url, url2=None):
+# The third-party alert browsers bench.toml stacks in one corner: StreamElements for each
+# platform and Twitch's own alert box (#471).
+ALERT_BROWSERS = ("alerts-youtube", "alerts-twitch", "alerts-twitch-native")
+
+
+def native_overlays(text, port, token):
+    """`text` with every ALERT_BROWSERS source and scene item gone, and Castwright's own alert
+    and poll pages, served by the test engine on `port` with its API token, in each scene that
+    had one (#471). A scene item is its [[scene.items]] block plus the [scene.items.*] tables
+    after it."""
+    base = f"http://127.0.0.1:{port}/overlays"
+    pages = {"cw-alerts": ("Castwright alerts", f"{base}/alerts?token={token}&text=on"),
+             "cw-poll": ("Castwright poll", f"{base}/poll?token={token}")}
+    blocks = re.split(r"(?m)^(?=\[)", text)
+    out, dropping, added = [], False, set()
+    for b in blocks:
+        head = b.split("\n", 1)[0].strip()
+        sid = re.search(r'(?m)^(?:id|source)\s*=\s*"([^"]+)"', b)
+        sid = sid.group(1) if sid else None
+        # A dropped block takes its own sub-tables with it ([source.*], [scene.items.*]).
+        if not (head.startswith("[source.") or head.startswith("[scene.items.")):
+            dropping = False
+        if head in ("[[source]]", "[[scene.items]]") and sid in ALERT_BROWSERS:
+            dropping = True
+            if head == "[[scene.items]]":
+                scene = sum(1 for x in out if x.startswith("[[scene]]"))
+                if scene not in added:  # the native pages take the first alert item's place
+                    added.add(scene)
+                    for pid in pages:
+                        out.append(f'[[scene.items]]\nsource = "{pid}"\n\n'
+                                   "[scene.items.transform]\nx = 0.0\ny = 0.0\n"
+                                   "width = 1920.0\nheight = 1080.0\n\n")
+            continue
+        if dropping:
+            continue
+        out.append(b)
+    first_scene = next((i for i, b in enumerate(out) if b.startswith("[[scene]]")), len(out))
+    srcs = "".join(f'[[source]]\nid = "{pid}"\nname = "{name}"\nkind = "browser"\nurl = "{u}"\n'
+                   "width = 1920\nheight = 1080\nfps = 30\naudio = \"drop\"\n\n"
+                   for pid, (name, u) in pages.items())
+    out.insert(first_scene, srcs)
+    return "".join(out)
+
+
+def prep_cw(src, dst, url, url2=None, overlays=None):
     """A scratch copy of bench.toml: every [[output]], [relay] and [auto_switch] dropped, one loopback RTMP
     output added (two with `url2`), and the stream encoder at 30 fps to match OBS (bench.toml
-    has 60)."""
+    has 60). With `overlays` (the test engine's API port), the alert browsers become
+    Castwright's own alert and poll pages, with the token from CW_AB_API_TOKEN."""
     text = open(src).read()
+    if overlays:
+        token = os.environ.get("CW_AB_API_TOKEN", "")
+        if not token:
+            sys.exit("prep-cw: --overlays needs CW_AB_API_TOKEN")
+        text = native_overlays(text, overlays, token)
     blocks = re.split(r"(?m)^(?=\[)", text)
     out = []
     for b in blocks:
@@ -1598,6 +1649,7 @@ def main():
     p.add_argument("--aitum-key", default="ab2")
     p = sub.add_parser("prep-cw"); [p.add_argument(x) for x in ("src", "dst", "url")]
     p.add_argument("--url2", help="a second loopback output (id ab2)")
+    p.add_argument("--overlays", type=int, help="the test engine's API port: native alert + poll pages")
     p = sub.add_parser("check"); p.add_argument("--obs"); p.add_argument("--cw"); p.add_argument("--ports", required=True)
     p = sub.add_parser("schedule"); p.add_argument("duration", type=float)
     p.add_argument("--every", type=float, default=1800); p.add_argument("--plan", default="")
@@ -1649,7 +1701,7 @@ def run(a):
         mevo = mevo_from(a.mevo_from) if a.mevo_from else None
         prep_obs(a.src, a.dst, a.server, a.port, a.password, mevo, a.aitum_server, a.aitum_key)
     elif a.cmd == "prep-cw":
-        prep_cw(a.src, a.dst, a.url, a.url2)
+        prep_cw(a.src, a.dst, a.url, a.url2, a.overlays)
     elif a.cmd == "check":
         ports = {int(x) for x in a.ports.split(",")}
         bad = (check_obs(a.obs, ports) if a.obs else []) + (check_cw(a.cw, ports) if a.cw else [])

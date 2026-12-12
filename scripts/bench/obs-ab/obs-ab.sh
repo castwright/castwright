@@ -90,6 +90,7 @@ stop_round() {  # everything the current round started, by recorded PID
   fi
   if p=$(regpid app); then stop_tree "$p"; fi
   signal_reg sampler TERM
+  signal_reg chatload TERM  # it clears duplexchat's overlay on the way out
   for w in watch diskwatch; do if p=$(regpid $w); then stop_tree "$p"; fi; done
   # Each relisten loop, then its ffmpeg, given a moment to finish its files.
   for d in 1 2; do
@@ -128,6 +129,8 @@ RTMP_PORT=${RTMP_PORT:-19350}
 RTMP_PORT2=${RTMP_PORT2:-$((RTMP_PORT + 1))}
 OBS_WS=${OBS_WS:-4475}
 CW_API=${CW_API:-4496}
+CHAT_LOAD=${CHAT_LOAD:-0}  # 1: chat + stream-event load through each round (chatload.py, #471)
+NATIVE_OVERLAYS=${NATIVE_OVERLAYS:-0}  # 1: Castwright's alert + poll pages replace the alert browsers (#471)
 CW_OBS=${CW_OBS:-4485}
 # The long test: HOURS (or CYCLES of the scene list) per app, one run per app.
 HOURS=${HOURS:-0}
@@ -183,7 +186,10 @@ prep_obs() {  # <dst obs-studio dir>
     ${DEST2_OBS:+--aitum-server "rtmp://127.0.0.1:$RTMP_PORT2/ab" --aitum-key ab2}
 }
 prep_cw() {  # <dst toml>
-  $TOOL prep-cw "$CW_CONF" "$1" "rtmp://127.0.0.1:$RTMP_PORT/ab" ${DEST2_OBS:+--url2 "rtmp://127.0.0.1:$RTMP_PORT2/ab"}
+  local ov=()
+  [ "$NATIVE_OVERLAYS" = 1 ] && ov=(--overlays "$CW_API")
+  CW_AB_API_TOKEN="$CW_TOKEN" $TOOL prep-cw "$CW_CONF" "$1" "rtmp://127.0.0.1:$RTMP_PORT/ab" \
+    ${DEST2_OBS:+--url2 "rtmp://127.0.0.1:$RTMP_PORT2/ab"} ${ov[@]+"${ov[@]}"}
 }
 DEST2_OBS=
 [ "$DESTS" = 2 ] && DEST2_OBS=1
@@ -413,6 +419,12 @@ one_round() {
   nap 10  # let sources come up before the clock starts
   $TOOL sample "$APP" "$rd/samples.jsonl" &
   reg sampler $!
+  if [ "$CHAT_LOAD" = 1 ]; then
+    if [ "$wsport" = "$CW_OBS" ]; then load_api=(--cw-api "$CW_API"); else load_api=(); fi
+    CW_AB_API_TOKEN="$CW_TOKEN" python3 -I "$HERE/chatload.py" "$rd" "$APP" ${load_api[@]+"${load_api[@]}"} \
+      > "$rd/chatload.log" 2>&1 &
+    reg chatload $!
+  fi
   if [ "$LONG" = 1 ]; then
     if [ "$HOURS" != 0 ]; then extra+=(--duration "$DURATION"); else extra+=(--cycles "$CYCLES"); fi
     [ "$FAULTS" = 1 ] && extra+=(--faults "$RUN/faults.json" --app-pid "$APP" --app-log "$rd/app.log")
