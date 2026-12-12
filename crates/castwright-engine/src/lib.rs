@@ -13,6 +13,7 @@ pub mod obs_import;
 pub mod obs_password;
 pub mod plugin_supervisor;
 pub mod plugins;
+pub mod polls;
 pub mod preflight;
 pub mod profiles;
 pub mod relay;

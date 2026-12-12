@@ -13,6 +13,10 @@
 //! YouTube resets the quota). At 70 % it warns; at 90 % the reader stops reopening, so going
 //! live and ending a broadcast always have quota left.
 //!
+//! A poll's tally rides along (#443): each response's `activePollItem` (the open poll, with
+//! counts for the channel owner) and a closed `pollEvent` item become [`PollUpdate`]s. Counts
+//! move as often as the reader reopens, not per vote.
+//!
 //! When it starts, after the first open, it reads `superChatEvents.list` once (1 unit) for
 //! Super Chats sent while the engine was down (#257). Those ids differ from the live chat's,
 //! so the store matches the two copies by channel, amount and time and counts each once.
@@ -21,6 +25,7 @@
 //! touches program output: a failure costs the events, not the stream. Only the event fields
 //! of the model are kept, and nothing from a payload or a token is logged.
 
+use castwright_core::polls::{PollUpdate, Side};
 use castwright_core::stream_events::{
     Amount, BACKFILL_PREFIX, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal,
     StreamEvent, User, parse_rfc3339,
@@ -44,7 +49,7 @@ const CUT_AT: u64 = 90;
 /// bind, transition) 50; a `streamList` open 5.
 pub fn cost(method: &str, path: &str) -> u64 {
     match (method, path) {
-        (_, p) if p.starts_with("liveChat/messages") => OPEN_COST,
+        ("GET", p) if p.starts_with("liveChat/messages") => OPEN_COST,
         ("GET", _) => 1,
         _ => 50,
     }
@@ -537,6 +542,35 @@ pub fn to_backfill_event(item: &Value) -> Option<StreamEvent> {
     Some(e)
 }
 
+/// A `pollEvent` message as the poll's counts (#443): its id, each option's `tally` in order
+/// (a string, per YouTube; `0` where it's missing), and whether it's closed. `None` for
+/// anything else.
+pub fn to_poll(item: &Value) -> Option<PollUpdate> {
+    let s = &item["snippet"];
+    if s["type"] != "pollEvent" {
+        return None;
+    }
+    let id = item["id"].as_str().filter(|i| !i.is_empty())?;
+    let d = &s["pollDetails"];
+    let counts = d["metadata"]["options"]
+        .as_array()?
+        .iter()
+        .map(|o| {
+            o["tally"]
+                .as_str()
+                .and_then(|t| t.parse().ok())
+                .or_else(|| o["tally"].as_u64())
+                .unwrap_or(0)
+        })
+        .collect();
+    Some(PollUpdate {
+        platform: Side::Youtube,
+        platform_id: clip(id, MAX_PLATFORM_ID),
+        counts,
+        closed: d["status"] == "closed",
+    })
+}
+
 /// What kind of message an item is, for the log: no names, no text.
 fn item_type(item: &Value) -> &str {
     item["snippet"]["type"].as_str().unwrap_or("?")
@@ -549,6 +583,8 @@ pub type Sink = Arc<dyn Fn(StreamEvent) -> Result<bool, String> + Send + Sync>;
 /// Where removals go. They're never retried: a page read again sends them again, and the
 /// store says a repeat changed nothing.
 pub type RemovalSink = Arc<dyn Fn(Removal) -> Result<(), String> + Send + Sync>;
+/// Where a poll's counts go (#443).
+pub type PollSink = Arc<dyn Fn(PollUpdate) + Send + Sync>;
 /// Signs in (again, after a token expires).
 pub type Connect = Arc<dyn Fn() -> Result<crate::youtube::Api, String> + Send + Sync>;
 
@@ -615,6 +651,10 @@ struct Shared {
     removals: Option<RemovalSink>,
     /// Read `superChatEvents.list` once, after the first open (#257).
     backfill: bool,
+    /// Poll tallies (#443).
+    polls: Option<PollSink>,
+    /// The live chat's id, once found: what a poll is opened in.
+    chat: Mutex<Option<String>>,
     /// Whether it was tried: once per reader, a restart after a panic included.
     backfill_tried: AtomicBool,
 }
@@ -630,6 +670,9 @@ pub struct Options {
     /// while the engine was down (#257). The events sink must be the store, which matches
     /// them to the live chat's copies.
     pub backfill: bool,
+    /// Poll tallies from `activePollItem` and closed `pollEvent`s (#443); without one
+    /// they're skipped.
+    pub polls: Option<PollSink>,
 }
 
 /// Bumps on each new YouTube sign-in ([`crate::stream_info::Platforms::youtube_sign_ins`]).
@@ -727,6 +770,8 @@ impl Reader {
             removals: options.removals,
             backfill: options.backfill,
             backfill_tried: AtomicBool::new(false),
+            polls: options.polls,
+            chat: Mutex::new(None),
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -738,6 +783,16 @@ impl Reader {
 
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The live chat's id, once the reader has found it: where a poll goes (#443). `None`
+    /// before, and once the chat has ended.
+    pub fn live_chat_id(&self) -> Option<String> {
+        let st = self.shared.status.lock().unwrap().state;
+        if matches!(st, "ended" | "stopped") {
+            return None;
+        }
+        self.shared.chat.lock().unwrap().clone()
     }
 
     pub fn status(&self) -> Value {
@@ -865,6 +920,7 @@ fn run(
     };
     failures = 0;
     let mut renew = false;
+    *shared.chat.lock().unwrap() = Some(chat.clone());
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -900,8 +956,19 @@ fn run(
         let mut ended = false;
         let (mut new, mut seen, mut removals) = (0u64, 0u64, 0u64);
         let r = api.stream_chat(&chat, page.as_deref(), &mut |response| {
+            if let Some(polls) = &shared.polls
+                && let Some(u) = to_poll(&response["activePollItem"])
+            {
+                polls(u);
+            }
             for item in response["items"].as_array().into_iter().flatten() {
                 seen += 1;
+                if let Some(u) = to_poll(item) {
+                    if let Some(polls) = &shared.polls {
+                        polls(u);
+                    }
+                    continue;
+                }
                 // In order: a ban or tombstone after an event in the same page takes it away.
                 if let Some(r) = to_removal(item) {
                     let Some(remove) = &shared.removals else {
@@ -1109,6 +1176,8 @@ mod tests {
         assert_eq!(cost("POST", "liveBroadcasts/transition"), 50);
         assert_eq!(cost("PUT", "videos"), 50);
         assert_eq!(cost("GET", "liveChat/messages/stream"), 5);
+        assert_eq!(cost("POST", "liveChat/messages"), 50, "a poll is a write");
+        assert_eq!(cost("POST", "liveChat/messages/transition"), 50);
     }
 
     #[test]
@@ -1866,6 +1935,56 @@ mod tests {
             ["event M9", "event M3", "ban UCtroll", "tombstone M9"]
         );
         assert_eq!(r.status()["events"], 2);
+    }
+
+    #[test]
+    fn a_polls_tally_and_its_close_reach_the_poll_sink_and_the_chat_id_is_known() {
+        let poll = |status: &str, a: &str, b: &str| {
+            json!({"id": "P-1", "snippet": {"type": "pollEvent", "pollDetails": {
+                "status": status, "metadata": {"questionText": "Q", "options": [
+                    {"optionText": "x", "tally": a}, {"optionText": "y", "tally": b}]}}}})
+        };
+        let (base, _) = fake(Box::new(move |path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            let page = match f.opens.len() {
+                1 => json!({"items": [], "activePollItem": poll("active", "1", "2"),
+                            "nextPageToken": "P1"}),
+                2 => json!({"items": [poll("closed", "3", "5")], "nextPageToken": "P2"}),
+                _ => json!({"items": [], "nextPageToken": "P3"}),
+            };
+            (200, vec![page.to_string()])
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let seen = Arc::new(Mutex::new(Vec::<PollUpdate>::new()));
+        let s = seen.clone();
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            Arc::new(|_| Ok(true)),
+            quick(),
+            Options {
+                polls: Some(Arc::new(move |u| s.lock().unwrap().push(u))),
+                ..Options::default()
+            },
+        );
+        wait_for("the closed poll", || {
+            seen.lock().unwrap().iter().any(|u| u.closed)
+        });
+        assert!(r.live_chat_id().is_some(), "a poll can go in its chat");
+        r.stop();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].counts, vec![1, 2]);
+        assert!(!seen[0].closed);
+        let last = seen.iter().find(|u| u.closed).unwrap();
+        assert_eq!(
+            (last.platform_id.as_str(), last.counts.clone()),
+            ("P-1", vec![3, 5])
+        );
+        assert_eq!(r.status()["events"], 0, "a poll isn't a stream event");
     }
 
     #[test]

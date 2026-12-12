@@ -200,3 +200,34 @@ async fn the_overlay_token_still_cant_reach_controls() {
     let r = get(addr, &format!("/program?token={OVERLAY}")).await;
     assert_eq!(r.code, 403);
 }
+
+#[tokio::test]
+async fn the_poll_overlay_is_served_like_the_others() {
+    let addr = serve().await;
+    assert_eq!(get(addr, "/overlays/poll").await.code, 401);
+    let r = get(
+        addr,
+        &format!("/overlays/poll?token={OVERLAY}&split=on&hold=5"),
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.header("content-security-policy"), Some(overlays::CSP));
+    assert!(r.body.contains("cw-poll"));
+    for f in ["poll.js", "poll.css"] {
+        assert!(r.body.contains(&format!("assets/{f}")), "{f}");
+        assert_eq!(get(addr, &format!("/overlays/assets/{f}")).await.code, 200);
+    }
+    let r = get(addr, &format!("/overlays/poll?token={OVERLAY}&hold=600")).await;
+    assert_eq!(r.code, 400, "hold over a minute");
+    let index = get(addr, &format!("/overlays?token={OVERLAY}"))
+        .await
+        .json();
+    assert!(
+        index["overlays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "poll" && p["path"] == "/overlays/poll"),
+        "the picker lists it"
+    );
+}

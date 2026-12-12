@@ -34,6 +34,8 @@
 //! `goals.get`, `goals.set` {id?, preset, target, window?, label?, weights?, tier_points?},
 //! `goals.reset` {id} and `goals.delete` {id} (progress bars over the stream events; see
 //! [`crate::goals`]).
+//! `polls.get`, `polls.start` {question, options, duration_s} and `polls.end` {id?} (one
+//! poll on Twitch and YouTube at once; see [`crate::polls`]).
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
 //! [`crate::credits`]).
@@ -59,7 +61,8 @@
 //! `themes.changed` ({id}, a theme installed) and `themes.active` ({id}, the active theme
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
-//! would have added), `credits` ({action: roll | stop, at_ms}: the credits cue),
+//! would have added), `poll` ({poll}: the poll after any change, [`crate::polls`]),
+//! `credits` ({action: roll | stop, at_ms}: the credits cue),
 //! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
 //! an OBS import went in, beside its `scene.edited`), `overlay-token.rotated` (`{}`: the
 //! overlay token changed; fetch it again).
@@ -258,6 +261,9 @@ impl AppState {
             "stream-events.alerts" => self.alerts_control(params(p)?),
             "stream-events.replay" => self.alerts_replay(params(p)?),
             "goals.get" => self.goals_get(),
+            "polls.get" => self.polls_get(),
+            "polls.start" => self.polls_start(params(p)?).await,
+            "polls.end" => self.polls_end(params(p)?).await,
             "import.obs.collections" => self.import_obs_collections().await,
             "import.obs.preview" => self.import_obs_preview(params(p)?).await,
             "import.obs.apply" => self.import_obs_apply(params(p)?).await,
@@ -344,7 +350,13 @@ fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value
 /// beside the socket instead of holding it: the connection keeps hearing events and
 /// answering pings, and its other calls answer meanwhile.
 fn slow_call(text: &str) -> bool {
-    serde_json::from_str::<Call>(text).is_ok_and(|c| c.method == "plugins.invoke")
+    serde_json::from_str::<Call>(text).is_ok_and(|c| {
+        // Polls wait on Twitch and YouTube (#443).
+        matches!(
+            c.method.as_str(),
+            "plugins.invoke" | "polls.start" | "polls.end"
+        )
+    })
 }
 
 /// A call's id, for refusing it without reading the rest.

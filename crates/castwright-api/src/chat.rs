@@ -64,6 +64,10 @@ impl AppState {
         match published {
             Published::Accepted(events) => {
                 for e in events {
+                    // A chat vote, when a poll counts them (#443).
+                    if let ChatEvent::Message(m) = &e {
+                        self.poll_chat(m);
+                    }
                     self.emit(e.name(), e.data());
                 }
                 Ok(serde_json::json!({ "accepted": true }))
