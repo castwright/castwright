@@ -56,9 +56,14 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 /// 720p frame (1.4 MB). So it held one frame, not two, and two frames arriving together (the
 /// feeder catching up after a late render) dropped the first: 10–16 single frames per five
 /// minutes of stream, with the encoder idle (castwright/castwright#406).
+///
+/// Four frames each, not two: a 3 h soak on the bench lost every one of its 15 frames here,
+/// a frame or two at a time when the encoder took a beat longer, and a repeated frame from
+/// the feeder (two arriving together) needs the room too. Four frames are 133 ms at 30 fps,
+/// and they only fill while the encoder is behind; the VA ring has 12 (castwright/castwright#451).
 fn program_video() -> &'static str {
-    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 max-bytes=0 \
-     leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=2 leaky=downstream"
+    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=4 max-bytes=0 \
+     leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=4 leaky=downstream"
 }
 
 /// Frames skipped because an encoder fell behind, as OBS counts "encoding lag": the frames
@@ -1406,8 +1411,12 @@ mod tests {
         // appsrc's default byte cap (200 kB) is under one frame: without this it holds one
         // frame, and two arriving together drop one (#406).
         assert!(
-            d.contains("max-buffers=2 max-bytes=0"),
-            "the encode's appsrc holds two whole frames: {d}"
+            d.contains("max-buffers=4 max-bytes=0"),
+            "the encode's appsrc holds four whole frames: {d}"
+        );
+        assert!(
+            d.contains("cw-video-q max-size-buffers=4"),
+            "and so does its queue (#451): {d}"
         );
         assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
         assert!(
