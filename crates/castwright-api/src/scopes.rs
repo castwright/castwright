@@ -10,7 +10,7 @@
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
-//! | `events:read` | read stream events, goals, credits; overlay pages and the active theme's stylesheet |
+//! | `events:read` | read stream events, goals, polls, credits; overlay pages and the active theme's stylesheet |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
@@ -20,7 +20,7 @@
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set` |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -154,6 +154,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/goals", ADMIN),
     ("POST", "/goals/{id}/reset", ADMIN),
     ("DELETE", "/goals/{id}", ADMIN),
+    ("GET", "/polls", EVENTS_READ),
+    ("POST", "/polls", ADMIN),
+    ("POST", "/polls/end", ADMIN),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
     ("GET", "/import/obs/collections", ADMIN),
@@ -232,6 +235,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("goals.set", ADMIN),
     ("goals.reset", ADMIN),
     ("goals.delete", ADMIN),
+    ("polls.get", EVENTS_READ),
+    ("polls.start", ADMIN),
+    ("polls.end", ADMIN),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
     ("import.obs.collections", ADMIN),
@@ -280,7 +286,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip" | "status"
         | "stats" | "audio.meters" | "source.controls" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
-        "goals" | "goals.test" | "credits" | "themes.active" => Some(EVENTS_READ),
+        "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
         "data.changed" => Some(DATA_READ),
@@ -329,6 +335,7 @@ mod tests {
             include_str!("overlays.rs"),
             include_str!("overlay_token.rs"),
             include_str!("goals.rs"),
+            include_str!("polls.rs"),
             include_str!("credits.rs"),
             include_str!("import_obs.rs"),
             include_str!("scene_still.rs"),
@@ -542,6 +549,7 @@ mod tests {
             include_str!("import_obs.rs"),
             include_str!("overlay_token.rs"),
             include_str!("plugins.rs"),
+            include_str!("polls.rs"),
             include_str!("providers.rs"),
             include_str!("stats.rs"),
             include_str!("stream_events.rs"),

@@ -20,6 +20,7 @@ pub mod overlay_token;
 pub mod overlays;
 pub mod plugin_links;
 pub mod plugins;
+pub mod polls;
 mod preview;
 mod providers;
 pub mod scene_still;
@@ -412,6 +413,10 @@ pub(crate) struct AppState {
     auto_switch: Arc<std::sync::OnceLock<Arc<dyn auto_switch::AutoSwitch>>>,
     /// Camera controls on sources ([`device_controls`]).
     device_controls: Arc<std::sync::OnceLock<Arc<dyn device_controls::DeviceControls>>>,
+    /// The poll and the last few ([`polls`]): in memory only.
+    polls: polls::SharedPolls,
+    /// Opens and closes polls on the platforms, once the engine hands it over.
+    poll_platforms: polls::SharedPollPlatforms,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -918,16 +923,18 @@ impl AppState {
             "status": self.status(),
             "stream_events": self.stream_snapshot(&auth::Role::admin()),
             "goals": self.goals_get().ok(),
+            "polls": self.polls_get().ok(),
         })
     }
 
     /// What a token less than `admin` gets on connecting: the parts its scopes cover. The
-    /// overlay token's (`events:read`) is `version`, `stream_events` and `goals`.
+    /// overlay token's (`events:read`) is `version`, `stream_events`, `goals` and `polls`.
     fn snapshot_for(&self, role: &auth::Role) -> serde_json::Value {
         let mut v = serde_json::json!({ "version": castwright_core::VERSION });
         if role.allow(scopes::EVENTS_READ) {
             v["stream_events"] = self.stream_snapshot(role).into();
             v["goals"] = self.goals_get().ok().into();
+            v["polls"] = self.polls_get().ok().into();
         }
         if role.allow(scopes::STATE_READ) {
             v["catalog"] = serde_json::to_value(self.get_catalog()).unwrap_or_default();
@@ -1380,6 +1387,8 @@ impl Api {
                 dropped: Arc::default(),
                 auto_switch: Arc::default(),
                 device_controls: Arc::default(),
+                polls: Arc::default(),
+                poll_platforms: Arc::default(),
             },
         }
     }
@@ -1456,6 +1465,18 @@ impl Api {
     /// ([`device_controls`]). Only the first call counts.
     pub fn set_device_controls(&self, d: Arc<dyn device_controls::DeviceControls>) {
         let _ = self.state.device_controls.set(d);
+    }
+
+    /// Hands the API the engine's poll platforms, for `/polls` ([`polls`]). Only the first
+    /// call counts; without one, starting a poll is a 404.
+    pub fn set_poll_platforms(&self, p: Arc<dyn polls::PollPlatforms>) {
+        let _ = self.state.poll_platforms.set(p);
+    }
+
+    /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
+    /// YouTube's tally from the live chat. A `poll` event goes out when they moved.
+    pub fn poll_update(&self, u: &castwright_core::polls::PollUpdate) {
+        self.state.poll_update(u);
     }
 
     /// The scene on program, if there's a program.
@@ -1821,6 +1842,7 @@ fn native_router(state: AppState) -> Router {
         .merge(overlays::routes())
         .merge(overlay_token::routes())
         .merge(goals::routes())
+        .merge(polls::routes())
         .merge(credits::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())

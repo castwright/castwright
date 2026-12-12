@@ -4,6 +4,7 @@
 //! broadcast the next go-live uses, through [`crate::youtube`]. A `[[preset]]` from the config
 //! fills in a change, with `{{key}}`s taken from the data channel's on-air keys only.
 
+use castwright_core::polls::{Missing, Mode, Opened, PollSpec};
 use std::sync::{Arc, Mutex};
 
 use castwright_core::data::DataStore;
@@ -359,6 +360,14 @@ impl Platforms {
             });
         };
         let mut v = api.event_access().to_json();
+        // Polls (#443): whether this sign-in can run them, and whether they're Twitch's own
+        // or chat votes.
+        v["polls"] = json!(if api.poll_access().is_ok() {
+            "ready"
+        } else {
+            "sign_in_again"
+        });
+        v["native_polls"] = json!(api.native_polls());
         v["signed_in"] = json!(true);
         v["account"] = json!(api.account());
         v["scopes"] = json!(api.scopes());
@@ -421,6 +430,91 @@ impl Platforms {
             Err(e) if expired(&e) || e.contains("twitch-login") => Err(HelixError::Unauthorized(e)),
             Err(e) => Err(HelixError::Other(e)),
         }
+    }
+
+    /// Opens a poll on Twitch (#443): Twitch's own when the channel can run them, chat votes
+    /// when it can't (no Affiliate or Partner). Blocks.
+    pub fn twitch_poll_open(&self, spec: &PollSpec) -> Result<Opened, Missing> {
+        if self.off {
+            return Err(Missing::new("off", crate::secrets::PLATFORMS_OFF));
+        }
+        if !self.twitch_stored() {
+            return Err(Missing::new("not_signed_in", "not signed in to Twitch"));
+        }
+        let chat = Opened {
+            mode: Mode::Chat,
+            platform_id: None,
+        };
+        let r = self.twitch(|api| {
+            // Chat votes need no scope: only a native poll does.
+            if !api.native_polls() {
+                return Ok(Ok(chat.clone()));
+            }
+            if let Err(e) = api.poll_access() {
+                return Ok(Err(Missing::new("sign_in_again", e)));
+            }
+            match api.create_poll(&spec.question, &spec.options, spec.duration_s) {
+                Ok(id) => Ok(Ok(Opened {
+                    mode: Mode::Native,
+                    platform_id: Some(id),
+                })),
+                // "Not a partner or affiliate" (the type read at sign-in was stale): count
+                // chat votes instead.
+                Err(e)
+                    if e.contains("HTTP 403")
+                        && ["partner", "affiliate"]
+                            .iter()
+                            .any(|w| e.to_lowercase().contains(w)) =>
+                {
+                    Ok(Ok(chat.clone()))
+                }
+                Err(e) if e.contains("HTTP 401") && e.to_lowercase().contains("scope") => {
+                    Ok(Err(Missing::new(
+                        "sign_in_again",
+                        format!("Twitch needs re-authorizing for polls: {e}"),
+                    )))
+                }
+                // A refused token: sign in again and try once more.
+                Err(e) if expired(&e) => Err(e),
+                Err(e) => Ok(Err(Missing::new("failed", e))),
+            }
+        });
+        r.unwrap_or_else(|e| Err(Missing::new("failed", e)))
+    }
+
+    /// Ends Twitch poll `id` now; its final counts when Twitch gave them. Blocks.
+    pub fn twitch_poll_close(&self, id: &str) -> Result<Option<Vec<u64>>, String> {
+        self.twitch(|api| api.end_poll(id))
+    }
+
+    /// Opens a poll in YouTube live chat `chat` (#443). Blocks.
+    pub fn youtube_poll_open(&self, chat: &str, spec: &PollSpec) -> Result<Opened, Missing> {
+        if self.off {
+            return Err(Missing::new("off", crate::secrets::PLATFORMS_OFF));
+        }
+        if !self.youtube_stored() {
+            return Err(Missing::new("not_signed_in", "not signed in to YouTube"));
+        }
+        with(
+            &self.youtube,
+            || self.youtube_connect(),
+            |api| api.insert_poll(chat, &spec.question, &spec.options),
+        )
+        .map(|id| Opened {
+            mode: Mode::Native,
+            platform_id: Some(id),
+        })
+        .map_err(|e| Missing::new("failed", e))
+    }
+
+    /// Closes YouTube poll `id` now; its final tally when YouTube gave one. Blocks.
+    pub fn youtube_poll_close(&self, id: &str) -> Result<Option<Vec<u64>>, String> {
+        with(
+            &self.youtube,
+            || self.youtube_connect(),
+            |api| api.close_poll(id),
+        )
+        .map(|c| (!c.is_empty()).then_some(c))
     }
 
     /// The broadcast the next go-live uses on the YouTube destination (`None` if there isn't

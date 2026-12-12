@@ -534,5 +534,9 @@ async fn the_overlay_token_is_events_read_and_data_read() {
     let (_, hello) = ws(addr, OVERLAY).await;
     let mut keys: Vec<_> = hello["data"].as_object().unwrap().keys().cloned().collect();
     keys.sort();
-    assert_eq!(keys, ["goals", "stream_events", "version"], "{hello}");
+    assert_eq!(
+        keys,
+        ["goals", "polls", "stream_events", "version"],
+        "{hello}"
+    );
 }

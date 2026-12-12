@@ -2,7 +2,8 @@
 //! Twitch EventSub over WebSocket (Phase 2d, #217): follows, subs, gifts, bits, raids,
 //! redemptions, hype trains and charity donations, as [`StreamEvent`]s; and moderators'
 //! chat removals, as [`Removal`]s (#259); and Twitch's own goals, as [`PlatformGoalUpdate`]s
-//! (#279), seeded on each new socket from `GET /helix/goals`.
+//! (#279), seeded on each new socket from `GET /helix/goals`; and poll counts, as
+//! [`PollUpdate`]s (#443), from `channel.poll.progress` and `channel.poll.end`.
 //!
 //! The engine connects out to Twitch (no public URL), and within the 10 seconds Twitch allows
 //! it subscribes to [`TOPICS`] with the broadcaster's own sign-in (each costs 0).
@@ -34,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use castwright_core::goals::{MAX_LABEL, MAX_PLATFORM_GOAL_ID, PlatformGoal, PlatformGoalUpdate};
+use castwright_core::polls::{PollUpdate, Side};
 use castwright_core::stream_events::{
     Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, StreamEvent, User,
 };
@@ -80,7 +82,8 @@ const fn topic(name: &'static str, version: &'static str, cond: Cond) -> Topic {
 /// [`PlatformGoalUpdate`] (`channel.goal.*`, #279: goal state, not events). Not subscribed
 /// (#259): `channel.hype_train.progress` (one per contribution would flood the hit list;
 /// begin and end carry the level and total) and `stream.online`/`offline` (sessions follow
-/// the engine's own go-live).
+/// the engine's own go-live). The poll types (#443) need `channel:manage:polls`; a sign-in
+/// from before polls has them refused and the rest carry on.
 pub const TOPICS: &[Topic] = &[
     topic("channel.bits.use", "1", Cond::Broadcaster),
     topic("channel.subscribe", "1", Cond::Broadcaster),
@@ -105,7 +108,33 @@ pub const TOPICS: &[Topic] = &[
     topic("channel.goal.begin", "1", Cond::Broadcaster),
     topic("channel.goal.progress", "1", Cond::Broadcaster),
     topic("channel.goal.end", "1", Cond::Broadcaster),
+    topic("channel.poll.progress", "1", Cond::Broadcaster),
+    topic("channel.poll.end", "1", Cond::Broadcaster),
 ];
+
+/// Whether `t` is one of Twitch's poll types.
+fn is_poll_topic(t: &str) -> bool {
+    t.starts_with("channel.poll.")
+}
+
+/// A `channel.poll.progress` or `.end` notification as the poll's counts, in choice order
+/// (`votes` is every way of voting added up). `None` for other types. An end comes twice,
+/// `completed` or `terminated` and then `archived`, with the same counts: the second changes
+/// nothing.
+pub fn to_poll(sub_type: &str, e: &Value) -> Option<PollUpdate> {
+    let closed = match sub_type {
+        "channel.poll.progress" => false,
+        "channel.poll.end" => true,
+        _ => return None,
+    };
+    let id = text(&e["id"])?;
+    Some(PollUpdate {
+        platform: Side::Twitch,
+        platform_id: clip(&id, MAX_PLATFORM_ID),
+        counts: crate::twitch::poll_counts(e),
+        closed,
+    })
+}
 
 /// Whether `t` is one of Twitch's goal types.
 fn is_goal_topic(t: &str) -> bool {
@@ -521,6 +550,8 @@ pub type Sink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
 pub type RemovalSink = Arc<dyn Fn(Removal) + Send + Sync>;
 /// Where Twitch's goals go: the engine keeps them in the API (#279).
 pub type GoalSink = Arc<dyn Fn(PlatformGoalUpdate) + Send + Sync>;
+/// Where poll counts go: the engine adds them up in the API (#443).
+pub type PollSink = Arc<dyn Fn(PollUpdate) + Send + Sync>;
 
 /// Timings. The defaults are Twitch's; tests shorten them.
 #[derive(Debug, Clone)]
@@ -560,6 +591,7 @@ pub struct EventSub {
     sessions: Arc<watch::Sender<u64>>,
     removals: Arc<Mutex<Option<RemovalSink>>>,
     goals: Arc<Mutex<Option<GoalSink>>>,
+    polls: Arc<Mutex<Option<PollSink>>>,
 }
 
 impl Default for EventSub {
@@ -578,7 +610,13 @@ impl EventSub {
             sessions: Arc::new(watch::channel(0).0),
             removals: Arc::default(),
             goals: Arc::default(),
+            polls: Arc::default(),
         }
+    }
+
+    /// Where poll counts go, set before [`EventSub::spawn`]. Without one they're dropped.
+    pub fn on_polls(&self, sink: PollSink) {
+        *self.polls.lock().unwrap() = Some(sink);
     }
 
     /// Where Twitch's goals go, set before [`EventSub::spawn`]. Without one they're dropped
@@ -619,6 +657,7 @@ impl EventSub {
             sink,
             removals: self.removals.lock().unwrap().clone(),
             goals: self.goals.lock().unwrap().clone(),
+            polls: self.polls.lock().unwrap().clone(),
             status: self.status.clone(),
             sessions: self.sessions.clone(),
         });
@@ -632,6 +671,7 @@ struct Ctx {
     sink: Sink,
     removals: Option<RemovalSink>,
     goals: Option<GoalSink>,
+    polls: Option<PollSink>,
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
 }
@@ -806,6 +846,18 @@ fn handle(ctx: &Ctx, v: &Value) -> Then {
         "notification" => {
             let ty = meta["subscription_type"].as_str().unwrap_or_default();
             ctx.set(|s| s.events += 1);
+            if is_poll_topic(ty) {
+                match to_poll(ty, &v["payload"]["event"]) {
+                    Some(u) => {
+                        debug!(r#type = ty, "Twitch poll counts");
+                        if let Some(sink) = &ctx.polls {
+                            sink(u);
+                        }
+                    }
+                    None => debug!(r#type = ty, "Twitch poll not kept"),
+                }
+                return Then::Carry;
+            }
             if is_goal_topic(ty) {
                 match to_goal(ty, &v["payload"]["event"]) {
                     Some(u) => {
@@ -1269,11 +1321,13 @@ mod tests {
                             "amount": {"value": 1, "decimal_places": 2, "currency": "USD"}});
         let removal = json!({"target_user_id": "1", "message_id": "m"});
         let goal = json!({"id": "g", "type": "follow", "current_amount": 1, "target_amount": 2});
+        let poll = json!({"id": "p", "choices": [{"id": "a", "votes": 1}]});
         for t in TOPICS {
             assert!(
                 map(t.name, sample.clone()).is_some()
                     || to_removal(t.name, &removal).is_some()
-                    || to_goal(t.name, &goal).is_some(),
+                    || to_goal(t.name, &goal).is_some()
+                    || to_poll(t.name, &poll).is_some(),
                 "{}",
                 t.name
             );

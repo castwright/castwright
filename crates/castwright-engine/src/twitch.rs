@@ -8,6 +8,11 @@
 //! "sign in again" and list what's missing ([`Api::event_access`]), read from the token's
 //! granted scopes (`/oauth2/validate`) when connecting. Tokens are never logged.
 //!
+//! Polls (#443) need [`POLL_SCOPE`], a write scope, checked apart from the event scopes: a
+//! sign-in from before polls keeps reading events, and a poll says "re-authorize Twitch for
+//! polls" ([`Api::poll_access`]). Native polls need Affiliate or Partner; without, the poll
+//! counts chat votes instead ([`Api::native_polls`]).
+//!
 //! Signing in: `castwright-engine twitch-login <client-id>`, Twitch's device-code flow. The
 //! client is a "Public" application registered in the Twitch developer console, so there's no
 //! client secret to keep. Castwright prints a short code; whoever owns the channel enters it at
@@ -39,10 +44,15 @@ pub const EVENT_SCOPES: &[&str] = &[
     "user:read:chat",
 ];
 
+/// Run polls (#443): create and end them. Checked apart from [`EVENT_SCOPES`], so a sign-in
+/// without it still reads events.
+pub const POLL_SCOPE: &str = "channel:manage:polls";
+
 /// Everything the sign-in asks for, space-separated as Twitch wants it.
 fn scope_param() -> String {
     std::iter::once(STREAM_INFO_SCOPE)
         .chain(EVENT_SCOPES.iter().copied())
+        .chain(std::iter::once(POLL_SCOPE))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -217,6 +227,8 @@ pub struct Api {
     broadcaster: String,
     /// The channel's login name, from the same `users` read.
     login: String,
+    /// `affiliate`, `partner` or empty (neither), from the same `users` read.
+    broadcaster_type: String,
     /// What the token was granted, from `/oauth2/validate` (empty when that failed).
     scopes: Vec<String>,
     events: EventAccess,
@@ -267,6 +279,7 @@ impl Api {
             token,
             broadcaster: String::new(),
             login: String::new(),
+            broadcaster_type: String::new(),
             scopes: Vec::new(),
             events: EventAccess::Unknown("not checked yet".into()),
         };
@@ -276,6 +289,10 @@ impl Api {
             .ok_or("Twitch: the sign-in names no user")?
             .to_string();
         api.login = me["data"][0]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        api.broadcaster_type = me["data"][0]["broadcaster_type"]
             .as_str()
             .unwrap_or_default()
             .to_string();
@@ -336,6 +353,65 @@ impl Api {
     /// The signed-in channel's user id.
     pub fn broadcaster_id(&self) -> &str {
         &self.broadcaster
+    }
+
+    /// Whether this sign-in can run polls: `Err` says how to fix it. When the scope check
+    /// failed at connect, it's let through, and creating the poll answers.
+    pub fn poll_access(&self) -> Result<(), String> {
+        if self.scopes.is_empty() || self.scopes.iter().any(|s| s == POLL_SCOPE) {
+            Ok(())
+        } else {
+            Err("Twitch needs re-authorizing for polls: sign in to Twitch again".into())
+        }
+    }
+
+    /// Whether the channel can run Twitch's own polls: Affiliates and Partners only.
+    pub fn native_polls(&self) -> bool {
+        !self.broadcaster_type.is_empty()
+    }
+
+    /// `POST /helix/polls`: opens a poll, returns its id. The spec is already checked
+    /// against Twitch's limits.
+    pub fn create_poll(
+        &self,
+        title: &str,
+        choices: &[String],
+        duration_s: u32,
+    ) -> Result<String, String> {
+        let body = json!({
+            "broadcaster_id": self.broadcaster,
+            "title": title,
+            "choices": choices.iter().map(|c| json!({ "title": c })).collect::<Vec<_>>(),
+            "duration": duration_s,
+        });
+        let r = self
+            .agent
+            .post(format!("{}/polls", self.endpoints.helix))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .send_json(&body);
+        let v = read_status(r, "poll")?;
+        v["data"][0]["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "Twitch poll: the answer had no poll id".into())
+    }
+
+    /// `PATCH /helix/polls` with `TERMINATED`: ends poll `id` now and returns its counts, in
+    /// choice order. A poll that already ended is `Ok(None)`: its end event has the counts.
+    pub fn end_poll(&self, id: &str) -> Result<Option<Vec<u64>>, String> {
+        let body = json!({ "broadcaster_id": self.broadcaster, "id": id, "status": "TERMINATED" });
+        let r = self
+            .agent
+            .patch(format!("{}/polls", self.endpoints.helix))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .send_json(&body);
+        match read_status(r, "poll end") {
+            Ok(v) => Ok(Some(poll_counts(&v["data"][0]))),
+            Err(e) if e.contains("HTTP 400") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Creates one EventSub subscription (#217) with this sign-in's token.
@@ -597,6 +673,32 @@ fn agent() -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+/// A poll's (or a poll event's) vote counts, in choice order.
+pub fn poll_counts(poll: &Value) -> Vec<u64> {
+    poll["choices"]
+        .as_array()
+        .map(|c| c.iter().map(|c| c["votes"].as_u64().unwrap_or(0)).collect())
+        .unwrap_or_default()
+}
+
+/// [`read`], with the HTTP status in the error, so a caller can tell a 400 from a 403.
+fn read_status(
+    r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    what: &str,
+) -> Result<Value, String> {
+    let mut resp = r.map_err(|e| format!("Twitch {what}: {e}"))?;
+    let status = resp.status().as_u16();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    if (200..300).contains(&status) {
+        Ok(body)
+    } else {
+        Err(format!(
+            "Twitch {what}: HTTP {status}: {}",
+            api_error(&body, status)
+        ))
+    }
 }
 
 /// A response body as JSON (an empty body as `null`), or Twitch's own error message.
@@ -1097,9 +1199,15 @@ mod tests {
             assert!(p.split(' ').any(|x| x == *s), "{s}");
         }
         assert!(
-            !p.contains("manage:") || p.matches("manage:").count() == 1,
-            "only stream info writes: {p}"
+            p.split(' ').any(|x| x == POLL_SCOPE),
+            "polls ask for their own scope: {p}"
         );
+        assert_eq!(
+            p.matches("manage:").count(),
+            2,
+            "only stream info and polls write: {p}"
+        );
+        assert!(!EVENT_SCOPES.contains(&POLL_SCOPE), "events don't need it");
     }
 
     fn connected(base: &str) -> (Api, Option<Credentials>) {

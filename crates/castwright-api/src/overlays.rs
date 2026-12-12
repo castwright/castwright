@@ -359,6 +359,39 @@ pub const PAGES: &[Page] = &[
         ],
         html: include_str!("../ui/overlays/counters.html"),
     },
+    Page {
+        name: "poll",
+        title: "Poll",
+        description: "One poll on Twitch and YouTube at once (#443): the question, the combined \
+                      bars and the time left while it's open, then the result for a few \
+                      seconds. Start it from the desk (polls.start).",
+        options: &[
+            PageOption {
+                name: "split",
+                kind: OptionKind::Flag,
+                default: "off",
+                label: "Per-platform split",
+                help: "Each platform's count under each bar.",
+            },
+            PageOption {
+                name: "hold",
+                kind: OptionKind::Int { min: 0, max: 60 },
+                default: "10",
+                label: "Hold result",
+                help: "Seconds the result stays up after the poll ends.",
+            },
+            PageOption {
+                name: "numbers",
+                kind: OptionKind::Choice {
+                    choices: &["count", "percent", "both"],
+                },
+                default: "count",
+                label: "Numbers",
+                help: "Votes, a percentage of all votes, or both.",
+            },
+        ],
+        html: include_str!("../ui/overlays/poll.html"),
+    },
 ];
 
 /// The credits page's groups, as `?kinds=` names them ([`castwright_core::credits::Group`]).
@@ -446,6 +479,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "counters.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/counters.css"),
+    ),
+    (
+        "poll.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/poll.js"),
+    ),
+    (
+        "poll.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/poll.css"),
     ),
 ];
 
@@ -752,6 +795,29 @@ mod tests {
             assert!(js.contains(&format!("{p}: ")), "counters.js names {p}");
         }
         assert_eq!(keys::VIEWERS_TOTAL, "viewers.total");
+    }
+
+    #[test]
+    fn poll_options_are_checked_and_the_page_reads_what_the_engine_sends() {
+        let p = page("poll").unwrap();
+        assert!(p.check(&q(&[("split", "on"), ("hold", "0")])).is_ok());
+        assert!(p.check(&q(&[("hold", "61")])).is_err());
+        assert!(p.check(&q(&[("numbers", "both")])).is_ok());
+        assert!(p.check(&q(&[("numbers", "none")])).is_err());
+        let js = ASSETS.iter().find(|(n, _, _)| *n == "poll.js").unwrap().2;
+        // The `hello` key and the event name the API uses (see crate::polls).
+        assert!(js.contains("take(d.polls)") && js.contains("poll(d) {"));
+        for field in [
+            "ends_ms",
+            "ended_ms",
+            "counts",
+            "total",
+            "winners",
+            "platforms",
+        ] {
+            assert!(js.contains(field), "poll.js reads {field}");
+        }
+        assert!(!js.contains("innerHTML"), "text only, never markup");
     }
 
     #[test]

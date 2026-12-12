@@ -254,6 +254,44 @@ impl Api {
         }
     }
 
+    /// Opens a poll in live chat `chat` (`liveChatMessages.insert`, a `pollEvent`; #443).
+    /// Returns the poll message's id. Only the channel owner may, one poll per chat at a time.
+    pub fn insert_poll(
+        &self,
+        chat: &str,
+        question: &str,
+        options: &[String],
+    ) -> Result<String, String> {
+        let body = json!({
+            "snippet": {
+                "liveChatId": chat,
+                "type": "pollEvent",
+                "pollDetails": { "metadata": {
+                    "questionText": question,
+                    "options": options.iter().map(|o| json!({ "optionText": o })).collect::<Vec<_>>(),
+                }},
+            }
+        });
+        let v = self.post("liveChat/messages", &[("part", "snippet")], Some(body))?;
+        v["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "YouTube poll: the answer had no message id".into())
+    }
+
+    /// Closes poll message `id` (`liveChatMessages.transition`, `status=closed`) and returns
+    /// its final tally, in option order (empty when YouTube didn't include one).
+    pub fn close_poll(&self, id: &str) -> Result<Vec<u64>, String> {
+        let v = self.post(
+            "liveChat/messages/transition",
+            &[("id", id), ("status", "closed"), ("part", "snippet")],
+            None,
+        )?;
+        Ok(crate::youtube_chat::to_poll(&v)
+            .map(|p| p.counts)
+            .unwrap_or_default())
+    }
+
     /// Video `id`'s live viewers (`videos.list?part=liveStreamingDetails`, 1 unit).
     pub fn live_viewers(&self, id: &str) -> Result<LiveViewers, crate::youtube_chat::OpenError> {
         let l = self.get_checked("videos", &[("part", "liveStreamingDetails"), ("id", id)])?;

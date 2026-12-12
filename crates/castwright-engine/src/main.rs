@@ -710,6 +710,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     castwright_engine::youtube_counts::keep_viewers_total(&data);
     // Where the engine's own platform clients record stream events, once the API is up.
     let events_api: Arc<std::sync::OnceLock<castwright_api::Api>> = Arc::default();
+    // The first `[output.youtube]` destination's live chat reader, while live: YouTube polls
+    // (#443) go in its chat.
+    let youtube_chat: Arc<Mutex<Option<castwright_engine::youtube_chat::Reader>>> = Arc::default();
     #[cfg(media)]
     let live_control: Option<Arc<LiveControl>> = any_outputs.then(|| {
         Arc::new(LiveControl {
@@ -723,7 +726,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             platforms: platforms.clone(),
             generation: Arc::default(),
             events_api: events_api.clone(),
-            youtube_chat: Arc::default(),
+            youtube_chat: youtube_chat.clone(),
             youtube_counts: Arc::default(),
             data: data.clone(),
             mix: mix_control.clone(),
@@ -924,6 +927,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let events_platforms = platforms.clone();
     let counts_platforms = platforms.clone();
+    let poll_platforms = platforms.clone();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     // Plugins (#234): found and checked here, started by the plugin supervisor (#235) once
@@ -1003,6 +1007,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("plugins: {p}");
     }
     let _ = events_api.set(api.clone());
+    // Polls (#443): opened and closed on Twitch and YouTube from here; their counts come
+    // back through EventSub, the YouTube live chat reader and the relayed chat.
+    {
+        let chat = youtube_chat.clone();
+        api.set_poll_platforms(Arc::new(castwright_engine::polls::Backend::new(
+            poll_platforms,
+            Arc::new(move || chat.lock().unwrap().as_ref().and_then(|r| r.live_chat_id())),
+        )));
+    }
     let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
@@ -1031,6 +1044,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }));
         let goals = api.clone();
         client.on_goals(Arc::new(move |u| goals.platform_goals(u)));
+        let polls = api.clone();
+        client.on_polls(Arc::new(move |u| polls.poll_update(&u)));
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,
@@ -2418,6 +2433,7 @@ fn start_youtube_chat(
         .unwrap_or_default();
     // Bans and deleted messages (#256) take events off the overlays, like Twitch's (#259).
     let remover = api.clone();
+    let poller = api.clone();
     let options = Options {
         sign_ins: Some(sign_ins),
         removals: Some(Arc::new(
@@ -2430,6 +2446,10 @@ fn start_youtube_chat(
         )),
         // Super Chats sent while the engine was down (#257); the store counts each once.
         backfill: true,
+        // The open poll's tally (#443).
+        polls: Some(Arc::new(move |u: castwright_core::polls::PollUpdate| {
+            poller.poll_update(&u)
+        })),
     };
     let reader = Reader::spawn_with(
         broadcast.to_string(),
