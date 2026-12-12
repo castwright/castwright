@@ -393,7 +393,7 @@ mod tests {
 
         gst::init().unwrap();
         let desc = format!(
-            "audiotestsrc is-live=true samplesperbuffer=480 \
+            "audiotestsrc is-live=true samplesperbuffer=480 num-buffers=200 \
              ! audio/x-raw,format=F32LE,layout=interleaved,channels=2,rate=48000 \
              ! identity name={ELEMENT} silent=true ! audioresample ! {} \
              ! identity name=out silent=true ! fakesink sync=false",
@@ -421,13 +421,21 @@ mod tests {
             n
         };
         let (input, output) = (count(ELEMENT), count("out"));
+        // Count after EOS, so samples still in the resampler when the source
+        // stops are counted too: a slow runner read them as lost (#413).
         p.set_state(gst::State::Playing).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while input.load(Ordering::Relaxed) < 96_000 {
-            assert!(std::time::Instant::now() < deadline, "no audio flowed");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let bus = p.bus().unwrap();
+        let msg = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(20),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("no EOS within 20 s");
         p.set_state(gst::State::Null).unwrap();
+        assert!(
+            matches!(msg.view(), gst::MessageView::Eos(_)),
+            "pipeline error: {msg:?}"
+        );
         let (i, o) = (
             input.load(Ordering::Relaxed) as f64,
             output.load(Ordering::Relaxed) as f64,

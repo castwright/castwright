@@ -98,6 +98,17 @@ impl Watcher {
                     }) else {
                         continue;
                     };
+                    // A Mevo announces its status on mDNS: say what it last said, so a
+                    // camera that shuts itself down leaves some evidence (castwright#457).
+                    if let Some((status, heard)) = crate::camera_controls::mevo_last_heard(&host) {
+                        tracing::warn!(
+                            source = id.as_str(),
+                            camera = %status.instance,
+                            status = %status.summary(),
+                            "{}",
+                            last_status(id, &status, heard, Instant::now())
+                        );
+                    }
                     let flag = Arc::new(AtomicBool::new(true));
                     if let Some(old) = self.down.insert(id.clone(), flag.clone()) {
                         old.store(false, Ordering::Relaxed);
@@ -115,6 +126,20 @@ impl Watcher {
             }
         }
     }
+}
+
+/// "mevo-srt: the Mevo's last status: {…}, last announced 4m 2s before the drop; …".
+fn last_status(
+    id: &str,
+    status: &castwright_mevo::status::Status,
+    heard: Option<castwright_mevo::status::Heard>,
+    drop: Instant,
+) -> String {
+    let when = heard.map_or_else(
+        || "not heard since the engine started".to_string(),
+        |h| h.describe(drop),
+    );
+    format!("{id}: the Mevo's last status: {}, {when}", status.summary())
 }
 
 fn watch(id: &str, host: &str, still_down: &AtomicBool) {
@@ -158,6 +183,41 @@ fn watch(id: &str, host: &str, still_down: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mevo_drop_says_what_the_camera_last_announced() {
+        use castwright_mevo::status::{Heard, Status};
+        let txt = [
+            ("camera_charge", "100"),
+            ("power_status", "6"),
+            ("camera_state", "3"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let s = Status::from_txt("mevo-255GY", vec![], txt);
+        let drop = Instant::now() + Duration::from_secs(600);
+        let line = last_status("mevo-srt", &s, None, drop);
+        assert!(
+            line.starts_with("mevo-srt: the Mevo's last status: {"),
+            "{line}"
+        );
+        assert!(
+            line.contains("\"battery\":100") && line.contains("\"state\":3"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("not heard since the engine started"),
+            "{line}"
+        );
+        let h = Heard {
+            at: drop - Duration::from_secs(90),
+            left: None,
+        };
+        assert!(
+            last_status("mevo-srt", &s, Some(h), drop)
+                .ends_with("last announced 1m 30s before the drop; still on mDNS (no goodbye)")
+        );
+    }
 
     #[test]
     fn the_camera_host_comes_out_of_the_uri() {

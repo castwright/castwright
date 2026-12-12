@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-api"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-browser"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "castwright-core",
  "cef",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-compositor"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "ash",
  "libc",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-core"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "boon",
  "dirs",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-engine"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-media"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "ashpd",
  "castwright-compositor",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "castwright-mevo"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "castwright-core",
  "mdns-sd",

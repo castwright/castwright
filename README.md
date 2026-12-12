@@ -16,9 +16,11 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube (or any RTMP(S) platform) and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
-- **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart.
+- **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart. The log says when each one went down and how long it was out, and preflight warns when a live mic sends pure digital silence — a wireless transmitter that's off, say.
+- **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts.
+- **Auto scene switching.** Opt-in: the engine watches a camera for the scope arm swinging in or parking, follows window focus, and cuts scenes to match. No outside service, no screenshot round trip. Set-up is under [Ubuntu](#ubuntu).
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
-- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md) — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
+- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
 - **Themes you can share.** A theme is data — design tokens and a little CSS, never script — and the engine checks every one before it serves it. A `.cwtheme` package brings its own fonts and images along. See [themes/README.md](themes/README.md).
 - **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, call a plugin's action, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
@@ -43,13 +45,14 @@ We ran OBS and Castwright head to head on the bench, with the same scenes, the s
 
 | Path | What it is |
 |---|---|
-| [`crates/castwright-engine`](crates/castwright-engine) | The engine binary — the supervisor that keeps units running, platform readers (Twitch, YouTube, StreamElements, Streamlabs, the relay) and the CLI (`control-url`, `import-obs`, `set-stream-key`, the `*-login` commands) |
+| [`crates/castwright-engine`](crates/castwright-engine) | The engine binary — the supervisor that keeps units running, platform readers (Twitch, YouTube, StreamElements, Streamlabs, the relay) and the CLI (`control-url`, `import-obs`, `set-stream-key`, `auto-switch`, the `*-login` commands) |
 | [`crates/castwright-core`](crates/castwright-core) | The core model — scenes, sources, outputs, stream events, goals, themes and the config. No media, no network |
 | [`crates/castwright-media`](crates/castwright-media) | GStreamer pipelines for sources, the mixer and outputs, each wrapped as a supervised unit |
 | [`crates/castwright-compositor`](crates/castwright-compositor) | The wgpu program compositor — every layer of the program in one render pass |
 | [`crates/castwright-browser`](crates/castwright-browser) | The browser-source helper: renders pages off screen into shared memory, in its own process |
 | [`crates/castwright-api`](crates/castwright-api) | The HTTP/WebSocket control API, obs-websocket shim and overlay pages |
-| [`crates/castwright-relay`](crates/castwright-relay) | A small public webhook relay for Ko-fi and Buy Me a Coffee — published as `ghcr.io/castwright/castwright-relay` |
+| [`crates/castwright-mevo`](crates/castwright-mevo) | A Mevo camera's control channel and mDNS status, plus the `mevo-ctl` tool |
+| [`crates/castwright-relay`](crates/castwright-relay) | A small public webhook relay for Ko-fi, Buy Me a Coffee and Patreon — published as `ghcr.io/castwright/castwright-relay` |
 | [`crates/castwright-plugin-fake`](crates/castwright-plugin-fake) | A fake engine that runs the plugin API conformance suite against a plugin, for a plugin's own CI — its own `castwright-plugin-fake-v*` release |
 | [`examples/plugins/echo`](examples/plugins/echo) | The reference plugin: publishes test chat and answers an `echo` action |
 | [`streamdeck/`](streamdeck/) | The Stream Deck plugin (TypeScript) |
@@ -64,7 +67,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 - [Signing in to YouTube](docs/youtube-sign-in.md)
 - [StreamElements tips](docs/streamelements.md)
 - [Streamlabs tips](docs/streamlabs.md)
-- [Ko-fi and Buy Me a Coffee tips through castwright-relay](docs/relay.md)
+- [Ko-fi, Buy Me a Coffee and Patreon through castwright-relay](docs/relay.md)
 - [Themes](themes/README.md)
 - [Stream Deck plugin](streamdeck/README.md)
 - [OBS vs Castwright on the bench](docs/benchmarks/obs-vs-castwright.md) — the A/B run: method, numbers and how to rerun it
