@@ -248,9 +248,13 @@ mod tests {
     fn test_pattern_goes_live_at_its_frame_rate() {
         let mut u = PipelineUnit::new(BARS, Duration::from_secs(2));
         u.start().unwrap();
-        sleep(Duration::from_millis(600));
-        let _ = u.health();
-        sleep(Duration::from_millis(1000));
+        // Wait until it's live and measuring, then read one steady 2 s window:
+        // fixed sleeps from start read a warm-up window on a slow runner.
+        assert!(matches!(
+            wait_live(&mut u),
+            UnitHealth::Live { fps: Some(_) }
+        ));
+        sleep(Duration::from_millis(2000));
         match u.health() {
             UnitHealth::Live { fps: Some(f) } => assert!((25.0..=35.0).contains(&f), "fps {f}"),
             h => panic!("expected live, got {h:?}"),
