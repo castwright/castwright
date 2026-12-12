@@ -75,6 +75,8 @@ The report keeps the short-round table as it was and adds a long-run section: pe
 | `MEVO_SCENE`, `BROWSER_SCENE` | `overhead-camera` | The scene the program holds for each fault |
 | `REPEATS` | 1 | Decode as it arrives to count repeated frames |
 | `KEEP_VIDEO` | 0 | Keep the received video (10-minute files in the long test) |
+| `NATIVE_OVERLAYS` | 0 | 1 swaps the scene's alert browsers (StreamElements, Twitch's alert box) for Castwright's own alert and poll pages, on the test engine's port and token |
+| `CHAT_LOAD` | 0 | 1 runs `chatload.py` through each round: duplexchat's test burst every 15 s (both apps), and for Castwright a test stream event every 5 s, every kind in turn, plus a poll start every 10 minutes (refused, platforms are off). Nothing reaches a platform |
 | `AITUM_DELAY` | 3 | Seconds between OBS's main stream and its Aitum output |
 
 ### What it costs
