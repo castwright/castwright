@@ -56,9 +56,14 @@ fn at_most_canvas(mut spec: EncoderSpec, canvas: (u32, u32, u32)) -> EncoderSpec
 /// 720p frame (1.4 MB). So it held one frame, not two, and two frames arriving together (the
 /// feeder catching up after a late render) dropped the first: 10–16 single frames per five
 /// minutes of stream, with the encoder idle (castwright/castwright#406).
+///
+/// Four frames each, not two: a 3 h soak on the bench lost every one of its 15 frames here,
+/// a frame or two at a time when the encoder took a beat longer, and a repeated frame from
+/// the feeder (two arriving together) needs the room too. Four frames are 133 ms at 30 fps,
+/// and they only fill while the encoder is behind; the VA ring has 12 (castwright/castwright#451).
 fn program_video() -> &'static str {
-    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=2 max-bytes=0 \
-     leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=2 leaky=downstream"
+    "appsrc name=cw-video is-live=true format=time do-timestamp=false max-buffers=4 max-bytes=0 \
+     leaky-type=downstream block=false ! queue name=cw-video-q max-size-buffers=4 leaky=downstream"
 }
 
 /// Frames skipped because an encoder fell behind, as OBS counts "encoding lag": the frames
@@ -306,6 +311,34 @@ fn spawn_feeder(
 /// a video keyframe, drops audio from before it, and shifts timestamps so the file starts at 0.
 type Feeder = (Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>);
 
+/// Repeats at most this many frames to close a hole. Past that the program really stalled,
+/// and a burst of copies would only fill the encoder's queue.
+const MAX_FILL: i64 = 8;
+
+/// Where a frame drawn at `raw` frame periods past the first goes on the encode's grid, given
+/// the `last` slot filled: `(slot, first slot to fill)`, the frame repeated from the second up
+/// to the first. `None` when the slot is taken (faster than the encode, or out of order).
+///
+/// A frame that's late by less than a period still takes the slot after `last`: rounding it
+/// to the next one would leave its own slot empty and push the next on-time frame out as a
+/// repeat. On a loaded bench the render thread wakes 17 ms+ late now and then, and each of
+/// those cost a frame (castwright/castwright#451).
+fn place(raw: f64, last: Option<i64>) -> Option<(i64, i64)> {
+    let nearest = (raw + 0.5).floor() as i64;
+    let Some(last) = last else {
+        return Some((nearest, nearest));
+    };
+    let slot = if nearest > last + 1 && raw < (last + 2) as f64 {
+        last + 1
+    } else {
+        nearest
+    };
+    if slot <= last {
+        return None;
+    }
+    Some((slot, (last + 1).max(slot - MAX_FILL)))
+}
+
 /// Push the program from `feed` into an encoder's `appsrc` as frames arrive, at most `fps` a
 /// second (an encode never runs faster than it needs: frames past that are only repeats).
 fn spawn_program_feeder(
@@ -332,15 +365,15 @@ fn spawn_program_feeder(
             ) = (0, None, None, None);
             let mut origin: Option<gst::ClockTime> = None;
             let debug = std::env::var_os("CW_DEBUG_PUSHER").is_some();
-            let (mut got, mut missed, mut paced, mut pushed, mut window) =
-                (0u64, 0u64, 0u64, 0u64, Instant::now());
+            let (mut got, mut missed, mut paced, mut pushed, mut filled, mut window) =
+                (0u64, 0u64, 0u64, 0u64, 0u64, Instant::now());
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                 if debug && window.elapsed() >= Duration::from_secs(3) {
                     eprintln!(
-                        "encode feed: {got} frames, {missed} missed, {paced} over the rate, {pushed} pushed in {:?}",
+                        "encode feed: {got} frames, {missed} missed, {paced} over the rate, {pushed} pushed ({filled} repeats) in {:?}",
                         window.elapsed()
                     );
-                    (got, missed, paced, pushed, window) = (0, 0, 0, 0, Instant::now());
+                    (got, missed, paced, pushed, filled, window) = (0, 0, 0, 0, 0, Instant::now());
                 }
                 let Some((n, sample)) = feed.next_after(seen, Duration::from_millis(250)) else {
                     continue;
@@ -348,36 +381,59 @@ fn spawn_program_feeder(
                 got += 1;
                 missed += n.saturating_sub(seen + 1);
                 seen = n;
-                let (Some(mut buf), Some(c)) = (sample.buffer_owned(), sample.caps_owned()) else {
+                let (Some(buf), Some(c)) = (sample.buffer_owned(), sample.caps_owned()) else {
                     continue;
                 };
                 let Some(at) = buf.pts() else { continue };
                 let origin = *origin.get_or_insert(at);
-                let slot = ((at.nseconds() as f64 - origin.nseconds() as f64) / period + 0.5)
-                    .floor() as i64;
-                if last.is_some_and(|l| slot <= l) {
+                let raw = (at.nseconds() as f64 - origin.nseconds() as f64) / period;
+                let Some((slot, fill_from)) = place(raw, last) else {
                     paced += 1;
                     continue; // faster than the encode's rate, or out of order
-                }
+                };
                 if shift.is_none() {
                     let Some(now) = src.current_running_time() else {
                         continue; // not running yet
                     };
-                    shift = Some(i128::from(now.nseconds()) - i128::from(at.nseconds()));
+                    // The first frame pushed goes out at this pipeline's running time now.
+                    shift = Some(
+                        i128::from(now.nseconds())
+                            - i128::from(origin.nseconds())
+                            - (slot as f64 * period).round() as i128,
+                    );
                 }
-                let pts = i128::from(at.nseconds()) + shift.unwrap_or(0);
-                buf.make_mut()
-                    .set_pts(gst::ClockTime::from_nseconds(pts.max(0) as u64));
+                // Every frame goes out on the encode's grid, so the stream's timestamps never
+                // carry the render thread's wake-up jitter.
+                let grid = |s: i64| {
+                    let t = i128::from(origin.nseconds())
+                        + (s as f64 * period).round() as i128
+                        + shift.unwrap_or(0);
+                    gst::ClockTime::from_nseconds(t.max(0) as u64)
+                };
                 if caps.as_ref() != Some(&c) {
                     src.set_caps(Some(&c));
                     caps = Some(c);
                 }
                 last = Some(slot);
-                pushed += 1;
-                if src.push_buffer(buf).is_err() {
+                // Slots no frame landed in get this one again: a repeated frame is invisible, a
+                // missing one is a hole in the stream (castwright/castwright#451).
+                let mut stopping = false;
+                for s in fill_from..=slot {
+                    let mut out = if s == slot { buf.clone() } else { buf.copy() };
+                    out.make_mut().set_pts(grid(s));
+                    pushed += 1;
+                    if s != slot {
+                        filled += 1;
+                    }
+                    if src.push_buffer(out).is_err() {
+                        stopping = true;
+                        break;
+                    }
+                    lag.push();
+                }
+                if stopping {
                     break; // the pipeline is stopping
                 }
-                lag.push();
             }
         })
         .map_err(|e| format!("encoder feed thread: {e}"))?;
@@ -1178,6 +1234,65 @@ mod tests {
         gst::Buffer::from_slice(vec![kind, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x17])
     }
 
+    /// Run frames drawn at `raws` (in frame periods) through `place`: the slot each lands in
+    /// and every slot that went out, repeats included.
+    fn run(raws: &[f64]) -> (Vec<Option<i64>>, Vec<i64>) {
+        let (mut last, mut landed, mut out) = (None, Vec::new(), Vec::new());
+        for &r in raws {
+            match place(r, last) {
+                Some((slot, from)) => {
+                    out.extend(from..=slot);
+                    last = Some(slot);
+                    landed.push(Some(slot));
+                }
+                None => landed.push(None),
+            }
+        }
+        (landed, out)
+    }
+
+    #[test]
+    fn a_late_wake_up_keeps_its_own_slot_and_costs_no_frame() {
+        // Frame 3 drawn 20 ms late at 30 fps (0.6 of a period): it used to round to slot 4,
+        // the on-time frame 4 was dropped as a repeat and slot 3 went out empty (#451).
+        let (landed, out) = run(&[0.0, 1.0, 2.0, 3.6, 4.0, 5.0]);
+        assert_eq!(landed, [0, 1, 2, 3, 4, 5].map(Some));
+        assert_eq!(out, (0..=5).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_frame_never_drawn_is_filled_with_the_next_one() {
+        let (landed, out) = run(&[0.0, 1.0, 3.0, 4.0]);
+        assert_eq!(landed, [Some(0), Some(1), Some(3), Some(4)]);
+        assert_eq!(
+            out,
+            (0..=4).collect::<Vec<_>>(),
+            "slot 2 goes out as a repeat"
+        );
+    }
+
+    #[test]
+    fn a_frame_just_early_for_its_slot_still_leaves_no_hole() {
+        let (landed, out) = run(&[0.0, 1.0, 2.98, 4.0]);
+        assert_eq!(landed, [Some(0), Some(1), Some(2), Some(4)]);
+        assert_eq!(out, (0..=4).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frames_faster_than_the_encode_are_paced_out() {
+        // A 60 fps canvas into a 30 fps encode: every other frame.
+        let (landed, out) = run(&[0.0, 0.5, 1.0, 1.5, 2.0]);
+        assert_eq!(landed, [Some(0), Some(1), None, Some(2), None]);
+        assert_eq!(out, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_long_stall_repeats_only_a_few_frames() {
+        let (_, out) = run(&[0.0, 1.0, 31.0]);
+        assert_eq!(out.len(), 2 + MAX_FILL as usize + 1);
+        assert_eq!(out.last(), Some(&31));
+    }
+
     #[test]
     fn the_hub_numbers_video_tags_and_a_full_channel_shows_as_a_gap() {
         gst::init().unwrap();
@@ -1296,8 +1411,12 @@ mod tests {
         // appsrc's default byte cap (200 kB) is under one frame: without this it holds one
         // frame, and two arriving together drop one (#406).
         assert!(
-            d.contains("max-buffers=2 max-bytes=0"),
-            "the encode's appsrc holds two whole frames: {d}"
+            d.contains("max-buffers=4 max-bytes=0"),
+            "the encode's appsrc holds four whole frames: {d}"
+        );
+        assert!(
+            d.contains("cw-video-q max-size-buffers=4"),
+            "and so does its queue (#451): {d}"
         );
         assert!(!d.contains("vapostproc"), "no scaling in the encoder: {d}");
         assert!(
