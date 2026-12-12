@@ -170,9 +170,118 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
     all
 }
 
+/// A USB device as sysfs names it: `idVendor` and `product`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub vendor: String,
+    pub product: String,
+}
+
+/// What's on USB now, from sysfs. Empty off Linux.
+pub fn usb_devices() -> Vec<UsbDevice> {
+    let Ok(dir) = std::fs::read_dir("/sys/bus/usb/devices") else {
+        return Vec::new();
+    };
+    let read = |p: std::path::PathBuf| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            Some(UsbDevice {
+                vendor: read(e.path().join("idVendor"))?,
+                product: read(e.path().join("product")).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Why a `pipewire-audio` input won't open, read from the system now: `None` when its node is
+/// there (the failure is something else) or PipeWire can't be asked (castwright#466).
+pub fn missing_input(node: &str) -> Option<String> {
+    let dump = pw_dump()?;
+    let inputs: Vec<String> = from_dump(&dump)
+        .into_iter()
+        .filter(|d| d.kind == DeviceKind::Input)
+        .map(|d| d.node)
+        .collect();
+    explain_missing(node, &inputs, &usb_devices())
+}
+
+/// The DJI Mic's USB receiver (`2ca3:4011`, "Wireless Mic Rx"). When its transmitter dies it
+/// stays on USB but drops its audio input, until its button is held for 5 s with the TX on
+/// again (seen on the bench, 2026-12-11).
+fn dji_receiver(node: &str) -> bool {
+    node.contains("DJI") && node.contains("Wireless_Mic_Rx")
+}
+
+/// [`missing_input`] for a given list of PipeWire inputs and USB devices.
+pub fn explain_missing(node: &str, inputs: &[String], usb: &[UsbDevice]) -> Option<String> {
+    if crate::audio_target(node) != crate::AudioTarget::Input(node)
+        || inputs.iter().any(|i| i == node)
+    {
+        return None;
+    }
+    if dji_receiver(node) {
+        let plugged = usb
+            .iter()
+            .any(|d| d.vendor == "2ca3" && d.product.contains("Mic Rx"));
+        return Some(if plugged {
+            "the DJI receiver is plugged in but has no audio input: it lost its transmitter. \
+             Once the TX is on, hold the receiver's button for 5 s"
+                .into()
+        } else {
+            "the DJI receiver isn't plugged in".into()
+        });
+    }
+    Some(format!(
+        "its input isn't there ({node}): the device is unplugged, or not offering audio right now"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_input_says_why() {
+        let dji =
+            "alsa_input.usb-DJI_Technology_Co.__Ltd._Wireless_Mic_Rx_XSP12345678B-01.analog-stereo";
+        let rx = UsbDevice {
+            vendor: "2ca3".into(),
+            product: "Wireless Mic Rx".into(),
+        };
+        let hub = UsbDevice {
+            vendor: "1d6b".into(),
+            product: "xHCI Host Controller".into(),
+        };
+        assert_eq!(
+            explain_missing(dji, &[dji.into()], std::slice::from_ref(&rx)),
+            None,
+            "it's there"
+        );
+        let lost = explain_missing(dji, &[], &[hub.clone(), rx]).unwrap();
+        assert!(
+            lost.contains("lost its transmitter") && lost.contains("5 s"),
+            "{lost}"
+        );
+        assert_eq!(
+            explain_missing(dji, &[], std::slice::from_ref(&hub)).unwrap(),
+            "the DJI receiver isn't plugged in"
+        );
+        let other = explain_missing("alsa_input.usb-Shure_MV7", &[], &[hub]).unwrap();
+        assert!(
+            other.starts_with("its input isn't there (alsa_input.usb-Shure_MV7)"),
+            "{other}"
+        );
+        assert_eq!(
+            explain_missing("alsa_output.x.monitor", &[], &[]),
+            None,
+            "outputs aren't inputs"
+        );
+        assert_eq!(explain_missing(DEFAULT_MONITOR_NAMES[0], &[], &[]), None);
+    }
     use serde_json::json;
 
     fn node(class: &str, name: &str, desc: &str) -> Value {

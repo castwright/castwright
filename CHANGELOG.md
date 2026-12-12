@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.49](https://github.com/castwright/castwright/compare/v0.1.48...v0.1.49) (2026-12-12)
+
+
+### Features
+
+* **engine:** say why a PipeWire audio input won't open when its device is gone ([ace7d00](https://github.com/castwright/castwright/commit/ace7d00b296572940c69b397208a67f609a350c4))
+* **engine:** say why a PipeWire audio input won't open when its device is gone ([#466](https://github.com/castwright/castwright/issues/466)) ([e72c869](https://github.com/castwright/castwright/commit/e72c869fb21c248c8ac342f2eecfeb7f74c7ce64))
+
 ## [0.1.48](https://github.com/castwright/castwright/compare/v0.1.47...v0.1.48) (2026-12-12)
 
 

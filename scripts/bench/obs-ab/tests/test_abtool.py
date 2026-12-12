@@ -130,6 +130,44 @@ class PrepCw(unittest.TestCase):
         cfg = tomllib.load(open(self.dst, "rb"))
         self.assertEqual([o["id"] for o in cfg["output"]], ["ab"])
 
+    def test_native_overlays_replace_the_alert_browsers(self):
+        src = os.path.join(self.tmp, "src.toml")
+        alert = ('[[source]]\nid = "{0}"\nname = "{0}"\nkind = "browser"\n'
+                 'url = "https://alerts.example.invalid/{0}"\nwidth = 1920\nheight = 1080\n\n')
+        item = ('[[scene.items]]\nsource = "{0}"\n\n[scene.items.transform]\nx = 1383.0\n'
+                'y = 624.0\nwidth = 513.1\nheight = 431.9\n\n[scene.items.crop]\nleft = 0\n'
+                'top = 0\nright = 1187\nbottom = 463\n\n')
+        cam = '[[source]]\nid = "cam"\nname = "Cam"\nkind = "srt"\nurl = "srt://127.0.0.1:9000"\n\n'
+        scene = ('[[scene]]\nid = "{0}"\nname = "{0}"\n\n[[scene.items]]\nsource = "cam"\n\n'
+                 + "".join(item.format(a) for a in abtool.ALERT_BROWSERS)
+                 + '[[scene.items]]\nsource = "cam"\n\n')
+        open(src, "w").write('[canvas]\nwidth = 1920\n\n' + cam
+                             + "".join(alert.format(a) for a in abtool.ALERT_BROWSERS)
+                             + '[[encoder]]\nid = "main"\nfps = 60\n\n'
+                             + scene.format("one") + scene.format("two"))
+        os.environ["CW_AB_API_TOKEN"] = "tok123"
+        try:
+            abtool.prep_cw(src, self.dst, "rtmp://127.0.0.1:19350/ab", overlays=4496)
+        finally:
+            del os.environ["CW_AB_API_TOKEN"]
+        cfg = tomllib.load(open(self.dst, "rb"))
+        ids = [s["id"] for s in cfg["source"]]
+        self.assertEqual(ids, ["cam", "cw-alerts", "cw-poll"])
+        urls = {s["id"]: s["url"] for s in cfg["source"]}
+        self.assertEqual(urls["cw-alerts"], "http://127.0.0.1:4496/overlays/alerts?token=tok123&text=on")
+        self.assertEqual(urls["cw-poll"], "http://127.0.0.1:4496/overlays/poll?token=tok123")
+        for sc in cfg["scene"]:
+            items = sc["items"]
+            self.assertEqual([i["source"] for i in items], ["cam", "cw-alerts", "cw-poll", "cam"])
+            self.assertNotIn("crop", items[1])
+            self.assertEqual(items[1]["transform"]["width"], 1920.0)
+        self.assertEqual(abtool.check_cw(self.dst, {19350}), [])
+
+    def test_native_overlays_need_the_token(self):
+        with self.assertRaises(SystemExit):
+            abtool.prep_cw(os.path.join(FIX, "bench.toml"), self.dst, "rtmp://127.0.0.1:19350/ab",
+                           overlays=4496)
+
     def test_check_refuses_anything_else(self):
         open(self.dst, "w").write('[[output]]\nid = "x"\nkind = "rtmp"\nurl = "rtmp://live.example.invalid/app"\n'
                                   '[relay]\nurl = "wss://r.example.invalid"\n')
