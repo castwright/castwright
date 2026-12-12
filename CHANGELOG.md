@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.47](https://github.com/castwright/castwright/compare/v0.1.46...v0.1.47) (2026-12-12)
+
+
+### Features
+
+* **engine:** polls on Twitch and YouTube at once, one combined result ([#443](https://github.com/castwright/castwright/issues/443)) ([845a382](https://github.com/castwright/castwright/commit/845a38277c95d33b1794d10d6cf177e2208696db))
+
 ## [0.1.46](https://github.com/castwright/castwright/compare/v0.1.45...v0.1.46) (2026-12-12)
 
 
