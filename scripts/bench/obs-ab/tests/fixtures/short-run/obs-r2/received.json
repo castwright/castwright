@@ -1,0 +1,15 @@
+{
+ "file": "received-2.flv",
+ "frames": 1800,
+ "seconds": 59.97,
+ "avg_fps": 30.0,
+ "worst_3s_fps": 30.0,
+ "gaps_over_1_5x": 1,
+ "longest_gap_ms": 36.0,
+ "repeats_by_scene_pct": {
+  "overhead-camera": 0.0,
+  "ending": 90.1
+ },
+ "camera_repeats_pct": 0.12,
+ "repeated_frames_pct": 45.0
+}

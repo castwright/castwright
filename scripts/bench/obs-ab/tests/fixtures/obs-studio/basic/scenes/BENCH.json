@@ -1,0 +1,7 @@
+{"name": "BENCH", "current_scene": "Starting Soon", "scene_order": [{"name": "Starting Soon"}, {"name": "Overhead Camera"}],
+ "sources": [
+  {"id": "scene", "name": "Starting Soon", "settings": {"items": []}},
+  {"id": "scene", "name": "Overhead Camera", "settings": {"items": [{"name": "Mevo"}, {"name": "Chat"}]}},
+  {"id": "ffmpeg_source", "name": "Mevo", "settings": {"input": "udp://127.0.0.1:4202?overrun_nonfatal=1", "is_local_file": false}},
+  {"id": "browser_source", "name": "Chat", "settings": {"url": "https://overlay.example.invalid/chat?token=FAKE-OVERLAY-TOKEN"}}
+ ]}

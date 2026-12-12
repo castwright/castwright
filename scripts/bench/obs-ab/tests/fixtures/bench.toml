@@ -1,0 +1,56 @@
+# A trimmed bench.toml for the A/B harness tests. Keys are references, never values.
+
+[canvas]
+width = 1920
+height = 1080
+fps = 30
+
+[[source]]
+id = "mevo"
+name = "Mevo"
+kind = "srt"
+uri = "srt://192.168.7.33:4201"
+latency_ms = 150
+
+[[source]]
+id = "chat"
+name = "Chat"
+kind = "browser"
+url = "https://overlay.example.invalid/chat"
+
+[[encoder]]
+id = "main"
+kind = "h264"
+width = 1280
+height = 720
+fps = 60
+bitrate_kbps = 4500
+
+[[output]]
+id = "twitch"
+name = "Twitch"
+encoder = "main"
+kind = "rtmp"
+url = "rtmp://live.twitch.tv/app"
+stream_key_ref = "keyring:twitch"
+
+[[output]]
+id = "youtube"
+name = "YouTube"
+encoder = "main"
+kind = "rtmp"
+url = "rtmp://a.rtmp.youtube.com/live2"
+stream_key_ref = "keyring:youtube"
+
+[output.youtube]
+privacy = "public"
+
+[relay]
+url = "wss://relay.example.invalid"
+
+[auto_switch]
+enabled = true
+
+[[scene]]
+id = "overhead-camera"
+name = "Overhead Camera"

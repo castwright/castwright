@@ -1,0 +1,19 @@
+{
+ "profiles": [
+  {
+   "name": "Bench",
+   "outputs": [
+    {
+     "name": "YouTube",
+     "enabled": true,
+     "stream_server": "rtmp://a.rtmp.youtube.com/live2",
+     "stream_key": "abcd-efgh-ijkl-mnop-FAKE-YOUTUBE-KEY",
+     "video_encoder": "",
+     "audio_encoder": "ffmpeg_aac",
+     "audio_bitrate": 128,
+     "audio_track": 0
+    }
+   ]
+  }
+ ]
+}
