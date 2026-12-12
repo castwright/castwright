@@ -9,6 +9,7 @@ pub mod camera_controls;
 pub mod data_feed;
 pub mod dropouts;
 pub mod eventsub;
+pub mod missing_audio;
 pub mod obs_import;
 pub mod obs_password;
 pub mod plugin_supervisor;
