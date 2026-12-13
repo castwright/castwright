@@ -790,6 +790,18 @@ fn link(
             release_tee(Some(&q));
             return Err(e.to_string());
         }
+        // The tee forwards serialized queries (allocation, drain) down every branch and waits
+        // for each answer. A bus's aggregator holds those until its own thread gets to them,
+        // so one slow or stopping bus would stall the strip, and Program with it. A send
+        // answers them itself: it carries plain system-memory audio, nothing to negotiate.
+        tee_pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+            match info.query().map(|q| q.type_()) {
+                Some(gst::QueryType::Allocation | gst::QueryType::Drain) => {
+                    gst::PadProbeReturn::Drop
+                }
+                _ => gst::PadProbeReturn::Ok,
+            }
+        });
         (Some(q), src)
     } else {
         (None, tee_pad.clone())
