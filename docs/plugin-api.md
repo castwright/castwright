@@ -239,7 +239,7 @@ read them. They stay in the keyring.
 | Scope | WebSocket methods |
 |---|---|
 | none: a plugin token | `plugin.hello` |
-| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still` |
+| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still` |
 | `data:read` | `data.get`, `data.watch` |
 | `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
@@ -267,7 +267,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 |---|---|
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
-| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still` |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still` |
 | `data:read` | `GET /data`, `GET /data/{key}` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |

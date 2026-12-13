@@ -2344,6 +2344,9 @@ fn mixer_unit(
             if let Some(d) = c.ducking {
                 self.0.set_ducking(source, d)?;
             }
+            if c.filters.is_some() || c.filters_off.is_some() {
+                self.0.set_filters(source, c.filters, c.filters_off)?;
+            }
             self.0.set(source, c.volume, c.mute, c.offset_ms)?;
             for (bus, point) in sends {
                 self.0.set_send(source, &bus, point)?;
@@ -2384,6 +2387,9 @@ fn mixer_unit(
             sends: s.strip.sends,
             ducking: s.strip.ducking,
             ducked_db: (s.ducked_db * 10.0).round() / 10.0,
+            filters: s.strip.filters,
+            filters_off: s.strip.filters_off,
+            filters_dropped: s.filters_dropped,
         }
     }
 
@@ -2477,6 +2483,12 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
             }
             if let Some(d) = config.audio.ducking.get(&s.id) {
                 strip = strip.with_ducking(d.clone());
+            }
+            if let Some(f) = config.audio.filters.get(&s.id) {
+                strip = strip.with_filters(f.clone());
+            }
+            if let Some(f) = config.audio.filters_off.get(&s.id) {
+                strip.filters_off = f.clone();
             }
             strip
         })
