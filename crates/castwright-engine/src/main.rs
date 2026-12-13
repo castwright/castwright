@@ -1633,6 +1633,25 @@ async fn follow_program(
             .into_iter()
             .map(|(id, on)| (id.as_str().to_string(), on))
             .collect();
+        // Pages that ask to reload when their scene goes on program (#474): the off → on edge
+        // against the last tick, never the 5 s resend. The page is told it's active first.
+        let reload: Vec<String> = {
+            let before: Vec<(castwright_core::model::Id, bool)> = sent
+                .iter()
+                .map(|(id, on)| (castwright_core::model::Id::new(id), *on))
+                .collect();
+            let now_ids: Vec<(castwright_core::model::Id, bool)> = pages
+                .iter()
+                .map(|(id, on)| (castwright_core::model::Id::new(id), *on))
+                .collect();
+            let b: Vec<_> = before.iter().map(|(id, on)| (id, *on)).collect();
+            let n: Vec<_> = now_ids.iter().map(|(id, on)| (id, *on)).collect();
+            config
+                .browser_reloads(&b, &n)
+                .into_iter()
+                .map(|id| id.as_str().to_string())
+                .collect()
+        };
         let full = now.duration_since(last_full) >= RESEND;
         for (i, (id, on)) in pages.iter().enumerate() {
             let changed = sent.get(i).is_none_or(|(s, o)| s != id || o != on);
@@ -1641,6 +1660,14 @@ async fn follow_program(
                     if let Err(e) = host.set_active(id, *on) {
                         tracing::debug!(page = %id, "set_active: {e}");
                     }
+                }
+            }
+        }
+        for id in &reload {
+            tracing::info!(page = %id, "reloading: its scene went on program");
+            for host in &hosts {
+                if let Err(e) = host.reload(id) {
+                    tracing::debug!(page = %id, "reload: {e}");
                 }
             }
         }

@@ -6,6 +6,7 @@
 //! ```json
 //! {"op":"open","id":"alerts","url":"https://…","width":1920,"height":1080,"fps":30,"shm":"/dev/shm/…"}
 //! {"op":"active","id":"alerts","active":false}
+//! {"op":"reload","id":"alerts"}
 //! {"op":"close","id":"alerts"}
 //! ```
 //!
@@ -62,6 +63,11 @@ enum Command {
     Active {
         id: String,
         active: bool,
+    },
+    /// Reload the page (castwright/castwright#474): for a source with `reload_when_active`,
+    /// when a scene showing it goes on program.
+    Reload {
+        id: String,
     },
     Close {
         id: String,
@@ -639,6 +645,12 @@ fn main() -> ExitCode {
                     if let Some(v) = views.get_mut(&id) {
                         v.set_active(active);
                         debug(|| format!("view {id} active={active}"));
+                    }
+                }
+                Ok(Command::Reload { id }) => {
+                    if let Some(v) = views.get(&id) {
+                        v.browser.reload_ignore_cache();
+                        debug(|| format!("view {id} reloaded"));
                     }
                 }
                 Ok(Command::Close { id }) => {

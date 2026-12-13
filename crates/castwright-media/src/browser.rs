@@ -241,6 +241,15 @@ impl BrowserHost {
         self.send(&serde_json::json!({ "op": "active", "id": id, "active": active }))
     }
 
+    /// Reload a page, as a browser's reload does: its scripts start again from the top. A
+    /// no-op while the helper isn't running, or for a page this helper doesn't have.
+    pub fn reload(&self, id: &str) -> Result<(), String> {
+        if !self.alive() {
+            return Ok(());
+        }
+        self.send(&serde_json::json!({ "op": "reload", "id": id }))
+    }
+
     /// Whether the helper process is still running.
     pub fn alive(&self) -> bool {
         let mut guard = self.child.lock().unwrap();

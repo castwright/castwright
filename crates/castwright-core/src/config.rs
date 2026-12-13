@@ -498,6 +498,35 @@ impl Config {
             .collect()
     }
 
+    /// The browser pages to reload now (castwright/castwright#474): sources with
+    /// `reload_when_active` that are on program in `now` and were off in `before`, both as
+    /// [`Config::browser_activity_with`] gives them. A page missing from `before` — the
+    /// engine's first look, or a page just added — isn't reloaded: it has only just loaded.
+    /// A page that stays on program across a switch (mid-fade both scenes count, or both
+    /// scenes show it) isn't reloaded either, as in OBS.
+    pub fn browser_reloads<'a>(
+        &self,
+        before: &[(&Id, bool)],
+        now: &[(&'a Id, bool)],
+    ) -> Vec<&'a Id> {
+        now.iter()
+            .filter(|(id, on)| {
+                *on && before.iter().any(|(b, was)| b == id && !*was)
+                    && self.sources.iter().any(|s| {
+                        &s.id == *id
+                            && matches!(
+                                s.kind,
+                                crate::model::SourceKind::Browser {
+                                    reload_when_active: true,
+                                    ..
+                                }
+                            )
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Every source whose audio is used, and whether it's heard with the `showing` scenes on
     /// program: a source placed in scenes is heard only while one of them shows it (as in
     /// OBS); one placed in none is always heard.

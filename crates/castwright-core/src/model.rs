@@ -136,6 +136,7 @@ impl From<RawSource> for Source {
         // the kind's, not an unknown one.
         if matches!(r.kind, SourceKind::Browser { .. }) {
             extra.remove("paint");
+            extra.remove("reload_when_active");
         }
         Self {
             id: r.id,
@@ -223,6 +224,12 @@ pub enum SourceKind {
         /// loop — and costs more than it saves for a mostly idle overlay, so it's per source.
         #[serde(default, skip_serializing_if = "BrowserPaint::is_cpu")]
         paint: BrowserPaint,
+        /// Reload the page each time a scene showing it goes on program
+        /// (castwright/castwright#474), so a page that starts something when it loads — a
+        /// starting-soon countdown — starts it again. OBS's "Refresh browser when scene
+        /// becomes active". Off by default: most overlays keep their state across switches.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reload_when_active: bool,
     },
     /// PipeWire audio. `node` is an input's node name (a mic), an output's monitor
     /// (`<sink name>.monitor`: what that output plays), or `@DEFAULT_MONITOR@` for what the
@@ -1048,6 +1055,34 @@ mod tests {
         assert!(s.extra.is_empty());
         let back: Source = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    fn reloads(s: &Source) -> bool {
+        match s.kind {
+            SourceKind::Browser {
+                reload_when_active, ..
+            } => reload_when_active,
+            _ => panic!("not a browser source"),
+        }
+    }
+
+    #[test]
+    fn a_browser_source_reloads_on_program_only_when_it_asks() {
+        let s = browser("").unwrap();
+        assert!(!reloads(&s));
+        // Off isn't written back: configs that never mention it stay as they were.
+        assert!(!toml::to_string(&s).unwrap().contains("reload_when_active"));
+        let s = browser("reload_when_active = true").unwrap();
+        assert!(reloads(&s));
+        assert!(
+            s.extra.is_empty(),
+            "it's the kind's key, not an unknown one"
+        );
+        let back: Source = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let s = browser("reload_when_active = false").unwrap();
+        assert!(!reloads(&s));
+        assert!(s.extra.is_empty());
     }
 
     #[test]
