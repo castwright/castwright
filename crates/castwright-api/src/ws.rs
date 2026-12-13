@@ -13,7 +13,9 @@
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
-//! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null}}, `audio.devices`
+//! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null},
+//! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null},
+//! `audio.duck` {source, enabled?} (flips it when `enabled` is left out), `audio.devices`
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
@@ -161,6 +163,13 @@ struct StripParams {
 }
 
 #[derive(Deserialize)]
+struct DuckParams {
+    source: String,
+    #[serde(flatten)]
+    change: crate::DuckChange,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct IdParams {
     pub(crate) id: String,
 }
@@ -240,6 +249,10 @@ impl AppState {
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;
                 self.set_strip(&source, change)
+            }
+            "audio.duck" => {
+                let DuckParams { source, change } = params(p)?;
+                self.duck_strip(&source, change)
             }
             "themes.list" => Ok(self.themes()),
             "themes.get" => {

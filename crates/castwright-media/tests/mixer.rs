@@ -7,7 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use castwright_core::unit::{Unit, UnitHealth};
-use castwright_media::mixer::{BusSpec, MixerControl, MixerUnit, SendPoint, Strip};
+use castwright_media::mixer::{BusSpec, Ducking, MixerControl, MixerUnit, SendPoint, Strip};
 use castwright_media::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -26,7 +26,7 @@ fn fake_source_at(id: &str, volume: f64, freq: f64) -> Option<gst::Pipeline> {
         return None;
     }
     let p = gst::parse::launch(&format!(
-        "audiotestsrc is-live=true wave=sine freq={freq} volume={volume} ! {MIX_CAPS} ! interaudiosink channel={}",
+        "audiotestsrc name=src is-live=true wave=sine freq={freq} volume={volume} ! {MIX_CAPS} ! interaudiosink channel={}",
         audio_channel(id)
     ))
     .ok()?
@@ -420,6 +420,98 @@ fn a_bus_nobody_listens_to_never_holds_up_program() {
         wait(|| bus_peak(&ctl, "s-phones") > -7.0),
         "{:?}",
         ctl.buses()
+    );
+    mixer.stop();
+}
+
+fn ducked(ctl: &MixerControl, id: &str) -> f64 {
+    ctl.status()
+        .into_iter()
+        .find(|s| s.strip.source == id)
+        .unwrap()
+        .ducked_db
+}
+
+#[test]
+fn music_ducks_under_the_mic_and_comes_back() {
+    let _turn = program_turn();
+    let Some(mic) = fake_source("d-mic", 0.0) else {
+        return;
+    };
+    let Some(music) = fake_source_at("d-music", 0.5, 330.0) else {
+        return;
+    };
+    let mic_level = mic.by_name("src").unwrap();
+    let (_mic, _music) = (Stops(mic), Stops(music));
+    let mut duck = Ducking::new(&["d-mic"]);
+    (
+        duck.amount_db,
+        duck.attack_ms,
+        duck.hold_ms,
+        duck.release_ms,
+    ) = (12.0, 100, 300, 300);
+    let ctl = Arc::new(MixerControl::new(vec![
+        Strip::new("d-mic"),
+        Strip::new("d-music").with_ducking(duck),
+    ]));
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+
+    // Mic quiet: the music plays at its fader level (a 0.5 sine, -6 dBFS).
+    assert!(wait(|| peak(&ctl, "d-music") > -7.0), "{:?}", ctl.status());
+    sleep(Duration::from_millis(500));
+    assert_eq!(ducked(&ctl, "d-music"), 0.0);
+
+    // Talking: down 12 dB, within the attack plus a buffer or two.
+    mic_level.set_property("volume", 0.5f64);
+    let t0 = Instant::now();
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == -12.0),
+        "{:?}",
+        ctl.status()
+    );
+    eprintln!("fully ducked after {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        t0.elapsed()
+    );
+    sleep(Duration::from_millis(400));
+    let p = peak(&ctl, "d-music");
+    assert!((p - -18.0).abs() < 1.0, "the music meters 12 dB down: {p}");
+
+    // Quiet again: held, then back.
+    mic_level.set_property("volume", 0.0f64);
+    sleep(Duration::from_millis(150));
+    assert_eq!(ducked(&ctl, "d-music"), -12.0, "held");
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == 0.0),
+        "{:?}",
+        ctl.status()
+    );
+    assert!(wait(|| peak(&ctl, "d-music") > -7.0), "{:?}", ctl.status());
+
+    // Toggled off on air while talking: back to the fader level and stays there.
+    mic_level.set_property("volume", 0.5f64);
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == -12.0),
+        "{:?}",
+        ctl.status()
+    );
+    ctl.toggle_ducking("d-music", Some(false)).unwrap();
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == 0.0),
+        "{:?}",
+        ctl.status()
+    );
+    sleep(Duration::from_millis(500));
+    assert_eq!(ducked(&ctl, "d-music"), 0.0);
+    assert!(peak(&ctl, "d-music") > -7.0, "{:?}", ctl.status());
+
+    assert!(
+        matches!(mixer.health(), UnitHealth::Live { .. }),
+        "{:?}",
+        mixer.health()
     );
     mixer.stop();
 }

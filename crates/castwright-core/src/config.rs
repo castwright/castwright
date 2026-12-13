@@ -66,6 +66,9 @@ pub struct Config {
     /// Mix buses beside Program ([`crate::audio`]): headphones, a guest send.
     #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
     pub buses: Vec<crate::audio::Bus>,
+    /// Per-strip audio settings ([`crate::audio`]): ducking.
+    #[serde(default, skip_serializing_if = "crate::audio::AudioConfig::is_empty")]
+    pub audio: crate::audio::AudioConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -373,6 +376,7 @@ impl Config {
             alerts: Default::default(),
             auto_switch: None,
             buses: Vec::new(),
+            audio: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -659,6 +663,12 @@ impl Config {
                 .map(Problem::StreamType),
         );
         problems.extend(self.alerts.problems().into_iter().map(Problem::Alerts));
+        let sources: Vec<&Id> = self.sources.iter().map(|s| &s.id).collect();
+        problems.extend(
+            crate::audio::audio_problems(&self.audio, &sources)
+                .into_iter()
+                .map(Problem::Audio),
+        );
         if let Some(a) = &self.auto_switch {
             problems.extend(a.problems(self).into_iter().map(Problem::AutoSwitch));
         }

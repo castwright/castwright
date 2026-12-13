@@ -253,6 +253,11 @@ pub trait Audio: Send + Sync {
     fn buses(&self) -> Vec<BusInfo> {
         Vec::new()
     }
+    /// Turn a strip's ducking on or off; `None` flips it (#483).
+    fn duck(&self, source: &str, enabled: Option<bool>) -> Result<StripInfo, String> {
+        let _ = enabled;
+        Err(format!("audio strip `{source}` has no ducking set up"))
+    }
 }
 
 /// A mix bus beside Program: headphones, a guest send.
@@ -293,6 +298,10 @@ pub struct StripInfo {
     /// The buses beside Program it feeds, by bus id: `pre` or `post` fader. Program always
     /// gets it.
     pub sends: std::collections::BTreeMap<String, castwright_core::audio::SendPoint>,
+    /// Dropping under other strips (#483); `null` when it doesn't.
+    pub ducking: Option<castwright_core::audio::Ducking>,
+    /// How far ducking has it down right now, dB (0 when it isn't).
+    pub ducked_db: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -305,6 +314,24 @@ pub struct StripChange {
     #[serde(default)]
     pub sends:
         Option<std::collections::BTreeMap<String, Option<castwright_core::audio::SendPoint>>>,
+    /// Its ducking, whole (unset numbers take their defaults); `null` clears it.
+    #[serde(default, deserialize_with = "some_even_if_null")]
+    pub ducking: Option<Option<castwright_core::audio::Ducking>>,
+}
+
+/// A field that's absent stays `None`; one that's there, `null` included, is `Some`.
+fn some_even_if_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// `audio.duck` / `POST /audio/{source}/ducking`: on, off, or (absent) flip.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DuckChange {
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -909,6 +936,19 @@ impl AppState {
     fn get_audio_devices(&self) -> Reply {
         let devices = self.audio.as_ref().map(|a| a.devices()).unwrap_or_default();
         Ok(serde_json::json!({ "devices": devices }))
+    }
+
+    fn duck_strip(&self, source: &str, change: DuckChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let strip = a
+            .duck(source, change.enabled)
+            .map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(strip).unwrap_or_default();
+        self.emit("audio.strip", data.clone());
+        Ok(data)
     }
 
     fn set_strip(&self, source: &str, change: StripChange) -> Reply {
@@ -1633,6 +1673,16 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/audio/{source}/ducking",
+            post(
+                |State(s): State<AppState>,
+                 axum::extract::Path(source): axum::extract::Path<String>,
+                 Json(change): Json<DuckChange>| async move {
+                    s.duck_strip(&source, change).map(Json)
+                },
+            ),
+        )
+        .route(
             "/live",
             get(|State(s): State<AppState>| async move { s.get_live().map(Json) }).post(
                 |State(s): State<AppState>, Json(req): Json<LiveRequest>| async move {
@@ -2157,6 +2207,19 @@ mod tests {
                     None => s.sends.remove(&bus),
                 };
             }
+            if let Some(d) = c.ducking {
+                s.ducking = d;
+            }
+            Ok(s.clone())
+        }
+        fn duck(&self, source: &str, enabled: Option<bool>) -> Result<StripInfo, String> {
+            let mut strips = self.0.lock().unwrap();
+            let s = strips
+                .iter_mut()
+                .find(|s| s.source == source)
+                .ok_or(format!("no audio strip `{source}`"))?;
+            let d = s.ducking.as_mut().ok_or("no ducking set up")?;
+            d.enabled = enabled.unwrap_or(!d.enabled);
             Ok(s.clone())
         }
     }
@@ -2170,6 +2233,8 @@ mod tests {
             offset_ms: 0,
             peak_db: Some(-12.5),
             sends: Default::default(),
+            ducking: None,
+            ducked_db: 0.0,
         }])));
         let app = || {
             router_with(
@@ -2219,6 +2284,41 @@ mod tests {
         )
         .await;
         assert_eq!(json["sends"], serde_json::json!({"guest": "post"}));
+        assert_eq!(json["ducking"], serde_json::Value::Null);
+
+        // Ducking: set whole with defaults filled in, flipped by its own route, cleared by null.
+        let (code, json) = call(
+            app(),
+            post(
+                "/audio/mic",
+                serde_json::json!({"ducking": {"triggers": ["guest"], "amount_db": 18}}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["ducking"]["amount_db"], 18.0);
+        assert_eq!(json["ducking"]["attack_ms"], 100);
+        assert_eq!(json["ducking"]["enabled"], true);
+        let (_, json) = call(app(), post("/audio/mic/ducking", serde_json::json!({}))).await;
+        assert_eq!(json["ducking"]["enabled"], false, "flipped");
+        let (_, json) = call(
+            app(),
+            post("/audio/mic/ducking", serde_json::json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(json["ducking"]["enabled"], true);
+        let (_, json) = call(
+            app(),
+            post("/audio/mic", serde_json::json!({"volume": 1.0})),
+        )
+        .await;
+        assert_eq!(json["ducking"]["enabled"], true, "absent leaves it");
+        let (_, json) = call(
+            app(),
+            post("/audio/mic", serde_json::json!({"ducking": null})),
+        )
+        .await;
+        assert_eq!(json["ducking"], serde_json::Value::Null, "null clears it");
         let (code, json) = call(
             app(),
             post("/audio/ghost", serde_json::json!({"mute": true})),

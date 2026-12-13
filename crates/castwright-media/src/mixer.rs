@@ -27,7 +27,7 @@ use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-pub use castwright_core::audio::SendPoint;
+pub use castwright_core::audio::{Ducking, SendPoint};
 
 use crate::pipeline::PipelineUnit;
 use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
@@ -43,6 +43,8 @@ pub struct Strip {
     pub offset_ms: u32,
     /// Which buses beside Program it feeds, by bus id, and from where. Program always gets it.
     pub sends: BTreeMap<String, SendPoint>,
+    /// Dropping under other strips (#483): the music under the mic.
+    pub ducking: Option<Ducking>,
 }
 
 impl Strip {
@@ -53,7 +55,14 @@ impl Strip {
             mute: false,
             offset_ms: 0,
             sends: BTreeMap::new(),
+            ducking: None,
         }
+    }
+
+    /// Ducking under other strips.
+    pub fn with_ducking(mut self, ducking: Ducking) -> Self {
+        self.ducking = Some(ducking.clamped());
+        self
     }
 
     /// Starting at `volume` (clamped like [`MixerControl::set`]).
@@ -79,6 +88,8 @@ pub struct StripStatus {
     /// `None` while the strip isn't running. A real mic's noise floor is never exact zero, so
     /// this growing on a live mic means its signal is gone (#423).
     pub silent_for: Option<Duration>,
+    /// How far ducking has it down right now, dB (0 when it isn't ducked).
+    pub ducked_db: f64,
 }
 
 /// A bus beside Program, as the mixer gets it: its id and, for a bus new to the mixer, which
@@ -160,6 +171,10 @@ struct Entry {
     peak: Peak,
     /// When the strip last heard a sample that wasn't exact zero (or attached, if never).
     heard: Arc<Mutex<Instant>>,
+    /// The latest buffer's peak as metered, for strips this one ducks.
+    level: Peak,
+    /// Its ducking, shared with the probe that applies it.
+    duck: Arc<Mutex<Duck>>,
     live: Option<LiveStrip>,
 }
 
@@ -170,6 +185,8 @@ impl Entry {
             on_air: true,
             peak: Arc::new(Mutex::new((0.0, Instant::now()))),
             heard: Arc::new(Mutex::new(Instant::now())),
+            level: Arc::new(Mutex::new((0.0, Instant::now()))),
+            duck: Arc::new(Mutex::new(Duck::default())),
             live: None,
         }
     }
@@ -219,9 +236,11 @@ pub struct MixerControl {
 
 impl MixerControl {
     pub fn new(strips: Vec<Strip>) -> Self {
+        let entries: Vec<_> = strips.into_iter().map(Entry::new).collect();
+        rewire_ducking(&entries);
         Self {
             state: Mutex::new(State {
-                entries: strips.into_iter().map(Entry::new).collect(),
+                entries,
                 buses: Vec::new(),
                 mix: None,
             }),
@@ -269,6 +288,7 @@ impl MixerControl {
             }
         }
         state.entries = entries;
+        rewire_ducking(&state.entries);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -422,6 +442,49 @@ impl MixerControl {
         Ok(e.strip.clone())
     }
 
+    /// Set a strip's ducking, or clear it (`None`). Takes effect at once, ramping at its
+    /// attack and release, so a change on air doesn't click.
+    pub fn set_ducking(&self, source: &str, ducking: Option<Ducking>) -> Result<Strip, String> {
+        let mut state = self.state.lock().unwrap();
+        for t in ducking.iter().flat_map(|d| &d.triggers) {
+            if t.as_str() == source {
+                return Err(format!("audio strip `{source}` can't duck under itself"));
+            }
+            if !state.entries.iter().any(|e| e.strip.source == t.as_str()) {
+                return Err(format!("no audio strip `{t}` to duck under"));
+            }
+        }
+        let e = state
+            .entries
+            .iter_mut()
+            .find(|e| e.strip.source == source)
+            .ok_or_else(|| format!("no audio strip `{source}`"))?;
+        e.strip.ducking = ducking.map(Ducking::clamped);
+        let strip = e.strip.clone();
+        rewire_ducking(&state.entries);
+        Ok(strip)
+    }
+
+    /// Turn a strip's ducking on or off (`None` flips it), keeping its settings. Off brings it
+    /// back to its fader level at its release time. `Err` when it has no ducking set up.
+    pub fn toggle_ducking(&self, source: &str, enabled: Option<bool>) -> Result<Strip, String> {
+        let mut state = self.state.lock().unwrap();
+        let e = state
+            .entries
+            .iter_mut()
+            .find(|e| e.strip.source == source)
+            .ok_or_else(|| format!("no audio strip `{source}`"))?;
+        let d = e
+            .strip
+            .ducking
+            .as_mut()
+            .ok_or_else(|| format!("audio strip `{source}` has no ducking set up"))?;
+        d.enabled = enabled.unwrap_or(!d.enabled);
+        let strip = e.strip.clone();
+        rewire_ducking(&state.entries);
+        Ok(strip)
+    }
+
     /// Which sources are on program, by id. Strips not named keep their state.
     pub fn set_on_air(&self, sources: &[(&str, bool)]) {
         let mut state = self.state.lock().unwrap();
@@ -455,6 +518,7 @@ impl MixerControl {
                 silent_for: e.live.as_ref().map(|_| e.heard.lock().unwrap().elapsed()),
                 strip: e.strip.clone(),
                 peak_db: peak_db(&e.peak),
+                ducked_db: e.duck.lock().unwrap().ducker.gain_db,
             })
             .collect()
     }
@@ -475,6 +539,160 @@ impl MixerControl {
             })
             .collect()
     }
+}
+
+/// A strip's ducking as its probe sees it: the settings, its triggers' levels, and where the
+/// gain is now.
+#[derive(Default)]
+struct Duck {
+    settings: Option<Ducking>,
+    triggers: Vec<Peak>,
+    ducker: Ducker,
+}
+
+/// Point every strip's ducking at its triggers' level meters, after strips or settings change.
+fn rewire_ducking(entries: &[Entry]) {
+    for e in entries {
+        let mut duck = e.duck.lock().unwrap();
+        duck.settings = e.strip.ducking.clone();
+        duck.triggers = e
+            .strip
+            .ducking
+            .iter()
+            .flat_map(|d| &d.triggers)
+            .filter_map(|t| entries.iter().find(|o| o.strip.source == t.as_str()))
+            .map(|o| o.level.clone())
+            .collect();
+    }
+}
+
+/// A trigger level older than this is from a strip that stopped: it counts as quiet.
+const LEVEL_FRESH: Duration = Duration::from_millis(250);
+
+impl Duck {
+    /// Whether any trigger is above the threshold right now.
+    fn triggered(&self, threshold_db: f64) -> bool {
+        let threshold = 10f64.powf(threshold_db / 20.0) as f32;
+        self.triggers.iter().any(|l| {
+            let (p, at) = *l.lock().unwrap();
+            at.elapsed() < LEVEL_FRESH && p > threshold
+        })
+    }
+}
+
+/// The ducking envelope: where the gain is (dB, 0 or below) and when a trigger was last
+/// heard. It moves toward its target at the attack rate going down and the release rate
+/// coming back, so it never jumps.
+#[derive(Debug, Default)]
+pub struct Ducker {
+    pub gain_db: f64,
+    last_heard: Option<Instant>,
+    /// The last settings it ducked with, so turning ducking off still releases at their rate.
+    release_db_per_s: f64,
+}
+
+impl Ducker {
+    /// Advance by `secs` of audio at `now`: the gain at the start and end of that stretch,
+    /// linear, to ramp across it.
+    pub fn step(
+        &mut self,
+        settings: Option<&Ducking>,
+        triggered: bool,
+        now: Instant,
+        secs: f64,
+    ) -> (f32, f32) {
+        let start = self.gain_db;
+        let on = settings.filter(|d| d.enabled && d.amount_db > 0.0);
+        match on {
+            Some(d) => {
+                self.release_db_per_s = d.amount_db * 1000.0 / f64::from(d.release_ms.max(1));
+                if triggered {
+                    self.last_heard = Some(now);
+                }
+            }
+            None => self.last_heard = None,
+        }
+        let target = match on {
+            Some(d)
+                if self.last_heard.is_some_and(|t| {
+                    now.duration_since(t) < Duration::from_millis(d.hold_ms.into())
+                }) =>
+            {
+                -d.amount_db
+            }
+            _ => 0.0,
+        };
+        if self.gain_db > target {
+            let attack = on.map_or(f64::INFINITY, |d| {
+                d.amount_db * 1000.0 / f64::from(d.attack_ms.max(1))
+            });
+            self.gain_db = (self.gain_db - attack * secs).max(target);
+        } else if self.gain_db < target {
+            // Ducking turned off before any settings were seen: a quick fade, not a jump.
+            let release = if self.release_db_per_s > 0.0 {
+                self.release_db_per_s
+            } else {
+                300.0
+            };
+            self.gain_db = (self.gain_db + release * secs).min(target);
+        }
+        (db_to_gain(start), db_to_gain(self.gain_db))
+    }
+}
+
+fn db_to_gain(db: f64) -> f32 {
+    if db >= 0.0 {
+        1.0
+    } else {
+        10f64.powf(db / 20.0) as f32
+    }
+}
+
+/// Multiply interleaved stereo F32 by a gain ramping linearly from `from` to `to`.
+fn ramp_gain(bytes: &mut [u8], from: f32, to: f32) {
+    let frames = bytes.len() / 8;
+    if frames == 0 {
+        return;
+    }
+    let step = (to - from) / frames as f32;
+    for (i, frame) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let g = from + step * (i + 1) as f32;
+        for s in frame.as_chunks_mut::<4>().0 {
+            *s = (f32::from_le_bytes(*s) * g).to_le_bytes();
+        }
+    }
+}
+
+/// Apply `duck` to every buffer leaving `pad`. A strip that isn't ducked passes untouched.
+fn duck_pad(pad: &gst::Pad, duck: &Arc<Mutex<Duck>>) {
+    let duck = duck.clone();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(buf) = info.buffer_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let frames = buf.size() / 8;
+        let (from, to) = {
+            let mut d = duck.lock().unwrap();
+            let triggered = d
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.enabled && d.triggered(s.threshold_db));
+            let settings = d.settings.clone();
+            d.ducker.step(
+                settings.as_ref(),
+                triggered,
+                Instant::now(),
+                frames as f64 / 48_000.0,
+            )
+        };
+        if from >= 1.0 && to >= 1.0 {
+            return gst::PadProbeReturn::Ok;
+        }
+        if let Ok(mut map) = buf.make_mut().map_writable() {
+            ramp_gain(map.as_mut_slice(), from, to);
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 fn peak_db(peak: &Peak) -> f64 {
@@ -685,6 +903,19 @@ fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip
     }
     if let Some(src) = meter.static_pad("src") {
         meter_pad(&src, &e.peak);
+        let level = e.level.clone();
+        src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buf) = info.buffer()
+                && let Ok(map) = buf.map_readable()
+            {
+                *level.lock().unwrap() = (peak_f32(&map), Instant::now());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    // Ducking moves with the fader: Program and post-fader sends duck, pre-fader ones don't.
+    if let Some(src) = vol.static_pad("src") {
+        duck_pad(&src, &e.duck);
     }
     pipeline
         .add(&bin)
@@ -1119,6 +1350,128 @@ mod tests {
             crate::elements::Os::MacOs => assert!(d.contains("osxaudiosink unique-id="), "{d}"),
             crate::elements::Os::Windows => assert!(d.contains("wasapi2sink"), "{d}"),
         }
+    }
+
+    #[test]
+    fn ducking_drops_at_the_attack_holds_and_comes_back_at_the_release() {
+        let mut d = Ducking::new(&["mic"]);
+        (d.amount_db, d.attack_ms, d.hold_ms, d.release_ms) = (12.0, 100, 500, 800);
+        let mut env = Ducker::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Talking: down 12 dB over 100 ms, in 10 ms steps, never past the amount.
+        for i in 0..5 {
+            env.step(Some(&d), true, at(i * 10), 0.01);
+        }
+        assert!((env.gain_db - -6.0).abs() < 1e-9, "{}", env.gain_db);
+        for i in 5..20 {
+            env.step(Some(&d), true, at(i * 10), 0.01);
+        }
+        assert_eq!(env.gain_db, -12.0);
+        // Quiet from 200 ms: held until 690 ms, then up at 12 dB per 800 ms.
+        for i in 20..69 {
+            env.step(Some(&d), false, at(i * 10), 0.01);
+        }
+        assert_eq!(env.gain_db, -12.0, "held");
+        for i in 69..109 {
+            env.step(Some(&d), false, at(i * 10), 0.01);
+        }
+        assert!((env.gain_db - -6.0).abs() < 0.2, "{}", env.gain_db);
+        for i in 109..160 {
+            env.step(Some(&d), false, at(i * 10), 0.01);
+        }
+        assert_eq!(env.gain_db, 0.0, "back at the fader level");
+    }
+
+    #[test]
+    fn ducking_turned_off_ramps_back_rather_than_jumping() {
+        let d = Ducking::new(&["mic"]);
+        let mut env = Ducker::default();
+        let now = Instant::now();
+        env.step(Some(&d), true, now, 1.0);
+        assert_eq!(env.gain_db, -12.0);
+        let off = Ducking {
+            enabled: false,
+            ..d.clone()
+        };
+        let (from, to) = env.step(Some(&off), true, now, 0.1);
+        assert!(
+            from < to && to < 1.0,
+            "{from} → {to}: on its way up, not there yet"
+        );
+        env.step(Some(&off), true, now, 1.0);
+        assert_eq!(env.gain_db, 0.0);
+        let (from, to) = env.step(None, false, now, 0.01);
+        assert_eq!((from, to), (1.0, 1.0), "untouched");
+    }
+
+    #[test]
+    fn a_ramp_moves_every_frame_a_little() {
+        let mut buf: Vec<u8> = std::iter::repeat_n(1.0f32, 8)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        ramp_gain(&mut buf, 1.0, 0.5);
+        let v: Vec<f32> = buf
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(v[0], v[1], "both channels of a frame");
+        assert!(v.windows(2).all(|w| w[1] <= w[0]));
+        assert_eq!(v[7], 0.5);
+    }
+
+    #[test]
+    fn ducking_follows_its_triggers_and_toggles() {
+        let ctl = MixerControl::new(vec![
+            Strip::new("mic"),
+            Strip::new("music").with_ducking(Ducking::new(&["mic", "guest"])),
+        ]);
+        assert_eq!(
+            ctl.state.lock().unwrap().entries[1]
+                .duck
+                .lock()
+                .unwrap()
+                .triggers
+                .len(),
+            1
+        );
+        ctl.replace_strips(vec![
+            Strip::new("mic"),
+            Strip::new("music"),
+            Strip::new("guest"),
+        ])
+        .unwrap();
+        let state = ctl.state.lock().unwrap();
+        assert_eq!(
+            state.entries[1].duck.lock().unwrap().triggers.len(),
+            2,
+            "the guest joined"
+        );
+        drop(state);
+        assert!(
+            !ctl.toggle_ducking("music", None)
+                .unwrap()
+                .ducking
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            ctl.toggle_ducking("music", Some(true))
+                .unwrap()
+                .ducking
+                .unwrap()
+                .enabled
+        );
+        assert!(ctl.toggle_ducking("mic", None).is_err(), "nothing set up");
+        ctl.set_ducking("music", None).unwrap();
+        assert!(
+            ctl.state.lock().unwrap().entries[1]
+                .duck
+                .lock()
+                .unwrap()
+                .triggers
+                .is_empty()
+        );
     }
 
     #[test]

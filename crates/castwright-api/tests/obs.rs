@@ -151,6 +151,8 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                 offset_ms: 0,
                 peak_db: None,
                 sends: Default::default(),
+                ducking: None,
+                ducked_db: 0.0,
             })))),
             screenshots: Some(Arc::new(FakeShots)),
             scene_items: Some(Arc::new(FakeItems::new())),

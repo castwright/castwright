@@ -2300,6 +2300,17 @@ fn mixer_unit(
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
             self.0.status().into_iter().map(info).collect()
         }
+        fn duck(
+            &self,
+            source: &str,
+            enabled: Option<bool>,
+        ) -> Result<castwright_api::StripInfo, String> {
+            self.0.toggle_ducking(source, enabled)?;
+            self.strips()
+                .into_iter()
+                .find(|s| s.source == source)
+                .ok_or_else(|| format!("no audio strip `{source}`"))
+        }
         fn buses(&self) -> Vec<castwright_api::BusInfo> {
             let config = self.1.read().unwrap().clone();
             self.0
@@ -2329,6 +2340,9 @@ fn mixer_unit(
             let buses = self.0.buses();
             if let Some(bus) = sends.keys().find(|b| !buses.iter().any(|x| &x.id == *b)) {
                 return Err(format!("no bus `{bus}`"));
+            }
+            if let Some(d) = c.ducking {
+                self.0.set_ducking(source, d)?;
             }
             self.0.set(source, c.volume, c.mute, c.offset_ms)?;
             for (bus, point) in sends {
@@ -2368,6 +2382,8 @@ fn mixer_unit(
                 .is_finite()
                 .then_some((s.peak_db * 10.0).round() / 10.0),
             sends: s.strip.sends,
+            ducking: s.strip.ducking,
+            ducked_db: (s.ducked_db * 10.0).round() / 10.0,
         }
     }
 
@@ -2458,6 +2474,9 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
                 if let Some(point) = b.sends.get(&s.id) {
                     strip = strip.with_send(b.id.as_str(), *point);
                 }
+            }
+            if let Some(d) = config.audio.ducking.get(&s.id) {
+                strip = strip.with_ducking(d.clone());
             }
             strip
         })

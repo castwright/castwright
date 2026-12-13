@@ -61,6 +61,7 @@ pub const SCOPES: &[&str] = &[
     "record:control",
     "stream-info:write",
     "audio:write",
+    "audio:duck",
     "themes:write",
 ];
 

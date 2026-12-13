@@ -19,6 +19,7 @@
 //! | `record:control` | `POST /record` |
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set` |
+//! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
 //! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, imports, profiles, shared memory, auto-switch calibration |
 //!
@@ -53,6 +54,7 @@ const LIVE: &str = "live:control";
 const RECORD: &str = "record:control";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
+const AUDIO_DUCK: &str = "audio:duck";
 const THEMES_WRITE: &str = "themes:write";
 const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
@@ -75,6 +77,7 @@ pub const SCOPES: &[&str] = &[
     RECORD,
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
+    AUDIO_DUCK,
     THEMES_WRITE,
     ADMIN,
 ];
@@ -104,6 +107,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/program/scene", SCENES_SWITCH),
     ("GET", "/audio", STATE_READ),
     ("POST", "/audio/{source}", AUDIO_WRITE),
+    ("POST", "/audio/{source}/ducking", AUDIO_DUCK),
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
@@ -218,6 +222,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("audio.get", STATE_READ),
     ("audio.devices", STATE_READ),
     ("audio.set", AUDIO_WRITE),
+    ("audio.duck", AUDIO_DUCK),
     ("themes.list", STATE_READ),
     ("themes.get", STATE_READ),
     ("themes.check", THEMES_WRITE),
