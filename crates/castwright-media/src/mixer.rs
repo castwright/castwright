@@ -1412,8 +1412,10 @@ mod tests {
             .collect();
         ramp_gain(&mut buf, 1.0, 0.5);
         let v: Vec<f32> = buf
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         assert_eq!(v[0], v[1], "both channels of a frame");
         assert!(v.windows(2).all(|w| w[1] <= w[0]));
