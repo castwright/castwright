@@ -307,7 +307,15 @@ mod tests {
         };
         assert_eq!(facts.reach("127.0.0.1", port), Ok(()));
         drop(l);
-        assert!(facts.reach("127.0.0.1", port).is_err());
+        // A test running alongside can be handed the freed port and be listening on it by
+        // the time we connect: try a few freed ports, one of them stays closed.
+        let refused = std::iter::once(port)
+            .chain((0..4).map(|_| {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            }))
+            .any(|p| facts.reach("127.0.0.1", p).is_err());
+        assert!(refused, "a closed port is reported as unreachable");
     }
 
     #[cfg(unix)]
