@@ -147,6 +147,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
             mute: false,
             offset_ms: 0,
             peak_db: Some(-18.0),
+            sends: Default::default(),
         })))),
         screenshots: Some(Arc::new(Sizes)),
         scene_items: None,

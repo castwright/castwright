@@ -659,8 +659,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(media)]
         let mix = {
-            let (unit, api, mix) = mixer_unit(&config);
+            let (unit, api, mix) = mixer_unit(&config, current.clone());
             sup.add("mixer", unit, now);
+            sync_bus_outputs(&mut sup, &Config::new(), &config, now);
             audio = Some(api);
             mix_control = mix.clone();
             mix
@@ -2063,6 +2064,8 @@ impl Editor {
         };
         let running: Vec<_> = self.mix.status().into_iter().map(|s| s.strip).collect();
         let strips_changed = strip_ids(&strips) != strip_ids(&running);
+        let bus_ids = |c: &Config| c.buses.iter().map(|b| b.id.clone()).collect::<Vec<_>>();
+        let buses_changed = bus_ids(&old) != bus_ids(next);
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
         for id in plan.restart.iter().chain(&plan.start) {
@@ -2090,9 +2093,15 @@ impl Editor {
                 cameras.retune_change(before, after);
             }
         }
+        // Buses play to their devices on their own, so one coming or going never touches
+        // the mix.
+        sync_bus_outputs(&mut sup, &old, next, now);
         if switching {
-            // Strips that stay keep their volume, mute and offset.
+            // Strips and buses that stay keep their volume, mute, offset and sends.
             sup.remove("mixer");
+            if let Err(e) = self.mix.replace_buses(bus_specs(next)) {
+                warn!("audio mixer: {e}");
+            }
             if let Err(e) = self.mix.replace_strips(strips) {
                 warn!("audio mixer: {e}");
             }
@@ -2102,7 +2111,11 @@ impl Editor {
                 now,
             );
             info!(strips = self.mix.status().len(), "audio mixer restarted");
-        } else if strips_changed {
+        } else if strips_changed || buses_changed {
+            // Buses first, so new strips find the buses they send to.
+            if buses_changed && let Err(e) = self.mix.replace_buses(bus_specs(next)) {
+                warn!("audio mixer: {e}");
+            }
             match self.mix.replace_strips(strips) {
                 Ok(()) => info!(
                     strips = self.mix.status().len(),
@@ -2273,6 +2286,7 @@ fn source_unit(
 #[cfg(media)]
 fn mixer_unit(
     config: &Config,
+    current: Current,
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
@@ -2280,18 +2294,46 @@ fn mixer_unit(
 ) {
     use castwright_media::mixer::{MixerControl, MixerUnit};
 
-    /// The API's view of the mixer.
-    struct Mixer(Arc<MixerControl>);
+    /// The API's view of the mixer, with the running config for the buses' names and devices.
+    struct Mixer(Arc<MixerControl>, Current);
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
             self.0.status().into_iter().map(info).collect()
+        }
+        fn buses(&self) -> Vec<castwright_api::BusInfo> {
+            let config = self.1.read().unwrap().clone();
+            self.0
+                .buses()
+                .into_iter()
+                .map(|b| {
+                    let bus = config.buses.iter().find(|c| c.id.as_str() == b.id);
+                    castwright_api::BusInfo {
+                        name: bus.map(|c| c.name.clone()).unwrap_or_else(|| b.id.clone()),
+                        device: bus.and_then(|c| c.device.clone()),
+                        peak_db: b
+                            .peak_db
+                            .is_finite()
+                            .then_some((b.peak_db * 10.0).round() / 10.0),
+                        id: b.id,
+                    }
+                })
+                .collect()
         }
         fn set(
             &self,
             source: &str,
             c: castwright_api::StripChange,
         ) -> Result<castwright_api::StripInfo, String> {
+            // Check every send before changing anything.
+            let sends = c.sends.unwrap_or_default();
+            let buses = self.0.buses();
+            if let Some(bus) = sends.keys().find(|b| !buses.iter().any(|x| &x.id == *b)) {
+                return Err(format!("no bus `{bus}`"));
+            }
             self.0.set(source, c.volume, c.mute, c.offset_ms)?;
+            for (bus, point) in sends {
+                self.0.set_send(source, &bus, point)?;
+            }
             self.strips()
                 .into_iter()
                 .find(|s| s.source == source)
@@ -2325,17 +2367,75 @@ fn mixer_unit(
                 .peak_db
                 .is_finite()
                 .then_some((s.peak_db * 10.0).round() / 10.0),
+            sends: s.strip.sends,
         }
     }
 
     let strips = mixer_strips(config);
-    info!(strips = strips.len(), "audio mixer");
-    let control = Arc::new(MixerControl::new(strips));
+    info!(
+        strips = strips.len(),
+        buses = config.buses.len(),
+        "audio mixer"
+    );
+    let control = Arc::new(MixerControl::new(strips).with_buses(bus_specs(config)));
     (
         Box::new(MixerUnit::new(control.clone())),
-        Arc::new(Mixer(control.clone())),
+        Arc::new(Mixer(control.clone(), current)),
         control,
     )
+}
+
+/// The mixer's view of the config's buses.
+#[cfg(media)]
+fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
+    config
+        .buses
+        .iter()
+        .map(|b| castwright_media::mixer::BusSpec {
+            id: b.id.as_str().into(),
+            sends: b
+                .sends
+                .iter()
+                .map(|(source, point)| (source.as_str().into(), *point))
+                .collect(),
+        })
+        .collect()
+}
+
+/// The supervisor's name for the unit that plays bus `id` to its device.
+#[cfg(media)]
+fn bus_output_unit(id: &castwright_core::model::Id) -> String {
+    format!("bus:{id}")
+}
+
+/// Start, restart or stop the units that play buses to their devices, from `old` to `next`.
+/// Each runs on its own: a device that's unplugged fails (and retries) only its own unit.
+#[cfg(media)]
+fn sync_bus_outputs(sup: &mut Supervisor, old: &Config, next: &Config, now: Instant) {
+    let device = |c: &Config, id: &castwright_core::model::Id| {
+        c.buses
+            .iter()
+            .find(|b| &b.id == id)
+            .and_then(|b| b.device.clone())
+    };
+    for b in &old.buses {
+        if device(old, &b.id).is_some() && device(next, &b.id) != device(old, &b.id) {
+            sup.remove(&bus_output_unit(&b.id));
+            info!(bus = %b.id, "bus output stopped");
+        }
+    }
+    for b in &next.buses {
+        if let Some(d) = device(next, &b.id)
+            && device(old, &b.id).as_ref() != Some(&d)
+        {
+            sup.add(
+                bus_output_unit(&b.id),
+                Box::new(castwright_media::mixer::bus_output(b.id.as_str(), &d)),
+                now,
+            );
+            info!(bus = %b.id, device = %d, "bus output started");
+        }
+    }
 }
 
 /// A strip for every source whose audio is used: mics, music, audio-only files.
@@ -2351,7 +2451,16 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
             SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
             _ => false,
         })
-        .map(|s| castwright_media::mixer::Strip::new(s.id.as_str()).with_volume(s.volume))
+        .map(|s| {
+            let mut strip =
+                castwright_media::mixer::Strip::new(s.id.as_str()).with_volume(s.volume);
+            for b in &config.buses {
+                if let Some(point) = b.sends.get(&s.id) {
+                    strip = strip.with_send(b.id.as_str(), *point);
+                }
+            }
+            strip
+        })
         .collect()
 }
 

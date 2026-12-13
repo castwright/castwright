@@ -5,6 +5,7 @@
 //! depend on this crate; it depends on none of them.
 
 pub mod alerts;
+pub mod audio;
 pub mod auto_switch;
 #[cfg(unix)]
 pub mod browser_gpu;
