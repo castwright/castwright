@@ -45,6 +45,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("stream-info.set", "stream-info:write"),
     ("audio.set", "audio:write"),
     ("audio.duck", "audio:duck"),
+    ("audio.monitor.set", "audio:monitor"),
+    ("audio.monitor.mode", "audio:monitor"),
     ("themes.check", "themes:write"),
     ("themes.install", "themes:write"),
     ("themes.use", "themes:write"),

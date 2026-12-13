@@ -29,6 +29,17 @@
 //! release_ms = 800
 //! ```
 //!
+//! The monitor (#480) is a built-in bus for headphones. Each strip's monitor mode is the same
+//! three states as OBS — `off` (on stream only, the default), `monitor-only` and
+//! `monitor-and-output` — and maps onto its Program and monitor sends:
+//!
+//! ```toml
+//! [audio.monitor]
+//! device = "alsa_output.usb-Apple_EarPods-00.analog-stereo"
+//! volume = 0.8
+//! modes = { music = "monitor-and-output", alerts = "monitor-and-output" }
+//! ```
+//!
 //! Mic processing (#482) is an ordered filter chain on a strip, off unless set: the noise
 //! gate closes the mic between sentences, noise suppression (RNNoise) takes out fans. It sits
 //! before the strip's volume, so meters, sends and ducking triggers all hear it processed.
@@ -50,6 +61,10 @@ use crate::model::Id;
 
 /// The built-in bus every strip feeds and the encoders hear. No `[[bus]]` may take its id.
 pub const PROGRAM_BUS: &str = "program";
+
+/// The built-in bus for headphones (#480), set up in `[audio.monitor]`. No `[[bus]]` may take
+/// its id either.
+pub const MONITOR_BUS: &str = "monitor";
 
 /// A named mix beside Program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,8 +119,61 @@ pub struct AudioConfig {
     /// Filters switched off, kept with their settings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub filters_off: BTreeMap<Id, Vec<AudioFilter>>,
+    /// The headphones bus.
+    #[serde(default, skip_serializing_if = "Monitor::is_default")]
+    pub monitor: Monitor,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// The monitor bus: where it plays, how loud, and which strips are in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Monitor {
+    /// The output device (as for a `[[bus]]`). None: it plays nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Master level, linear, 0 – 4.
+    #[serde(default = "unit")]
+    pub volume: f64,
+    #[serde(default)]
+    pub mute: bool,
+    /// Each strip's monitor mode, by source id. Not named: `off`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes: BTreeMap<Id, MonitorMode>,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            device: None,
+            volume: 1.0,
+            mute: false,
+            modes: BTreeMap::new(),
+        }
+    }
+}
+
+impl Monitor {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn unit() -> f64 {
+    1.0
+}
+
+/// Whether a strip is heard in the headphones, on stream, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitorMode {
+    /// On stream only. The mic lives here: hearing yourself late is worse than not at all.
+    #[default]
+    Off,
+    /// In the headphones, not on stream.
+    MonitorOnly,
+    /// Both, at the same balance.
+    MonitorAndOutput,
 }
 
 impl AudioConfig {
@@ -113,6 +181,7 @@ impl AudioConfig {
         self.ducking.is_empty()
             && self.filters.is_empty()
             && self.filters_off.is_empty()
+            && self.monitor.is_default()
             && self.extra.is_empty()
     }
 }
@@ -300,6 +369,22 @@ fn default_release_ms() -> u32 {
 /// What's wrong with `[audio]`, given the config's source ids.
 pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
     let mut out = Vec::new();
+    for strip in audio.monitor.modes.keys() {
+        if !sources.contains(&strip) {
+            out.push(format!("audio.monitor.modes: there's no source `{strip}`"));
+        }
+    }
+    if !(0.0..=4.0).contains(&audio.monitor.volume) {
+        out.push("audio.monitor.volume is 0 to 4".into());
+    }
+    if audio
+        .monitor
+        .device
+        .as_deref()
+        .is_some_and(|d| d.trim().is_empty())
+    {
+        out.push("audio.monitor has an empty device; leave `device` out to play nowhere".into());
+    }
     for (strip, chain) in audio.filters.iter().chain(&audio.filters_off) {
         if !sources.contains(&strip) {
             out.push(format!(
@@ -344,9 +429,10 @@ pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
 pub fn problems(buses: &[Bus]) -> Vec<String> {
     let mut out = Vec::new();
     for b in buses {
-        if b.id.as_str() == PROGRAM_BUS {
+        if b.id.as_str() == PROGRAM_BUS || b.id.as_str() == MONITOR_BUS {
             out.push(format!(
-                "bus `{PROGRAM_BUS}` is built in; give the `[[bus]]` another id"
+                "bus `{}` is built in; give the `[[bus]]` another id",
+                b.id
             ));
         }
         if b.device.as_deref().is_some_and(|d| d.trim().is_empty()) {
@@ -423,6 +509,21 @@ sends = { music = "post", alerts = "pre" }
         assert_eq!(back, a);
         let kinds: Vec<_> = AudioFilter::kinds().iter().map(|k| k.kind).collect();
         assert_eq!(kinds, [AudioFilter::gate().kind(), "noise-suppression"]);
+    }
+
+    #[test]
+    fn the_monitor_reads_with_modes_and_defaults() {
+        let a: AudioConfig = toml::from_str(
+            "[monitor]\ndevice = \"phones\"\nmodes = { music = \"monitor-and-output\", tone = \"monitor-only\" }\n",
+        )
+        .unwrap();
+        assert_eq!(a.monitor.volume, 1.0);
+        assert_eq!(a.monitor.modes[&Id::new("tone")], MonitorMode::MonitorOnly);
+        let music = Id::new("music");
+        let p = audio_problems(&a, &[&music]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(AudioConfig::default().is_empty());
+        assert_eq!(problems(&[Bus::new("monitor", "Mine")]).len(), 1);
     }
 
     #[test]

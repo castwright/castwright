@@ -17,7 +17,9 @@
 //! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null,
 //! filters?: [{type, …}], filters_off?: [{type, …}]}, `audio.filters` (audio filter kinds and
 //! their settings),
-//! `audio.duck` {source, enabled?} (flips it when `enabled` is left out), `audio.devices`
+//! `audio.duck` {source, enabled?} (flips it when `enabled` is left out),
+//! `audio.monitor.set` {device?, volume?, mute?} and `audio.monitor.mode` {source, mode:
+//! "off"|"monitor-only"|"monitor-and-output"} (the headphones, #480), `audio.devices`
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
@@ -165,6 +167,13 @@ struct StripParams {
 }
 
 #[derive(Deserialize)]
+struct MonitorModeParams {
+    source: String,
+    #[serde(flatten)]
+    change: crate::MonitorModeChange,
+}
+
+#[derive(Deserialize)]
 struct DuckParams {
     source: String,
     #[serde(flatten)]
@@ -252,6 +261,11 @@ impl AppState {
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;
                 self.set_strip(&source, change)
+            }
+            "audio.monitor.set" => self.set_monitor(params(p)?),
+            "audio.monitor.mode" => {
+                let MonitorModeParams { source, change } = params(p)?;
+                self.set_monitor_mode(&source, change)
             }
             "audio.duck" => {
                 let DuckParams { source, change } = params(p)?;

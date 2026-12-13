@@ -253,6 +253,24 @@ pub trait Audio: Send + Sync {
     fn buses(&self) -> Vec<BusInfo> {
         Vec::new()
     }
+    /// The monitor bus (#480): where it plays and how loud.
+    fn monitor(&self) -> Option<MonitorInfo> {
+        None
+    }
+    /// Change the monitor's device, master level or mute.
+    fn set_monitor(&self, change: MonitorChange) -> Result<MonitorInfo, String> {
+        let _ = change;
+        Err("no monitor bus".into())
+    }
+    /// Put a strip in the headphones, on stream, or both.
+    fn set_monitor_mode(
+        &self,
+        source: &str,
+        mode: castwright_core::audio::MonitorMode,
+    ) -> Result<StripInfo, String> {
+        let _ = mode;
+        Err(format!("no audio strip `{source}`"))
+    }
     /// Turn a strip's ducking on or off; `None` flips it (#483).
     fn duck(&self, source: &str, enabled: Option<bool>) -> Result<StripInfo, String> {
         let _ = enabled;
@@ -267,8 +285,38 @@ pub struct BusInfo {
     pub name: String,
     /// The output device it plays to; `null` when it plays nowhere.
     pub device: Option<String>,
+    /// Master level, linear, and mute.
+    pub volume: f64,
+    pub mute: bool,
     /// Peak of its mix over the last ~300 ms in dBFS; `null` when silent.
     pub peak_db: Option<f64>,
+}
+
+/// The monitor bus: the headphones (#480).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MonitorInfo {
+    /// The output device it plays to; `null` when it plays nowhere.
+    pub device: Option<String>,
+    pub volume: f64,
+    pub mute: bool,
+    /// Peak of what it plays, dBFS; `null` when silent.
+    pub peak_db: Option<f64>,
+}
+
+/// `audio.monitor.set` / `POST /monitor`: `None` leaves a setting as it is; `device: null`
+/// stops it playing anywhere.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorChange {
+    #[serde(default, deserialize_with = "some_even_if_null")]
+    pub device: Option<Option<String>>,
+    pub volume: Option<f64>,
+    pub mute: Option<bool>,
+}
+
+/// `audio.monitor.mode` / `POST /audio/{source}/monitor`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MonitorModeChange {
+    pub mode: castwright_core::audio::MonitorMode,
 }
 
 /// Something a `pipewire-audio` source can capture.
@@ -308,6 +356,8 @@ pub struct StripInfo {
     pub filters_off: Vec<castwright_core::audio::AudioFilter>,
     /// Filters in the chain that couldn't run, and why; the strip plays on without them.
     pub filters_dropped: Vec<String>,
+    /// In the headphones, on stream, or both (#480).
+    pub monitor: castwright_core::audio::MonitorMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -940,12 +990,40 @@ impl AppState {
             .audio
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no mixer running"))?;
-        Ok(serde_json::json!({ "strips": a.strips(), "buses": a.buses() }))
+        Ok(serde_json::json!({
+            "strips": a.strips(),
+            "buses": a.buses(),
+            "monitor": a.monitor(),
+        }))
     }
 
     fn get_audio_devices(&self) -> Reply {
         let devices = self.audio.as_ref().map(|a| a.devices()).unwrap_or_default();
         Ok(serde_json::json!({ "devices": devices }))
+    }
+
+    fn set_monitor(&self, change: MonitorChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let m = a.set_monitor(change).map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(m).unwrap_or_default();
+        self.emit("audio.monitor", data.clone());
+        Ok(data)
+    }
+
+    fn set_monitor_mode(&self, source: &str, change: MonitorModeChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let strip = a
+            .set_monitor_mode(source, change.mode)
+            .map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(strip).unwrap_or_default();
+        self.emit("audio.strip", data.clone());
+        Ok(data)
     }
 
     fn duck_strip(&self, source: &str, change: DuckChange) -> Reply {
@@ -1683,6 +1761,24 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/monitor",
+            post(
+                |State(s): State<AppState>, Json(change): Json<MonitorChange>| async move {
+                    s.set_monitor(change).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/audio/{source}/monitor",
+            post(
+                |State(s): State<AppState>,
+                 axum::extract::Path(source): axum::extract::Path<String>,
+                 Json(change): Json<MonitorModeChange>| async move {
+                    s.set_monitor_mode(&source, change).map(Json)
+                },
+            ),
+        )
+        .route(
             "/audio/filters",
             get(|| async { Json(audio_filter_kinds()) }),
         )
@@ -2233,6 +2329,19 @@ mod tests {
             }
             Ok(s.clone())
         }
+        fn set_monitor_mode(
+            &self,
+            source: &str,
+            mode: castwright_core::audio::MonitorMode,
+        ) -> Result<StripInfo, String> {
+            let mut strips = self.0.lock().unwrap();
+            let s = strips
+                .iter_mut()
+                .find(|s| s.source == source)
+                .ok_or(format!("no audio strip `{source}`"))?;
+            s.monitor = mode;
+            Ok(s.clone())
+        }
         fn duck(&self, source: &str, enabled: Option<bool>) -> Result<StripInfo, String> {
             let mut strips = self.0.lock().unwrap();
             let s = strips
@@ -2259,6 +2368,7 @@ mod tests {
             filters: Vec::new(),
             filters_off: Vec::new(),
             filters_dropped: Vec::new(),
+            monitor: Default::default(),
         }])));
         let app = || {
             router_with(
@@ -2361,6 +2471,29 @@ mod tests {
         .await;
         assert_eq!(json["filters"][0]["open_db"], -35.0);
         assert_eq!(json["filters"][0]["hold_ms"], 250, "defaults filled in");
+        assert_eq!(json["monitor"], "off");
+        let (code, json) = call(
+            app(),
+            post(
+                "/audio/mic/monitor",
+                serde_json::json!({"mode": "monitor-only"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            (code, json["monitor"].clone()),
+            (StatusCode::OK, "monitor-only".into())
+        );
+        let (code, _) = call(
+            app(),
+            post("/audio/mic/monitor", serde_json::json!({"mode": "loud"})),
+        )
+        .await;
+        assert_eq!(
+            code,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown modes are refused"
+        );
         let (code, json) = call(
             app(),
             post("/audio/ghost", serde_json::json!({"mute": true})),

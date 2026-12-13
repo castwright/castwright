@@ -27,7 +27,7 @@ use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-pub use castwright_core::audio::{AudioFilter, Ducking, SendPoint};
+pub use castwright_core::audio::{AudioFilter, Ducking, MONITOR_BUS, MonitorMode, SendPoint};
 
 use crate::pipeline::PipelineUnit;
 use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
@@ -49,6 +49,8 @@ pub struct Strip {
     pub filters: Vec<AudioFilter>,
     /// Filters switched off, kept with their settings.
     pub filters_off: Vec<AudioFilter>,
+    /// Whether Program gets it. Off for a strip that's in the headphones only (#480).
+    pub to_program: bool,
 }
 
 impl Strip {
@@ -62,7 +64,31 @@ impl Strip {
             ducking: None,
             filters: Vec::new(),
             filters_off: Vec::new(),
+            to_program: true,
         }
+    }
+
+    /// Its monitor mode, read off its Program and monitor sends.
+    pub fn monitor_mode(&self) -> MonitorMode {
+        match (self.sends.contains_key(MONITOR_BUS), self.to_program) {
+            (true, true) => MonitorMode::MonitorAndOutput,
+            (true, false) => MonitorMode::MonitorOnly,
+            (false, _) => MonitorMode::Off,
+        }
+    }
+
+    /// In `mode`: a post-fader monitor send, and Program or not.
+    pub fn with_monitor_mode(mut self, mode: MonitorMode) -> Self {
+        match mode {
+            MonitorMode::Off => {
+                self.sends.remove(MONITOR_BUS);
+            }
+            _ => {
+                self.sends.insert(MONITOR_BUS.into(), SendPoint::Post);
+            }
+        }
+        self.to_program = mode != MonitorMode::MonitorOnly;
+        self
     }
 
     /// Running these filters, in order.
@@ -112,6 +138,9 @@ pub struct StripStatus {
 pub struct BusSpec {
     pub id: String,
     pub sends: BTreeMap<String, SendPoint>,
+    /// Master level, linear 0 – 4, and mute. Like sends, kept by a bus that stays.
+    pub volume: f64,
+    pub mute: bool,
 }
 
 impl BusSpec {
@@ -119,6 +148,8 @@ impl BusSpec {
         Self {
             id: id.into(),
             sends: BTreeMap::new(),
+            volume: 1.0,
+            mute: false,
         }
     }
 
@@ -132,6 +163,8 @@ impl BusSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BusStatus {
     pub id: String,
+    pub volume: f64,
+    pub mute: bool,
     /// Peak of the bus's mix over the last ~300 ms, dBFS (-inf when silent or not running).
     pub peak_db: f64,
 }
@@ -193,11 +226,14 @@ struct Entry {
     level: Peak,
     /// Its ducking, shared with the probe that applies it.
     duck: Arc<Mutex<Duck>>,
+    /// Whether Program gets it, shared with the probe on its Program tap.
+    to_program: Arc<std::sync::atomic::AtomicBool>,
     live: Option<LiveStrip>,
 }
 
 impl Entry {
     fn new(strip: Strip) -> Self {
+        let to_program = Arc::new(std::sync::atomic::AtomicBool::new(strip.to_program));
         Self {
             strip,
             on_air: true,
@@ -205,6 +241,7 @@ impl Entry {
             heard: Arc::new(Mutex::new(Instant::now())),
             level: Arc::new(Mutex::new((0.0, Instant::now()))),
             duck: Arc::new(Mutex::new(Duck::default())),
+            to_program,
             live: None,
         }
     }
@@ -215,6 +252,8 @@ impl Entry {
 
     /// Push the settings into the running strip, if it runs.
     fn apply(&self) {
+        self.to_program
+            .store(self.strip.to_program, std::sync::atomic::Ordering::Relaxed);
         if let Some(l) = &self.live {
             l.vol.set_property("volume", self.strip.volume);
             l.vol.set_property("mute", self.silent());
@@ -230,13 +269,25 @@ impl Entry {
 /// `audiomixer` the same way they link to Program's.
 struct LiveBus {
     mix: gst::Element,
+    vol: gst::Element,
     elements: Vec<gst::Element>,
 }
 
 struct BusEntry {
     id: String,
+    volume: f64,
+    mute: bool,
     peak: Peak,
     live: Option<LiveBus>,
+}
+
+impl BusEntry {
+    fn apply(&self) {
+        if let Some(l) = &self.live {
+            l.vol.set_property("volume", self.volume);
+            l.vol.set_property("mute", self.mute);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -353,6 +404,8 @@ impl MixerControl {
             }
             let mut bus = BusEntry {
                 id: spec.id.clone(),
+                volume: spec.volume.clamp(0.0, MAX_VOLUME),
+                mute: spec.mute,
                 peak: Arc::new(Mutex::new((0.0, Instant::now()))),
                 live: None,
             };
@@ -362,6 +415,7 @@ impl MixerControl {
                     Err(err) => errors.push(err),
                 }
             }
+            bus.apply();
             for e in &mut state.entries {
                 let Some(&point) = spec.sends.get(&e.strip.source) else {
                     continue;
@@ -457,6 +511,51 @@ impl MixerControl {
                 e.strip.sends.remove(bus);
             }
         }
+        Ok(e.strip.clone())
+    }
+
+    /// Change a bus's master level or mute. `None` leaves it as it is.
+    pub fn set_bus(
+        &self,
+        bus: &str,
+        volume: Option<f64>,
+        mute: Option<bool>,
+    ) -> Result<BusStatus, String> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let b = state
+                .buses
+                .iter_mut()
+                .find(|b| b.id == bus)
+                .ok_or_else(|| format!("no bus `{bus}`"))?;
+            if let Some(v) = volume {
+                b.volume = v.clamp(0.0, MAX_VOLUME);
+            }
+            if let Some(m) = mute {
+                b.mute = m;
+            }
+            b.apply();
+        }
+        self.buses()
+            .into_iter()
+            .find(|b| b.id == bus)
+            .ok_or_else(|| format!("no bus `{bus}`"))
+    }
+
+    /// Put a strip in the headphones, on stream, or both (#480): a post-fader send to the
+    /// monitor bus, and Program on or off. Program's sound of the strip isn't relinked, only
+    /// silenced or let through, so switching on air doesn't drop anything else.
+    pub fn set_monitor_mode(&self, source: &str, mode: MonitorMode) -> Result<Strip, String> {
+        let send = (mode != MonitorMode::Off).then_some(SendPoint::Post);
+        self.set_send(source, MONITOR_BUS, send)?;
+        let mut state = self.state.lock().unwrap();
+        let e = state
+            .entries
+            .iter_mut()
+            .find(|e| e.strip.source == source)
+            .ok_or_else(|| format!("no audio strip `{source}`"))?;
+        e.strip.to_program = mode != MonitorMode::MonitorOnly;
+        e.apply();
         Ok(e.strip.clone())
     }
 
@@ -603,6 +702,8 @@ impl MixerControl {
             .iter()
             .map(|b| BusStatus {
                 id: b.id.clone(),
+                volume: b.volume,
+                mute: b.mute,
                 peak_db: if b.live.is_some() {
                     peak_db(&b.peak)
                 } else {
@@ -1234,6 +1335,20 @@ fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip
             return Err(format!("audio strip `{source}`: {err}"));
         }
     };
+    // A strip in the headphones only plays silence into Program: the pad keeps its place in
+    // the mix, so switching back is instant and nothing relinks.
+    let on = e.to_program.clone();
+    program
+        .tee_pad
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if !on.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(buf) = info.buffer_mut()
+                && let Ok(mut map) = buf.make_mut().map_writable()
+            {
+                map.as_mut_slice().fill(0);
+            }
+            gst::PadProbeReturn::Ok
+        });
     let (chain, dropped) = build_chain(&e.strip.filters);
     if let Err(err) = relink_chain(&bin, &hear, &pre, Vec::new(), &chain) {
         let _ = pipeline.remove(&bin);
@@ -1315,6 +1430,7 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
         .build()
         .map_err(|e| err(&e))?;
     let mix = make("audiomixer")?;
+    let vol = make("volume")?;
     let mix_caps = make("capsfilter")?;
     mix_caps.set_property("caps", &caps);
     let meter = make("identity")?;
@@ -1322,16 +1438,24 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
     let sink = make("interaudiosink")?;
     sink.set_property("sync", false);
     sink.set_property("channel", bus_channel(id));
-    let elements = vec![silence, silence_caps, mix.clone(), mix_caps, meter, sink];
+    let elements = vec![
+        silence,
+        silence_caps,
+        mix.clone(),
+        vol.clone(),
+        mix_caps,
+        meter.clone(),
+        sink,
+    ];
     pipeline.add_many(&elements).map_err(|e| err(&e))?;
-    let live = LiveBus { mix, elements };
+    let live = LiveBus { mix, vol, elements };
     let linked = gst::Element::link_many(&live.elements[..2])
         .and_then(|()| gst::Element::link_many(&live.elements[1..]));
     if let Err(e) = linked {
         detach_bus(live);
         return Err(err(&e));
     }
-    if let Some(src) = live.elements[4].static_pad("src") {
+    if let Some(src) = meter.static_pad("src") {
         meter_pad(&src, peak);
     }
     for el in live.elements.iter().rev() {
@@ -1434,7 +1558,10 @@ impl Unit for MixerUnit {
         let mut failed = None;
         for b in &mut state.buses {
             match attach_bus(&pipeline, &b.id, &b.peak) {
-                Ok(live) => b.live = Some(live),
+                Ok(live) => {
+                    b.live = Some(live);
+                    b.apply();
+                }
                 Err(err) => {
                     failed = Some(err);
                     break;
