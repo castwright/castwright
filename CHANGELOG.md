@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.52](https://github.com/castwright/castwright/compare/v0.1.51...v0.1.52) (2026-12-13)
+
+
+### Features
+
+* **media:** mix buses — Program plus named buses, with per-strip sends ([e415561](https://github.com/castwright/castwright/commit/e4155613811efc97b63d7a9de34988767887b259))
+* **media:** mix buses — Program plus named buses, with per-strip sends ([171017b](https://github.com/castwright/castwright/commit/171017b8eec0d202b810386273f2869b0bdd26f1))
+
 ## [0.1.51](https://github.com/castwright/castwright/compare/v0.1.50...v0.1.51) (2026-12-13)
 
 
