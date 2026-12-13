@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.54](https://github.com/castwright/castwright/compare/v0.1.53...v0.1.54) (2026-12-13)
+
+
+### Bug Fixes
+
+* **media:** link a send's tee pad last, so a new send can't pause its strip ([0c0c4f7](https://github.com/castwright/castwright/commit/0c0c4f76bb82ff82567ef04c58122cbefa5de004))
+* **media:** mixer tests off the wall clock, and a new send can't pause its strip ([4514f2b](https://github.com/castwright/castwright/commit/4514f2b033b0ce771a06b5ccd20f6243e69055f9))
+
 ## [0.1.53](https://github.com/castwright/castwright/compare/v0.1.52...v0.1.53) (2026-12-13)
 
 
