@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.51](https://github.com/castwright/castwright/compare/v0.1.50...v0.1.51) (2026-12-13)
+
+
+### Features
+
+* **browser:** reload a browser source when its scene goes on program ([abf2bb8](https://github.com/castwright/castwright/commit/abf2bb865848e6eb546c539d5cddbbff1d1204d5))
+* **browser:** reload a browser source when its scene goes on program ([aece525](https://github.com/castwright/castwright/commit/aece52530e3c42ae4b544f0929f032cc62c4a09c))
+
 ## [0.1.50](https://github.com/castwright/castwright/compare/v0.1.49...v0.1.50) (2026-12-12)
 
 
