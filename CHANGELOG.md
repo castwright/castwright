@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.55](https://github.com/castwright/castwright/compare/v0.1.54...v0.1.55) (2026-12-13)
+
+
+### Features
+
+* **media:** opt-in mic processing — noise gate and noise suppression per strip ([075a946](https://github.com/castwright/castwright/commit/075a946bf1c1b45ec397eac338720d02f5528b0b))
+
 ## [0.1.54](https://github.com/castwright/castwright/compare/v0.1.53...v0.1.54) (2026-12-13)
 
 
