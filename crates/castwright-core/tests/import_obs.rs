@@ -109,6 +109,21 @@ fn sources_map_to_their_castwright_kinds() {
     assert!(
         matches!(kind("intro-screen"), SourceKind::Browser { url, .. } if url == "file:///srv/intro.html")
     );
+    // OBS's "Refresh browser when scene becomes active" carries over (#474); unticked stays off.
+    assert!(matches!(
+        kind("intro-screen"),
+        SourceKind::Browser {
+            reload_when_active: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        kind("hud-meter"),
+        SourceKind::Browser {
+            reload_when_active: false,
+            ..
+        }
+    ));
     assert_eq!(
         c.source(&Id::new("hud-meter")).unwrap().audio,
         AudioPolicy::Drop,

@@ -737,6 +737,8 @@ pub fn source_unit_in(
             height,
             fps,
             paint,
+            // Acted on by the engine's program follower, not the unit.
+            reload_when_active: _,
         } => {
             let unit = browser::BrowserUnit::new(
                 source.id.as_str(),

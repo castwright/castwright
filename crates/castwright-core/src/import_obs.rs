@@ -382,6 +382,8 @@ impl Importer<'_> {
                     height,
                     fps,
                     paint: Default::default(),
+                    // OBS's "Refresh browser when scene becomes active".
+                    reload_when_active: st["restart_when_active"].as_bool().unwrap_or(false),
                 }
             }
             "pulse_input_capture" | "pulse_output_capture" => {

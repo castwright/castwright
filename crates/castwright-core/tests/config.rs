@@ -466,6 +466,47 @@ fn browser_activity_follows_the_scenes_on_program() {
 }
 
 #[test]
+fn a_page_that_asks_reloads_when_its_scene_goes_on_program() {
+    let mut c = Config::from_toml(BENCH).unwrap();
+    for s in &mut c.sources {
+        if let castwright_core::model::SourceKind::Browser {
+            reload_when_active, ..
+        } = &mut s.kind
+        {
+            *reload_when_active = s.id.as_str() == "alerts";
+        }
+    }
+    let act = |scenes: &[&str]| {
+        let ids: Vec<Id> = scenes.iter().map(|s| id(s)).collect();
+        c.browser_activity(&ids)
+            .into_iter()
+            .map(|(s, on)| (s.clone(), on))
+            .collect::<Vec<_>>()
+    };
+    let reloads = |before: &[&str], now: &[&str]| {
+        let (b, n) = (act(before), act(now));
+        let b: Vec<(&Id, bool)> = b.iter().map(|(s, on)| (s, *on)).collect();
+        let n: Vec<(&Id, bool)> = n.iter().map(|(s, on)| (s, *on)).collect();
+        c.browser_reloads(&b, &n)
+            .into_iter()
+            .map(|s| s.as_str().to_string())
+            .collect::<Vec<_>>()
+    };
+    // logic-analyzer has no alerts; scope has them: cutting in reloads the page that asks,
+    // and only it (the meter comes on too but didn't ask).
+    assert_eq!(reloads(&["logic-analyzer"], &["scope"]), vec!["alerts"]);
+    // Staying on program, or going off, reloads nothing.
+    assert!(reloads(&["scope"], &["scope"]).is_empty());
+    assert!(reloads(&["scope"], &["logic-analyzer"]).is_empty());
+    // Mid-fade the page was already on program, so the end of the fade doesn't reload it.
+    assert!(reloads(&["logic-analyzer", "scope"], &["scope"]).is_empty());
+    // The engine's first look has nothing before it: the page has only just loaded.
+    let n = act(&["scope"]);
+    let n: Vec<(&Id, bool)> = n.iter().map(|(s, on)| (s, *on)).collect();
+    assert!(c.browser_reloads(&[], &n).is_empty());
+}
+
+#[test]
 fn audio_is_heard_only_in_scenes_that_place_it() {
     let c = Config::from_toml(BENCH).unwrap();
     let heard = |scenes: &[&str]| {
