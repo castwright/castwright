@@ -636,13 +636,23 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
     assert!(wait(|| peak(&ctl, "f-mic") > -53.0), "{:?}", ctl.status());
     assert_eq!(status(&ctl, "f-mic").strip.filters_off.len(), 1, "kept off");
 
-    // The chain off: unprocessed.
+    // The chain off: unprocessed, and the strip never stops on the way.
     let from = program.lock().unwrap().len();
+    let t0 = Instant::now();
     ctl.set_filters("f-mic", Some(Vec::new()), None).unwrap();
-    sleep(Duration::from_millis(500));
-    let p = peak(&ctl, "f-mic");
-    assert!((p - -50.5).abs() < 1.0, "raw room noise: {p}");
-    assert_kept_playing_above(&program, from, 0.5, "chain turned off", 0.002);
+    assert!(
+        wait(|| (peak(&ctl, "f-mic") - -50.5).abs() < 1.0),
+        "raw room noise: {:?}",
+        ctl.status()
+    );
+    sleep(Duration::from_millis(300));
+    assert_kept_playing_above(
+        &program,
+        from,
+        t0.elapsed().as_secs_f64(),
+        "chain turned off",
+        0.002,
+    );
     assert!(
         matches!(mixer.health(), UnitHealth::Live { .. }),
         "{:?}",
