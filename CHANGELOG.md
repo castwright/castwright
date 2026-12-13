@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.53](https://github.com/castwright/castwright/compare/v0.1.52...v0.1.53) (2026-12-13)
+
+
+### Features
+
+* **media:** duck the music under the mic ([2d4cf13](https://github.com/castwright/castwright/commit/2d4cf1302ea50fdcd5026ce72b0d7a41ba7297fd))
+
+
+### Bug Fixes
+
+* **media:** a bus can't hold up its strips with a stuck allocation query ([5cbd7be](https://github.com/castwright/castwright/commit/5cbd7bef6815e989df3a313a56cb9ce034adc6c6))
+
 ## [0.1.52](https://github.com/castwright/castwright/compare/v0.1.51...v0.1.52) (2026-12-13)
 
 

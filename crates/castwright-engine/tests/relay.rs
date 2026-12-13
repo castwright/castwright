@@ -306,10 +306,12 @@ async fn events_held_while_the_engine_is_down_are_delivered_once_when_it_connect
     .await;
     assert_eq!(post_kofi(raddr, fixture("subscription")).await, 200);
     until("the new one", || async { hit_list(eaddr).await.len() == 3 }).await;
-    // Each socket counts an event after storing it: wait for the counts too.
+    // Each socket counts an event after storing it: wait for the counts too. Delivery is
+    // at least once: a socket swap can resend an event that wasn't acked yet, and the store
+    // keeps a repeat as the same event, so the counts can pass 3. The hit list is the check.
     until("the counts", || {
         let n = first.status().events + second.status().events;
-        async move { n == 3 }
+        async move { n >= 3 }
     })
     .await;
     // Then nothing more turns up.
@@ -326,7 +328,7 @@ async fn events_held_while_the_engine_is_down_are_delivered_once_when_it_connect
     let shop = &events[1];
     assert_eq!(shop["kind"], "donation");
     assert_eq!(shop["amount"]["currency"], "GBP");
-    assert_eq!(first.status().events + second.status().events, 3);
+    assert!(first.status().events + second.status().events >= 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

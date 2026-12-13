@@ -1051,6 +1051,9 @@ fn link(
         }
         tee.release_request_pad(&tee_pad);
     };
+    // The tee pad is linked last, once everything below it runs: a running tee that pushes
+    // into a queue not yet playing gets FLUSHING back, passes it up, and the strip's `delay`
+    // queue pauses for good — the strip goes silent on Program until a restart.
     let (queue, target) = if queued {
         let q = gst::ElementFactory::make("queue")
             .property_from_str("leaky", "downstream")
@@ -1063,14 +1066,10 @@ fn link(
             release_tee(None);
             return Err(e.to_string());
         }
-        let (Some(sink), Some(src)) = (q.static_pad("sink"), q.static_pad("src")) else {
+        let Some(src) = q.static_pad("src") else {
             release_tee(Some(&q));
             return Err("queue has no pads".into());
         };
-        if let Err(e) = tee_pad.link(&sink) {
-            release_tee(Some(&q));
-            return Err(e.to_string());
-        }
         // The tee forwards serialized queries (allocation, drain) down every branch and waits
         // for each answer. A bus's aggregator holds those until its own thread gets to them,
         // so one slow or stopping bus would stall the strip, and Program with it. A send
@@ -1113,13 +1112,21 @@ fn link(
         undo_ghost();
         return Err(format!("won't link: {e}"));
     }
-    if let Some(q) = &queue
-        && let Err(e) = q.sync_state_with_parent()
-    {
-        let _ = ghost.unlink(&mix_pad);
-        mix.release_request_pad(&mix_pad);
-        undo_ghost();
-        return Err(format!("won't start: {e}"));
+    if let Some(q) = &queue {
+        let started = q
+            .sync_state_with_parent()
+            .map_err(|e| format!("won't start: {e}"))
+            .and_then(|_| {
+                q.static_pad("sink")
+                    .ok_or_else(|| "queue has no pads".into())
+            })
+            .and_then(|sink| tee_pad.link(&sink).map_err(|e| e.to_string()));
+        if let Err(e) = started {
+            let _ = ghost.unlink(&mix_pad);
+            mix.release_request_pad(&mix_pad);
+            undo_ghost();
+            return Err(e);
+        }
     }
     Ok(Link {
         tee_pad,
@@ -1141,7 +1148,14 @@ fn unlink_running(bin: &gst::Bin, l: Link) {
         let _ = tx.send(());
         gst::PadProbeReturn::Remove
     });
-    let _ = rx.recv_timeout(Duration::from_secs(1));
+    if rx.recv_timeout(Duration::from_secs(1)).is_err()
+        && let Some(peer) = l.tee_pad.peer()
+    {
+        // Never idle in time: cut it here instead. A push into an unlinked tee pad is
+        // NOT_LINKED, which the tee shrugs off; one into a stopped queue would be FLUSHING,
+        // which pauses the strip.
+        let _ = l.tee_pad.unlink(&peer);
+    }
     if let Some(q) = &l.queue {
         let _ = q.set_state(gst::State::Null);
     }

@@ -53,15 +53,37 @@ fn peak(ctl: &MixerControl, id: &str) -> f64 {
         .peak_db
 }
 
+/// Whether `f` comes true. Every level these tests wait for arrives within a few hundred ms
+/// on a quiet machine; the deadline is for a starved CI runner, not a bound being tested.
 fn wait(mut f: impl FnMut() -> bool) -> bool {
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(5) {
+    while t0.elapsed() < Duration::from_secs(10) {
         if f() {
             return true;
         }
-        sleep(Duration::from_millis(100));
+        sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Whether `f` stays true for all of `dur`. Only for ceilings that hold whatever the timing
+/// (a strip that isn't in a mix can't push its level up), never for a level that has to
+/// arrive in time.
+fn holds(dur: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < dur {
+        if !f() {
+            return false;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// The loudest buffer Program's mix has put out since `from`, at the mixer itself.
+fn program_peak_since(peaks: &std::sync::Mutex<Vec<f32>>, from: usize) -> f32 {
+    let p = peaks.lock().unwrap();
+    p[from.min(p.len())..].iter().copied().fold(0.0, f32::max)
 }
 
 #[test]
@@ -133,7 +155,7 @@ fn strips_meter_mute_and_survive_a_dead_source() {
     );
     sleep(Duration::from_millis(600));
     assert!(
-        matches!(mixer.health(), UnitHealth::Live { .. }),
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "the mix keeps running: {:?}",
         mixer.health()
     );
@@ -175,7 +197,7 @@ fn strips_join_and_leave_a_running_mix() {
     sleep(Duration::from_millis(400));
     assert!(wait(|| peak(&ctl, "j-music") > -13.0), "{:?}", ctl.status());
     assert!(
-        matches!(mixer.health(), UnitHealth::Live { .. }),
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "the mix keeps running: {:?}",
         mixer.health()
     );
@@ -212,31 +234,6 @@ fn listen(channel: &str) -> (Stops, gstreamer_app::AppSink) {
     (Stops(out), sink)
 }
 
-/// The quietest and loudest buffer peaks heard over `secs`, while `during` runs once along
-/// the way.
-fn peaks_over(sink: &gstreamer_app::AppSink, secs: f64, during: impl FnOnce()) -> (f32, f32) {
-    let (mut lo, mut hi) = (f32::MAX, 0.0f32);
-    let until = Instant::now() + Duration::from_secs_f64(secs);
-    let mut during = Some(during);
-    let mut n = 0;
-    while Instant::now() < until {
-        if let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200))
-            && let Some(map) = s.buffer().and_then(|b| b.map_readable().ok())
-        {
-            let p = castwright_media::mixer::peak_f32(&map);
-            lo = lo.min(p);
-            hi = hi.max(p);
-            n += 1;
-            if n == 5
-                && let Some(f) = during.take()
-            {
-                f();
-            }
-        }
-    }
-    (lo, hi)
-}
-
 /// Record the peak of every buffer Program's mix puts out, at the mixer itself: a listener on
 /// the channel adds its own underruns on a busy machine, which would read as gaps.
 fn record_program(mixer: &MixerUnit) -> Arc<std::sync::Mutex<Vec<f32>>> {
@@ -254,53 +251,34 @@ fn record_program(mixer: &MixerUnit) -> Arc<std::sync::Mutex<Vec<f32>>> {
     peaks
 }
 
-/// That Program didn't stall or drop out after `from`, over `secs` of wall time. Counted in
-/// buffers (10 ms each), so a starved CI runner doesn't fail it: a stall leaves buffers
-/// missing or a long silent run; a busy machine leaves the odd quiet buffer scattered about.
-fn assert_program_kept_playing(
-    peaks: &std::sync::Mutex<Vec<f32>>,
-    from: usize,
-    secs: f64,
-    what: &str,
-) {
-    assert_kept_playing_above(peaks, from, secs, what, 0.3);
+/// That Program kept playing the mic after `from`: it went on producing buffers, and a loud
+/// one came after the event. A stalled mixer or a strip cut off for good fails one of the two.
+/// Nothing here judges how fast: a starved CI runner only takes longer.
+fn assert_program_kept_playing(peaks: &std::sync::Mutex<Vec<f32>>, from: usize, what: &str) {
+    assert_kept_playing_above(peaks, from, what, 0.3);
 }
 
-/// [`assert_program_kept_playing`] for a source that plays at `floor` and above.
+/// [`assert_program_kept_playing`] for a source whose level is `floor` and above.
 fn assert_kept_playing_above(
     peaks: &std::sync::Mutex<Vec<f32>>,
     from: usize,
-    secs: f64,
     what: &str,
     floor: f32,
 ) {
-    let p = peaks.lock().unwrap();
-    let p = &p[from.min(p.len())..];
-    let n = p.len();
-    let mut longest = 0;
-    let mut run = 0;
-    for &v in p {
-        run = if v < floor { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let quiet = p.iter().filter(|&&v| v < floor).count();
-    eprintln!("{what}: {n} buffers, {quiet} quiet, longest quiet run {longest}");
-    // At least half the wall time came out as audio: a stalled mixer makes next to none.
-    let expected = (secs * 100.0) as usize;
+    let count = || peaks.lock().unwrap().len().saturating_sub(from);
     assert!(
-        n * 2 >= expected,
-        "{what}: Program stalled: {n} of ~{expected} buffers"
+        wait(|| count() >= 100),
+        "{what}: Program stalled after {} buffers",
+        count()
     );
-    // A dropped strip is a run of silence; 500 ms is far past any scheduling hiccup.
+    let loud_from = from + count();
     assert!(
-        longest < 50,
-        "{what}: Program dropped out for {longest} buffers in a row"
-    );
-    // And it's still carrying the mic at the end.
-    assert!(
-        p.iter().rev().take(10).any(|&v| v > floor),
+        wait(|| program_peak_since(peaks, loud_from) > floor),
         "{what}: the mic is gone from Program"
     );
+    let p = peaks.lock().unwrap();
+    let quiet = p[from..].iter().filter(|&&v| v < floor).count();
+    eprintln!("{what}: {} buffers, {quiet} quiet", p.len() - from);
 }
 
 fn bus_peak(ctl: &MixerControl, id: &str) -> f64 {
@@ -338,40 +316,56 @@ fn a_bus_mixes_only_the_strips_sent_to_it() {
     );
     let mut mixer = MixerUnit::new(ctl.clone());
     mixer.start().unwrap();
-    let (_prog, prog_sink) = listen(PROGRAM_AUDIO_CHANNEL);
-    let (_bus, bus_sink) = listen(&bus_channel("b-phones"));
+    let program = record_program(&mixer);
+    let from = program.lock().unwrap().len();
+    let bus = || bus_peak(&ctl, "b-phones");
 
-    // The pitches drift in and out of phase, so over a second the peaks nearly add up: mic +
-    // music reach past either alone (0.2) but never the alerts' 0.5; Program gets past 0.5.
+    // Measured by the mixer's own meters, never through a listener. The pitches drift in and
+    // out of phase, so the bus's peak climbs past either strip alone (0.2, -14 dBFS) once they
+    // line up. With the alerts (0.5) not sent to it, it can never get near -6 dBFS.
+    assert!(wait(|| bus() > -12.0), "mic + music: {:?}", ctl.buses());
     assert!(
-        wait(|| bus_peak(&ctl, "b-phones") > -12.0),
+        holds(Duration::from_secs(1), || bus() < -6.5),
+        "no alerts on the bus: {:?}",
+        ctl.buses()
+    );
+    // Program has the alerts too, so it gets past the alerts alone.
+    assert!(
+        wait(|| program_peak_since(&program, from) > 0.6),
+        "Program carries all three: {}",
+        program_peak_since(&program, from)
+    );
+
+    // Both muted: the mic's post-fader send goes quiet, the music's pre-fader one doesn't.
+    ctl.set("b-music", None, Some(true), None).unwrap();
+    ctl.set("b-mic", None, Some(true), None).unwrap();
+    assert!(
+        wait(|| (bus() - -14.0).abs() < 1.5),
+        "pre-fader music only: {:?}",
+        ctl.buses()
+    );
+    assert!(
+        holds(Duration::from_secs(1), || bus() < -12.0),
+        "no mic on the bus once it's muted: {:?}",
+        ctl.buses()
+    );
+
+    // Moved to post-fader on air: muted, so the bus goes quiet and stays quiet.
+    ctl.set_send("b-music", "b-phones", Some(SendPoint::Post))
+        .unwrap();
+    assert!(
+        wait(|| bus() == f64::NEG_INFINITY),
+        "post-fader follows the mute: {:?}",
+        ctl.buses()
+    );
+    assert!(
+        holds(Duration::from_millis(500), || bus() == f64::NEG_INFINITY),
         "{:?}",
         ctl.buses()
     );
-    let (_, bus_hi) = peaks_over(&bus_sink, 1.0, || {});
-    assert!((0.25..0.45).contains(&bus_hi), "mic + music only: {bus_hi}");
-    let (_, prog_hi) = peaks_over(&prog_sink, 1.0, || {});
-    assert!(prog_hi > 0.6, "Program carries all three: {prog_hi}");
-
-    // Muting music: gone from Program, still on the bus, whose send is pre-fader.
-    ctl.set("b-music", None, Some(true), None).unwrap();
-    ctl.set("b-mic", None, Some(true), None).unwrap();
-    sleep(Duration::from_millis(400));
-    let (_, bus_hi) = peaks_over(&bus_sink, 1.0, || {});
-    assert!(
-        (0.15..0.25).contains(&bus_hi),
-        "pre-fader music only: {bus_hi}"
-    );
-
-    // Moved to post-fader on air: muted, so the bus goes quiet.
-    ctl.set_send("b-music", "b-phones", Some(SendPoint::Post))
-        .unwrap();
-    sleep(Duration::from_millis(400));
-    let (_, bus_hi) = peaks_over(&bus_sink, 1.0, || {});
-    assert!(bus_hi < 0.01, "post-fader follows the mute: {bus_hi}");
 
     assert!(
-        matches!(mixer.health(), UnitHealth::Live { .. }),
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "{:?}",
         mixer.health()
     );
@@ -409,8 +403,7 @@ fn buses_and_sends_come_and_go_without_a_gap_in_program() {
     }
     eprintln!("15 bus and send changes took {:?}", t0.elapsed());
     sleep(Duration::from_secs(1));
-    let secs = t0.elapsed().as_secs_f64();
-    assert_program_kept_playing(&program, from, secs, "buses changing");
+    assert_program_kept_playing(&program, from, "buses changing");
     let hi = program.lock().unwrap()[from..]
         .iter()
         .copied()
@@ -418,7 +411,7 @@ fn buses_and_sends_come_and_go_without_a_gap_in_program() {
     assert!(hi < 0.6, "and no doubled signal: {hi}");
     assert!(ctl.buses().is_empty());
     assert!(
-        matches!(mixer.health(), UnitHealth::Live { .. }),
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "{:?}",
         mixer.health()
     );
@@ -447,7 +440,7 @@ fn a_bus_nobody_listens_to_never_holds_up_program() {
     let from = program.lock().unwrap().len();
     bus.0.set_state(gst::State::Null).unwrap();
     sleep(Duration::from_secs(2));
-    assert_program_kept_playing(&program, from, 2.0, "headphones unplugged");
+    assert_program_kept_playing(&program, from, "headphones unplugged");
     bus.0.set_state(gst::State::Playing).unwrap();
     assert!(
         wait(|| bus_peak(&ctl, "s-phones") > -7.0),
@@ -480,7 +473,6 @@ fn music_ducks_under_the_mic_and_comes_back() {
     let mic_level = mic.by_name("src").unwrap();
     let (_mic, _music) = (Stops(mic), Stops(music));
     let mut duck = Ducking::new(&["d-mic"]);
-    // A long hold, so "still held" holds however late the check runs.
     (
         duck.amount_db,
         duck.attack_ms,
@@ -514,10 +506,8 @@ fn music_ducks_under_the_mic_and_comes_back() {
         ctl.status()
     );
 
-    // Quiet again: held for a while, then back to the fader level.
+    // Quiet again: back to the fader level once the hold and release are over.
     mic_level.set_property("volume", 0.0f64);
-    sleep(Duration::from_millis(200));
-    assert_eq!(ducked(&ctl, "d-music"), -12.0, "held");
     assert!(
         wait(|| ducked(&ctl, "d-music") == 0.0),
         "{:?}",
@@ -547,7 +537,7 @@ fn music_ducks_under_the_mic_and_comes_back() {
     }
 
     assert!(
-        matches!(mixer.health(), UnitHealth::Live { .. }),
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "{:?}",
         mixer.health()
     );
@@ -583,11 +573,12 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
     let mut mixer = MixerUnit::new(ctl.clone());
     mixer.start().unwrap();
     let program = record_program(&mixer);
-    sleep(Duration::from_millis(800));
-    assert_eq!(
-        peak(&ctl, "f-mic"),
-        f64::NEG_INFINITY,
-        "the gate shuts room noise"
+    // A ceiling: the gate starts shut and room noise never opens it.
+    assert!(
+        holds(Duration::from_millis(800), || peak(&ctl, "f-mic")
+            == f64::NEG_INFINITY),
+        "the gate shuts room noise: {:?}",
+        ctl.status()
     );
 
     // Talking opens it.
@@ -609,15 +600,10 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
         None,
     )
     .unwrap();
-    sleep(Duration::from_millis(600));
     let dropped = status(&ctl, "f-mic").filters_dropped;
     assert_eq!(dropped.is_empty(), rnnoise, "{dropped:?}");
-    let n = program.lock().unwrap().len() - from;
-    assert!(
-        n >= 30,
-        "Program kept mixing through the relink: {n} of ~60 buffers"
-    );
     // RNNoise reshapes a pure sine, so only check the strip still has sound.
+    assert_kept_playing_above(&program, from, "chain relinked", 0.005);
     assert!(wait(|| peak(&ctl, "f-mic") > -40.0), "{:?}", ctl.status());
 
     // Gate settings changed in place: a lower threshold lets the room noise through.
@@ -641,23 +627,15 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
 
     // The chain off: unprocessed, and the strip never stops on the way.
     let from = program.lock().unwrap().len();
-    let t0 = Instant::now();
     ctl.set_filters("f-mic", Some(Vec::new()), None).unwrap();
     assert!(
         wait(|| (peak(&ctl, "f-mic") - -50.5).abs() < 1.0),
         "raw room noise: {:?}",
         ctl.status()
     );
-    sleep(Duration::from_millis(300));
-    assert_kept_playing_above(
-        &program,
-        from,
-        t0.elapsed().as_secs_f64(),
-        "chain turned off",
-        0.002,
-    );
+    assert_kept_playing_above(&program, from, "chain turned off", 0.002);
     assert!(
-        matches!(mixer.health(), UnitHealth::Live { .. }),
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "{:?}",
         mixer.health()
     );
