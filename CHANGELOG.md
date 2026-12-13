@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.56](https://github.com/castwright/castwright/compare/v0.1.55...v0.1.56) (2026-12-13)
+
+
+### Bug Fixes
+
+* **media:** a bus joining a running mix starts at its first buffer ([e858e3f](https://github.com/castwright/castwright/commit/e858e3fa759f986c20c2cc61c8e78f001ebd1596))
+* **media:** a bus joining a running mix starts at its first buffer, with headroom for its sends ([73d3eaa](https://github.com/castwright/castwright/commit/73d3eaa59c032e5b818efb8ba5ccd7f321690a84))
+
 ## [0.1.55](https://github.com/castwright/castwright/compare/v0.1.54...v0.1.55) (2026-12-13)
 
 
