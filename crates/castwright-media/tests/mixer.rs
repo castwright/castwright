@@ -105,7 +105,7 @@ fn strips_meter_mute_and_survive_a_dead_source() {
         peak(&ctl, "t-music")
     );
     assert!(
-        (peak(&ctl, "t-mic") - -6.0).abs() < 0.5,
+        wait(|| (peak(&ctl, "t-mic") - -6.0).abs() < 0.5),
         "a 0.5 sine peaks at -6 dBFS"
     );
 
@@ -467,6 +467,9 @@ fn ducked(ctl: &MixerControl, id: &str) -> f64 {
 
 #[test]
 fn music_ducks_under_the_mic_and_comes_back() {
+    // The envelope's exact timing (attack, hold, release slopes) is unit-tested in sample
+    // time, in `mixer::tests`. This checks the pipeline does it, with waits and wide margins
+    // rather than wall-clock bounds a slow CI runner can miss.
     let _turn = program_turn();
     let Some(mic) = fake_source("d-mic", 0.0) else {
         return;
@@ -477,25 +480,26 @@ fn music_ducks_under_the_mic_and_comes_back() {
     let mic_level = mic.by_name("src").unwrap();
     let (_mic, _music) = (Stops(mic), Stops(music));
     let mut duck = Ducking::new(&["d-mic"]);
+    // A long hold, so "still held" holds however late the check runs.
     (
         duck.amount_db,
         duck.attack_ms,
         duck.hold_ms,
         duck.release_ms,
-    ) = (12.0, 100, 300, 300);
+    ) = (12.0, 100, 1500, 300);
     let ctl = Arc::new(MixerControl::new(vec![
         Strip::new("d-mic"),
         Strip::new("d-music").with_ducking(duck),
     ]));
     let mut mixer = MixerUnit::new(ctl.clone());
     mixer.start().unwrap();
+    let music_at = |db: f64| wait(|| (peak(&ctl, "d-music") - db).abs() < 1.5);
 
-    // Mic quiet: the music plays at its fader level (a 0.5 sine, -6 dBFS).
-    assert!(wait(|| peak(&ctl, "d-music") > -7.0), "{:?}", ctl.status());
-    sleep(Duration::from_millis(500));
+    // Mic quiet: the music plays at its fader level (a 0.5 sine, -6 dBFS), not ducked.
+    assert!(music_at(-6.0), "{:?}", ctl.status());
     assert_eq!(ducked(&ctl, "d-music"), 0.0);
 
-    // Talking: down 12 dB, within the attack plus a buffer or two.
+    // Talking: down 12 dB, and the music meters 12 dB down.
     mic_level.set_property("volume", 0.5f64);
     let t0 = Instant::now();
     assert!(
@@ -505,28 +509,24 @@ fn music_ducks_under_the_mic_and_comes_back() {
     );
     eprintln!("fully ducked after {:?}", t0.elapsed());
     assert!(
-        t0.elapsed() < Duration::from_millis(600),
-        "{:?}",
-        t0.elapsed()
-    );
-    assert!(
-        wait(|| (peak(&ctl, "d-music") - -18.0).abs() < 1.0),
+        music_at(-18.0),
         "the music meters 12 dB down: {:?}",
         ctl.status()
     );
 
-    // Quiet again: held, then back.
+    // Quiet again: held for a while, then back to the fader level.
     mic_level.set_property("volume", 0.0f64);
-    sleep(Duration::from_millis(150));
+    sleep(Duration::from_millis(200));
     assert_eq!(ducked(&ctl, "d-music"), -12.0, "held");
     assert!(
         wait(|| ducked(&ctl, "d-music") == 0.0),
         "{:?}",
         ctl.status()
     );
-    assert!(wait(|| peak(&ctl, "d-music") > -7.0), "{:?}", ctl.status());
+    assert!(music_at(-6.0), "{:?}", ctl.status());
 
-    // Toggled off on air while talking: back to the fader level and stays there.
+    // Toggled off on air while talking: back to the fader level, and with ducking off the
+    // mic can't move it again.
     mic_level.set_property("volume", 0.5f64);
     assert!(
         wait(|| ducked(&ctl, "d-music") == -12.0),
@@ -539,9 +539,12 @@ fn music_ducks_under_the_mic_and_comes_back() {
         "{:?}",
         ctl.status()
     );
-    sleep(Duration::from_millis(500));
-    assert_eq!(ducked(&ctl, "d-music"), 0.0);
-    assert!(peak(&ctl, "d-music") > -7.0, "{:?}", ctl.status());
+    assert!(music_at(-6.0), "{:?}", ctl.status());
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(500) {
+        assert_eq!(ducked(&ctl, "d-music"), 0.0, "stays at the fader level");
+        sleep(Duration::from_millis(20));
+    }
 
     assert!(
         matches!(mixer.health(), UnitHealth::Live { .. }),
