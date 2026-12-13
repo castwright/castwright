@@ -28,6 +28,19 @@
 //! hold_ms = 500
 //! release_ms = 800
 //! ```
+//!
+//! Mic processing (#482) is an ordered filter chain on a strip, off unless set: the noise
+//! gate closes the mic between sentences, noise suppression (RNNoise) takes out fans. It sits
+//! before the strip's volume, so meters, sends and ducking triggers all hear it processed.
+//! `filters_off` keeps filters with their settings, the same as video filters.
+//!
+//! ```toml
+//! [audio.filters]
+//! mic = [
+//!   { type = "noise-suppression" },
+//!   { type = "noise-gate", open_db = -38, close_db = -45 },
+//! ]
+//! ```
 
 use std::collections::BTreeMap;
 
@@ -85,13 +98,133 @@ pub struct AudioConfig {
     /// Strips that drop under others, by the ducked strip's source id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ducking: BTreeMap<Id, Ducking>,
+    /// Each strip's filter chain, in order, by source id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<Id, Vec<AudioFilter>>,
+    /// Filters switched off, kept with their settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters_off: BTreeMap<Id, Vec<AudioFilter>>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
 
 impl AudioConfig {
     pub fn is_empty(&self) -> bool {
-        self.ducking.is_empty() && self.extra.is_empty()
+        self.ducking.is_empty()
+            && self.filters.is_empty()
+            && self.filters_off.is_empty()
+            && self.extra.is_empty()
+    }
+}
+
+/// One filter on a strip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum AudioFilter {
+    /// Silence between sentences: opens above `open_db`, closes once below `close_db` for
+    /// `hold_ms`, fading out over `release_ms`.
+    NoiseGate {
+        #[serde(default = "gate_open_db")]
+        open_db: f32,
+        #[serde(default = "gate_close_db")]
+        close_db: f32,
+        #[serde(default = "gate_attack_ms")]
+        attack_ms: u32,
+        #[serde(default = "gate_hold_ms")]
+        hold_ms: u32,
+        #[serde(default = "gate_release_ms")]
+        release_ms: u32,
+    },
+    /// RNNoise: steady noise (fans, a fume extractor) out of a voice. Below
+    /// `voice_threshold` (0 – 1) of voice likelihood it also mutes; 0 never does.
+    NoiseSuppression {
+        #[serde(default)]
+        voice_threshold: f32,
+    },
+}
+
+fn gate_open_db() -> f32 {
+    -40.0
+}
+fn gate_close_db() -> f32 {
+    -48.0
+}
+fn gate_attack_ms() -> u32 {
+    5
+}
+fn gate_hold_ms() -> u32 {
+    250
+}
+fn gate_release_ms() -> u32 {
+    150
+}
+
+impl AudioFilter {
+    /// The default gate.
+    pub fn gate() -> Self {
+        Self::NoiseGate {
+            open_db: gate_open_db(),
+            close_db: gate_close_db(),
+            attack_ms: gate_attack_ms(),
+            hold_ms: gate_hold_ms(),
+            release_ms: gate_release_ms(),
+        }
+    }
+
+    /// Its `type`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NoiseGate { .. } => "noise-gate",
+            Self::NoiseSuppression { .. } => "noise-suppression",
+        }
+    }
+
+    /// Every audio filter kind, with its settings, defaults and ranges.
+    pub fn kinds() -> Vec<crate::model::FilterKind> {
+        use crate::model::{FilterKind, FilterParam as P};
+        vec![
+            FilterKind {
+                kind: "noise-gate",
+                about: "Mute the strip between sentences. Opens above open_db, closes below close_db after hold_ms.",
+                params: vec![
+                    P::number("open_db", gate_open_db(), -80.0, 0.0),
+                    P::number("close_db", gate_close_db(), -80.0, 0.0),
+                    P::number("attack_ms", gate_attack_ms() as f32, 0.0, 500.0),
+                    P::number("hold_ms", gate_hold_ms() as f32, 0.0, 5000.0),
+                    P::number("release_ms", gate_release_ms() as f32, 0.0, 5000.0),
+                ],
+            },
+            FilterKind {
+                kind: "noise-suppression",
+                about: "RNNoise: take steady noise out of a voice. voice_threshold above 0 also mutes what isn't voice.",
+                params: vec![P::number("voice_threshold", 0.0, 0.0, 1.0)],
+            },
+        ]
+    }
+
+    /// What's wrong with its settings, if anything.
+    fn problem(&self) -> Option<String> {
+        match *self {
+            Self::NoiseGate {
+                open_db,
+                close_db,
+                attack_ms,
+                hold_ms,
+                release_ms,
+            } => {
+                if !(-80.0..=0.0).contains(&open_db) || !(-80.0..=0.0).contains(&close_db) {
+                    Some("noise-gate open_db and close_db are -80 to 0".into())
+                } else if close_db > open_db {
+                    Some("noise-gate close_db can't be above open_db".into())
+                } else if attack_ms > 500 || hold_ms > 5000 || release_ms > 5000 {
+                    Some("noise-gate attack_ms is 0–500, hold_ms and release_ms 0–5000".into())
+                } else {
+                    None
+                }
+            }
+            Self::NoiseSuppression { voice_threshold } => (!(0.0..=1.0).contains(&voice_threshold))
+                .then(|| "noise-suppression voice_threshold is 0 to 1".into()),
+        }
     }
 }
 
@@ -167,6 +300,18 @@ fn default_release_ms() -> u32 {
 /// What's wrong with `[audio]`, given the config's source ids.
 pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
     let mut out = Vec::new();
+    for (strip, chain) in audio.filters.iter().chain(&audio.filters_off) {
+        if !sources.contains(&strip) {
+            out.push(format!(
+                "audio.filters.{strip}: there's no source `{strip}`"
+            ));
+        }
+        for f in chain {
+            if let Some(p) = f.problem() {
+                out.push(format!("audio.filters.{strip}: {p}"));
+            }
+        }
+    }
     for (strip, d) in &audio.ducking {
         if !sources.contains(&strip) {
             out.push(format!(
@@ -251,6 +396,33 @@ sends = { music = "post", alerts = "pre" }
         assert!(p.iter().any(|p| p.contains("`ghost`")));
         let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
         assert_eq!(back, a);
+    }
+
+    #[test]
+    fn filters_read_with_defaults_and_check_their_ranges() {
+        let a: AudioConfig = toml::from_str(
+            "[filters]\nmic = [{ type = \"noise-suppression\" }, { type = \"noise-gate\", open_db = -38 }]\n\
+             [filters_off]\nmic = [{ type = \"noise-gate\", open_db = -30, close_db = -20 }]\n",
+        )
+        .unwrap();
+        let chain = &a.filters[&Id::new("mic")];
+        assert_eq!(
+            chain[0],
+            AudioFilter::NoiseSuppression {
+                voice_threshold: 0.0
+            }
+        );
+        assert!(
+            matches!(chain[1], AudioFilter::NoiseGate { open_db, close_db, .. } if open_db == -38.0 && close_db == -48.0)
+        );
+        let mic = Id::new("mic");
+        let p = audio_problems(&a, &[&mic]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("close_db can't be above"), "{p:?}");
+        let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        let kinds: Vec<_> = AudioFilter::kinds().iter().map(|k| k.kind).collect();
+        assert_eq!(kinds, [AudioFilter::gate().kind(), "noise-suppression"]);
     }
 
     #[test]

@@ -835,7 +835,7 @@ pub struct FilterParam {
 }
 
 impl FilterParam {
-    fn number(name: &'static str, default: f32, min: f32, max: f32) -> Self {
+    pub fn number(name: &'static str, default: f32, min: f32, max: f32) -> Self {
         Self {
             name,
             kind: "number",

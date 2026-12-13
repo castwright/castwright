@@ -12,6 +12,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("stream-info.get", "state:read"),
     ("audio.get", "state:read"),
     ("audio.devices", "state:read"),
+    ("audio.filters", "state:read"),
     ("profiles.get", "state:read"),
     ("profiles.layout.get", "state:read"),
     ("stream-type.get", "state:read"),

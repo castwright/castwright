@@ -302,6 +302,12 @@ pub struct StripInfo {
     pub ducking: Option<castwright_core::audio::Ducking>,
     /// How far ducking has it down right now, dB (0 when it isn't).
     pub ducked_db: f64,
+    /// Its filter chain (#482), in order, before the volume.
+    pub filters: Vec<castwright_core::audio::AudioFilter>,
+    /// Filters switched off, kept with their settings.
+    pub filters_off: Vec<castwright_core::audio::AudioFilter>,
+    /// Filters in the chain that couldn't run, and why; the strip plays on without them.
+    pub filters_dropped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -317,6 +323,10 @@ pub struct StripChange {
     /// Its ducking, whole (unset numbers take their defaults); `null` clears it.
     #[serde(default, deserialize_with = "some_even_if_null")]
     pub ducking: Option<Option<castwright_core::audio::Ducking>>,
+    /// The whole filter chain, in order; `[]` turns processing off.
+    pub filters: Option<Vec<castwright_core::audio::AudioFilter>>,
+    /// The filters kept off.
+    pub filters_off: Option<Vec<castwright_core::audio::AudioFilter>>,
 }
 
 /// A field that's absent stays `None`; one that's there, `null` included, is `Some`.
@@ -1673,6 +1683,10 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/audio/filters",
+            get(|| async { Json(audio_filter_kinds()) }),
+        )
+        .route(
             "/audio/{source}/ducking",
             post(
                 |State(s): State<AppState>,
@@ -1934,6 +1948,10 @@ fn native_router(state: AppState) -> Router {
 }
 
 /// Every filter kind and its settings, so a client can offer and edit them.
+pub(crate) fn audio_filter_kinds() -> serde_json::Value {
+    serde_json::json!({ "filters": castwright_core::audio::AudioFilter::kinds() })
+}
+
 pub(crate) fn filter_kinds() -> serde_json::Value {
     serde_json::json!({ "filters": castwright_core::model::Filter::kinds() })
 }
@@ -2210,6 +2228,9 @@ mod tests {
             if let Some(d) = c.ducking {
                 s.ducking = d;
             }
+            if let Some(f) = c.filters {
+                s.filters = f;
+            }
             Ok(s.clone())
         }
         fn duck(&self, source: &str, enabled: Option<bool>) -> Result<StripInfo, String> {
@@ -2235,6 +2256,9 @@ mod tests {
             sends: Default::default(),
             ducking: None,
             ducked_db: 0.0,
+            filters: Vec::new(),
+            filters_off: Vec::new(),
+            filters_dropped: Vec::new(),
         }])));
         let app = || {
             router_with(
@@ -2319,6 +2343,24 @@ mod tests {
         )
         .await;
         assert_eq!(json["ducking"], serde_json::Value::Null, "null clears it");
+
+        let (code, json) = call(
+            app(),
+            Request::get("/audio/filters").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["filters"][0]["type"], "noise-gate");
+        let (_, json) = call(
+            app(),
+            post(
+                "/audio/mic",
+                serde_json::json!({"filters": [{"type": "noise-gate", "open_db": -35}]}),
+            ),
+        )
+        .await;
+        assert_eq!(json["filters"][0]["open_db"], -35.0);
+        assert_eq!(json["filters"][0]["hold_ms"], 250, "defaults filled in");
         let (code, json) = call(
             app(),
             post("/audio/ghost", serde_json::json!({"mute": true})),

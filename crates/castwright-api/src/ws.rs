@@ -14,7 +14,9 @@
 //! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
 //! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null},
-//! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null},
+//! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null,
+//! filters?: [{type, …}], filters_off?: [{type, …}]}, `audio.filters` (audio filter kinds and
+//! their settings),
 //! `audio.duck` {source, enabled?} (flips it when `enabled` is left out), `audio.devices`
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
@@ -246,6 +248,7 @@ impl AppState {
             "data.set" => self.set_data_as(params(p)?, role),
             "audio.get" => self.get_audio(),
             "audio.devices" => self.get_audio_devices(),
+            "audio.filters" => Ok(crate::audio_filter_kinds()),
             "audio.set" => {
                 let StripParams { source, change } = params(p)?;
                 self.set_strip(&source, change)

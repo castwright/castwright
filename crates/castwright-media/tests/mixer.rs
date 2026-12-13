@@ -7,7 +7,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use castwright_core::unit::{Unit, UnitHealth};
-use castwright_media::mixer::{BusSpec, Ducking, MixerControl, MixerUnit, SendPoint, Strip};
+use castwright_media::mixer::{
+    AudioFilter, BusSpec, Ducking, MixerControl, MixerUnit, SendPoint, Strip,
+};
 use castwright_media::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -261,16 +263,27 @@ fn assert_program_kept_playing(
     secs: f64,
     what: &str,
 ) {
+    assert_kept_playing_above(peaks, from, secs, what, 0.3);
+}
+
+/// [`assert_program_kept_playing`] for a source that plays at `floor` and above.
+fn assert_kept_playing_above(
+    peaks: &std::sync::Mutex<Vec<f32>>,
+    from: usize,
+    secs: f64,
+    what: &str,
+    floor: f32,
+) {
     let p = peaks.lock().unwrap();
     let p = &p[from.min(p.len())..];
     let n = p.len();
     let mut longest = 0;
     let mut run = 0;
     for &v in p {
-        run = if v < 0.3 { run + 1 } else { 0 };
+        run = if v < floor { run + 1 } else { 0 };
         longest = longest.max(run);
     }
-    let quiet = p.iter().filter(|&&v| v < 0.3).count();
+    let quiet = p.iter().filter(|&&v| v < floor).count();
     eprintln!("{what}: {n} buffers, {quiet} quiet, longest quiet run {longest}");
     // At least half the wall time came out as audio: a stalled mixer makes next to none.
     let expected = (secs * 100.0) as usize;
@@ -285,7 +298,7 @@ fn assert_program_kept_playing(
     );
     // And it's still carrying the mic at the end.
     assert!(
-        p.iter().rev().take(10).any(|&v| v > 0.3),
+        p.iter().rev().take(10).any(|&v| v > floor),
         "{what}: the mic is gone from Program"
     );
 }
@@ -530,6 +543,106 @@ fn music_ducks_under_the_mic_and_comes_back() {
     assert_eq!(ducked(&ctl, "d-music"), 0.0);
     assert!(peak(&ctl, "d-music") > -7.0, "{:?}", ctl.status());
 
+    assert!(
+        matches!(mixer.health(), UnitHealth::Live { .. }),
+        "{:?}",
+        mixer.health()
+    );
+    mixer.stop();
+}
+
+fn status(ctl: &MixerControl, id: &str) -> castwright_media::mixer::StripStatus {
+    ctl.status()
+        .into_iter()
+        .find(|s| s.strip.source == id)
+        .unwrap()
+}
+
+#[test]
+fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
+    let _turn = program_turn();
+    // Room noise at about -50 dBFS on the mic.
+    let Some(mic) = fake_source("f-mic", 0.003) else {
+        return;
+    };
+    let mic_level = mic.by_name("src").unwrap();
+    let _mic = Stops(mic);
+    let gate = AudioFilter::NoiseGate {
+        open_db: -30.0,
+        close_db: -40.0,
+        attack_ms: 5,
+        hold_ms: 100,
+        release_ms: 50,
+    };
+    let ctl = Arc::new(MixerControl::new(vec![
+        Strip::new("f-mic").with_filters(vec![gate.clone()]),
+    ]));
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+    sleep(Duration::from_millis(800));
+    assert_eq!(
+        peak(&ctl, "f-mic"),
+        f64::NEG_INFINITY,
+        "the gate shuts room noise"
+    );
+
+    // Talking opens it.
+    mic_level.set_property("volume", 0.3f64);
+    assert!(wait(|| peak(&ctl, "f-mic") > -11.0), "{:?}", ctl.status());
+
+    // Noise suppression added on air: a new chain, relinked between buffers. Without
+    // RNNoise installed it's left out and named, and the strip plays on through the gate.
+    let rnnoise = gst::ElementFactory::find("audiornnoise").is_some();
+    let from = program.lock().unwrap().len();
+    ctl.set_filters(
+        "f-mic",
+        Some(vec![
+            AudioFilter::NoiseSuppression {
+                voice_threshold: 0.0,
+            },
+            gate.clone(),
+        ]),
+        None,
+    )
+    .unwrap();
+    sleep(Duration::from_millis(600));
+    let dropped = status(&ctl, "f-mic").filters_dropped;
+    assert_eq!(dropped.is_empty(), rnnoise, "{dropped:?}");
+    let n = program.lock().unwrap().len() - from;
+    assert!(
+        n >= 30,
+        "Program kept mixing through the relink: {n} of ~60 buffers"
+    );
+    // RNNoise reshapes a pure sine, so only check the strip still has sound.
+    assert!(wait(|| peak(&ctl, "f-mic") > -40.0), "{:?}", ctl.status());
+
+    // Gate settings changed in place: a lower threshold lets the room noise through.
+    mic_level.set_property("volume", 0.003f64);
+    ctl.set_filters(
+        "f-mic",
+        Some(vec![AudioFilter::NoiseGate {
+            open_db: -60.0,
+            close_db: -70.0,
+            attack_ms: 5,
+            hold_ms: 100,
+            release_ms: 50,
+        }]),
+        Some(vec![AudioFilter::NoiseSuppression {
+            voice_threshold: 0.0,
+        }]),
+    )
+    .unwrap();
+    assert!(wait(|| peak(&ctl, "f-mic") > -53.0), "{:?}", ctl.status());
+    assert_eq!(status(&ctl, "f-mic").strip.filters_off.len(), 1, "kept off");
+
+    // The chain off: unprocessed.
+    let from = program.lock().unwrap().len();
+    ctl.set_filters("f-mic", Some(Vec::new()), None).unwrap();
+    sleep(Duration::from_millis(500));
+    let p = peak(&ctl, "f-mic");
+    assert!((p - -50.5).abs() < 1.0, "raw room noise: {p}");
+    assert_kept_playing_above(&program, from, 0.5, "chain turned off", 0.002);
     assert!(
         matches!(mixer.health(), UnitHealth::Live { .. }),
         "{:?}",

@@ -27,7 +27,7 @@ use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-pub use castwright_core::audio::{Ducking, SendPoint};
+pub use castwright_core::audio::{AudioFilter, Ducking, SendPoint};
 
 use crate::pipeline::PipelineUnit;
 use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
@@ -45,6 +45,10 @@ pub struct Strip {
     pub sends: BTreeMap<String, SendPoint>,
     /// Dropping under other strips (#483): the music under the mic.
     pub ducking: Option<Ducking>,
+    /// Its filter chain (#482), in order, before the volume. Empty: unprocessed.
+    pub filters: Vec<AudioFilter>,
+    /// Filters switched off, kept with their settings.
+    pub filters_off: Vec<AudioFilter>,
 }
 
 impl Strip {
@@ -56,7 +60,15 @@ impl Strip {
             offset_ms: 0,
             sends: BTreeMap::new(),
             ducking: None,
+            filters: Vec::new(),
+            filters_off: Vec::new(),
         }
+    }
+
+    /// Running these filters, in order.
+    pub fn with_filters(mut self, filters: Vec<AudioFilter>) -> Self {
+        self.filters = filters;
+        self
     }
 
     /// Ducking under other strips.
@@ -90,6 +102,8 @@ pub struct StripStatus {
     pub silent_for: Option<Duration>,
     /// How far ducking has it down right now, dB (0 when it isn't ducked).
     pub ducked_db: f64,
+    /// Filters in its chain that couldn't run, and why: the strip plays on without them.
+    pub filters_dropped: Vec<String>,
 }
 
 /// A bus beside Program, as the mixer gets it: its id and, for a bus new to the mixer, which
@@ -145,6 +159,10 @@ struct Link {
 /// to, so strips and sends come and go on a running mix without touching the others.
 struct LiveStrip {
     bin: gst::Bin,
+    hear: gst::Element,
+    chain: Vec<LiveFilter>,
+    /// Filters its chain couldn't run when it was built.
+    dropped: Vec<String>,
     vol: gst::Element,
     delay: gst::Element,
     pre: gst::Element,
@@ -485,6 +503,55 @@ impl MixerControl {
         Ok(strip)
     }
 
+    /// Set a strip's filter chain and the filters kept off. Settings change in place; a chain
+    /// whose filters or order changed is relinked between two buffers, so the strip never
+    /// stops. A filter that can't run is left out and named in [`StripStatus::filters_dropped`].
+    pub fn set_filters(
+        &self,
+        source: &str,
+        filters: Option<Vec<AudioFilter>>,
+        filters_off: Option<Vec<AudioFilter>>,
+    ) -> Result<Strip, String> {
+        let mut state = self.state.lock().unwrap();
+        let e = state
+            .entries
+            .iter_mut()
+            .find(|e| e.strip.source == source)
+            .ok_or_else(|| format!("no audio strip `{source}`"))?;
+        if let Some(off) = filters_off {
+            e.strip.filters_off = off;
+        }
+        if let Some(chain) = filters {
+            e.strip.filters = chain;
+            if let Some(live) = &mut e.live {
+                let same_shape = live.chain.len() == e.strip.filters.len()
+                    && live
+                        .chain
+                        .iter()
+                        .zip(&e.strip.filters)
+                        .all(|(l, f)| l.filter.kind() == f.kind());
+                if same_shape {
+                    for (l, f) in live.chain.iter_mut().zip(&e.strip.filters) {
+                        l.update(f);
+                    }
+                } else {
+                    let (chain, dropped) = build_chain(&e.strip.filters);
+                    let old = std::mem::take(&mut live.chain);
+                    match relink_chain(&live.bin, &live.hear, &live.pre, old, &chain) {
+                        Ok(()) => {
+                            live.chain = chain;
+                            live.dropped = dropped;
+                        }
+                        Err(err) => {
+                            live.dropped = vec![format!("the whole chain: {err}")];
+                        }
+                    }
+                }
+            }
+        }
+        Ok(e.strip.clone())
+    }
+
     /// Which sources are on program, by id. Strips not named keep their state.
     pub fn set_on_air(&self, sources: &[(&str, bool)]) {
         let mut state = self.state.lock().unwrap();
@@ -519,6 +586,11 @@ impl MixerControl {
                 strip: e.strip.clone(),
                 peak_db: peak_db(&e.peak),
                 ducked_db: e.duck.lock().unwrap().ducker.gain_db,
+                filters_dropped: e
+                    .live
+                    .as_ref()
+                    .map(|l| l.dropped.clone())
+                    .unwrap_or_default(),
             })
             .collect()
     }
@@ -693,6 +765,215 @@ fn duck_pad(pad: &gst::Pad, duck: &Arc<Mutex<Duck>>) {
         }
         gst::PadProbeReturn::Ok
     });
+}
+
+/// One filter running in a strip's chain.
+struct LiveFilter {
+    filter: AudioFilter,
+    element: gst::Element,
+    /// The gate's state, shared with the probe that runs it.
+    gate: Option<Arc<Mutex<(AudioFilter, Gate)>>>,
+}
+
+impl LiveFilter {
+    /// New settings for the same kind of filter, without relinking.
+    fn update(&mut self, f: &AudioFilter) {
+        self.filter = f.clone();
+        match f {
+            AudioFilter::NoiseGate { .. } => {
+                if let Some(g) = &self.gate {
+                    g.lock().unwrap().0 = f.clone();
+                }
+            }
+            AudioFilter::NoiseSuppression { voice_threshold } => self
+                .element
+                .set_property("voice-activity-threshold", voice_threshold.clamp(0.0, 1.0)),
+        }
+    }
+}
+
+/// Build a chain's elements. A filter that can't be built is left out, with the reason: the
+/// strip plays on without it rather than going silent.
+fn build_chain(filters: &[AudioFilter]) -> (Vec<LiveFilter>, Vec<String>) {
+    let mut chain = Vec::new();
+    let mut dropped = Vec::new();
+    for f in filters {
+        match build_filter(f) {
+            Ok(l) => chain.push(l),
+            Err(err) => {
+                tracing::warn!(filter = f.kind(), "audio filter left out: {err}");
+                dropped.push(format!("{}: {err}", f.kind()));
+            }
+        }
+    }
+    (chain, dropped)
+}
+
+fn build_filter(f: &AudioFilter) -> Result<LiveFilter, String> {
+    match f {
+        AudioFilter::NoiseGate { .. } => {
+            let element = gst::ElementFactory::make("identity")
+                .property("silent", true)
+                .build()
+                .map_err(|e| e.to_string())?;
+            let gate = Arc::new(Mutex::new((f.clone(), Gate::default())));
+            let src = element.static_pad("src").ok_or("identity has no src")?;
+            let g = gate.clone();
+            src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buf) = info.buffer_mut()
+                    && let Ok(mut map) = buf.make_mut().map_writable()
+                {
+                    let mut g = g.lock().unwrap();
+                    let (settings, gate) = &mut *g;
+                    gate.process(map.as_mut_slice(), settings);
+                }
+                gst::PadProbeReturn::Ok
+            });
+            Ok(LiveFilter {
+                filter: f.clone(),
+                element,
+                gate: Some(gate),
+            })
+        }
+        AudioFilter::NoiseSuppression { voice_threshold } => {
+            let element = gst::ElementFactory::make("audiornnoise")
+                .property("voice-activity-threshold", voice_threshold.clamp(0.0, 1.0))
+                .build()
+                .map_err(|_| {
+                    "RNNoise (audiornnoise, gst-plugins-rs) isn't installed".to_string()
+                })?;
+            Ok(LiveFilter {
+                filter: f.clone(),
+                element,
+                gate: None,
+            })
+        }
+    }
+}
+
+/// Put `new` between `hear` and `pre` in place of `old`. While the strip runs this happens on
+/// an IDLE probe, between two buffers; the chain has no queue, so nothing below is mid-buffer.
+/// If the new chain won't link, the strip goes straight through unprocessed.
+fn relink_chain(
+    bin: &gst::Bin,
+    hear: &gst::Element,
+    pre: &gst::Element,
+    old: Vec<LiveFilter>,
+    new: &[LiveFilter],
+) -> Result<(), String> {
+    let src = hear.static_pad("src").ok_or("no hear output")?;
+    let new_elements: Vec<gst::Element> = new.iter().map(|l| l.element.clone()).collect();
+    let (bin2, hear2, pre2) = (bin.clone(), hear.clone(), pre.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let swap = move |src: &gst::Pad| {
+        if let Some(peer) = src.peer() {
+            let _ = src.unlink(&peer);
+        }
+        for l in &old {
+            let _ = l.element.set_state(gst::State::Null);
+            let _ = bin2.remove(&l.element);
+        }
+        let mut chain = vec![hear2.clone()];
+        chain.extend(new_elements.iter().cloned());
+        chain.push(pre2.clone());
+        let linked = bin2
+            .add_many(&new_elements)
+            .map_err(|e| e.to_string())
+            .and_then(|()| gst::Element::link_many(&chain).map_err(|e| e.to_string()))
+            .and_then(|()| {
+                new_elements
+                    .iter()
+                    .try_for_each(|e| e.sync_state_with_parent().map(|_| ()))
+                    .map_err(|e| e.to_string())
+            });
+        if linked.is_err() {
+            for e in &new_elements {
+                let _ = e.set_state(gst::State::Null);
+                let _ = bin2.remove(e);
+            }
+            if let Some(peer) = src.peer() {
+                let _ = src.unlink(&peer);
+            }
+            let _ = hear2.link(&pre2);
+        }
+        let _ = tx.send(linked);
+    };
+    if hear.current_state() < gst::State::Paused && hear.pending_state() < gst::State::Paused {
+        swap(&src);
+    } else {
+        let swap = Mutex::new(Some(swap));
+        src.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+            if let Some(f) = swap.lock().unwrap().take() {
+                f(pad);
+            }
+            gst::PadProbeReturn::Remove
+        });
+    }
+    rx.recv_timeout(Duration::from_secs(1))
+        .map_err(|_| "the strip didn't come idle to relink".to_string())?
+}
+
+/// A noise gate's envelope: open or closed with hysteresis and hold, and a gain that ramps
+/// at the attack and release rates so it never clicks.
+#[derive(Debug, Default)]
+pub struct Gate {
+    gain: f32,
+    open: bool,
+    /// Frames since the level fell below the close threshold.
+    quiet_frames: u64,
+}
+
+/// Frames per level measurement: 1 ms at 48 kHz.
+const GATE_BLOCK: usize = 48;
+
+impl Gate {
+    /// Gate interleaved stereo F32 in place by `settings` (a noise gate; anything else passes).
+    pub fn process(&mut self, bytes: &mut [u8], settings: &AudioFilter) {
+        let AudioFilter::NoiseGate {
+            open_db,
+            close_db,
+            attack_ms,
+            hold_ms,
+            release_ms,
+        } = *settings
+        else {
+            return;
+        };
+        let open_at = 10f32.powf(open_db / 20.0);
+        let close_at = 10f32.powf(close_db.min(open_db) / 20.0);
+        let hold = u64::from(hold_ms) * 48;
+        let up = 1.0 / (attack_ms.max(1) as f32 * 48.0);
+        let down = 1.0 / (release_ms.max(1) as f32 * 48.0);
+        let (frames, _) = bytes.as_chunks_mut::<8>();
+        for block in frames.chunks_mut(GATE_BLOCK) {
+            let level = block
+                .iter()
+                .flat_map(|f| f.as_chunks::<4>().0)
+                .map(|s| f32::from_le_bytes(*s).abs())
+                .fold(0.0, f32::max);
+            if level >= open_at {
+                self.open = true;
+                self.quiet_frames = 0;
+            } else if level < close_at {
+                self.quiet_frames += block.len() as u64;
+                if self.quiet_frames >= hold {
+                    self.open = false;
+                }
+            } else {
+                self.quiet_frames = 0;
+            }
+            for frame in block {
+                self.gain = if self.open {
+                    (self.gain + up).min(1.0)
+                } else {
+                    (self.gain - down).max(0.0)
+                };
+                for s in frame.as_chunks_mut::<4>().0 {
+                    *s = (f32::from_le_bytes(*s) * self.gain).to_le_bytes();
+                }
+            }
+        }
+    }
 }
 
 fn peak_db(peak: &Peak) -> f64 {
@@ -939,8 +1220,16 @@ fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip
             return Err(format!("audio strip `{source}`: {err}"));
         }
     };
+    let (chain, dropped) = build_chain(&e.strip.filters);
+    if let Err(err) = relink_chain(&bin, &hear, &pre, Vec::new(), &chain) {
+        let _ = pipeline.remove(&bin);
+        return Err(format!("audio strip `{source}`: {err}"));
+    }
     let mut live = LiveStrip {
         bin,
+        hear,
+        chain,
+        dropped,
         vol,
         delay,
         pre,
@@ -1486,6 +1775,44 @@ mod tests {
                 .triggers
                 .is_empty()
         );
+    }
+
+    fn stereo(level: f32, frames: usize) -> Vec<u8> {
+        std::iter::repeat_n(level, frames * 2)
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn the_gate_opens_on_voice_holds_and_fades_out() {
+        let settings = AudioFilter::NoiseGate {
+            open_db: -30.0,
+            close_db: -40.0,
+            attack_ms: 5,
+            hold_ms: 100,
+            release_ms: 50,
+        };
+        let mut g = Gate::default();
+        // Room noise at -50 dBFS: stays shut.
+        let mut b = stereo(0.003, 4800);
+        g.process(&mut b, &settings);
+        assert_eq!(peak_f32(&b), 0.0, "closed from the start");
+        // Talking at -20: open within the attack.
+        let mut b = stereo(0.1, 480);
+        g.process(&mut b, &settings);
+        assert!((peak_f32(&b) - 0.1).abs() < 1e-6, "{}", peak_f32(&b));
+        // Between the thresholds: stays open (hysteresis), however long.
+        let mut b = stereo(0.02, 9600);
+        g.process(&mut b, &settings);
+        assert!((peak_f32(&b[b.len() - 8..]) - 0.02).abs() < 1e-6);
+        // Quiet: held 100 ms, then gone within the release.
+        let mut b = stereo(0.003, 9600);
+        g.process(&mut b, &settings);
+        let at = |ms: usize| peak_f32(&b[ms * 48 * 8..(ms * 48 + 1) * 8]);
+        assert!((at(90) - 0.003).abs() < 1e-6, "held: {}", at(90));
+        assert!(at(130) < 0.003 && at(130) > 0.0, "fading: {}", at(130));
+        assert_eq!(at(98), 0.003);
+        assert_eq!(at(160), 0.0, "shut");
     }
 
     #[test]
