@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The audio mixer: one stereo mix of every audio source, with per-strip volume, mute and sync
-//! offset, and peak meters for the control page.
+//! The audio mixer: per-strip volume, mute and sync offset, peak meters for the control page,
+//! and mix buses (#479) — Program plus named buses, each fed by per-strip sends.
 //!
 //! Each strip reads its source's inter-pipeline channel (`interaudiosrc`), which plays silence
 //! while the source is down — so a dead mic is a silent strip, never a stalled mix. A silent
-//! live source keeps the mix clock running with no strips at all. The mix goes out on
-//! [`PROGRAM_AUDIO_CHANNEL`](crate::PROGRAM_AUDIO_CHANNEL) for the encoders. No processing by
-//! default: the hardware mix is the source of truth.
+//! live source keeps each mix's clock running with no strips at all. Program goes out on
+//! [`PROGRAM_AUDIO_CHANNEL`](crate::PROGRAM_AUDIO_CHANNEL) for the encoders, and every other
+//! bus on its own [`bus_channel`](crate::bus_channel), where a separate [`bus_output`]
+//! pipeline plays it to a device. A device that disappears fails that pipeline only; the
+//! mixer never waits on it. No processing by default: the hardware mix is the source of truth.
+//!
+//! A strip's chain, with its two taps:
+//!
+//! ```text
+//! interaudiosrc → convert → hear → tee "pre" → volume → meter → delay → tee "post" → Program
+//!                                      └→ pre-fader sends             └→ post-fader sends
+//! ```
+//!
+//! Sends leave through a leaky queue, so a bus that stops pulling can never hold up Program.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,8 +27,10 @@ use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+pub use castwright_core::audio::SendPoint;
+
 use crate::pipeline::PipelineUnit;
-use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel};
+use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
 
 /// One strip's settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +41,8 @@ pub struct Strip {
     pub mute: bool,
     /// Delay this strip by this much to line it up with the picture. 0 – 2000 ms.
     pub offset_ms: u32,
+    /// Which buses beside Program it feeds, by bus id, and from where. Program always gets it.
+    pub sends: BTreeMap<String, SendPoint>,
 }
 
 impl Strip {
@@ -36,12 +52,19 @@ impl Strip {
             volume: 1.0,
             mute: false,
             offset_ms: 0,
+            sends: BTreeMap::new(),
         }
     }
 
     /// Starting at `volume` (clamped like [`MixerControl::set`]).
     pub fn with_volume(mut self, volume: f64) -> Self {
         self.volume = volume.clamp(0.0, MAX_VOLUME);
+        self
+    }
+
+    /// Feeding bus `bus` from `point`.
+    pub fn with_send(mut self, bus: &str, point: SendPoint) -> Self {
+        self.sends.insert(bus.into(), point);
         self
     }
 }
@@ -58,17 +81,74 @@ pub struct StripStatus {
     pub silent_for: Option<Duration>,
 }
 
+/// A bus beside Program, as the mixer gets it: its id and, for a bus new to the mixer, which
+/// strips feed it. A bus that was already there keeps the sends it has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BusSpec {
+    pub id: String,
+    pub sends: BTreeMap<String, SendPoint>,
+}
+
+impl BusSpec {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            sends: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_send(mut self, source: &str, point: SendPoint) -> Self {
+        self.sends.insert(source.into(), point);
+        self
+    }
+}
+
+/// A bus and its current peak, for the API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BusStatus {
+    pub id: String,
+    /// Peak of the bus's mix over the last ~300 ms, dBFS (-inf when silent or not running).
+    pub peak_db: f64,
+}
+
 const MAX_VOLUME: f64 = 4.0;
 const MAX_OFFSET_MS: u32 = 2000;
 const PEAK_WINDOW: Duration = Duration::from_millis(300);
+/// How much a send's queue holds before it drops the oldest audio.
+const SEND_QUEUE_NS: u64 = 200_000_000;
 
-/// A strip while the mixer runs: its own bin, linked to a request pad on the `audiomixer`, so
-/// strips join and leave a running mix without touching the others.
+type Peak = Arc<Mutex<(f32, Instant)>>;
+
+/// One tap of a strip into a mix: a tee's request pad, through a leaky queue for buses (none
+/// for Program, which plays in the strip's own thread exactly as before), out of the strip's
+/// bin through a ghost pad and into a request pad on the mix's `audiomixer`.
+struct Link {
+    tee_pad: gst::Pad,
+    queue: Option<gst::Element>,
+    ghost: gst::GhostPad,
+    mix_pad: gst::Pad,
+    mix: gst::Element,
+}
+
+/// A strip while the mixer runs: its own bin, linked to Program and to the buses it sends
+/// to, so strips and sends come and go on a running mix without touching the others.
 struct LiveStrip {
     bin: gst::Bin,
-    pad: gst::Pad,
     vol: gst::Element,
     delay: gst::Element,
+    pre: gst::Element,
+    post: gst::Element,
+    program: Link,
+    sends: BTreeMap<String, Link>,
+}
+
+impl LiveStrip {
+    fn tee(&self, point: SendPoint) -> &gst::Element {
+        match point {
+            SendPoint::Pre => &self.pre,
+            SendPoint::Post => &self.post,
+        }
+    }
 }
 
 struct Entry {
@@ -77,7 +157,7 @@ struct Entry {
     /// says; the API's `mute` stays the operator's.
     on_air: bool,
     /// Peak over the current window, written by the strip's meter probe.
-    peak: Arc<Mutex<(f32, Instant)>>,
+    peak: Peak,
     /// When the strip last heard a sample that wasn't exact zero (or attached, if never).
     heard: Arc<Mutex<Instant>>,
     live: Option<LiveStrip>,
@@ -111,10 +191,24 @@ impl Entry {
     }
 }
 
+/// A bus's mix in the running pipeline: elements added straight to it, so strips link to its
+/// `audiomixer` the same way they link to Program's.
+struct LiveBus {
+    mix: gst::Element,
+    elements: Vec<gst::Element>,
+}
+
+struct BusEntry {
+    id: String,
+    peak: Peak,
+    live: Option<LiveBus>,
+}
+
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
-    /// The running pipeline's `audiomixer`, while it runs.
+    buses: Vec<BusEntry>,
+    /// The running pipeline's Program `audiomixer`, while it runs.
     mix: Option<gst::Element>,
 }
 
@@ -128,40 +222,128 @@ impl MixerControl {
         Self {
             state: Mutex::new(State {
                 entries: strips.into_iter().map(Entry::new).collect(),
+                buses: Vec::new(),
                 mix: None,
             }),
         }
     }
 
+    /// Starting with these buses beside Program (see [`Self::replace_buses`]).
+    pub fn with_buses(self, buses: Vec<BusSpec>) -> Self {
+        // Not running yet: nothing to fail.
+        let _ = self.replace_buses(buses);
+        self
+    }
+
     /// A new set of strips. A strip for a source that already had one keeps the operator's
-    /// volume, mute and offset. While the mixer runs, new strips join the mix and gone ones
-    /// leave it; the strips that stay play on untouched, so an edit on air doesn't drop the
-    /// stream's sound.
+    /// volume, mute, offset and sends. While the mixer runs, new strips join the mix and gone
+    /// ones leave it; the strips that stay play on untouched, so an edit on air doesn't drop
+    /// the stream's sound.
     pub fn replace_strips(&self, strips: Vec<Strip>) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         let mut old = std::mem::take(&mut state.entries);
         let mut entries = Vec::with_capacity(strips.len());
-        for s in strips {
+        for mut s in strips {
             match old.iter().position(|o| o.strip.source == s.source) {
                 Some(i) => entries.push(old.remove(i)),
-                None => entries.push(Entry::new(s)),
+                None => {
+                    s.sends
+                        .retain(|bus, _| state.buses.iter().any(|b| &b.id == bus));
+                    entries.push(Entry::new(s))
+                }
             }
         }
         let mut errors = Vec::new();
         if let Some(mix) = state.mix.clone() {
             for gone in old {
                 if let Some(live) = gone.live {
-                    detach(&mix, live);
+                    detach(live);
                 }
             }
             for e in entries.iter_mut().filter(|e| e.live.is_none()) {
-                match attach(&mix, e) {
+                match attach(&mix, &state.buses, e) {
                     Ok(live) => e.live = Some(live),
                     Err(err) => errors.push(err),
                 }
             }
         }
         state.entries = entries;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// A new set of buses beside Program. A bus new to the mixer starts with the sends its
+    /// spec names; one that was already there keeps the sends it has (the operator's). While
+    /// the mixer runs, new buses start mixing and gone ones stop; Program and the buses that
+    /// stay play on untouched.
+    pub fn replace_buses(&self, buses: Vec<BusSpec>) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let pipeline = state
+            .mix
+            .as_ref()
+            .and_then(|m| m.parent())
+            .and_downcast::<gst::Bin>();
+        let mut errors = Vec::new();
+
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut state.buses)
+            .into_iter()
+            .partition(|b| buses.iter().any(|s| s.id == b.id));
+        for b in gone {
+            for e in &mut state.entries {
+                e.strip.sends.remove(&b.id);
+                if let Some(live) = &mut e.live
+                    && let Some(l) = live.sends.remove(&b.id)
+                {
+                    unlink_running(&live.bin, l);
+                }
+            }
+            if let Some(live) = b.live {
+                detach_bus(live);
+            }
+        }
+
+        let mut keep = keep;
+        for spec in buses {
+            if let Some(i) = keep.iter().position(|b| b.id == spec.id) {
+                state.buses.push(keep.remove(i));
+                continue;
+            }
+            let mut bus = BusEntry {
+                id: spec.id.clone(),
+                peak: Arc::new(Mutex::new((0.0, Instant::now()))),
+                live: None,
+            };
+            if let Some(p) = &pipeline {
+                match attach_bus(p, &bus.id, &bus.peak) {
+                    Ok(live) => bus.live = Some(live),
+                    Err(err) => errors.push(err),
+                }
+            }
+            for e in &mut state.entries {
+                let Some(&point) = spec.sends.get(&e.strip.source) else {
+                    continue;
+                };
+                e.strip.sends.insert(spec.id.clone(), point);
+                if let (Some(live), Some(lb)) = (&mut e.live, &bus.live) {
+                    let name = send_pad_name(&spec.id);
+                    match link(&live.bin, live.tee(point), &lb.mix, &name, true) {
+                        Ok(l) => {
+                            live.sends.insert(spec.id.clone(), l);
+                        }
+                        Err(err) => errors.push(format!(
+                            "audio strip `{}` → bus `{}`: {err}",
+                            e.strip.source, spec.id
+                        )),
+                    }
+                }
+            }
+            state.buses.push(bus);
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -196,6 +378,50 @@ impl MixerControl {
         Ok(e.strip.clone())
     }
 
+    /// Turn a strip's send to `bus` on (from `point`) or off (`None`). A send that moves
+    /// between pre and post is re-tapped; the strip's Program sound isn't touched either way.
+    pub fn set_send(
+        &self,
+        source: &str,
+        bus: &str,
+        point: Option<SendPoint>,
+    ) -> Result<Strip, String> {
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let b = state
+            .buses
+            .iter()
+            .find(|b| b.id == bus)
+            .ok_or_else(|| format!("no bus `{bus}`"))?;
+        let e = state
+            .entries
+            .iter_mut()
+            .find(|e| e.strip.source == source)
+            .ok_or_else(|| format!("no audio strip `{source}`"))?;
+        if e.strip.sends.get(bus).copied() == point {
+            return Ok(e.strip.clone());
+        }
+        if let Some(live) = &mut e.live
+            && let Some(l) = live.sends.remove(bus)
+        {
+            unlink_running(&live.bin, l);
+        }
+        match point {
+            Some(p) => {
+                e.strip.sends.insert(bus.into(), p);
+                if let (Some(live), Some(lb)) = (&mut e.live, &b.live) {
+                    let l = link(&live.bin, live.tee(p), &lb.mix, &send_pad_name(bus), true)
+                        .map_err(|err| format!("audio strip `{source}` → bus `{bus}`: {err}"))?;
+                    live.sends.insert(bus.into(), l);
+                }
+            }
+            None => {
+                e.strip.sends.remove(bus);
+            }
+        }
+        Ok(e.strip.clone())
+    }
+
     /// Which sources are on program, by id. Strips not named keep their state.
     pub fn set_on_air(&self, sources: &[(&str, bool)]) {
         let mut state = self.state.lock().unwrap();
@@ -225,20 +451,39 @@ impl MixerControl {
         state
             .entries
             .iter()
-            .map(|e| {
-                let (p, at) = *e.peak.lock().unwrap();
-                let p = if at.elapsed() > PEAK_WINDOW { 0.0 } else { p };
-                StripStatus {
-                    silent_for: e.live.as_ref().map(|_| e.heard.lock().unwrap().elapsed()),
-                    strip: e.strip.clone(),
-                    peak_db: if p > 0.0 {
-                        20.0 * f64::from(p).log10()
-                    } else {
-                        f64::NEG_INFINITY
-                    },
-                }
+            .map(|e| StripStatus {
+                silent_for: e.live.as_ref().map(|_| e.heard.lock().unwrap().elapsed()),
+                strip: e.strip.clone(),
+                peak_db: peak_db(&e.peak),
             })
             .collect()
+    }
+
+    /// Every bus beside Program with its current peak.
+    pub fn buses(&self) -> Vec<BusStatus> {
+        let state = self.state.lock().unwrap();
+        state
+            .buses
+            .iter()
+            .map(|b| BusStatus {
+                id: b.id.clone(),
+                peak_db: if b.live.is_some() {
+                    peak_db(&b.peak)
+                } else {
+                    f64::NEG_INFINITY
+                },
+            })
+            .collect()
+    }
+}
+
+fn peak_db(peak: &Peak) -> f64 {
+    let (p, at) = *peak.lock().unwrap();
+    let p = if at.elapsed() > PEAK_WINDOW { 0.0 } else { p };
+    if p > 0.0 {
+        20.0 * f64::from(p).log10()
+    } else {
+        f64::NEG_INFINITY
     }
 }
 
@@ -256,26 +501,166 @@ fn record_peak(peak: &Mutex<(f32, Instant)>, value: f32) {
     }
 }
 
-/// One strip's chain, from its source's channel to the mixer's input.
+/// Meter whatever passes `pad` into `peak`.
+fn meter_pad(pad: &gst::Pad, peak: &Peak) {
+    let peak = peak.clone();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buf) = info.buffer()
+            && let Ok(map) = buf.map_readable()
+        {
+            record_peak(&peak, peak_f32(&map));
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// One strip's chain, from its source's channel to its two taps. Nothing leaves the bin until
+/// [`attach`] links the taps to the mixes.
 fn strip_description(strip: &Strip, silent: bool) -> String {
     format!(
         "interaudiosrc channel={} ! audioconvert ! audioresample ! {MIX_CAPS} \
-         ! identity name=hear silent=true ! volume name=vol volume={} mute={silent} ! identity name=meter silent=true \
-         ! queue name=delay max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time={}",
+         ! identity name=hear silent=true ! tee name=pre allow-not-linked=true \
+         ! volume name=vol volume={} mute={silent} ! identity name=meter silent=true \
+         ! queue name=delay max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time={} \
+         ! tee name=post allow-not-linked=true",
         audio_channel(&strip.source),
         strip.volume,
         u64::from(strip.offset_ms) * 1_000_000
     )
 }
 
-/// Build a strip's bin, add it to the running pipeline and link it into the mix.
-fn attach(mix: &gst::Element, e: &Entry) -> Result<LiveStrip, String> {
+fn send_pad_name(bus: &str) -> String {
+    format!("send-{bus}")
+}
+
+/// Tap `tee` (in strip bin `bin`) into `mix`. A queued tap goes through a leaky queue, so the
+/// mix it feeds can't hold up the strip.
+fn link(
+    bin: &gst::Bin,
+    tee: &gst::Element,
+    mix: &gst::Element,
+    name: &str,
+    queued: bool,
+) -> Result<Link, String> {
+    let tee_pad = tee
+        .request_pad_simple("src_%u")
+        .ok_or("the strip's tee has no free output")?;
+    let release_tee = |q: Option<&gst::Element>| {
+        if let Some(q) = q {
+            let _ = q.set_state(gst::State::Null);
+            let _ = bin.remove(q);
+        }
+        tee.release_request_pad(&tee_pad);
+    };
+    let (queue, target) = if queued {
+        let q = gst::ElementFactory::make("queue")
+            .property_from_str("leaky", "downstream")
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", SEND_QUEUE_NS)
+            .build()
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = bin.add(&q) {
+            release_tee(None);
+            return Err(e.to_string());
+        }
+        let (Some(sink), Some(src)) = (q.static_pad("sink"), q.static_pad("src")) else {
+            release_tee(Some(&q));
+            return Err("queue has no pads".into());
+        };
+        if let Err(e) = tee_pad.link(&sink) {
+            release_tee(Some(&q));
+            return Err(e.to_string());
+        }
+        (Some(q), src)
+    } else {
+        (None, tee_pad.clone())
+    };
+    let ghost = match gst::GhostPad::builder_with_target(&target) {
+        Ok(b) => b.name(name).build(),
+        Err(e) => {
+            release_tee(queue.as_ref());
+            return Err(e.to_string());
+        }
+    };
+    let _ = ghost.set_active(true);
+    if let Err(e) = bin.add_pad(&ghost) {
+        release_tee(queue.as_ref());
+        return Err(e.to_string());
+    }
+    let undo_ghost = || {
+        let _ = ghost.set_active(false);
+        let _ = bin.remove_pad(&ghost);
+        release_tee(queue.as_ref());
+    };
+    let Some(mix_pad) = mix.request_pad_simple("sink_%u") else {
+        undo_ghost();
+        return Err("the mix has no free input".into());
+    };
+    if let Err(e) = ghost.link(&mix_pad) {
+        mix.release_request_pad(&mix_pad);
+        undo_ghost();
+        return Err(format!("won't link: {e}"));
+    }
+    if let Some(q) = &queue
+        && let Err(e) = q.sync_state_with_parent()
+    {
+        let _ = ghost.unlink(&mix_pad);
+        mix.release_request_pad(&mix_pad);
+        undo_ghost();
+        return Err(format!("won't start: {e}"));
+    }
+    Ok(Link {
+        tee_pad,
+        queue,
+        ghost,
+        mix_pad,
+        mix: mix.clone(),
+    })
+}
+
+/// Take a tap out of a running strip: cut it at the tee once no buffer is passing, then tear
+/// down the rest. The strip and the mix both play on.
+fn unlink_running(bin: &gst::Bin, l: Link) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    l.tee_pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+        if let Some(peer) = pad.peer() {
+            let _ = pad.unlink(&peer);
+        }
+        let _ = tx.send(());
+        gst::PadProbeReturn::Remove
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(1));
+    if let Some(q) = &l.queue {
+        let _ = q.set_state(gst::State::Null);
+    }
+    let _ = l.ghost.unlink(&l.mix_pad);
+    l.mix.release_request_pad(&l.mix_pad);
+    let _ = l.ghost.set_active(false);
+    let _ = bin.remove_pad(&l.ghost);
+    if let Some(q) = &l.queue {
+        let _ = bin.remove(q);
+    }
+    if let Some(tee) = l.tee_pad.parent_element() {
+        tee.release_request_pad(&l.tee_pad);
+    }
+}
+
+/// Unhook a tap from its mix once the strip's bin has stopped.
+fn unlink_stopped(l: Link) {
+    let _ = l.ghost.unlink(&l.mix_pad);
+    l.mix.release_request_pad(&l.mix_pad);
+}
+
+/// Build a strip's bin, add it to the running pipeline and link it into Program and the buses
+/// it sends to.
+fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip, String> {
     let source = &e.strip.source;
     let pipeline = mix
         .parent()
         .and_downcast::<gst::Bin>()
         .ok_or("the mixer isn't in a pipeline")?;
-    let bin = gst::parse::bin_from_description(&strip_description(&e.strip, e.silent()), true)
+    let bin = gst::parse::bin_from_description(&strip_description(&e.strip, e.silent()), false)
         .map_err(|err| format!("audio strip `{source}`: {err}"))?;
     bin.set_property("name", format!("strip-{source}"));
     let get = |n: &str| {
@@ -283,6 +668,7 @@ fn attach(mix: &gst::Element, e: &Entry) -> Result<LiveStrip, String> {
             .ok_or_else(|| format!("audio strip `{source}` has no {n}"))
     };
     let (vol, delay, meter, hear) = (get("vol")?, get("delay")?, get("meter")?, get("hear")?);
+    let (pre, post) = (get("pre")?, get("post")?);
     // Signal before volume and mute: a muted mic still counts as heard.
     *e.heard.lock().unwrap() = Instant::now();
     if let Some(src) = hear.static_pad("src") {
@@ -298,54 +684,156 @@ fn attach(mix: &gst::Element, e: &Entry) -> Result<LiveStrip, String> {
         });
     }
     if let Some(src) = meter.static_pad("src") {
-        let peak = e.peak.clone();
-        src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if let Some(buf) = info.buffer()
-                && let Ok(map) = buf.map_readable()
-            {
-                record_peak(&peak, peak_f32(&map));
-            }
-            gst::PadProbeReturn::Ok
-        });
+        meter_pad(&src, &e.peak);
     }
-    let out = bin
-        .static_pad("src")
-        .ok_or_else(|| format!("audio strip `{source}` has no output"))?;
     pipeline
         .add(&bin)
         .map_err(|err| format!("audio strip `{source}`: {err}"))?;
-    let Some(pad) = mix.request_pad_simple("sink_%u") else {
-        let _ = pipeline.remove(&bin);
-        return Err("the mixer has no free input".into());
+    let program = match link(&bin, &post, mix, "program", false) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = pipeline.remove(&bin);
+            return Err(format!("audio strip `{source}`: {err}"));
+        }
     };
-    let live = LiveStrip {
+    let mut live = LiveStrip {
         bin,
-        pad,
         vol,
         delay,
+        pre,
+        post,
+        program,
+        sends: BTreeMap::new(),
     };
-    if let Err(err) = out.link(&live.pad) {
-        detach(mix, live);
-        return Err(format!("audio strip `{source}` won't link: {err}"));
+    for (bus, &point) in &e.strip.sends {
+        let Some(lb) = buses
+            .iter()
+            .find(|b| &b.id == bus)
+            .and_then(|b| b.live.as_ref())
+        else {
+            continue;
+        };
+        match link(
+            &live.bin,
+            live.tee(point),
+            &lb.mix,
+            &send_pad_name(bus),
+            true,
+        ) {
+            Ok(l) => {
+                live.sends.insert(bus.clone(), l);
+            }
+            Err(err) => {
+                detach(live);
+                return Err(format!("audio strip `{source}` → bus `{bus}`: {err}"));
+            }
+        }
     }
     if let Err(err) = live.bin.sync_state_with_parent() {
-        detach(mix, live);
+        detach(live);
         return Err(format!("audio strip `{source}` won't start: {err}"));
     }
     Ok(live)
 }
 
-/// Take a strip out of the running mix. The rest play on.
-fn detach(mix: &gst::Element, live: LiveStrip) {
+/// Take a strip out of the running mixes. The rest play on.
+fn detach(live: LiveStrip) {
     // Stop its threads first, so nothing pushes into a pad that's going away.
     let _ = live.bin.set_state(gst::State::Null);
-    if let Some(out) = live.bin.static_pad("src") {
-        let _ = out.unlink(&live.pad);
+    unlink_stopped(live.program);
+    for (_, l) in live.sends {
+        unlink_stopped(l);
     }
-    mix.release_request_pad(&live.pad);
     if let Some(pipeline) = live.bin.parent().and_downcast::<gst::Bin>() {
         let _ = pipeline.remove(&live.bin);
     }
+}
+
+/// Start a bus's mix in the running pipeline: its own `audiomixer` with a silent live source
+/// for a clock, out to the bus's channel.
+fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, String> {
+    let err = |e: &dyn std::fmt::Display| format!("bus `{id}`: {e}");
+    let caps: gst::Caps = MIX_CAPS.parse().map_err(|e| err(&e))?;
+    let make = |factory: &str| {
+        gst::ElementFactory::make(factory)
+            .name(format!("bus-{id}-{factory}"))
+            .build()
+            .map_err(|e| err(&e))
+    };
+    let silence = make("audiotestsrc")?;
+    silence.set_property("is-live", true);
+    silence.set_property_from_str("wave", "silence");
+    let silence_caps = gst::ElementFactory::make("capsfilter")
+        .name(format!("bus-{id}-silence-caps"))
+        .property("caps", &caps)
+        .build()
+        .map_err(|e| err(&e))?;
+    let mix = make("audiomixer")?;
+    let mix_caps = make("capsfilter")?;
+    mix_caps.set_property("caps", &caps);
+    let meter = make("identity")?;
+    meter.set_property("silent", true);
+    let sink = make("interaudiosink")?;
+    sink.set_property("sync", false);
+    sink.set_property("channel", bus_channel(id));
+    let elements = vec![silence, silence_caps, mix.clone(), mix_caps, meter, sink];
+    pipeline.add_many(&elements).map_err(|e| err(&e))?;
+    let live = LiveBus { mix, elements };
+    let linked = gst::Element::link_many(&live.elements[..2])
+        .and_then(|()| gst::Element::link_many(&live.elements[1..]));
+    if let Err(e) = linked {
+        detach_bus(live);
+        return Err(err(&e));
+    }
+    if let Some(src) = live.elements[4].static_pad("src") {
+        meter_pad(&src, peak);
+    }
+    for el in live.elements.iter().rev() {
+        if let Err(e) = el.sync_state_with_parent() {
+            detach_bus(live);
+            return Err(err(&e));
+        }
+    }
+    Ok(live)
+}
+
+/// Stop a bus's mix and take it out of the pipeline. Its strips' sends must be gone first.
+fn detach_bus(live: LiveBus) {
+    for el in &live.elements {
+        let _ = el.set_state(gst::State::Null);
+    }
+    if let Some(pipeline) = live.mix.parent().and_downcast::<gst::Bin>() {
+        let _ = pipeline.remove_many(&live.elements);
+    }
+}
+
+/// The pipeline that plays bus `bus_id` to output `device`: a PipeWire node name on Linux, a
+/// CoreAudio device's unique ID on macOS. Run on its own, so a device that's unplugged fails
+/// this pipeline (and it retries) while the mixer never notices.
+pub fn bus_output(bus_id: &str, device: &str) -> PipelineUnit {
+    PipelineUnit::new(
+        bus_output_description(bus_id, device),
+        Duration::from_secs(2),
+    )
+}
+
+/// [`bus_output`]'s pipeline.
+pub fn bus_output_description(bus_id: &str, device: &str) -> String {
+    let device = device.replace(['"', '\\'], "");
+    let sink = match crate::elements::Os::CURRENT {
+        // Never moved to another output when this one goes: the headphones' mix must not
+        // end up on the room speakers, where the mic hears it.
+        crate::elements::Os::Linux => format!(
+            "pipewiresink target-object=\"{device}\" \
+             stream-properties=\"props,node.dont-reconnect=true,node.dont-fallback=true\""
+        ),
+        crate::elements::Os::MacOs => format!("osxaudiosink unique-id=\"{device}\""),
+        crate::elements::Os::Windows => format!("wasapi2sink device=\"{device}\""),
+    };
+    format!(
+        "interaudiosrc channel={} ! audioconvert ! audioresample ! identity name=cw-tap silent=true ! {sink}",
+        bus_channel(bus_id)
+    )
 }
 
 pub struct MixerUnit {
@@ -361,7 +849,14 @@ impl MixerUnit {
         }
     }
 
-    /// The mix itself, without strips: those join once it runs, the same way they join later.
+    /// An element of the running mixer's pipeline, by name: `cw-tap` is Program's output, for
+    /// tests that measure it without a listener in between.
+    pub fn element(&self, name: &str) -> Option<gst::Element> {
+        self.inner.as_ref()?.element(name)
+    }
+
+    /// Program's mix itself, without buses or strips: those join once it runs, the same way
+    /// they join later.
     pub fn description(&self) -> String {
         format!(
             "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false channel={PROGRAM_AUDIO_CHANNEL} \
@@ -384,20 +879,42 @@ impl Unit for MixerUnit {
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(2));
         inner.start()?;
         let mix = inner.element("mix").ok_or("the mixer has no audiomixer")?;
-        let mut state = self.control.state.lock().unwrap();
-        for i in 0..state.entries.len() {
-            match attach(&mix, &state.entries[i]) {
-                Ok(live) => state.entries[i].live = Some(live),
+        let pipeline = mix
+            .parent()
+            .and_downcast::<gst::Bin>()
+            .ok_or("the mixer isn't in a pipeline")?;
+        let mut guard = self.control.state.lock().unwrap();
+        let state = &mut *guard;
+        let mut failed = None;
+        for b in &mut state.buses {
+            match attach_bus(&pipeline, &b.id, &b.peak) {
+                Ok(live) => b.live = Some(live),
                 Err(err) => {
-                    state.entries.iter_mut().for_each(|e| e.live = None);
-                    drop(state);
-                    inner.stop();
-                    return Err(err);
+                    failed = Some(err);
+                    break;
                 }
             }
         }
+        if failed.is_none() {
+            for i in 0..state.entries.len() {
+                match attach(&mix, &state.buses, &state.entries[i]) {
+                    Ok(live) => state.entries[i].live = Some(live),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = failed {
+            state.entries.iter_mut().for_each(|e| e.live = None);
+            state.buses.iter_mut().for_each(|b| b.live = None);
+            drop(guard);
+            inner.stop();
+            return Err(err);
+        }
         state.mix = Some(mix);
-        drop(state);
+        drop(guard);
         self.inner = Some(inner);
         Ok(())
     }
@@ -407,6 +924,9 @@ impl Unit for MixerUnit {
         state.mix = None;
         for e in &mut state.entries {
             e.live = None;
+        }
+        for b in &mut state.buses {
+            b.live = None;
         }
         drop(state);
         if let Some(mut inner) = self.inner.take() {
@@ -472,6 +992,14 @@ mod tests {
         assert!(d.starts_with("interaudiosrc channel=cw-audio-mic"), "{d}");
         assert!(d.contains("volume name=vol volume=0.5 mute=false"), "{d}");
         assert!(d.contains("queue name=delay max-size-time=0 max-size-buffers=0 max-size-bytes=0 min-threshold-time=120000000"), "{d}");
+        // Pre-fader taps before the volume, post-fader after the delay.
+        let (pre, vol, post) = (
+            d.find("tee name=pre").unwrap(),
+            d.find("volume name=vol").unwrap(),
+            d.find("tee name=post").unwrap(),
+        );
+        assert!(pre < vol && vol < post, "{d}");
+        assert!(d.ends_with("tee name=post allow-not-linked=true"), "{d}");
     }
 
     #[test]
@@ -512,6 +1040,85 @@ mod tests {
         let s = ctl.set("mic", None, Some(false), None).unwrap();
         assert_eq!((s.volume, s.mute), (4.0, false), "unset fields are kept");
         assert!(ctl.set("ghost", Some(1.0), None, None).is_err());
+    }
+
+    #[test]
+    fn sends_follow_buses_and_keep_the_operators_choices() {
+        let ctl = MixerControl::new(vec![Strip::new("mic"), Strip::new("music")]).with_buses(vec![
+            BusSpec::new("phones").with_send("music", SendPoint::Post),
+        ]);
+        let sends = |src: &str| {
+            ctl.status()
+                .into_iter()
+                .find(|s| s.strip.source == src)
+                .unwrap()
+                .strip
+                .sends
+        };
+        assert_eq!(sends("music").get("phones"), Some(&SendPoint::Post));
+        assert!(sends("mic").is_empty(), "only the strips the bus names");
+
+        // The operator's change stays when the same bus comes back from the config.
+        ctl.set_send("mic", "phones", Some(SendPoint::Pre)).unwrap();
+        ctl.set_send("music", "phones", None).unwrap();
+        ctl.replace_buses(vec![
+            BusSpec::new("phones").with_send("music", SendPoint::Post),
+            BusSpec::new("guest").with_send("mic", SendPoint::Post),
+        ])
+        .unwrap();
+        assert_eq!(sends("mic").get("phones"), Some(&SendPoint::Pre));
+        assert_eq!(sends("mic").get("guest"), Some(&SendPoint::Post));
+        assert!(sends("music").is_empty());
+
+        // A bus that goes takes its sends with it; unknown buses and strips are errors.
+        ctl.replace_buses(vec![BusSpec::new("guest")]).unwrap();
+        assert!(!sends("mic").contains_key("phones"));
+        assert!(
+            ctl.set_send("mic", "phones", Some(SendPoint::Post))
+                .is_err()
+        );
+        assert!(
+            ctl.set_send("ghost", "guest", Some(SendPoint::Post))
+                .is_err()
+        );
+        assert!(
+            ctl.set_send("mic", "program", None).is_err(),
+            "Program isn't optional"
+        );
+
+        // A new strip keeps only sends to buses that exist.
+        ctl.replace_strips(vec![
+            Strip::new("mic"),
+            Strip::new("alerts")
+                .with_send("guest", SendPoint::Pre)
+                .with_send("nowhere", SendPoint::Post),
+        ])
+        .unwrap();
+        assert_eq!(sends("alerts").len(), 1);
+        let ids: Vec<_> = ctl.buses().into_iter().map(|b| b.id).collect();
+        assert_eq!(ids, ["guest"]);
+        assert_eq!(ctl.buses()[0].peak_db, f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn a_bus_plays_to_its_device_and_never_falls_back() {
+        let d = bus_output_description("phones", "alsa_output.usb-EarPods\"");
+        assert!(
+            d.starts_with("interaudiosrc channel=cw-bus-phones ! "),
+            "{d}"
+        );
+        assert!(d.contains("identity name=cw-tap"), "{d}");
+        match crate::elements::Os::CURRENT {
+            crate::elements::Os::Linux => {
+                assert!(
+                    d.contains(r#"pipewiresink target-object="alsa_output.usb-EarPods""#),
+                    "quotes stripped: {d}"
+                );
+                assert!(d.contains("node.dont-fallback=true"), "{d}");
+            }
+            crate::elements::Os::MacOs => assert!(d.contains("osxaudiosink unique-id="), "{d}"),
+            crate::elements::Os::Windows => assert!(d.contains("wasapi2sink"), "{d}"),
+        }
     }
 
     #[test]

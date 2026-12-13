@@ -63,6 +63,7 @@ impl Config {
         c.sources.retain(|s| belongs(&s.profiles, id));
         c.scenes.retain(|s| belongs(&s.profiles, id));
         c.outputs.retain(|o| belongs(&o.profiles, id));
+        c.buses.retain(|b| belongs(&b.profiles, id));
         let has = |s: &Option<Id>| s.as_ref().filter(|s| c.scene(s).is_some()).cloned();
         c.program_scene = has(&profile.program_scene).or_else(|| has(&self.program_scene));
         c.active_profile = Some(id.clone());

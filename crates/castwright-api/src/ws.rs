@@ -13,7 +13,7 @@
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
-//! tags?}}, `audio.get`, `audio.set` {source, volume?, mute?, offset_ms?}, `audio.devices`
+//! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null}}, `audio.devices`
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),

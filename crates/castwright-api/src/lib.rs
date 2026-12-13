@@ -249,6 +249,21 @@ pub trait Audio: Send + Sync {
     fn devices(&self) -> Vec<AudioDevice> {
         Vec::new()
     }
+    /// The mix buses beside Program (#479).
+    fn buses(&self) -> Vec<BusInfo> {
+        Vec::new()
+    }
+}
+
+/// A mix bus beside Program: headphones, a guest send.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct BusInfo {
+    pub id: String,
+    pub name: String,
+    /// The output device it plays to; `null` when it plays nowhere.
+    pub device: Option<String>,
+    /// Peak of its mix over the last ~300 ms in dBFS; `null` when silent.
+    pub peak_db: Option<f64>,
 }
 
 /// Something a `pipewire-audio` source can capture.
@@ -275,6 +290,9 @@ pub struct StripInfo {
     pub offset_ms: u32,
     /// Peak over the last ~300 ms in dBFS; `null` when silent.
     pub peak_db: Option<f64>,
+    /// The buses beside Program it feeds, by bus id: `pre` or `post` fader. Program always
+    /// gets it.
+    pub sends: std::collections::BTreeMap<String, castwright_core::audio::SendPoint>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -282,6 +300,11 @@ pub struct StripChange {
     pub volume: Option<f64>,
     pub mute: Option<bool>,
     pub offset_ms: Option<u32>,
+    /// Sends to change, by bus id: `pre` or `post` turns one on (or moves it), `null` turns
+    /// it off. Buses not named keep theirs.
+    #[serde(default)]
+    pub sends:
+        Option<std::collections::BTreeMap<String, Option<castwright_core::audio::SendPoint>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -880,7 +903,7 @@ impl AppState {
             .audio
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no mixer running"))?;
-        Ok(serde_json::json!({ "strips": a.strips() }))
+        Ok(serde_json::json!({ "strips": a.strips(), "buses": a.buses() }))
     }
 
     fn get_audio_devices(&self) -> Reply {
@@ -2128,6 +2151,12 @@ mod tests {
             if let Some(o) = c.offset_ms {
                 s.offset_ms = o;
             }
+            for (bus, point) in c.sends.unwrap_or_default() {
+                match point {
+                    Some(p) => s.sends.insert(bus, p),
+                    None => s.sends.remove(&bus),
+                };
+            }
             Ok(s.clone())
         }
     }
@@ -2140,6 +2169,7 @@ mod tests {
             mute: false,
             offset_ms: 0,
             peak_db: Some(-12.5),
+            sends: Default::default(),
         }])));
         let app = || {
             router_with(
@@ -2170,6 +2200,25 @@ mod tests {
             ),
             (true.into(), 80.into(), 1.0.into())
         );
+        let (code, json) = call(
+            app(),
+            post(
+                "/audio/mic",
+                serde_json::json!({"sends": {"phones": "pre", "guest": "post"}}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            json["sends"],
+            serde_json::json!({"guest": "post", "phones": "pre"})
+        );
+        let (_, json) = call(
+            app(),
+            post("/audio/mic", serde_json::json!({"sends": {"phones": null}})),
+        )
+        .await;
+        assert_eq!(json["sends"], serde_json::json!({"guest": "post"}));
         let (code, json) = call(
             app(),
             post("/audio/ghost", serde_json::json!({"mute": true})),

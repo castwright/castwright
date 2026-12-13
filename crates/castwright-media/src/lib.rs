@@ -209,6 +209,11 @@ pub fn audio_channel(source_id: &str) -> String {
 /// The channel the finished mix goes out on, for the encoders.
 pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
 
+/// The channel a mix bus (#479) goes out on, for its output device.
+pub fn bus_channel(bus_id: &str) -> String {
+    format!("cw-bus-{bus_id}")
+}
+
 /// The mixer's one format: 32-bit float stereo at 48 kHz.
 /// What a drift-compensated input is converted to before its rate is adjusted: the mix's
 /// sample format and channels at the device's own rate.

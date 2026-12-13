@@ -63,6 +63,9 @@ pub struct Config {
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_switch: Option<crate::auto_switch::AutoSwitchConfig>,
+    /// Mix buses beside Program ([`crate::audio`]): headphones, a guest send.
+    #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<crate::audio::Bus>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -123,6 +126,8 @@ pub enum Problem {
     Alerts(String),
     /// Something wrong with `[auto_switch]`, said in full.
     AutoSwitch(String),
+    /// Something wrong with the mix buses, said in full.
+    Audio(String),
     ZeroSize {
         what: String,
     },
@@ -223,7 +228,9 @@ impl fmt::Display for Problem {
             }
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
             Problem::StreamType(why) => f.write_str(why),
-            Problem::Alerts(why) | Problem::AutoSwitch(why) => f.write_str(why),
+            Problem::Alerts(why) | Problem::AutoSwitch(why) | Problem::Audio(why) => {
+                f.write_str(why)
+            }
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -365,6 +372,7 @@ impl Config {
             stream_types: Vec::new(),
             alerts: Default::default(),
             auto_switch: None,
+            buses: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -679,6 +687,9 @@ impl Config {
         for o in &self.outputs {
             tagged(format!("output `{}`", o.id), &o.profiles);
         }
+        for b in &self.buses {
+            tagged(format!("bus `{}`", b.id), &b.profiles);
+        }
         if let Some(a) = &self.active_profile
             && !known.contains(a)
         {
@@ -722,6 +733,12 @@ impl Config {
         );
         check_ids(&mut problems, "output", self.outputs.iter().map(|o| &o.id));
         check_ids(&mut problems, "preset", self.presets.iter().map(|p| &p.id));
+        check_ids(&mut problems, "bus", self.buses.iter().map(|b| &b.id));
+        problems.extend(
+            crate::audio::problems(&self.buses)
+                .into_iter()
+                .map(Problem::Audio),
+        );
 
         if self.canvas.compositor == crate::model::CompositorKind::Gl {
             problems.push(Problem::RemovedCompositor);
