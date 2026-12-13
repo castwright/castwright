@@ -139,6 +139,8 @@ pub struct BusStatus {
 const MAX_VOLUME: f64 = 4.0;
 const MAX_OFFSET_MS: u32 = 2000;
 const PEAK_WINDOW: Duration = Duration::from_millis(300);
+/// Extra time a bus's mixer waits for its sends, on top of what upstream reports.
+const BUS_LATENCY_NS: u64 = 40_000_000;
 /// How much a send's queue holds before it drops the oldest audio.
 const SEND_QUEUE_NS: u64 = 200_000_000;
 
@@ -1315,6 +1317,12 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
         .build()
         .map_err(|e| err(&e))?;
     let mix = make("audiomixer")?;
+    // A bus joins a pipeline that's already running. Started at running time zero, its mixer
+    // begins far behind the clock and can count the sends' buffers as late and drop them:
+    // the bus stays silent. It starts at its first buffer instead, with a little room for
+    // sends that come through a queue to arrive.
+    mix.set_property_from_str("start-time-selection", "first");
+    mix.set_property("latency", BUS_LATENCY_NS);
     let mix_caps = make("capsfilter")?;
     mix_caps.set_property("caps", &caps);
     let meter = make("identity")?;
