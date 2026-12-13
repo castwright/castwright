@@ -15,6 +15,19 @@
 //!
 //! `device` is the output to play to: a PipeWire node name on Linux, a CoreAudio device's
 //! unique ID on macOS. Without one the bus mixes and meters but plays nowhere.
+//!
+//! Per-strip processing lives in `[audio]`, keyed by source id. Ducking (#483) drops a strip
+//! under one or more trigger strips — the music under the mic:
+//!
+//! ```toml
+//! [audio.ducking.music]
+//! triggers = ["mic"]
+//! amount_db = 12      # how far it drops
+//! threshold_db = -40  # the trigger's level that counts as talking
+//! attack_ms = 100
+//! hold_ms = 500
+//! release_ms = 800
+//! ```
 
 use std::collections::BTreeMap;
 
@@ -66,6 +79,122 @@ pub enum SendPoint {
     Post,
 }
 
+/// Per-strip audio settings, by source id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioConfig {
+    /// Strips that drop under others, by the ducked strip's source id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ducking: BTreeMap<Id, Ducking>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
+}
+
+impl AudioConfig {
+    pub fn is_empty(&self) -> bool {
+        self.ducking.is_empty() && self.extra.is_empty()
+    }
+}
+
+/// A strip that drops while any of its triggers is above the threshold, and comes back once
+/// they've been quiet for `hold_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ducking {
+    /// The strips whose sound ducks this one: a mic, a guest.
+    pub triggers: Vec<Id>,
+    /// Off keeps the settings and leaves the strip at its fader level.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// How far it drops, dB (positive). 0 – 60.
+    #[serde(default = "default_amount_db")]
+    pub amount_db: f64,
+    /// A trigger louder than this, in dBFS as metered, counts as talking. -80 – 0.
+    #[serde(default = "default_threshold_db")]
+    pub threshold_db: f64,
+    /// How long the full drop takes. 1 – 2000 ms.
+    #[serde(default = "default_attack_ms")]
+    pub attack_ms: u32,
+    /// How long the triggers stay quiet before it comes back. 0 – 10 000 ms.
+    #[serde(default = "default_hold_ms")]
+    pub hold_ms: u32,
+    /// How long the full way back takes. 1 – 10 000 ms.
+    #[serde(default = "default_release_ms")]
+    pub release_ms: u32,
+}
+
+impl Ducking {
+    pub fn new(triggers: &[&str]) -> Self {
+        Self {
+            triggers: triggers.iter().map(|t| Id::new(*t)).collect(),
+            enabled: true,
+            amount_db: default_amount_db(),
+            threshold_db: default_threshold_db(),
+            attack_ms: default_attack_ms(),
+            hold_ms: default_hold_ms(),
+            release_ms: default_release_ms(),
+        }
+    }
+
+    /// The same, with every number in its range.
+    pub fn clamped(mut self) -> Self {
+        self.amount_db = self.amount_db.clamp(0.0, 60.0);
+        self.threshold_db = self.threshold_db.clamp(-80.0, 0.0);
+        self.attack_ms = self.attack_ms.clamp(1, 2000);
+        self.hold_ms = self.hold_ms.min(10_000);
+        self.release_ms = self.release_ms.clamp(1, 10_000);
+        self
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_amount_db() -> f64 {
+    12.0
+}
+fn default_threshold_db() -> f64 {
+    -40.0
+}
+fn default_attack_ms() -> u32 {
+    100
+}
+fn default_hold_ms() -> u32 {
+    500
+}
+fn default_release_ms() -> u32 {
+    800
+}
+
+/// What's wrong with `[audio]`, given the config's source ids.
+pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (strip, d) in &audio.ducking {
+        if !sources.contains(&strip) {
+            out.push(format!(
+                "audio.ducking.{strip}: there's no source `{strip}`"
+            ));
+        }
+        if d.triggers.is_empty() {
+            out.push(format!("audio.ducking.{strip} has no triggers"));
+        }
+        for t in &d.triggers {
+            if t == strip {
+                out.push(format!("audio.ducking.{strip} can't trigger itself"));
+            } else if !sources.contains(&t) {
+                out.push(format!(
+                    "audio.ducking.{strip}: there's no trigger source `{t}`"
+                ));
+            }
+        }
+        if *d != d.clone().clamped() {
+            out.push(format!(
+                "audio.ducking.{strip}: amount_db 0–60, threshold_db -80–0, attack_ms 1–2000, \
+                 hold_ms 0–10000, release_ms 1–10000"
+            ));
+        }
+    }
+    out
+}
+
 /// What's wrong with the `[[bus]]` tables, in plain words.
 pub fn problems(buses: &[Bus]) -> Vec<String> {
     let mut out = Vec::new();
@@ -104,6 +233,24 @@ sends = { music = "post", alerts = "pre" }
         assert!(b.extra.is_empty(), "{:?}", b.extra);
         let back: Bus = toml::from_str(&toml::to_string(&b).unwrap()).unwrap();
         assert_eq!(back, b);
+    }
+
+    #[test]
+    fn ducking_has_defaults_and_names_its_problems() {
+        let a: AudioConfig = toml::from_str(
+            "[ducking.music]\ntriggers = [\"mic\"]\n[ducking.alerts]\ntriggers = [\"alerts\", \"ghost\"]\nattack_ms = 0\n",
+        )
+        .unwrap();
+        let d = &a.ducking[&Id::new("music")];
+        assert_eq!(*d, Ducking::new(&["mic"]));
+        assert!(d.enabled);
+        let (mic, music, alerts) = (Id::new("mic"), Id::new("music"), Id::new("alerts"));
+        let p = audio_problems(&a, &[&mic, &music, &alerts]);
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p.iter().any(|p| p.contains("trigger itself")));
+        assert!(p.iter().any(|p| p.contains("`ghost`")));
+        let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
     }
 
     #[test]

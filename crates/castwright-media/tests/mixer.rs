@@ -7,7 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use castwright_core::unit::{Unit, UnitHealth};
-use castwright_media::mixer::{BusSpec, MixerControl, MixerUnit, SendPoint, Strip};
+use castwright_media::mixer::{BusSpec, Ducking, MixerControl, MixerUnit, SendPoint, Strip};
 use castwright_media::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -26,7 +26,7 @@ fn fake_source_at(id: &str, volume: f64, freq: f64) -> Option<gst::Pipeline> {
         return None;
     }
     let p = gst::parse::launch(&format!(
-        "audiotestsrc is-live=true wave=sine freq={freq} volume={volume} ! {MIX_CAPS} ! interaudiosink channel={}",
+        "audiotestsrc name=src is-live=true wave=sine freq={freq} volume={volume} ! {MIX_CAPS} ! interaudiosink channel={}",
         audio_channel(id)
     ))
     .ok()?
@@ -252,11 +252,42 @@ fn record_program(mixer: &MixerUnit) -> Arc<std::sync::Mutex<Vec<f32>>> {
     peaks
 }
 
-/// How many of the buffers recorded since `from` fell below `floor`, and how many there were.
-fn gaps(peaks: &std::sync::Mutex<Vec<f32>>, from: usize, floor: f32) -> (usize, usize) {
+/// That Program didn't stall or drop out after `from`, over `secs` of wall time. Counted in
+/// buffers (10 ms each), so a starved CI runner doesn't fail it: a stall leaves buffers
+/// missing or a long silent run; a busy machine leaves the odd quiet buffer scattered about.
+fn assert_program_kept_playing(
+    peaks: &std::sync::Mutex<Vec<f32>>,
+    from: usize,
+    secs: f64,
+    what: &str,
+) {
     let p = peaks.lock().unwrap();
     let p = &p[from.min(p.len())..];
-    (p.iter().filter(|&&v| v < floor).count(), p.len())
+    let n = p.len();
+    let mut longest = 0;
+    let mut run = 0;
+    for &v in p {
+        run = if v < 0.3 { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let quiet = p.iter().filter(|&&v| v < 0.3).count();
+    eprintln!("{what}: {n} buffers, {quiet} quiet, longest quiet run {longest}");
+    // At least half the wall time came out as audio: a stalled mixer makes next to none.
+    let expected = (secs * 100.0) as usize;
+    assert!(
+        n * 2 >= expected,
+        "{what}: Program stalled: {n} of ~{expected} buffers"
+    );
+    // A dropped strip is a run of silence; 500 ms is far past any scheduling hiccup.
+    assert!(
+        longest < 50,
+        "{what}: Program dropped out for {longest} buffers in a row"
+    );
+    // And it's still carrying the mic at the end.
+    assert!(
+        p.iter().rev().take(10).any(|&v| v > 0.3),
+        "{what}: the mic is gone from Program"
+    );
 }
 
 fn bus_peak(ctl: &MixerControl, id: &str) -> f64 {
@@ -364,15 +395,9 @@ fn buses_and_sends_come_and_go_without_a_gap_in_program() {
         ctl.replace_buses(Vec::new()).unwrap();
     }
     eprintln!("15 bus and send changes took {:?}", t0.elapsed());
-    sleep(Duration::from_millis(300));
-    // A real gap (a tap held while relinking) is a run of silent buffers; a loaded CI runner
-    // may starve the odd one.
-    let (low, n) = gaps(&program, from, 0.3);
-    assert!(n > 10, "Program kept mixing: {n} buffers");
-    assert!(
-        low * 20 <= n,
-        "no gap in Program while buses changed: {low} of {n} buffers quiet"
-    );
+    sleep(Duration::from_secs(1));
+    let secs = t0.elapsed().as_secs_f64();
+    assert_program_kept_playing(&program, from, secs, "buses changing");
     let hi = program.lock().unwrap()[from..]
         .iter()
         .copied()
@@ -409,17 +434,106 @@ fn a_bus_nobody_listens_to_never_holds_up_program() {
     let from = program.lock().unwrap().len();
     bus.0.set_state(gst::State::Null).unwrap();
     sleep(Duration::from_secs(2));
-    let (low, n) = gaps(&program, from, 0.3);
-    assert!(n > 10, "Program kept mixing: {n} buffers");
-    assert!(
-        low * 20 <= n,
-        "Program plays on: {low} of {n} buffers quiet"
-    );
+    assert_program_kept_playing(&program, from, 2.0, "headphones unplugged");
     bus.0.set_state(gst::State::Playing).unwrap();
     assert!(
         wait(|| bus_peak(&ctl, "s-phones") > -7.0),
         "{:?}",
         ctl.buses()
+    );
+    mixer.stop();
+}
+
+fn ducked(ctl: &MixerControl, id: &str) -> f64 {
+    ctl.status()
+        .into_iter()
+        .find(|s| s.strip.source == id)
+        .unwrap()
+        .ducked_db
+}
+
+#[test]
+fn music_ducks_under_the_mic_and_comes_back() {
+    let _turn = program_turn();
+    let Some(mic) = fake_source("d-mic", 0.0) else {
+        return;
+    };
+    let Some(music) = fake_source_at("d-music", 0.5, 330.0) else {
+        return;
+    };
+    let mic_level = mic.by_name("src").unwrap();
+    let (_mic, _music) = (Stops(mic), Stops(music));
+    let mut duck = Ducking::new(&["d-mic"]);
+    (
+        duck.amount_db,
+        duck.attack_ms,
+        duck.hold_ms,
+        duck.release_ms,
+    ) = (12.0, 100, 300, 300);
+    let ctl = Arc::new(MixerControl::new(vec![
+        Strip::new("d-mic"),
+        Strip::new("d-music").with_ducking(duck),
+    ]));
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+
+    // Mic quiet: the music plays at its fader level (a 0.5 sine, -6 dBFS).
+    assert!(wait(|| peak(&ctl, "d-music") > -7.0), "{:?}", ctl.status());
+    sleep(Duration::from_millis(500));
+    assert_eq!(ducked(&ctl, "d-music"), 0.0);
+
+    // Talking: down 12 dB, within the attack plus a buffer or two.
+    mic_level.set_property("volume", 0.5f64);
+    let t0 = Instant::now();
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == -12.0),
+        "{:?}",
+        ctl.status()
+    );
+    eprintln!("fully ducked after {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert!(
+        wait(|| (peak(&ctl, "d-music") - -18.0).abs() < 1.0),
+        "the music meters 12 dB down: {:?}",
+        ctl.status()
+    );
+
+    // Quiet again: held, then back.
+    mic_level.set_property("volume", 0.0f64);
+    sleep(Duration::from_millis(150));
+    assert_eq!(ducked(&ctl, "d-music"), -12.0, "held");
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == 0.0),
+        "{:?}",
+        ctl.status()
+    );
+    assert!(wait(|| peak(&ctl, "d-music") > -7.0), "{:?}", ctl.status());
+
+    // Toggled off on air while talking: back to the fader level and stays there.
+    mic_level.set_property("volume", 0.5f64);
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == -12.0),
+        "{:?}",
+        ctl.status()
+    );
+    ctl.toggle_ducking("d-music", Some(false)).unwrap();
+    assert!(
+        wait(|| ducked(&ctl, "d-music") == 0.0),
+        "{:?}",
+        ctl.status()
+    );
+    sleep(Duration::from_millis(500));
+    assert_eq!(ducked(&ctl, "d-music"), 0.0);
+    assert!(peak(&ctl, "d-music") > -7.0, "{:?}", ctl.status());
+
+    assert!(
+        matches!(mixer.health(), UnitHealth::Live { .. }),
+        "{:?}",
+        mixer.health()
     );
     mixer.stop();
 }

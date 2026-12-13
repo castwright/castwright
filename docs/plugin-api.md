@@ -225,7 +225,8 @@ the issue that builds them (#235, #236).
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
 | `record:control` | Starting and stopping recording. |
 | `stream-info:write` | Setting the title, category and tags. |
-| `audio:write` | Volume, mute and sync offset. |
+| `audio:write` | Volume, mute, sync offset, bus sends and ducking settings. |
+| `audio:duck` | Turning a strip's ducking on and off, and nothing else: a deck key. |
 | `themes:write` | Checking, installing and switching themes. |
 | `admin` | Everything, including what no other scope reaches. Never grantable to a plugin, or to any token but the API token. |
 
@@ -252,6 +253,7 @@ read them. They stay in the keyring.
 | `live:control` | `live.set`, `live.preflight` |
 | `stream-info:write` | `stream-info.set` |
 | `audio:write` | `audio.set` |
+| `audio:duck` | `audio.duck` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
 | `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `credits.roll`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
 
@@ -278,6 +280,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `record:control` | `POST /record` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}` |
+| `audio:duck` | `POST /audio/{source}/ducking` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
 | `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `POST /credits/roll`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers` |
 

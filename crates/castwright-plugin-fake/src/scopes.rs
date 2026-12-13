@@ -43,6 +43,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("live.preflight", "live:control"),
     ("stream-info.set", "stream-info:write"),
     ("audio.set", "audio:write"),
+    ("audio.duck", "audio:duck"),
     ("themes.check", "themes:write"),
     ("themes.install", "themes:write"),
     ("themes.use", "themes:write"),

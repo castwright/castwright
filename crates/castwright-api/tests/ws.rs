@@ -148,6 +148,8 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
             offset_ms: 0,
             peak_db: Some(-18.0),
             sends: Default::default(),
+            ducking: None,
+            ducked_db: 0.0,
         })))),
         screenshots: Some(Arc::new(Sizes)),
         scene_items: None,
