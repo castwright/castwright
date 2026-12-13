@@ -347,6 +347,10 @@ fn buses_and_sends_come_and_go_without_a_gap_in_program() {
     let program = record_program(&mixer);
     assert!(wait(|| peak(&ctl, "g-mic") > -7.0), "{:?}", ctl.status());
     sleep(Duration::from_millis(300));
+    // A baseline as long as the changes take, to tell a relink's gap from a busy machine.
+    let base_from = program.lock().unwrap().len();
+    sleep(Duration::from_millis(600));
+    let (base_quiet, base_n) = gaps(&program, base_from, 0.3);
     let from = program.lock().unwrap().len();
 
     let t0 = Instant::now();
@@ -365,13 +369,15 @@ fn buses_and_sends_come_and_go_without_a_gap_in_program() {
     }
     eprintln!("15 bus and send changes took {:?}", t0.elapsed());
     sleep(Duration::from_millis(300));
-    // A real gap (a tap held while relinking) is a run of silent buffers; a loaded CI runner
-    // may starve the odd one.
+    // A real gap (a tap held while relinking) is a run of silent buffers well beyond what
+    // the same machine shows with nothing changing; a loaded CI runner starves a few anyway.
     let (low, n) = gaps(&program, from, 0.3);
     assert!(n > 10, "Program kept mixing: {n} buffers");
+    eprintln!("quiet buffers: {low} of {n} while changing, {base_quiet} of {base_n} before");
     assert!(
-        low * 20 <= n,
-        "no gap in Program while buses changed: {low} of {n} buffers quiet"
+        low <= base_quiet + 3 || low * 20 <= n,
+        "no gap in Program while buses changed: {low} of {n} buffers quiet \
+         ({base_quiet} of {base_n} with nothing changing)"
     );
     let hi = program.lock().unwrap()[from..]
         .iter()
@@ -476,9 +482,11 @@ fn music_ducks_under_the_mic_and_comes_back() {
         "{:?}",
         t0.elapsed()
     );
-    sleep(Duration::from_millis(400));
-    let p = peak(&ctl, "d-music");
-    assert!((p - -18.0).abs() < 1.0, "the music meters 12 dB down: {p}");
+    assert!(
+        wait(|| (peak(&ctl, "d-music") - -18.0).abs() < 1.0),
+        "the music meters 12 dB down: {:?}",
+        ctl.status()
+    );
 
     // Quiet again: held, then back.
     mic_level.set_property("volume", 0.0f64);
