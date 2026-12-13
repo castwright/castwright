@@ -271,7 +271,6 @@ impl Entry {
 /// `audiomixer` the same way they link to Program's.
 struct LiveBus {
     mix: gst::Element,
-    vol: gst::Element,
     elements: Vec<gst::Element>,
 }
 
@@ -280,15 +279,14 @@ struct BusEntry {
     volume: f64,
     mute: bool,
     peak: Peak,
+    /// The master gain its output probe applies (0 when muted), shared with that probe.
+    gain: Arc<Mutex<f32>>,
     live: Option<LiveBus>,
 }
 
 impl BusEntry {
     fn apply(&self) {
-        if let Some(l) = &self.live {
-            l.vol.set_property("volume", self.volume);
-            l.vol.set_property("mute", self.mute);
-        }
+        *self.gain.lock().unwrap() = if self.mute { 0.0 } else { self.volume as f32 };
     }
 }
 
@@ -409,10 +407,11 @@ impl MixerControl {
                 volume: spec.volume.clamp(0.0, MAX_VOLUME),
                 mute: spec.mute,
                 peak: Arc::new(Mutex::new((0.0, Instant::now()))),
+                gain: Arc::new(Mutex::new(1.0)),
                 live: None,
             };
             if let Some(p) = &pipeline {
-                match attach_bus(p, &bus.id, &bus.peak) {
+                match attach_bus(p, &bus.id, &bus.peak, &bus.gain) {
                     Ok(live) => bus.live = Some(live),
                     Err(err) => errors.push(err),
                 }
@@ -1414,7 +1413,12 @@ fn detach(live: LiveStrip) {
 
 /// Start a bus's mix in the running pipeline: its own `audiomixer` with a silent live source
 /// for a clock, out to the bus's channel.
-fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, String> {
+fn attach_bus(
+    pipeline: &gst::Bin,
+    id: &str,
+    peak: &Peak,
+    gain: &Arc<Mutex<f32>>,
+) -> Result<LiveBus, String> {
     let err = |e: &dyn std::fmt::Display| format!("bus `{id}`: {e}");
     let caps: gst::Caps = MIX_CAPS.parse().map_err(|e| err(&e))?;
     let make = |factory: &str| {
@@ -1438,7 +1442,6 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
     // sends that come through a queue to arrive.
     mix.set_property_from_str("start-time-selection", "first");
     mix.set_property("latency", BUS_LATENCY_NS);
-    let vol = make("volume")?;
     let mix_caps = make("capsfilter")?;
     mix_caps.set_property("caps", &caps);
     let meter = make("identity")?;
@@ -1450,18 +1453,37 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
         silence,
         silence_caps,
         mix.clone(),
-        vol.clone(),
-        mix_caps,
+        mix_caps.clone(),
         meter.clone(),
         sink,
     ];
     pipeline.add_many(&elements).map_err(|e| err(&e))?;
-    let live = LiveBus { mix, vol, elements };
+    let live = LiveBus { mix, elements };
     let linked = gst::Element::link_many(&live.elements[..2])
         .and_then(|()| gst::Element::link_many(&live.elements[1..]));
     if let Err(e) = linked {
         detach_bus(live);
         return Err(err(&e));
+    }
+    // The master level, as a probe rather than an element: the bus's chain stays the same
+    // shape as Program's. It ramps across a buffer when the level changes, so no clicks.
+    if let Some(src) = mix_caps.static_pad("src") {
+        let target = gain.clone();
+        let current = Mutex::new(1.0f32);
+        src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let to = *target.lock().unwrap();
+            let mut from = current.lock().unwrap();
+            if *from == 1.0 && to == 1.0 {
+                return gst::PadProbeReturn::Ok;
+            }
+            if let Some(buf) = info.buffer_mut()
+                && let Ok(mut map) = buf.make_mut().map_writable()
+            {
+                ramp_gain(map.as_mut_slice(), *from, to);
+            }
+            *from = to;
+            gst::PadProbeReturn::Ok
+        });
     }
     if let Some(src) = meter.static_pad("src") {
         meter_pad(&src, peak);
@@ -1565,7 +1587,7 @@ impl Unit for MixerUnit {
         let state = &mut *guard;
         let mut failed = None;
         for b in &mut state.buses {
-            match attach_bus(&pipeline, &b.id, &b.peak) {
+            match attach_bus(&pipeline, &b.id, &b.peak, &b.gain) {
                 Ok(live) => {
                     b.live = Some(live);
                     b.apply();
