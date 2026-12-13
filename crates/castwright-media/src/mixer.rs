@@ -849,6 +849,12 @@ impl MixerUnit {
         }
     }
 
+    /// An element of the running mixer's pipeline, by name: `cw-tap` is Program's output, for
+    /// tests that measure it without a listener in between.
+    pub fn element(&self, name: &str) -> Option<gst::Element> {
+        self.inner.as_ref()?.element(name)
+    }
+
     /// Program's mix itself, without buses or strips: those join once it runs, the same way
     /// they join later.
     pub fn description(&self) -> String {
