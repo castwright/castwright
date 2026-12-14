@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.57](https://github.com/castwright/castwright/compare/v0.1.56...v0.1.57) (2026-12-14)
+
+
+### Features
+
+* **packaging:** ship RNNoise (gst-plugins-rs audiofx) in the engine .deb ([069c10d](https://github.com/castwright/castwright/commit/069c10d9dc4cff9a60a58f1baf0abc03441e5f4d))
+* **packaging:** ship RNNoise (gst-plugins-rs audiofx) in the engine .deb ([0d9bb59](https://github.com/castwright/castwright/commit/0d9bb5978641307e7b650f1adf5685629a92b336))
+
 ## [0.1.56](https://github.com/castwright/castwright/compare/v0.1.55...v0.1.56) (2026-12-13)
 
 
