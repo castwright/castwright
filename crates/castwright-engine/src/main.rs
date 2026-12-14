@@ -39,6 +39,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     // Before any thread exists: the environment is set here and only read afterwards.
     #[cfg(all(media, target_os = "macos"))]
     use_bundled_gstreamer();
+    #[cfg(all(media, target_os = "linux"))]
+    use_packaged_plugins();
     // Where platform sign-ins live (#276), settled before anything reads one.
     castwright_engine::secrets::use_sign_ins(castwright_engine::secrets::SignIns::from_env()?);
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -136,6 +138,39 @@ fn use_bundled_gstreamer() {
         {
             std::env::set_var("GST_REGISTRY_1_0", &registry);
         }
+    }
+}
+
+/// The .deb carries plugins Ubuntu doesn't package (RNNoise's `audiornnoise`, from
+/// gst-plugins-rs) in `/usr/lib/castwright/gstreamer-1.0`, beside the engine's resolved path.
+/// They're added to GStreamer's search path ahead of anything already set; the system
+/// plugins still load as usual. A build from source has no such directory and changes nothing.
+#[cfg(all(media, target_os = "linux"))]
+#[allow(unsafe_code)]
+fn use_packaged_plugins() {
+    let Some(plugins) = std::env::current_exe()
+        .and_then(|e| e.canonicalize())
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("gstreamer-1.0")))
+        .filter(|d| d.is_dir())
+    else {
+        return;
+    };
+    // GST_PLUGIN_PATH_1_0 wins over GST_PLUGIN_PATH when set, so keep whichever is in use.
+    let already = std::env::var_os("GST_PLUGIN_PATH_1_0")
+        .or_else(|| std::env::var_os("GST_PLUGIN_PATH"))
+        .filter(|p| !p.is_empty());
+    let mut paths = vec![plugins];
+    if let Some(already) = already {
+        paths.extend(std::env::split_paths(&already));
+    }
+    let Ok(joined) = std::env::join_paths(paths) else {
+        return;
+    };
+    // SAFETY: called from `run_cli` before the tokio runtime or any other thread starts, so
+    // nothing reads the environment while it changes. Source hosts inherit it.
+    unsafe {
+        std::env::set_var("GST_PLUGIN_PATH_1_0", &joined);
     }
 }
 

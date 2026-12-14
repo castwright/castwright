@@ -46,7 +46,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            build-essential pkg-config cmake ninja-build dpkg-dev file \
+            build-essential pkg-config cmake ninja-build dpkg-dev file gstreamer1.0-tools \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 \
             libxcomposite1 libxdamage1 libxrandr2 libxfixes3 libxext6 libx11-6 libxcb1 \
@@ -58,14 +58,35 @@ jobs:
           key: engine-deb
       - name: Build the engine and the browser helper
         run: cargo build --release --locked -p castwright-engine -p castwright-browser
+      # RNNoise for mic noise suppression (#482): Ubuntu doesn't package gst-plugins-rs, so its
+      # audiofx plugin is built here at a pinned tag and shipped in the package.
+      - uses: actions/cache@v4
+        id: gst-rs-cache
+        with:
+          path: gst-rs-plugins
+          key: gst-rs-audiofx-0.15.4+fixup-ubuntu-26.04
+      - name: gst-plugins-rs audiofx (RNNoise)
+        if: steps.gst-rs-cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/gst-rs-target
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch 0.15.4+fixup \
+            https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "$RUNNER_TEMP/gst-plugins-rs"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/gst-plugins-rs/Cargo.toml" \
+            -p gst-plugin-audiofx
+          mkdir -p gst-rs-plugins
+          cp "$CARGO_TARGET_DIR/release/libgstrsaudiofx.so" gst-rs-plugins/
       - name: Build the .deb
         env:
           CASTWRIGHT_SRC: ${{ github.workspace }}
+          GST_RS_PLUGINS: ${{ github.workspace }}/gst-rs-plugins
         run: .pkg/packaging/linux/build-deb.sh target/release dist
       - name: Install it and start the engine from /usr/bin
         run: |
           sudo apt-get install -y -q ./dist/castwright-engine_*.deb
           dpkg -L castwright-engine | grep -E '^/usr/(bin|lib/systemd)'
+          GST_PLUGIN_PATH=/usr/lib/castwright/gstreamer-1.0 gst-inspect-1.0 audiornnoise > rnnoise.txt
+          head -5 rnnoise.txt
           test -L /usr/bin/castwright-engine
           for b in castwright-engine castwright-browser; do
             if ldd "/usr/lib/castwright/$b" | grep "not found"; then exit 1; fi
@@ -287,6 +308,6 @@ jobs:
           if grep -q "^### Packages" <<<"$notes"; then exit 0; fi
           printf '%s\n\n%s\n' "$notes" "### Packages
 
-          - \`castwright-engine_*_amd64.deb\`: the full engine for Ubuntu 26.04, with the browser-source helper.
+          - \`castwright-engine_*_amd64.deb\`: the full engine for Ubuntu 26.04, with the browser-source helper and RNNoise.
           - \`castwright-engine-*-macos-universal.tar.gz\`: the full engine for macOS 15 or later (Apple silicon and Intel), signed and notarized, with GStreamer inside. Browser sources aren't on macOS yet (#367)." > notes.md
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md
