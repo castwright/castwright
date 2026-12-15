@@ -214,6 +214,7 @@ impl AppState {
                 self.set_live(r.live, r.end_broadcast, r.force).await
             }
             "live.preflight" => self.preflight().await,
+            "live.youtube-retry" => self.retry_youtube().await,
             "stream-info.get" => self.get_stream_info().await,
             "stream-info.set" => self.set_stream_info(params(p)?).await,
             "accounts.sign-in" => {

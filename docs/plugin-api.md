@@ -250,7 +250,7 @@ read them. They stay in the keyring.
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set`, `live.preflight` |
+| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
 | `stream-info:write` | `stream-info.set` |
 | `audio:write` | `audio.set` |
 | `audio:duck` | `audio.duck` |
@@ -276,7 +276,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo` |
-| `live:control` | `POST /live`, `GET /live/preflight` |
+| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
 | `record:control` | `POST /record` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}` |

@@ -97,6 +97,12 @@ pub trait Live: Send + Sync {
     fn preflight(&self) -> castwright_core::preflight::Report {
         castwright_core::preflight::Report::default()
     }
+    /// Try again now to put the YouTube broadcasts on air (`live.youtube-retry`, #512): for
+    /// when YouTube has the video but the broadcast is still on its waiting screen. Says what
+    /// it did per destination. Blocks briefly.
+    fn retry_youtube(&self) -> Result<serde_json::Value, String> {
+        Err("there's no YouTube broadcast to retry".into())
+    }
 }
 
 /// The stream's title, category and tags on each platform (§2.21). The engine implements it
@@ -820,6 +826,24 @@ impl AppState {
             .await
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(preflight_json(&report))
+    }
+
+    /// Try again to put the YouTube broadcasts on air. A refusal (not live, no YouTube
+    /// destination) is a 409. Announces `live` with what's changed.
+    async fn retry_youtube(&self) -> Reply {
+        let l = self
+            .live
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let (r, now) = tokio::task::spawn_blocking(move || {
+            let r = l.retry_youtube();
+            (r, live_json(l.as_ref()))
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let r = r.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.emit("live", now);
+        Ok(r)
     }
 
     /// What the platforms say the stream is called. Asks them, so it blocks.
@@ -1711,6 +1735,10 @@ fn native_router(state: AppState) -> Router {
             get(|State(s): State<AppState>| async move { s.preflight().await.map(Json) }),
         )
         .route(
+            "/live/youtube/retry",
+            post(|State(s): State<AppState>| async move { s.retry_youtube().await.map(Json) }),
+        )
+        .route(
             "/stream-info",
             get(|State(s): State<AppState>| async move { s.get_stream_info().await.map(Json) })
                 .post(
@@ -2588,6 +2616,45 @@ mod tests {
         fn details(&self) -> serde_json::Value {
             serde_json::json!({"youtube": [{"output": "youtube", "state": "waiting"}]})
         }
+        fn retry_youtube(&self) -> Result<serde_json::Value, String> {
+            if !self.0.lock().unwrap().0 {
+                return Err("not live".into());
+            }
+            Ok(
+                serde_json::json!({"youtube": [{"output": "youtube", "result": "asked YouTube again"}]}),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_retry_needs_a_live_broadcast() {
+        let live = Arc::new(BroadcastLive(Mutex::new((false, None))));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    live: Some(live.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (code, json) = call(app(), post("/live/youtube/retry", serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(json["error"], "not live");
+        call(app(), post("/live", serde_json::json!({"live": true}))).await;
+        let (code, json) = call(app(), post("/live/youtube/retry", serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::OK, "{json}");
+        assert_eq!(json["youtube"][0]["result"], "asked YouTube again");
+        // Without a YouTube destination at all: the default refuses.
+        let plain = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                live: Some(Arc::new(FakeLive(Mutex::new(None), true))),
+                ..Default::default()
+            },
+        );
+        let (code, _) = call(plain, post("/live/youtube/retry", serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

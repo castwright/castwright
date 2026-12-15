@@ -2936,6 +2936,69 @@ impl LiveControl {
         });
     }
 
+    /// `live.youtube-retry` (#512): try again now to put each YouTube broadcast on air. A
+    /// waiting one polls and asks YouTube at once; one whose loop gave up (the broadcast ended,
+    /// or YouTube couldn't be reached) starts over. Says what it did per destination.
+    fn retry_youtube_now(&self) -> Result<serde_json::Value, String> {
+        if self.since.lock().unwrap().is_none() {
+            return Err("not live: there's no YouTube broadcast to put on air".into());
+        }
+        let mut all = self.youtube.lock().unwrap();
+        if all.is_empty() {
+            return Err("no `[output.youtube]` destination is live".into());
+        }
+        // Nothing set up yet anywhere and nothing running: start over from finding the
+        // broadcasts, which reuses the one already bound to each key.
+        if all
+            .iter()
+            .all(|e| e.state == "error" && e.broadcast.is_none())
+        {
+            drop(all);
+            info!("youtube: retrying from the start");
+            self.start_youtube();
+            return Ok(serde_json::json!({ "restarted": true }));
+        }
+        let mine = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let mut done = Vec::new();
+        for (i, e) in all.iter_mut().enumerate() {
+            let what = match (e.state, &e.broadcast) {
+                ("waiting", Some(_)) => {
+                    e.kick.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "asked YouTube again"
+                }
+                ("error", Some(b)) => {
+                    e.state = "waiting";
+                    e.error = None;
+                    e.detail = None;
+                    let (b, shared, generation) =
+                        (b.clone(), self.youtube.clone(), self.generation.clone());
+                    let kick = e.kick.clone();
+                    std::thread::spawn(move || match castwright_engine::youtube::Api::connect() {
+                        Ok(api) => youtube_on_air(&api, &b, i, &shared, &generation, mine, &kick),
+                        Err(err) => {
+                            warn!(broadcast = %b.id, "youtube: {err}");
+                            if generation.load(std::sync::atomic::Ordering::SeqCst) == mine
+                                && let Some(e) = shared.lock().unwrap().get_mut(i)
+                            {
+                                e.state = "error";
+                                e.error = Some(err);
+                            }
+                        }
+                    });
+                    "started over"
+                }
+                ("error", None) => {
+                    "no broadcast yet; retry once every YouTube destination has failed"
+                }
+                ("live", _) => "already live",
+                _ => "still setting up",
+            };
+            info!(output = %e.output, "youtube retry: {what}");
+            done.push(serde_json::json!({ "output": e.output, "result": what }));
+        }
+        Ok(serde_json::json!({ "youtube": done }))
+    }
+
     /// Off air: end the broadcasts (`end`), or leave them open for the next go-live.
     fn finish_youtube(&self, end: bool) {
         let mut all = self.youtube.lock().unwrap();
@@ -3227,6 +3290,10 @@ impl castwright_api::Live for LiveControl {
             _ => {}
         }
         Ok(())
+    }
+
+    fn retry_youtube(&self) -> Result<serde_json::Value, String> {
+        self.retry_youtube_now()
     }
 
     fn recording_since(&self) -> Option<std::time::SystemTime> {
