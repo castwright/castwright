@@ -106,7 +106,9 @@ impl Default for Endpoints {
 pub struct Broadcast {
     pub id: String,
     pub title: String,
-    /// The `liveStream` it's bound to (the destination's key).
+    /// The `liveStream` it's bound to (the destination's key): for a broadcast that was
+    /// already there, its own `contentDetails.boundStreamId`, which [`pick_bound`] only takes
+    /// when it is the key's stream. Every status read goes to this id.
     #[serde(skip)]
     pub stream_id: String,
     /// `created` (made by Castwright for this go-live), `scheduled` or `live`.
@@ -586,7 +588,13 @@ impl Api {
             )?;
             candidates.extend(list["items"].as_array().cloned().unwrap_or_default());
         }
-        Ok(pick_bound(&candidates, &stream_id))
+        let picked = pick_bound(&candidates, &stream_id);
+        if picked.is_none() {
+            for b in bound_elsewhere(&candidates, &stream_id) {
+                tracing::info!(broadcast = %b, stream = %stream_id, "youtube: skipping a broadcast bound to another stream key");
+            }
+        }
+        Ok(picked)
     }
 
     /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
@@ -699,6 +707,46 @@ impl Api {
         }
     }
 
+    /// Read the bound stream's status into `p`: whether YouTube receives video, its health and
+    /// the configuration issues it lists (each logged once through `once`). True when this
+    /// read is the first to find the stream `active`.
+    fn read_stream(
+        &self,
+        b: &Broadcast,
+        start: std::time::Instant,
+        p: &mut Progress,
+        once: &mut dyn FnMut(String) -> bool,
+    ) -> bool {
+        match self.stream_status(&b.stream_id) {
+            Ok(st) => {
+                for issue in &st.issues {
+                    if once(format!("issue:{issue}")) {
+                        tracing::warn!(broadcast = %b.id, "youtube stream: {issue}");
+                    }
+                }
+                let active = st.status == "active";
+                let arrived = active && !p.receiving;
+                if arrived {
+                    let after = start.elapsed().as_secs();
+                    tracing::info!(broadcast = %b.id, stream = %b.stream_id, after_s = after, "youtube: receiving video");
+                    p.active_after_s.get_or_insert(after);
+                }
+                p.receiving = active;
+                p.stream = Some(st.status);
+                p.health = st.health;
+                p.issues = st.issues;
+                arrived
+            }
+            Err(e) => {
+                if once(format!("read:{e}")) {
+                    tracing::warn!(broadcast = %b.id, "youtube: couldn't read the stream's status: {e}");
+                }
+                p.read_error = Some(e);
+                false
+            }
+        }
+    }
+
     /// Whether the day's quota has `units` left (always, without a ledger).
     fn quota_left(&self, units: u64) -> bool {
         self.ledger.as_ref().is_none_or(|l| l.left() >= units)
@@ -751,6 +799,13 @@ impl Api {
                     }
                     match lc.as_str() {
                         "live" | "liveStarting" => {
+                            // Auto-start can beat the polls: the stream turned active between
+                            // two reads, and the last one saw it `inactive`. Read it once more,
+                            // so `/live` and the log say what YouTube is actually getting, not
+                            // what it had before the video arrived (#517).
+                            if !p.receiving {
+                                self.read_stream(b, start, &mut p, &mut once);
+                            }
                             progress(&p);
                             return Ok(p);
                         }
@@ -760,33 +815,10 @@ impl Api {
                             )));
                         }
                         "ready" | "testing" => {
-                            match self.stream_status(&b.stream_id) {
-                                Ok(st) => {
-                                    for issue in &st.issues {
-                                        if once(format!("issue:{issue}")) {
-                                            tracing::warn!(broadcast = %b.id, "youtube stream: {issue}");
-                                        }
-                                    }
-                                    let active = st.status == "active";
-                                    if active && !p.receiving {
-                                        let after = start.elapsed().as_secs();
-                                        tracing::info!(broadcast = %b.id, after_s = after, "youtube: receiving video");
-                                        p.active_after_s.get_or_insert(after);
-                                        // Video just arrived: try now, from the shortest wait.
-                                        next_try = now;
-                                        retry = pace.retry;
-                                    }
-                                    p.receiving = active;
-                                    p.stream = Some(st.status);
-                                    p.health = st.health;
-                                    p.issues = st.issues;
-                                }
-                                Err(e) => {
-                                    if once(format!("read:{e}")) {
-                                        tracing::warn!(broadcast = %b.id, "youtube: couldn't read the stream's status: {e}");
-                                    }
-                                    p.read_error = Some(e);
-                                }
+                            if self.read_stream(b, start, &mut p, &mut once) {
+                                // Video just arrived: try now, from the shortest wait.
+                                next_try = now;
+                                retry = pace.retry;
                             }
                             // With a monitor stream YouTube wants a test phase first.
                             let to = match (lc.as_str(), b.monitor) {
@@ -1338,6 +1370,11 @@ fn stream_with_key(list: &Value, key: &str) -> Option<String> {
 
 /// The broadcast to use from those listed: one already on air on this stream, else the
 /// soonest scheduled one bound to it.
+///
+/// A broadcast bound to a different stream is skipped, never rebound (#517). It belongs to
+/// another key — another encoder, or one set up in Studio — and rebinding would take it away
+/// from that key; a live one would lose its video mid-stream. With nothing waiting on this
+/// key, [`Api::prepare`] makes a new broadcast and binds that.
 fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
     let bound = |b: &&Value| b["contentDetails"]["boundStreamId"].as_str() == Some(stream_id);
     let state = |b: &Value| {
@@ -1374,12 +1411,27 @@ fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
             .as_str()
             .unwrap_or_default()
             .to_string(),
-        stream_id: stream_id.to_string(),
+        // The broadcast's own binding, which `bound` checked is the key's stream.
+        stream_id: b["contentDetails"]["boundStreamId"].as_str()?.to_string(),
         source,
         auto_stop: b["contentDetails"]["enableAutoStop"].as_bool() == Some(true),
         monitor: b["contentDetails"]["monitorStream"]["enableMonitorStream"].as_bool()
             == Some(true),
     })
+}
+
+/// The ids of the listed broadcasts bound to a stream other than `stream_id`, for the log: why
+/// a go-live made a new broadcast while one was scheduled.
+fn bound_elsewhere<'a>(items: &'a [Value], stream_id: &str) -> Vec<&'a str> {
+    items
+        .iter()
+        .filter(|b| {
+            b["contentDetails"]["boundStreamId"]
+                .as_str()
+                .is_some_and(|s| s != stream_id)
+        })
+        .filter_map(|b| b["id"].as_str())
+        .collect()
 }
 
 /// A broadcast's `contentDetails` ready to send back with auto-stop off: the fields YouTube

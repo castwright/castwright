@@ -2622,7 +2622,9 @@ struct YouTubeLive {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// While `waiting`: where putting the broadcast on air has got to (#512).
+    /// While `waiting`: where putting the broadcast on air has got to (#512). Once `live`: the
+    /// same, with the stream as read when the broadcast went on air (#517). It isn't polled
+    /// after that, so health is as of going live, not now.
     #[serde(skip_serializing_if = "Option::is_none")]
     on_air: Option<castwright_engine::youtube::Progress>,
     /// While `waiting`, why the broadcast isn't live yet, in a sentence: "YouTube is receiving
