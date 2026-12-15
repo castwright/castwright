@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.58](https://github.com/castwright/castwright/compare/v0.1.57...v0.1.58) (2026-12-15)
+
+
+### Bug Fixes
+
+* **engine:** say an SRT camera needs a power cycle when it connects but never sends video ([9409c35](https://github.com/castwright/castwright/commit/9409c3571ad3fa4112491bb7403c37aee85f9379))
+* **engine:** say an SRT camera needs a power cycle when it connects but never sends video ([02f3424](https://github.com/castwright/castwright/commit/02f342455e30be410e3dbe9c5546e83c3c91dfcd))
+
 ## [0.1.57](https://github.com/castwright/castwright/compare/v0.1.56...v0.1.57) (2026-12-14)
 
 
