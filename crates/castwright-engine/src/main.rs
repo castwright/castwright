@@ -1311,15 +1311,18 @@ fn source_unit(
     if source_hosts() && castwright_media::host::hostable(source) {
         match std::env::current_exe() {
             Ok(exe) => {
-                return Some(castwright_engine::missing_audio::explained(
+                return Some(castwright_engine::stuck_camera::explained(
                     source,
-                    castwright_engine::camera_controls::with_controls(
+                    castwright_engine::missing_audio::explained(
                         source,
-                        castwright_media::host::HostUnit::for_source(
+                        castwright_engine::camera_controls::with_controls(
                             source,
-                            &ctx,
-                            exe,
-                            vec!["source-host".into()],
+                            castwright_media::host::HostUnit::for_source(
+                                source,
+                                &ctx,
+                                exe,
+                                vec!["source-host".into()],
+                            ),
                         ),
                     ),
                 ));
@@ -1331,9 +1334,12 @@ fn source_unit(
         }
     }
     castwright_media::source_unit_in(source, &ctx).map(|u| {
-        castwright_engine::missing_audio::explained(
+        castwright_engine::stuck_camera::explained(
             source,
-            castwright_engine::camera_controls::with_controls(source, u),
+            castwright_engine::missing_audio::explained(
+                source,
+                castwright_engine::camera_controls::with_controls(source, u),
+            ),
         )
     })
 }
