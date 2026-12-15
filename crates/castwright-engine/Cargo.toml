@@ -56,6 +56,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 castwright-media = { workspace = true, features = ["gst"] }
 # The KWin focus script's calls to auto switching (#415), on the session bus.
 zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+# glibc's malloc counters (`mallinfo2`) for the heap stats (#518).
+libc = "0.2"
 
 # The source-host tests read the frames a host sends back.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

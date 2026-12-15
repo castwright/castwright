@@ -25,6 +25,14 @@ pub struct Stats {
     /// This process's resident memory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u64>,
+    /// Heap memory the engine's allocations hold right now (glibc's malloc counters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heap_in_use_mib: Option<u64>,
+    /// Heap memory that's free but still held by the allocator: it counts in `memory_mib`
+    /// without anything using it (#518). A leak grows `heap_in_use_mib`; allocator
+    /// retention grows this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heap_free_mib: Option<u64>,
 }
 
 /// Samples [`Stats`]; keeps the previous CPU reading to compute a rate.
@@ -58,6 +66,14 @@ impl Sampler {
                 .ok()
                 .and_then(|t| parse_rss_kib(&t))
                 .map(|kib| kib / 1024);
+            #[cfg(target_env = "gnu")]
+            {
+                // SAFETY: mallinfo2 only reads the allocator's counters.
+                let m = unsafe { libc::mallinfo2() };
+                let (used, free) = heap_bytes(m.uordblks, m.hblkhd, m.fordblks);
+                s.heap_in_use_mib = Some((used >> 20) as u64);
+                s.heap_free_mib = Some((free >> 20) as u64);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = now;
@@ -140,6 +156,12 @@ pub fn parse_cpu_seconds(stat: &str) -> Option<f64> {
     Some(ticks as f64 / 100.0)
 }
 
+/// Heap bytes (in use, free but held) from glibc's `mallinfo2`: in use is the arenas'
+/// allocated chunks (`uordblks`) plus the mmapped ones (`hblkhd`); free is `fordblks`.
+pub fn heap_bytes(uordblks: usize, hblkhd: usize, fordblks: usize) -> (usize, usize) {
+    (uordblks.saturating_add(hblkhd), fordblks)
+}
+
 /// `VmRSS` from `/proc/<pid>/status`, in KiB.
 pub fn parse_rss_kib(status: &str) -> Option<u64> {
     status
@@ -161,6 +183,24 @@ mod tests {
             "Name:\tcastwright-engi\nVmPeak:\t 2000000 kB\nVmRSS:\t  412340 kB\nThreads:\t40\n";
         assert_eq!(parse_rss_kib(status), Some(412340));
         assert_eq!(parse_rss_kib("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn heap_splits_into_in_use_and_free() {
+        assert_eq!(
+            heap_bytes(30 << 20, 8 << 20, 200 << 20),
+            (38 << 20, 200 << 20)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn heap_stats_are_sampled_on_glibc() {
+        let s = Sampler::default().sample(Instant::now());
+        assert!(
+            s.heap_in_use_mib.is_some() && s.heap_free_mib.is_some(),
+            "{s:?}"
+        );
     }
 
     fn fdinfo(client: u32, vram_kib: u64) -> String {

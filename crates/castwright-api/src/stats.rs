@@ -14,7 +14,8 @@
 //!                 "frames_skipped": 0, "skipped_percent": 0.0}],
 //!   "render": {"fps": 60.0, "frames_rendered": 3660, "frames_missed": 0,
 //!              "missed_percent": 0.0, "render_ms": 2.4},
-//!   "engine": {"cpu_percent": 41.5, "memory_mib": 412, "fps": 60.0, "disk_free_mib": 81234}
+//!   "engine": {"cpu_percent": 41.5, "memory_mib": 412, "heap_in_use_mib": 60,
+//!              "heap_free_mib": 250, "fps": 60.0, "disk_free_mib": 81234}
 //! }
 //! ```
 //!
@@ -185,6 +186,9 @@ pub(crate) fn build(status: &Value, catalog: &Catalog, base: &Baseline) -> Value
         "engine": {
             "cpu_percent": num(stats["cpu_percent"].as_f64()),
             "memory_mib": num(stats["memory_mib"].as_f64()),
+            // Linux (glibc) only: what the heap's allocations hold, and what it holds free.
+            "heap_in_use_mib": num(stats["heap_in_use_mib"].as_f64()),
+            "heap_free_mib": num(stats["heap_free_mib"].as_f64()),
             "fps": num(fps),
             "disk_free_mib": num(disk),
         },
@@ -255,7 +259,8 @@ mod tests {
                         "bytes_written": 2e6 * scale, "disk_free_mib": 5000.0,
                         "frames_in": 100.0 * scale, "frames_skipped": 0.0},
             },
-            "stats": {"cpu_percent": 41.5, "memory_mib": 412},
+            "stats": {"cpu_percent": 41.5, "memory_mib": 412, "heap_in_use_mib": 60,
+                      "heap_free_mib": 250},
         })
     }
 
@@ -290,6 +295,8 @@ mod tests {
         assert_eq!(s["render"]["render_ms"], 2.5);
         assert_eq!(s["engine"]["cpu_percent"], 41.5);
         assert_eq!(s["engine"]["memory_mib"], 412.0);
+        assert_eq!(s["engine"]["heap_in_use_mib"], 60.0);
+        assert_eq!(s["engine"]["heap_free_mib"], 250.0);
         assert_eq!(s["engine"]["fps"], 60.0);
         assert_eq!(s["engine"]["disk_free_mib"], 5000.0);
     }
