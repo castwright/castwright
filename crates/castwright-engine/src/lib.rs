@@ -25,6 +25,7 @@ pub mod stats;
 pub mod stream_info;
 pub mod streamelements;
 pub mod streamlabs;
+pub mod stuck_camera;
 pub mod supervisor;
 pub mod themes;
 pub mod tokens;
