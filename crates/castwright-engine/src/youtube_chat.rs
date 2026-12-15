@@ -134,6 +134,12 @@ impl Ledger {
         t.units
     }
 
+    /// Units left of today's whole budget, the 10 % past the cut included: going live and
+    /// ending a broadcast may use those.
+    pub fn left(&self) -> u64 {
+        self.budget.saturating_sub(self.used())
+    }
+
     fn cut(&self) -> u64 {
         self.budget * CUT_AT / 100
     }
