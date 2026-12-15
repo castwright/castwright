@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.59](https://github.com/castwright/castwright/compare/v0.1.58...v0.1.59) (2026-12-15)
+
+
+### Bug Fixes
+
+* **youtube:** keep putting the broadcast on air while live and say why it isn't ([ddd909c](https://github.com/castwright/castwright/commit/ddd909c9f88126d41450732abee5ac37224ccb20))
+* **youtube:** keep putting the broadcast on air while live and say why it isn't ([260f6ef](https://github.com/castwright/castwright/commit/260f6ef2ea673e36763b032cb541f7de478c1e72))
+
 ## [0.1.58](https://github.com/castwright/castwright/compare/v0.1.57...v0.1.58) (2026-12-15)
 
 
