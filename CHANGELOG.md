@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.60](https://github.com/castwright/castwright/compare/v0.1.59...v0.1.60) (2026-12-15)
+
+
+### Features
+
+* **api:** live.youtube-retry puts a waiting YouTube broadcast on air now ([c159b0d](https://github.com/castwright/castwright/commit/c159b0dc4ee981c59e8e8cd3b5d2af4300db3773))
+
 ## [0.1.59](https://github.com/castwright/castwright/compare/v0.1.58...v0.1.59) (2026-12-15)
 
 
