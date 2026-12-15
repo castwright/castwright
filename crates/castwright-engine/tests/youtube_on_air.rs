@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Putting a YouTube broadcast on air (#512) against a fake Data API on loopback: video that
 //! arrives late, refused transitions and their reasons, a monitor stream, a manual retry, the
-//! quota and going off air first. Nothing here talks to googleapis.com.
+//! quota and going off air first. Then finding the broadcast for a key (#517): a scheduled one
+//! bound to the key's stream is reused and its own stream is read; one bound to another key
+//! is left alone. Nothing here talks to googleapis.com.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -15,6 +17,8 @@ use serde_json::{Value, json};
 
 const BROADCAST: &str = "fake-broadcast";
 const STREAM: &str = "fake-stream";
+const KEY: &str = "fake-key";
+const OTHER_STREAM: &str = "other-stream";
 
 /// What the fake answers, changed by the test as it goes.
 struct World {
@@ -31,6 +35,19 @@ struct World {
     transitions: Vec<String>,
     /// The configuration issues the stream reports.
     issues: Value,
+    /// YouTube's auto-start: after this many more broadcast reads the video arrives and the
+    /// broadcast is `live` at once, between two stream reads.
+    auto_start_in: u32,
+    /// What `liveBroadcasts.list?broadcastStatus=…` lists (the ones waiting or on air).
+    listed: Vec<Value>,
+    /// Every `liveBroadcasts.bind` as (broadcast, stream).
+    binds: Vec<(String, String)>,
+    /// Broadcasts inserted.
+    inserted: u32,
+    /// Broadcasts updated (auto-stop turned off).
+    updated: Vec<String>,
+    /// Every stream id whose status was read.
+    stream_reads: Vec<String>,
 }
 
 impl Default for World {
@@ -43,6 +60,12 @@ impl Default for World {
             fail_reads: 0,
             transitions: Vec::new(),
             issues: json!([]),
+            auto_start_in: 0,
+            listed: Vec::new(),
+            binds: Vec::new(),
+            inserted: 0,
+            updated: Vec::new(),
+            stream_reads: Vec::new(),
         }
     }
 }
@@ -61,8 +84,58 @@ fn answer(world: &Shared, method: &str, target: &str) -> (u16, Value) {
     };
     let mut w = world.lock().unwrap();
     match (method, path) {
+        ("GET", "/youtube/v3/liveBroadcasts") if q("broadcastStatus").is_some() => {
+            let want = q("broadcastStatus").unwrap();
+            let items: Vec<Value> = w
+                .listed
+                .iter()
+                .filter(|b| {
+                    let lc = b["status"]["lifeCycleStatus"].as_str().unwrap_or_default();
+                    match want.as_str() {
+                        "active" => matches!(lc, "live" | "liveStarting" | "testing"),
+                        "upcoming" => matches!(lc, "ready" | "created"),
+                        _ => true,
+                    }
+                })
+                .cloned()
+                .collect();
+            (200, json!({ "items": items }))
+        }
+        ("GET", "/youtube/v3/liveStreams") if q("mine").is_some() => (
+            200,
+            json!({"items": [
+                {"id": OTHER_STREAM, "cdn": {"ingestionInfo": {"streamName": "other-key"}}},
+                {"id": STREAM, "cdn": {"ingestionInfo": {"streamName": KEY}}},
+            ]}),
+        ),
+        ("POST", "/youtube/v3/liveBroadcasts") => {
+            w.inserted += 1;
+            (
+                200,
+                json!({"id": BROADCAST, "status": {"lifeCycleStatus": "created"}}),
+            )
+        }
+        ("POST", "/youtube/v3/liveBroadcasts/bind") => {
+            let (id, stream) = (q("id").unwrap(), q("streamId").unwrap());
+            w.binds.push((id.clone(), stream.clone()));
+            (
+                200,
+                json!({"id": id, "contentDetails": {"boundStreamId": stream}}),
+            )
+        }
+        ("PUT", "/youtube/v3/liveBroadcasts") => {
+            w.updated.push(target.to_string());
+            (200, json!({}))
+        }
         ("GET", "/youtube/v3/liveBroadcasts") => {
             assert_eq!(q("id").as_deref(), Some(BROADCAST), "{target}");
+            if w.auto_start_in > 0 {
+                w.auto_start_in -= 1;
+                if w.auto_start_in == 0 {
+                    w.stream = "active".into();
+                    w.life_cycle = "live".into();
+                }
+            }
             if w.fail_reads > 0 {
                 w.fail_reads -= 1;
                 return (
@@ -77,6 +150,7 @@ fn answer(world: &Shared, method: &str, target: &str) -> (u16, Value) {
             )
         }
         ("GET", "/youtube/v3/liveStreams") => {
+            w.stream_reads.push(q("id").unwrap_or_default());
             assert_eq!(q("id").as_deref(), Some(STREAM), "{target}");
             if w.active_in > 0 {
                 w.active_in -= 1;
@@ -381,4 +455,81 @@ fn a_redundant_transition_is_not_a_refusal() {
     );
     assert_eq!(r.unwrap().life_cycle, "live");
     assert_eq!(w.lock().unwrap().transitions.len(), 1);
+}
+
+/// A broadcast as `liveBroadcasts.list` sends it.
+fn listed(id: &str, stream: &str, life_cycle: &str, start: &str) -> Value {
+    json!({"id": id, "snippet": {"title": format!("t-{id}"), "scheduledStartTime": start},
+           "contentDetails": {"boundStreamId": stream, "enableAutoStop": false,
+                              "monitorStream": {"enableMonitorStream": false}},
+           "status": {"lifeCycleStatus": life_cycle}})
+}
+
+#[test]
+fn a_reused_scheduled_broadcast_reads_its_bound_stream_even_when_auto_start_wins() {
+    // The 0.1.60 on-air check (#517): a broadcast scheduled the day before, bound to the key,
+    // and auto-start put it live between two polls. `/live` said `noData` all stream.
+    let w = world(World {
+        listed: vec![listed(BROADCAST, STREAM, "ready", "2026-12-14T23:00:00Z")],
+        auto_start_in: 3,
+        ..Default::default()
+    });
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let b = api.prepare(KEY, &Default::default()).expect("prepared");
+    assert_eq!(
+        (b.id.as_str(), b.source, b.stream_id.as_str()),
+        (BROADCAST, "scheduled", STREAM)
+    );
+    {
+        let w = w.lock().unwrap();
+        assert!(w.binds.is_empty() && w.inserted == 0, "reused, not made");
+    }
+    let r = api.bring_on_air(&b, &quick(), &|| true, &no_kick(), &mut |_| {});
+    let p = r.expect("on air");
+    assert_eq!(p.life_cycle, "live");
+    assert_eq!(p.attempts, 0, "auto-start did it");
+    assert!(p.receiving, "{p:?}");
+    assert_eq!(p.stream.as_deref(), Some("active"));
+    assert_eq!(p.health.as_deref(), Some("good"));
+    assert!(p.active_after_s.is_some());
+    let w = w.lock().unwrap();
+    assert!(
+        w.stream_reads.iter().all(|s| s == STREAM),
+        "{:?}",
+        w.stream_reads
+    );
+}
+
+#[test]
+fn a_broadcast_bound_to_another_key_is_left_alone_and_a_new_one_is_bound() {
+    let w = world(World {
+        listed: vec![
+            listed("theirs", OTHER_STREAM, "ready", "2026-12-14T23:00:00Z"),
+            listed("theirs-live", OTHER_STREAM, "live", "2026-12-14T22:00:00Z"),
+        ],
+        stream: "active".into(),
+        ..Default::default()
+    });
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    assert_eq!(api.inspect(KEY).unwrap(), None, "nothing on this key");
+    let b = api.prepare(KEY, &Default::default()).expect("prepared");
+    assert_eq!(
+        (b.id.as_str(), b.source, b.stream_id.as_str()),
+        (BROADCAST, "created", STREAM)
+    );
+    {
+        let w = w.lock().unwrap();
+        assert_eq!(w.inserted, 1);
+        assert_eq!(
+            w.binds,
+            [(BROADCAST.to_string(), STREAM.to_string())],
+            "only the new one is bound, to the key's stream"
+        );
+        assert!(w.updated.is_empty(), "the other key's broadcasts untouched");
+    }
+    let p = api
+        .bring_on_air(&b, &quick(), &|| true, &no_kick(), &mut |_| {})
+        .expect("on air");
+    assert!(p.receiving);
+    assert!(w.lock().unwrap().stream_reads.iter().all(|s| s == STREAM));
 }
