@@ -2622,6 +2622,16 @@ struct YouTubeLive {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// While `waiting`: where putting the broadcast on air has got to (#512).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_air: Option<castwright_engine::youtube::Progress>,
+    /// While `waiting`, why the broadcast isn't live yet, in a sentence: "YouTube is receiving
+    /// video but the broadcast isn't live yet", or YouTube's refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// Set to make the on-air loop poll and try a transition at once.
+    #[serde(skip)]
+    kick: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Start reading YouTube live chat events for `broadcast` (#219), replacing any reader from an
@@ -2709,9 +2719,83 @@ fn start_youtube_counts(
     *counts.lock().unwrap() = Some(reader);
 }
 
-/// How long after going live the broadcast may take to go on air.
+/// Preflight's word on YouTube broadcasts that aren't on air while the stream is: a warning
+/// per destination still waiting or failed.
 #[cfg(media)]
-const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
+fn youtube_problems(yt: &[YouTubeLive]) -> Vec<castwright_core::preflight::Problem> {
+    use castwright_core::preflight::{Area, Problem, Severity};
+    yt.iter()
+        .filter_map(|e| {
+            let why = match e.state {
+                "waiting" => e.detail.clone()?,
+                "error" => e.error.clone()?,
+                _ => return None,
+            };
+            Some(Problem {
+                severity: Severity::Warning,
+                area: Area::Platform,
+                subject: e.output.clone(),
+                message: format!("YouTube viewers can't see the stream: {why}"),
+            })
+        })
+        .collect()
+}
+
+/// Put broadcast `b` (entry `i` of `shared`) on air, for as long as go-live `mine` lasts.
+/// Progress shows on `/live` as it goes.
+#[cfg(media)]
+fn youtube_on_air(
+    api: &castwright_engine::youtube::Api,
+    b: &castwright_engine::youtube::Broadcast,
+    i: usize,
+    shared: &Mutex<Vec<YouTubeLive>>,
+    generation: &std::sync::atomic::AtomicU64,
+    mine: u64,
+    kick: &std::sync::atomic::AtomicBool,
+) {
+    use castwright_engine::youtube::{OnAirEnd, Pace};
+    let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
+    let update = |f: &dyn Fn(&mut YouTubeLive)| {
+        if current()
+            && let Some(e) = shared.lock().unwrap().get_mut(i)
+        {
+            f(e);
+        }
+    };
+    let r = api.bring_on_air(b, &Pace::default(), &current, kick, &mut |p| {
+        update(&|e| {
+            if e.state == "waiting" {
+                e.on_air = Some(p.clone());
+                e.detail = Some(p.summary());
+            }
+        })
+    });
+    match r {
+        Ok(p) => {
+            info!(broadcast = %b.id, attempts = p.attempts, active_after_s = ?p.active_after_s, "youtube broadcast on air");
+            update(&|e| {
+                if e.state == "waiting" {
+                    e.state = "live";
+                    e.on_air = Some(p.clone());
+                    e.detail = None;
+                }
+            });
+        }
+        Err(OnAirEnd::Ended(err)) => {
+            warn!(broadcast = %b.id, "youtube: {err}");
+            update(&|e| {
+                if e.state == "waiting" {
+                    e.state = "error";
+                    e.error = Some(err.clone());
+                    e.detail = None;
+                }
+            });
+        }
+        Err(OnAirEnd::Stopped(p)) => {
+            warn!(broadcast = %b.id, "youtube: off air before the broadcast went live: {}", p.summary());
+        }
+    }
+}
 
 #[cfg(media)]
 impl LiveControl {
@@ -2745,6 +2829,9 @@ impl LiveControl {
                 broadcast: None,
                 state: "preparing",
                 error: None,
+                on_air: None,
+                detail: None,
+                kick: Arc::default(),
             })
             .collect();
         // Stream info shows and changes the first `[output.youtube]` destination's broadcast.
@@ -2771,7 +2858,7 @@ impl LiveControl {
                     f(e);
                 }
             };
-            let api = Api::connect();
+            let api = Api::connect().map(Arc::new);
             for (i, (id, key_ref, yt)) in wanted.iter().enumerate() {
                 let kept = if Some(id) == first.as_ref() {
                     pending.lock().unwrap().clone()
@@ -2833,25 +2920,18 @@ impl LiveControl {
                     return; // off air already: the broadcast stays scheduled
                 }
                 let Ok(api) = &api else { continue };
-                match api.bring_on_air(&b, YOUTUBE_ON_AIR_WITHIN) {
-                    Ok(_) => {
-                        info!(broadcast = %b.id, "youtube broadcast on air");
-                        update(i, &|e| {
-                            if e.state == "waiting" {
-                                e.state = "live";
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        warn!(broadcast = %b.id, "youtube: {err}");
-                        update(i, &|e| {
-                            if e.state == "waiting" {
-                                e.state = "error";
-                                e.error = Some(err.clone());
-                            }
-                        });
-                    }
-                }
+                // Each broadcast on its own thread: one that won't go on air keeps trying for
+                // as long as the output is live, without holding up the next (#512).
+                let (api, shared, generation) = (api.clone(), shared.clone(), generation.clone());
+                let kick = shared
+                    .lock()
+                    .unwrap()
+                    .get(i)
+                    .map(|e| e.kick.clone())
+                    .unwrap_or_default();
+                std::thread::spawn(move || {
+                    youtube_on_air(&api, &b, i, &shared, &generation, mine, &kick)
+                });
             }
         });
     }
@@ -2869,6 +2949,8 @@ impl LiveControl {
         };
         for e in all.iter_mut() {
             let Some(b) = &e.broadcast else { continue };
+            // Off air before it went live: say why it never did (#512).
+            let never = (e.state == "waiting").then(|| e.detail.clone()).flatten();
             match &api {
                 None => e.state = "kept",
                 Some(Err(err)) => {
@@ -2885,9 +2967,9 @@ impl LiveControl {
                                 e.state = "ended";
                             }
                             Err(err) => {
-                                warn!(broadcast = %b.id, "youtube: {err}");
+                                warn!(broadcast = %b.id, "youtube: couldn't end the broadcast: {err}");
                                 e.state = "error";
-                                e.error = Some(err);
+                                e.error = Some(err.to_string());
                             }
                         }
                     }
@@ -2898,6 +2980,11 @@ impl LiveControl {
                         e.error = Some(err);
                     }
                 },
+            }
+            if e.state == "kept"
+                && let Some(why) = never
+            {
+                e.error = Some(format!("never went on air: {why}"));
             }
         }
     }
@@ -3199,6 +3286,12 @@ impl castwright_api::Live for LiveControl {
                     castwright_media::elements::Host::CURRENT.encode_budget(hardware),
                     hardware,
                 ));
+        }
+        // On air with a YouTube broadcast that isn't live: viewers see the waiting screen (#512).
+        if self.since.lock().unwrap().is_some() {
+            report
+                .problems
+                .extend(youtube_problems(&self.youtube.lock().unwrap()));
         }
         for p in &report.problems {
             info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
