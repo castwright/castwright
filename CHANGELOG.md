@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.61](https://github.com/castwright/castwright/compare/v0.1.60...v0.1.61) (2026-12-15)
+
+
+### Bug Fixes
+
+* **youtube:** read the bound stream once more when auto-start wins, skip broadcasts on other keys ([67be179](https://github.com/castwright/castwright/commit/67be179de5aa9941d04a7cb2ca939287ce777ed0))
+* **youtube:** read the bound stream once more when auto-start wins, skip broadcasts on other keys ([3a3c4da](https://github.com/castwright/castwright/commit/3a3c4da37a6b063edfc103f900ff0e7d232be3fc))
+
 ## [0.1.60](https://github.com/castwright/castwright/compare/v0.1.59...v0.1.60) (2026-12-15)
 
 
