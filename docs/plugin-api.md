@@ -215,6 +215,7 @@ the issue that builds them (#235, #236).
 | `data:write:own` | Writing keys under `plugin.<id>.*`. From #238, also the count keys of the slots it provides (section 10). Nothing else. |
 | `chat:publish` | Publishing to the chat stream, for platforms where it's the chat provider. |
 | `chat:read` | Reading the chat stream. |
+| `chat:feed:youtube` | Hearing the engine's own YouTube chat feed while it's live: `chat.youtube.*` events (section 8). |
 | `events:publish:twitch`, `events:publish:youtube`, `events:publish:external` | Publishing stream events for that platform. Twitch and YouTube also need the events slot (section 10). |
 | `events:read` | Reading stream events, totals, goals, polls and credits, the overlay pages, and the active theme's stylesheet. |
 | `actions:provide` | Offering actions and answering `plugin.action`. |
@@ -296,6 +297,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
+| `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
 | `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`), `goals`, `goals.test`, `poll`, `credits`, `themes.active` |
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
 | `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.item`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
@@ -303,7 +305,8 @@ A connection only hears the events its scopes cover. An event not listed here is
 A plugin connection doesn't get the `hello` snapshot the desk gets. After `plugin.hello` it
 reads what it needs with the `*.get` calls. **Viewers' message text** (a stream event's
 `message`) reaches a non-`admin` token only when it asks with `messages=1` on its
-connection or request. Chat is the exception: `chat:read` is a request for chat text.
+connection or request. Chat is the exception: `chat:read` and `chat:feed:youtube` are a
+request for chat text.
 
 ### Tokens
 
@@ -624,11 +627,13 @@ only running plugins and their actions, which is what a key's property inspector
 
 ## 8. The chat stream
 
-**The engine relays chat. It never reads it.** No IRC, no InnerTube, no live-chat client
-in the engine. A provider (duplexchat, by default) reads chat and publishes it. The engine
-keeps one stream that every client can read: the desk's chat panel, the tablet page, later
-overlays. Replying is the provider's own action (`chat.send`), so the engine never holds a
-sign-in that can write to chat.
+**The engine relays chat. It doesn't publish it.** No IRC, no InnerTube in the engine. A
+provider (duplexchat, by default) reads chat and publishes it. The engine keeps one stream
+that every client can read: the desk's chat panel, the tablet page, later overlays.
+Replying is the provider's own action (`chat.send`), so the engine never holds a sign-in
+that can write to chat. The one thing the engine hands over is YouTube chat it already
+receives for Super Chats and removals: [the YouTube chat feed](#the-youtube-chat-feed), for
+a provider to use.
 
 ### `ChatMessage`
 
@@ -740,6 +745,71 @@ chat to disk or to a log, and a restart forgets it.
 chat overlay page would be an explicit opt-in, the same rule as stream events' message
 text. A provider's own overlay (duplexchat's `plugin://duplexchat/overlay`) is the
 provider's business: it's a browser source the person chose to put in a scene.
+
+### The YouTube chat feed
+
+While it's live, the engine holds YouTube's `liveChatMessages.streamList` open for Super
+Chats, memberships, removals and polls (#219), and YouTube pushes every chat message down it.
+A plugin granted `chat:feed:youtube` hears those messages as they arrive, so a chat provider
+can show YouTube chat without polling for it (#529). This costs no extra quota: the stream is
+open anyway.
+
+**It isn't the chat stream.** Nothing here reaches `chat.message` by itself. A provider that
+uses the feed publishes what it shows with `chat.publish`, as it does for chat it reads
+itself. There's no `.get` for it, and no history past what YouTube sends on the first open.
+
+```json
+{
+  "event": "chat.youtube.message",
+  "data": {
+    "id": "LCC.CjkKGkNKX2E",
+    "at": "2026-12-07T20:16:03.512Z",
+    "platform": "youtube",
+    "video": "dQw4w9WgXcQ",
+    "user": {
+      "id": "UCx9b0zW2c4n6m8p0r2t4v6x",
+      "display": "Flux Pen",
+      "roles": ["member"],
+      "avatar": "https://yt4.ggpht.com/a/flux-pen.jpg"
+    },
+    "parts": [{ "type": "text", "text": "is that the 2019 board again? :_benchwave:" }],
+    "kind": "chat",
+    "type": "textMessageEvent"
+  }
+}
+```
+
+- The `ChatMessage` fields, minus `channel` and `provider`, plus `video` (the broadcast it's
+  from), `type` (YouTube's own: `textMessageEvent`, `superChatEvent`, `superStickerEvent`,
+  `newSponsorEvent`, `memberMilestoneChatEvent`, `membershipGiftingEvent`,
+  `giftMembershipReceivedEvent`; an open list) and `user.avatar` when there's one.
+- Roles: `broadcaster`, `moderator`, `member`, `verified`.
+- `parts` is text only, as the Data API gives it: a custom emoji is its `:shortcode:`. A
+  sticker or a new member has no text, so `parts` can be empty.
+- A paid or membership item is `kind: "highlight"`, with `amount` (`"$5.00"`) and `tier`
+  for Super Chats and Stickers, and `system`, YouTube's own line for it.
+- Removals come as `chat.youtube.delete` (a deleted message) and `chat.youtube.delete-user`
+  (a ban or a timeout), shaped like `chat.delete` and `chat.delete-user`:
+
+```json
+{ "event": "chat.youtube.delete-user", "data": { "platform": "youtube", "user": { "id": "UCq3V1Xf0dZ1oD4mJ8m8m8mQ" } } }
+```
+
+**When the feed is healthy.** The engine reopens the stream on a cadence: about every 20 s,
+stretched toward 60 s as the day's quota runs down. YouTube closes each open after about
+10 s, and chat sent in between arrives at the next open. The engine's
+`CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S=10` reopens as soon as YouTube closes, for chat within a
+second or two of YouTube's own lag, at about twice the quota: the quota ledger still spreads
+what's left of the day over the stream. After each open it says so:
+
+```json
+{ "event": "chat.youtube.feed", "data": { "state": "reading", "video": "dQw4w9WgXcQ", "expect_s": 80 } }
+```
+
+`state` is `reading`, `paused` (the quota), `error` (it's retrying), `ended` (the chat is
+over) or `stopped` (off air). The next `chat.youtube.feed` comes within `expect_s` seconds,
+or the feed is gone. `ended` and `stopped` have `expect_s: 0`. There's no feed while the
+engine is off air or has no YouTube sign-in, so a provider keeps its own reader for then.
 
 ## 9. Stream events from a plugin
 
@@ -986,6 +1056,7 @@ schemas and every event to its data schema, for code generators.
 | `chat-message.schema.json` | `ChatMessage` |
 | `chat-event.schema.json` | `chat.*` events, and `chat.publish`'s params |
 | `chat-get.schema.json` | `chat.get` and its result |
+| `youtube-chat-feed.schema.json` | `chat.youtube.*` events |
 | `stream-event.schema.json` | `StreamEvent` (#214), and `Removal` under `$defs/removal` |
 | `publish-result.schema.json` | What `chat.publish`, `stream-events.publish` and `stream-events.remove` answer |
 | `error.schema.json` | The `error` of an error frame |

@@ -72,6 +72,10 @@
     "chat.delete": "chat-event.schema.json#/$defs/delete",
     "chat.delete-user": "chat-event.schema.json#/$defs/delete-user",
     "chat.clear": "chat-event.schema.json#/$defs/clear",
+    "chat.youtube.message": "youtube-chat-feed.schema.json#/$defs/message",
+    "chat.youtube.delete": "chat-event.schema.json#/$defs/delete",
+    "chat.youtube.delete-user": "chat-event.schema.json#/$defs/delete-user",
+    "chat.youtube.feed": "youtube-chat-feed.schema.json#/$defs/feed",
     "stream.event": "stream-event.schema.json"
   }
 }

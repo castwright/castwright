@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/youtube-chat-feed.schema.json",
+  "title": "chat.youtube.* events",
+  "description": "The engine's own YouTube chat feed (#529), as {event, data}, to chat:feed:youtube connections: what the engine's live chat reader gets while it's live. Not the chat stream: nothing here is published to chat.* by the engine.",
+  "type": "object",
+  "required": ["event", "data"],
+  "oneOf": [
+    {
+      "properties": {
+        "event": { "const": "chat.youtube.message" },
+        "data": { "$ref": "#/$defs/message" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "chat.youtube.delete" },
+        "data": { "$ref": "chat-event.schema.json#/$defs/delete" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "chat.youtube.delete-user" },
+        "data": { "$ref": "chat-event.schema.json#/$defs/delete-user" }
+      }
+    },
+    {
+      "properties": {
+        "event": { "const": "chat.youtube.feed" },
+        "data": { "$ref": "#/$defs/feed" }
+      }
+    }
+  ],
+  "$defs": {
+    "message": {
+      "description": "One YouTube live chat item, shaped like ChatMessage with YouTube's own extras. Text comes as YouTube's Data API has it: custom emoji are their :shortcode:.",
+      "type": "object",
+      "required": ["id", "at", "platform", "video", "user", "parts", "kind", "type"],
+      "properties": {
+        "id": {
+          "description": "YouTube's live chat message id (the Data API's, not InnerTube's).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "at": { "type": "string", "format": "date-time" },
+        "platform": { "const": "youtube" },
+        "video": {
+          "description": "The broadcast (video) id whose chat this is.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "user": {
+          "allOf": [{ "$ref": "chat-message.schema.json#/$defs/user" }],
+          "properties": {
+            "avatar": {
+              "description": "The author's picture.",
+              "type": "string",
+              "pattern": "^https://",
+              "maxLength": 500
+            }
+          }
+        },
+        "parts": {
+          "description": "The text, when there is any: a sticker or a new member has none.",
+          "type": "array",
+          "maxItems": 200,
+          "items": { "$ref": "chat-message.schema.json#/$defs/text" }
+        },
+        "kind": {
+          "description": "chat for a text message; highlight for a paid or membership item.",
+          "enum": ["chat", "highlight"]
+        },
+        "type": {
+          "description": "YouTube's snippet.type: textMessageEvent, superChatEvent, superStickerEvent, newSponsorEvent, memberMilestoneChatEvent, membershipGiftingEvent, giftMembershipReceivedEvent. Open: a later engine may add more.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "amount": {
+          "description": "A Super Chat's or Super Sticker's amount as YouTube shows it, e.g. $5.00.",
+          "type": "string",
+          "maxLength": 100
+        },
+        "tier": {
+          "description": "A Super Chat's or Super Sticker's tier, which sets its colour.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "system": {
+          "description": "YouTube's own one-line text for a paid or membership item.",
+          "type": "string",
+          "maxLength": 2048
+        }
+      }
+    },
+    "feed": {
+      "description": "The engine's reader: reading (another open is coming), paused (quota), error (retrying), ended (the chat is over) or stopped (off air). Sent after every open and when it stops.",
+      "type": "object",
+      "required": ["state", "video", "expect_s"],
+      "properties": {
+        "state": { "enum": ["reading", "paused", "error", "ended", "stopped"] },
+        "video": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "expect_s": {
+          "description": "The next chat.youtube.feed arrives within this many seconds, or the feed is gone. 0 once it has stopped or ended.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

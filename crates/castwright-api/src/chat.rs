@@ -368,4 +368,49 @@ mod tests {
         let keys: Vec<_> = data.all().into_keys().collect();
         assert_eq!(keys, ["plugin.duplexchat.dropped"]);
     }
+
+    /// #529: the engine's YouTube chat feed reaches `chat:feed:youtube` connections only, and
+    /// never the chat stream (the provider still decides what's published there).
+    #[tokio::test]
+    async fn the_youtube_chat_feed_reaches_only_its_scope() {
+        let (api, _) = api(&[]);
+        let s = &api.state;
+        let mut events = s.events.subscribe();
+        let m = serde_json::json!({
+            "id": "LCC.1", "at": "2026-12-07T20:16:03Z", "platform": "youtube", "video": "V",
+            "user": { "id": "UCx", "display": "X", "roles": [] },
+            "parts": [{ "type": "text", "text": "hi" }], "kind": "chat", "type": "textMessageEvent"
+        });
+        api.youtube_chat_feed("chat.youtube.message", m.clone());
+        api.youtube_chat_feed("chat.youtube.feed", serde_json::json!({"state": "reading"}));
+        api.youtube_chat_feed("chat.message", m.clone());
+        api.youtube_chat_feed("anything", m.clone());
+        let e = events.try_recv().unwrap();
+        assert_eq!((e.event, &e.data), ("chat.youtube.message", &m));
+        let state = events.try_recv().unwrap();
+        assert_eq!(state.event, "chat.youtube.feed");
+        assert!(events.try_recv().is_err(), "other names are dropped");
+
+        let feed = plugin("duplexchat", &["chat:publish", "chat:feed:youtube"]);
+        assert_eq!(crate::ws::for_role(&e, &feed), Some(m));
+        assert!(crate::ws::for_role(&state, &feed).is_some());
+        for other in [
+            plugin("desk", &["chat:read"]),
+            plugin(
+                "x",
+                &["events:read", "state:read", "events:publish:youtube"],
+            ),
+        ] {
+            assert!(crate::ws::for_role(&e, &other).is_none());
+            assert!(crate::ws::for_role(&state, &other).is_none());
+        }
+        let r = s
+            .handle(r#"{"id":2,"method":"chat.get"}"#, true, &feed)
+            .await;
+        assert_eq!(r["error"]["code"], 403, "the feed isn't chat:read");
+        let r = s
+            .handle(r#"{"id":3,"method":"chat.get"}"#, true, &Role::admin())
+            .await;
+        assert_eq!(r["result"]["messages"], serde_json::json!([]));
+    }
 }
