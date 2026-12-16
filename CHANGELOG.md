@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.79](https://github.com/castwright/castwright/compare/v0.1.78...v0.1.79) (2026-12-16)
+
+
+### Bug Fixes
+
+* **obs-ab:** received() no longer reuses the round folder name for ffmpeg's result ([f71d779](https://github.com/castwright/castwright/commit/f71d77906144379d5b5319c3b83aef249664b105))
+* **obs-ab:** received() no longer reuses the round folder name for ffmpeg's result ([2a38883](https://github.com/castwright/castwright/commit/2a38883adbd2b4a9c3edaea3db9193a7994c9d4c))
+
 ## [0.1.78](https://github.com/castwright/castwright/compare/v0.1.77...v0.1.78) (2026-12-16)
 
 
