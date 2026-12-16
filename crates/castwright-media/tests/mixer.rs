@@ -641,3 +641,69 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
     );
     mixer.stop();
 }
+
+#[test]
+fn buses_coming_and_going_never_take_the_mix_out_of_playing() {
+    let _turn = program_turn();
+    let Some(mic) = fake_source("p-mic", 0.5) else {
+        return;
+    };
+    let _mic = Stops(mic);
+    let ctl = Arc::new(
+        MixerControl::new(vec![Strip::new("p-mic")]).with_buses(vec![
+            BusSpec::new("p-phones").with_send("p-mic", SendPoint::Post),
+        ]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let pipeline = mixer
+        .element("mix")
+        .and_then(|m| m.parent())
+        .and_downcast::<gst::Pipeline>()
+        .unwrap();
+    // Checked without waiting: a pipeline that's anywhere else, even on its way back to
+    // PLAYING, is one that will set every element's state again from its own thread, racing
+    // whatever is being added or torn down at the time.
+    let playing = || {
+        pipeline.state(gst::ClockTime::ZERO)
+            == (
+                Ok(gst::StateChangeSuccess::Success),
+                gst::State::Playing,
+                gst::State::VoidPending,
+            )
+    };
+    assert!(
+        playing(),
+        "once started: {:?}",
+        pipeline.state(gst::ClockTime::ZERO)
+    );
+    for _ in 0..3 {
+        ctl.replace_buses(vec![
+            BusSpec::new("p-phones").with_send("p-mic", SendPoint::Post),
+            BusSpec::new("p-guest").with_send("p-mic", SendPoint::Pre),
+        ])
+        .unwrap();
+        assert!(
+            playing(),
+            "a bus added: {:?}",
+            pipeline.state(gst::ClockTime::ZERO)
+        );
+        assert!(
+            wait(|| bus_peak(&ctl, "p-guest") > -7.0),
+            "the new bus mixes: {:?}",
+            ctl.buses()
+        );
+        ctl.replace_buses(vec![BusSpec::new("p-phones")]).unwrap();
+        assert!(
+            playing(),
+            "a bus removed: {:?}",
+            pipeline.state(gst::ClockTime::ZERO)
+        );
+    }
+    assert!(
+        holds(Duration::from_millis(500), playing),
+        "{:?}",
+        pipeline.state(gst::ClockTime::ZERO)
+    );
+    mixer.stop();
+}
