@@ -142,7 +142,10 @@ impl Trimmer {
             .spawn(move || {
                 // Ends on a stop or when the Trimmer is dropped (the sender goes away).
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                    trim();
+                    let started = std::time::Instant::now();
+                    let released = trim();
+                    let us = started.elapsed().as_micros() as u64;
+                    tracing::debug!(released, us, "malloc_trim");
                     count.fetch_add(1, Ordering::Relaxed);
                 }
             })?;
