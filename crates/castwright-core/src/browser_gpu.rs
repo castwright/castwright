@@ -278,7 +278,14 @@ impl GpuSender {
                 if left.is_zero() {
                     return Ok(None);
                 }
-                self.sock.set_read_timeout(Some(left))?;
+                // macOS refuses a new read timeout (EINVAL) once the engine has closed its
+                // end, though acks it sent before closing are still queued. The read below
+                // can't block then: it gets those acks, or EOF.
+                match self.sock.set_read_timeout(Some(left)) {
+                    Err(e) if e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) => {
+                    }
+                    r => r?,
+                }
                 match self.sock.read(&mut self.ack[self.have..]) {
                     Ok(0) => {
                         return Err(io::Error::new(
@@ -553,6 +560,32 @@ mod tests {
             .unwrap();
         assert_eq!(status, Some(AckStatus::Refused));
         assert_eq!(engine.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn an_ack_sent_just_before_the_engine_goes_is_still_seen() {
+        let (helper, engine) = UnixStream::pair().unwrap();
+        let rx = GpuReceiver::new(engine, Duration::from_millis(50)).unwrap();
+        let file = buffer(b"x");
+        let mut tx = GpuSender::new(helper);
+        assert_eq!(
+            tx.send(frame(), file.as_fd(), Duration::from_millis(10))
+                .unwrap(),
+            None
+        );
+        let Received::Frame(f, _) = rx.recv().unwrap() else {
+            panic!("no frame")
+        };
+        // The engine acks and closes before the helper looks: macOS then refuses the read
+        // timeout, and the ack must still be read rather than that taken as an error.
+        rx.ack(f.frame, AckStatus::Copied).unwrap();
+        drop(rx);
+        assert_eq!(
+            tx.wait(f.frame, Duration::from_secs(5)).unwrap(),
+            Some(AckStatus::Copied)
+        );
+        let gone = tx.wait(f.frame + 1, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
