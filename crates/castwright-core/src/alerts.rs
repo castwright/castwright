@@ -302,6 +302,8 @@ const KEYS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::stream_events::{Platform, User};
 
     #[test]
     fn a_youtube_follow_is_a_subscribe() {
@@ -311,13 +313,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(render(None, &e), "Fan subscribed");
-        e.platform = crate::stream_events::Platform::Twitch;
+        e.platform = Platform::Twitch;
         assert_eq!(render(None, &e), "Fan followed");
         assert_eq!(render(Some("hi {user}"), &e), "hi Fan");
     }
-
-    use super::*;
-    use crate::stream_events::{Platform, User};
 
     fn ev(kind: Kind, amount: Option<Amount>) -> StreamEvent {
         StreamEvent {
