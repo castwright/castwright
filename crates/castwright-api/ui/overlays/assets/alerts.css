@@ -90,8 +90,8 @@ body.cw-look-plain .cw-alert-message {
     0 0 4px rgba(0, 0, 0, 1), 0 2px 3px rgba(0, 0, 0, 0.9);
 }
 body.cw-look-plain .cw-alert-text { font-size: var(--cw-alert-size, 36px); }
-body.cw-look-plain .cw-alert-kind { font-size: 0.8em; }
-body.cw-look-plain .cw-alert-message { font-size: 0.9em; }
+body.cw-look-plain .cw-alert-kind { font-size: calc(var(--cw-alert-size, 36px) * 0.5); }
+body.cw-look-plain .cw-alert-message { font-size: calc(var(--cw-alert-size, 36px) * 0.6); }
 body.cw-look-plain .cw-alert-time { display: none; }
 
 @keyframes cw-alert-in {

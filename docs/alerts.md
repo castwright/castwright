@@ -33,7 +33,7 @@ Add these to the overlay URL (`/overlays/alerts?token=…&look=plain`):
 | `position` | `center` | Where the box sits in the page: `center`, `top`, `bottom`, `left`, `right`, or a corner — `top-left`, `top-right`, `bottom-left`, `bottom-right`. Text lines up with the side it sits on. |
 | `margin` | `0.6em` | Space between the box and the page's edges, in px. |
 | `look` | `card` | `card` is a themed panel with a coloured kind label and a time bar. `plain` is white text with a 1 px dark outline and a soft shadow, and nothing behind it — for an alert laid straight over the camera. |
-| `size` | 30 px card, 36 px plain | The alert's main line, in px. |
+| `size` | 30 px card, 36 px plain | The alert's main line, in px. In the plain look the kind label and the message scale with it. |
 | `text` | `off` | `on` shows the viewer's message under the alert. |
 | `sound` | `on` | `off` mutes the alert sounds on this copy of the page. |
 
@@ -41,7 +41,7 @@ Add these to the overlay URL (`/overlays/alerts?token=…&look=plain`):
 
 Size the browser source to the corner you want and place it there, rather than laying a full-canvas page over the whole frame. A full-canvas source costs a 1920×1080 render for a box a quarter that size, and a centred alert lands on the work.
 
-For the bottom-right corner of a 1920×1080 canvas with a 24 px margin:
+For the bottom-right corner of a 1920×1080 canvas with a 24 px margin — the margin is in the scene transform (1920 − 513 − 24 = 1383), so the page itself takes `margin=0`:
 
 ```toml
 [[source]]
