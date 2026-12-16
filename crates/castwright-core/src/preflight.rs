@@ -250,7 +250,18 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
             OutputKind::Rtmp {
                 url,
                 stream_key_ref,
+                bandwidth_test,
             } => {
+                if *bandwidth_test {
+                    add(
+                        Severity::Warning,
+                        Area::Destination,
+                        o.id.as_str(),
+                        format!(
+                            "{name} is in bandwidth-test mode: it streams to ingest but won't go on air."
+                        ),
+                    );
+                }
                 if let Err(e) = facts.key(stream_key_ref) {
                     add(
                         Severity::Fatal,
@@ -563,6 +574,22 @@ dir = "/rec"
         let r = check(&config(), &Id::new("main"), &all_well());
         assert_eq!(r.problems, vec![]);
         assert!(r.clear());
+    }
+
+    #[test]
+    fn a_bandwidth_test_warns_that_it_wont_go_on_air() {
+        let toml = CONFIG.replace(
+            "stream_key_ref = \"keyring:castwright/twitch\"",
+            "stream_key_ref = \"keyring:castwright/twitch\"\nbandwidth_test = true",
+        );
+        let config = crate::config::Config::from_toml(&toml).unwrap();
+        let r = check(&config, &Id::new("main"), &all_well());
+        assert_eq!(r.fatal().count(), 0);
+        let msgs: Vec<_> = r.problems.iter().map(|p| p.message.as_str()).collect();
+        assert_eq!(
+            msgs,
+            ["Twitch is in bandwidth-test mode: it streams to ingest but won't go on air."]
+        );
     }
 
     #[test]
