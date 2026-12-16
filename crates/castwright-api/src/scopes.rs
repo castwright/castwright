@@ -190,6 +190,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/providers", ADMIN),
     ("POST", "/providers", ADMIN),
     ("GET", "/auto-switch", STATE_READ),
+    ("GET", "/auto-switch/kinds", STATE_READ),
     ("POST", "/auto-switch/calibrate", ADMIN),
     ("POST", "/auto-switch/forget", ADMIN),
     ("GET", "/sources/{id}/controls", STATE_READ),

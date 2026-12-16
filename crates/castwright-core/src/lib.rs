@@ -31,6 +31,7 @@ pub mod profiles;
 pub mod program_shm;
 pub mod stream_events;
 pub mod stream_types;
+pub mod switch_rules;
 pub mod theme;
 pub mod theme_pack;
 pub mod unit;

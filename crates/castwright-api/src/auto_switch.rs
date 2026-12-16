@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! GET  /auto-switch                              what it sees right now, no switching
+//! GET  /auto-switch/kinds                        switch rule kinds and transitions, for editors
 //! POST /auto-switch/calibrate {"position": "in"}  save the current look as a reference
 //! POST /auto-switch/forget    {"position": "parked"}  drop that position's references
 //! ```
@@ -13,7 +14,8 @@
 //! have at least one reference and the two can be told apart. `castwright-engine auto-switch
 //! calibrate in|parked`, `forget in|parked` and `status` call these on the running engine.
 //!
-//! A 404 means the config has no `[auto_switch]`.
+//! A 404 means nothing switches by itself: no `[auto_switch]` and no switch rules. Calibrating
+//! needs the arm detector (`[auto_switch]`); without it those are a 409.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -46,7 +48,9 @@ pub(crate) struct PositionParams {
 impl AppState {
     fn auto_switch(&self) -> Result<std::sync::Arc<dyn AutoSwitch>, ApiError> {
         self.auto_switch.get().cloned().ok_or_else(|| {
-            ApiError::not_found("auto switching is off: the config has no [auto_switch]")
+            ApiError::not_found(
+                "auto switching is off: the config has no [auto_switch] and no switch rules",
+            )
         })
     }
 
@@ -80,6 +84,10 @@ pub(crate) fn routes() -> Router<AppState> {
             get(|State(s): State<AppState>| async move {
                 s.auto_switch_call(|a| a.status()).await.map(Json)
             }),
+        )
+        .route(
+            "/auto-switch/kinds",
+            get(|| async { Json(castwright_core::switch_rules::kinds()) }),
         )
         .route(
             "/auto-switch/calibrate",
