@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.78](https://github.com/castwright/castwright/compare/v0.1.77...v0.1.78) (2026-12-16)
+
+
+### Features
+
+* **output:** a bandwidth-test mode for the Twitch output ([ee2d269](https://github.com/castwright/castwright/commit/ee2d2690baa4fd82168fcc4a93992b3582b96905))
+
 ## [0.1.77](https://github.com/castwright/castwright/compare/v0.1.76...v0.1.77) (2026-12-16)
 
 
