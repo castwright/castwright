@@ -119,7 +119,7 @@ fn reader(base: &str, api: &castwright_api::Api) -> Reader {
     let (base, l, recorder) = (base.to_string(), ledger.clone(), api.clone());
     Reader::spawn_with(
         "B1".into(),
-        Arc::new(move || Ok(YouTube::at(&base, "fake-token", Some(l.clone())))),
+        Arc::new(move || Ok(Arc::new(YouTube::at(&base, "fake-token", Some(l.clone()))))),
         ledger,
         Arc::new(move |e: StreamEvent| {
             recorder

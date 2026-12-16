@@ -49,3 +49,39 @@ YouTube fixes a broadcast's latency once it starts testing or goes live, and Cas
 never changes a broadcast it didn't create. To change the latency of a scheduled broadcast,
 set it in Studio. A bad value is a config error that names the output, and the engine won't
 load the config until it's fixed.
+
+## One channel per go-live
+
+The stream key decides which channel you're live on, so everything else follows it. At every
+go-live, Castwright reads the YouTube sign-in and the stream key from the keyring together,
+finds the key among the signed-in channel's stream keys, and uses that one sign-in for the
+whole go-live: finding or creating the broadcast, putting it on air, live chat and the chat
+feed for plugins, viewer and subscriber counts, polls, stream info, removals and the Super
+Chat backfill. Off air, stream info and `status` read the keyring again on every call, so a
+switch made while the engine runs needs no restart.
+
+**A sign-in that doesn't own the key refuses YouTube.** Going live with one channel's key and
+another channel's sign-in would send video to one channel while chat and stream info follow
+the other. Preflight says so as a fatal problem, naming the channel you're signed in as and,
+when the engine has seen the key before, the channel it belongs to:
+
+```
+YouTube is signed in as YOLO Electronics Repair (UC…), but the stream key in
+`keyring:castwright/youtube` isn't one of its stream keys. It's IamMrCupp (UC…)'s key. …
+```
+
+Fix it by signing in as the channel that owns the key (Accounts in the booth, or
+`castwright-engine youtube-login`), or by storing that channel's key. If going live is forced
+past preflight, the other outputs go live and the YouTube push never starts; `/live` shows the
+same message on the YouTube destination.
+
+A sign-in changed mid-stream waits for the next go-live: the readers keep the go-live's
+channel, and say so if they're asked to sign in again.
+
+**A reused broadcast says where its settings came from.** The log notes each reused
+broadcast's privacy, latency and monitor stream, and preflight warns, before going live and
+while live, when it's Unlisted or Private or isn't at the configured `latency`. Those are
+Studio's settings; change them there, or set `privacy` with stream info.
+
+Preflight's YouTube check costs about 4 quota units, and its answer is reused for 30 seconds
+while the sign-in and keys stay the same.

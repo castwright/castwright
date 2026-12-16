@@ -805,13 +805,19 @@ quota runs down. Chat sent while no open is held arrives with the next one. Each
 latency. After each open the engine says so:
 
 ```json
-{ "event": "chat.youtube.feed", "data": { "state": "reading", "video": "dQw4w9WgXcQ", "expect_s": 80 } }
+{ "event": "chat.youtube.feed", "data": { "state": "reading", "video": "dQw4w9WgXcQ", "channel": { "id": "UCx9b0zW2c4n6m8p0r2t4v6x", "title": "The Bench" }, "expect_s": 80 } }
 ```
 
 `state` is `reading`, `paused` (the quota), `error` (it's retrying), `ended` (the chat is
 over) or `stopped` (off air). The next `chat.youtube.feed` comes within `expect_s` seconds,
 or the feed is gone. `ended` and `stopped` have `expect_s: 0`. There's no feed while the
 engine is off air or has no YouTube sign-in, so a provider keeps its own reader for then.
+
+**`video` and `channel` are what the engine is live on** (#555). The engine goes live on the
+channel that owns its stream key, and refuses YouTube when its sign-in is another channel's,
+so this is the stream viewers are watching. The broadcast can be Unlisted, so a provider
+should follow it by `video` rather than look for it on a channel page. `channel` is left out by
+engines older than this change.
 
 ## 9. Stream events from a plugin
 

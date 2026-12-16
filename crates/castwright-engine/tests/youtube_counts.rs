@@ -165,7 +165,7 @@ fn rig(world: World, budget: u64, spent: u64) -> Rig {
     let (l, n) = (ledger.clone(), connects.clone());
     let connect: Connect = Arc::new(move || {
         n.fetch_add(1, Ordering::SeqCst);
-        Ok(Api::at(&base, "fake-token", Some(l.clone())))
+        Ok(Arc::new(Api::at(&base, "fake-token", Some(l.clone()))))
     });
     let reader = Reader::spawn(
         BROADCAST.into(),
@@ -379,7 +379,7 @@ fn a_new_sign_in_reaches_the_reader_without_a_restart() {
         if !s.load(Ordering::SeqCst) {
             return Err("not signed in to YouTube — run `castwright-engine youtube-login`".into());
         }
-        Ok(Api::at(&base, "fake-token", Some(l.clone())))
+        Ok(Arc::new(Api::at(&base, "fake-token", Some(l.clone()))))
     });
     let (tx, rx) = tokio::sync::watch::channel(0u64);
     let reader = Reader::spawn_with_sign_ins(

@@ -12,14 +12,30 @@ use castwright_core::presets::Preset;
 
 use serde_json::{Value, json};
 
+use crate::youtube_session::{self, KeyError, Session};
 use crate::{twitch, youtube};
 
 /// The platforms, each signed in once and kept: signing in refreshes a token (Twitch's
-/// rotates), so it's done again only when a platform stops taking the session.
+/// rotates), so it's done again only when a platform stops taking the session. YouTube's is
+/// also done again whenever the stored sign-in changes, and while live everything YouTube
+/// goes through the go-live's own session (#555).
 #[derive(Default)]
 pub struct Platforms {
     twitch: Mutex<Option<twitch::Api>>,
-    youtube: Mutex<Option<youtube::Api>>,
+    /// The YouTube session off air, with the identity of the stored sign-in it was made from
+    /// ([`youtube::Credentials::identity`]): a different one stored means sign in again.
+    youtube: Mutex<Option<(u64, Arc<Session>)>>,
+    /// The go-live's YouTube session and broadcast, while live (#555).
+    youtube_live: Mutex<Option<youtube_session::Live>>,
+    /// The last YouTube preflight: when, for which sign-in and keys, and what it found. Kept
+    /// [`PREFLIGHT_FOR`] so a desk asking often doesn't spend quota on every look.
+    youtube_preflight: Mutex<
+        Option<(
+            std::time::Instant,
+            u64,
+            Vec<castwright_core::preflight::Problem>,
+        )>,
+    >,
     /// The `[output.youtube]` destination whose broadcast is shown: its id and key reference.
     /// Follows the rig profile ([`Self::set_youtube_output`]).
     youtube_output: Mutex<Option<(String, String)>>,
@@ -57,12 +73,18 @@ struct YouTubeAccount {
     scopes: Vec<String>,
 }
 
-/// Signs in to YouTube, and says whether there's a sign-in stored.
+/// Signs in to YouTube, says whether there's a sign-in stored, and which one it is.
 #[derive(Clone)]
 pub struct YouTubeSource {
     pub connect: Arc<dyn Fn() -> Result<youtube::Api, String> + Send + Sync>,
     pub stored: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The stored sign-in's identity ([`youtube::Credentials::identity`]), `None` when none is
+    /// stored. A change means sign in again.
+    pub identity: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
+
+/// How long a YouTube preflight answer is reused for the same sign-in and keys.
+pub const PREFLIGHT_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Signs in to Twitch, and says whether there's a sign-in stored.
 #[derive(Clone)]
@@ -81,7 +103,7 @@ fn short_scope(s: &str) -> &str {
 }
 
 /// A session the platform no longer takes: sign in again and retry once.
-fn expired(e: &str) -> bool {
+pub(crate) fn expired(e: &str) -> bool {
     e.contains("401")
         || e.contains("nvalid OAuth token")
         || e.contains("Invalid Credentials")
@@ -152,14 +174,167 @@ impl Platforms {
         self
     }
 
-    fn youtube_connect(&self) -> Result<youtube::Api, String> {
+    /// How to sign in to YouTube with what's stored now.
+    pub fn youtube_sign_in(&self) -> youtube_session::SignIn {
+        if self.off {
+            return Arc::new(|| Err(crate::secrets::PLATFORMS_OFF.into()));
+        }
+        match &self.youtube_source {
+            Some(s) => s.connect.clone(),
+            None => youtube_session::keyring(),
+        }
+    }
+
+    /// Which YouTube sign-in is stored now; `None` when there isn't one.
+    fn youtube_identity(&self) -> Option<u64> {
+        match &self.youtube_source {
+            Some(s) => (s.identity)(),
+            None => youtube::stored_credentials().ok().map(|c| c.identity()),
+        }
+    }
+
+    /// The YouTube session to use now: the go-live's while live; off air, the stored
+    /// sign-in's, signed in again whenever the stored one changes (#555).
+    pub fn youtube_session(&self) -> Result<Arc<Session>, String> {
         if self.off {
             return Err(crate::secrets::PLATFORMS_OFF.into());
         }
-        match &self.youtube_source {
-            Some(s) => (s.connect)(),
-            None => youtube::Api::connect(),
+        if let Some(l) = self.youtube_live.lock().unwrap().as_ref() {
+            return Ok(l.session.clone());
         }
+        let id = self.youtube_identity();
+        let mut slot = self.youtube.lock().unwrap();
+        if let (Some((had, s)), Some(id)) = (slot.as_ref(), id)
+            && *had == id
+        {
+            return Ok(s.clone());
+        }
+        let s = Session::open(self.youtube_sign_in())?;
+        self.set_youtube_account(&s);
+        *slot = id.map(|id| (id, s.clone()));
+        Ok(s)
+    }
+
+    /// `f` on the YouTube session; off air, once more on a fresh sign-in if YouTube refused
+    /// the session.
+    fn on_youtube<T>(&self, f: impl Fn(&Session) -> Result<T, String>) -> Result<T, String> {
+        let s = self.youtube_session()?;
+        match f(&s) {
+            Err(e) if expired(&e) && self.youtube_live.lock().unwrap().is_none() => {
+                *self.youtube.lock().unwrap() = None;
+                f(&*self.youtube_session()?)
+            }
+            r => r,
+        }
+    }
+
+    fn set_youtube_account(&self, s: &Session) {
+        *self.youtube_account.lock().unwrap() = Some(YouTubeAccount {
+            channel_id: s.channel().id.clone(),
+            title: s.channel().title.clone(),
+            scopes: s.api().scopes().to_vec(),
+        });
+    }
+
+    /// Going live on YouTube (`Some`) or off air (`None`, #555). While live, stream info,
+    /// polls and `status` use the go-live's session and broadcast, and nothing else signs in.
+    pub fn set_youtube_live(&self, live: Option<youtube_session::Live>) {
+        if let Some(l) = &live {
+            self.set_youtube_account(&l.session);
+        }
+        *self.youtube_live.lock().unwrap() = live;
+    }
+
+    /// The go-live's YouTube session and broadcast, while live.
+    pub fn youtube_live(&self) -> Option<youtube_session::Live> {
+        self.youtube_live.lock().unwrap().clone()
+    }
+
+    /// Preflight for going live on YouTube (#555), off air, for each `[output.youtube]`
+    /// destination as (output id, key reference, configured latency):
+    /// - **fatal** when the signed-in channel doesn't own the destination's stream key;
+    /// - a warning when the broadcast going live would reuse is Unlisted or Private, or isn't at
+    ///   the configured latency;
+    /// - a warning when YouTube can't be checked at all (no sign-in, no network).
+    ///
+    /// A missing key is left to the core checks. The answer is reused for [`PREFLIGHT_FOR`]
+    /// while the sign-in and keys stay the same.
+    pub fn youtube_preflight(
+        &self,
+        destinations: &[(String, String, castwright_core::model::YouTubeLatency)],
+    ) -> Vec<castwright_core::preflight::Problem> {
+        use castwright_core::preflight::{Area, Problem, Severity};
+        if self.off || destinations.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<(&String, &String, String)> = destinations
+            .iter()
+            .filter_map(|(o, r, _)| Some((o, r, crate::secrets::resolve(r).ok()?)))
+            .collect();
+        let memo = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.youtube_identity().hash(&mut h);
+            for (o, r, k) in &keys {
+                (o, r, k).hash(&mut h);
+            }
+            destinations
+                .iter()
+                .map(|(_, _, l)| l.api_value())
+                .collect::<Vec<_>>()
+                .hash(&mut h);
+            h.finish()
+        };
+        if let Some((at, m, p)) = self.youtube_preflight.lock().unwrap().as_ref()
+            && *m == memo
+            && at.elapsed() < PREFLIGHT_FOR
+        {
+            return p.clone();
+        }
+        let problem = |severity, subject: &str, message: String| Problem {
+            severity,
+            area: Area::Platform,
+            subject: subject.to_string(),
+            message,
+        };
+        let mut out = Vec::new();
+        match self.youtube_session() {
+            Err(e) => {
+                for (o, _, _) in &keys {
+                    out.push(problem(
+                        Severity::Warning,
+                        o,
+                        format!("couldn't check YouTube before going live: {e}. The video still goes out, but the broadcast may not start and chat won't be read"),
+                    ));
+                }
+            }
+            Ok(s) => {
+                for (o, key_ref, key) in &keys {
+                    let latency = destinations
+                        .iter()
+                        .find(|(d, _, _)| d == *o)
+                        .map(|(_, _, l)| *l)
+                        .unwrap_or_default();
+                    match s.inspect(key, key_ref) {
+                        Ok(Some(b)) => out.extend(
+                            b.reuse_warnings(latency)
+                                .into_iter()
+                                .map(|w| problem(Severity::Warning, o, w)),
+                        ),
+                        Ok(None) => {}
+                        Err(KeyError::Mismatch(m)) => out.push(problem(Severity::Fatal, o, m)),
+                        Err(KeyError::Other(e)) => out.push(problem(
+                            Severity::Warning,
+                            o,
+                            format!("couldn't check YouTube before going live: {e}"),
+                        )),
+                    }
+                }
+            }
+        }
+        *self.youtube_preflight.lock().unwrap() =
+            Some((std::time::Instant::now(), memo, out.clone()));
+        out
     }
 
     fn youtube_stored(&self) -> bool {
@@ -213,19 +388,11 @@ impl Platforms {
             *self.youtube_account.lock().unwrap() = None;
             return None;
         }
-        let r = with(
-            &self.youtube,
-            || self.youtube_connect(),
-            |api| Ok((api.channel_info()?, api.scopes().to_vec())),
-        );
-        match r {
-            Ok(((channel_id, title), scopes)) => {
-                *self.youtube_account.lock().unwrap() = Some(YouTubeAccount {
-                    channel_id,
-                    title: title.clone(),
-                    scopes,
-                });
-                Some(title)
+        // While live that's the go-live's channel; off air, whoever is stored now (#555).
+        match self.youtube_session() {
+            Ok(s) => {
+                self.set_youtube_account(&s);
+                Some(s.channel().title.clone())
             }
             Err(e) => {
                 tracing::warn!("YouTube sign-in: {e}");
@@ -496,30 +663,24 @@ impl Platforms {
         if !self.youtube_stored() {
             return Err(Missing::new("not_signed_in", "not signed in to YouTube"));
         }
-        with(
-            &self.youtube,
-            || self.youtube_connect(),
-            |api| api.insert_poll(chat, &spec.question, &spec.options),
-        )
-        .map(|id| Opened {
-            mode: Mode::Native,
-            platform_id: Some(id),
-        })
-        .map_err(|e| Missing::new("failed", e))
+        self.on_youtube(|s| s.api().insert_poll(chat, &spec.question, &spec.options))
+            .map(|id| Opened {
+                mode: Mode::Native,
+                platform_id: Some(id),
+            })
+            .map_err(|e| Missing::new("failed", e))
     }
 
     /// Closes YouTube poll `id` now; its final tally when YouTube gave one. Blocks.
     pub fn youtube_poll_close(&self, id: &str) -> Result<Option<Vec<u64>>, String> {
-        with(
-            &self.youtube,
-            || self.youtube_connect(),
-            |api| api.close_poll(id),
-        )
-        .map(|c| (!c.is_empty()).then_some(c))
+        self.on_youtube(|s| s.api().close_poll(id))
+            .map(|c| (!c.is_empty()).then_some(c))
     }
 
-    /// The broadcast the next go-live uses on the YouTube destination (`None` if there isn't
-    /// one yet), and `f` run on it.
+    /// The YouTube destination's broadcast, and `f` run on it: while live, the go-live's own
+    /// broadcast with the go-live's session. Off air, the broadcast the next go-live would use
+    /// (`None` if one would be made), found with the stored sign-in and stream key as they are
+    /// now, and refused when the signed-in channel doesn't own the key (#555).
     fn youtube<T>(
         &self,
         f: impl Fn(&youtube::Api, Option<&str>) -> Result<T, String>,
@@ -527,18 +688,21 @@ impl Platforms {
         if self.off {
             return Err(crate::secrets::PLATFORMS_OFF.into());
         }
-        let (_, key_ref) = self
+        let (output, key_ref) = self
             .youtube_output()
             .ok_or("no destination has [output.youtube]")?;
+        if let Some(l) = self.youtube_live()
+            && l.output == output
+        {
+            return f(&l.session.api(), Some(&l.broadcast));
+        }
         let key = crate::secrets::resolve(&key_ref)?;
-        with(
-            &self.youtube,
-            || self.youtube_connect(),
-            |api| {
-                let b = api.inspect(&key)?;
-                f(api, b.as_ref().map(|b| b.id.as_str()))
-            },
-        )
+        self.on_youtube(|s| {
+            let b = s
+                .inspect(&key, &key_ref)
+                .map_err(|e| e.message().to_string())?;
+            f(&s.api(), b.as_ref().map(|b| b.id.as_str()))
+        })
     }
 
     /// What's kept for the next go-live's broadcast, shown like a broadcast's info.

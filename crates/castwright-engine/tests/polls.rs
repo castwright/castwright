@@ -72,7 +72,10 @@ fn answer(w: &World, method: &str, path: &str, body: &str) -> (u16, Value) {
             "choices": [{"id": "a", "title": "DnB", "votes": 12, "channel_points_votes": 2},
                         {"id": "b", "title": "Dubstep", "votes": 9, "channel_points_votes": 0}]}]}))
         }
-        // YouTube.
+        // YouTube. Signing in asks which channel it is (#555).
+        ("GET", "/yt/channels") => {
+            ok(json!({"items": [{"id": "UC-poll", "snippet": {"title": "Poll channel"}}]}))
+        }
         ("POST", "/yt/liveChat/messages") => ok(json!({"id": "yt-poll-1", "snippet": {
             "type": "pollEvent", "pollDetails": {"status": "active"}}})),
         ("POST", "/yt/liveChat/messages/transition") => ok(json!({"id": "yt-poll-1", "snippet": {
@@ -141,6 +144,7 @@ fn backend(world: &Shared, chat: Option<&str>) -> Backend {
         .with_youtube(YouTubeSource {
             connect: Arc::new(move || Ok(youtube::Api::at(&yt, "yt-token", None))),
             stored: Arc::new(|| true),
+            identity: Arc::new(|| Some(1)),
         });
     let chat = chat.map(str::to_string);
     Backend::new(Arc::new(platforms), Arc::new(move || chat.clone()))

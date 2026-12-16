@@ -223,13 +223,15 @@ async fn serve(mode: Mode, client: Option<Client>) -> Server {
     let endpoints = fake(world.clone());
     let kept: Arc<Mutex<Option<Credentials>>> = Arc::default();
     let platforms = {
-        let (ep, kept_c, kept_s) = (endpoints.clone(), kept.clone(), kept.clone());
+        let (ep, kept_c, kept_s, kept_i) =
+            (endpoints.clone(), kept.clone(), kept.clone(), kept.clone());
         Arc::new(Platforms::new(None).with_youtube(YouTubeSource {
             connect: Arc::new(move || {
                 let creds = kept_c.lock().unwrap().clone().ok_or("not signed in")?;
                 youtube::Api::connect_with(&ep, &creds)
             }),
             stored: Arc::new(move || kept_s.lock().unwrap().is_some()),
+            identity: Arc::new(move || kept_i.lock().unwrap().as_ref().map(|c| c.identity())),
         }))
     };
     let accounts = {
