@@ -402,12 +402,15 @@ fn auto_switch_cli(verb: &str, position: Option<&str>) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// `castwright-engine set-stream-key <name>`: read a key from stdin (one line, nothing echoed
-/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`.
+/// `castwright-engine set-stream-key <name>`: read a secret from stdin (one line, nothing echoed
+/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`
+/// or an RTSP camera's `credentials_ref` (`user:password`).
 fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() {
-        eprintln!("Paste the stream key for `{account}` and press Enter (it won't be shown):");
+        eprintln!(
+            "Paste the stream key (or a camera's user:password) for `{account}` and press Enter (it won't be shown):"
+        );
     }
     let key = if std::io::stdin().is_terminal() {
         rpassword_line()?
@@ -421,7 +424,9 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err("no key given".into());
     }
     castwright_engine::secrets::store(account, key)?;
-    eprintln!("stored — use stream_key_ref = \"keyring:castwright/{account}\"");
+    eprintln!(
+        "stored as \"keyring:castwright/{account}\": use it as a destination's stream_key_ref or an RTSP camera's credentials_ref"
+    );
     Ok(())
 }
 
@@ -723,7 +728,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let now = Instant::now();
         for source in &config.sources {
             match source_unit(source) {
-                Some(unit) => sup.add(source.id.as_str(), unit, now),
+                Some(unit) => add_source(&mut sup, source, unit, now),
                 None => {
                     warn!(source = %source.id, "this build can't run that source kind yet; skipping")
                 }
@@ -1330,6 +1335,21 @@ impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
                 "plugin `{plugin}` isn't running (the engine is starting)"
             )),
         }
+    }
+}
+
+/// Supervise a source. An audio input backs off further when it keeps failing the same way
+/// — a mic receiver with its transmitter off (castwright#500); cameras keep the quick retries.
+fn add_source(
+    sup: &mut Supervisor,
+    source: &castwright_core::model::Source,
+    unit: Box<dyn castwright_core::unit::Unit>,
+    now: Instant,
+) {
+    use castwright_core::model::SourceKind;
+    match source.kind {
+        SourceKind::PipewireAudio { .. } => sup.add_patient(source.id.as_str(), unit, now),
+        _ => sup.add(source.id.as_str(), unit, now),
     }
 }
 
@@ -2199,7 +2219,7 @@ impl Editor {
                 sup.remove(id.as_str());
             }
             match source_unit(source) {
-                Some(unit) => sup.add(id.as_str(), unit, now),
+                Some(unit) => add_source(&mut sup, source, unit, now),
                 None => warn!(source = %source.id, "this build can't run that source kind yet"),
             }
             info!(source = %source.id, "source {}", if restart { "restarted" } else { "added" });
