@@ -207,11 +207,11 @@ The short run's received-side numbers were lost to a harness bug: it crashed wri
 
 **The 93% isn't explained yet.** Between keyframes, Castwright's camera picture stopped changing: only the first few frames after each 2-second keyframe differed. A frozen picture can't be a dropped frame, so it doesn't show up in the frames-lost rows. But a viewer would see a still camera, so it counts.
 
-Two rechecks at 07:12 and 07:19 the same morning didn't reproduce it, on 0.1.77 in daylight:
+Two rechecks at 07:12 and 07:19 the same morning didn't reproduce it, on 0.1.77:
 - **One 5-minute round:** 0.0% repeated camera frames, 0 frames lost.
 - **Ten minutes of the long run's mode** (two destinations, repeats counted as frames arrive): 0.0%, 0 lost.
 
-That leaves two suspects: something in 0.1.70, or something about the room or the cameras in the dark. 0.1.66 couldn't load the current bench config, so a straight build-to-build comparison wasn't possible. The next overnight long run on the current build settles it. Data for the rechecks is in [`data/2026-12-16-recheck/`](data/2026-12-16-recheck/).
+The bench's lights are on around the clock, so the scene the cameras saw didn't change between the runs. That leaves the build as the main suspect: something in 0.1.70 that 0.1.77 no longer does, or something else that only shows up overnight. 0.1.66 couldn't load the current bench config, so a straight build-to-build comparison wasn't possible. The next overnight long run on the current build settles it. Data for the rechecks is in [`data/2026-12-16-recheck/`](data/2026-12-16-recheck/).
 
 ### What it costs
 
@@ -316,7 +316,7 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 ## What's next
 
-- **The overnight repeated camera frames:** run the long A/B overnight again on the current build, to find out whether it's the build or the dark.
+- **The overnight repeated camera frames:** run the long A/B overnight again on the current build, to find out whether it was the build.
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
 - **The encoder-time gap that's left:** 24% against OBS's 20%, with the same encode on the same video block.
