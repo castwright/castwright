@@ -451,6 +451,22 @@ impl Api {
         )
     }
 
+    /// The signed-in channel's newest public subscribers, newest first
+    /// (`subscriptions.list?myRecentSubscribers=true`, 1 unit, one page of 50). A subscriber
+    /// who keeps their subscriptions private never shows here. For the new-subscriber alerts
+    /// (#546).
+    pub fn recent_subscribers(&self) -> Result<Vec<Subscriber>, crate::youtube_chat::OpenError> {
+        let l = self.get_checked(
+            "subscriptions",
+            &[
+                ("part", "snippet,subscriberSnippet"),
+                ("myRecentSubscribers", "true"),
+                ("maxResults", "50"),
+            ],
+        )?;
+        Ok(Subscriber::from_list(&l))
+    }
+
     /// The signed-in channel's subscriber count (`channels.list?part=statistics&mine=true`,
     /// 1 unit). YouTube rounds it to 3 significant figures; `None` when the channel hides it.
     pub fn subscribers(&self) -> Result<Option<u64>, crate::youtube_chat::OpenError> {
@@ -1364,6 +1380,48 @@ fn load() -> Result<Credentials, String> {
     serde_json::from_str(&raw).map_err(|_| {
         "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
     })
+}
+
+/// One of the channel's newest subscribers, from [`Api::recent_subscribers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscriber {
+    /// The subscription's own id: new for each subscribe, so a resubscribe is new again.
+    pub id: String,
+    /// The subscriber's channel id, if they have a channel.
+    pub channel: Option<String>,
+    /// The subscriber's channel name.
+    pub name: String,
+    /// When they subscribed, RFC 3339.
+    pub at: Option<String>,
+}
+
+impl Subscriber {
+    /// A `subscriptions.list` answer's items, in YouTube's order. Items without an id or a
+    /// name are left out.
+    pub fn from_list(v: &Value) -> Vec<Subscriber> {
+        let text = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        v["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| {
+                        Some(Subscriber {
+                            id: text(&i["id"])?,
+                            channel: text(&i["subscriberSnippet"]["channelId"]),
+                            name: text(&i["subscriberSnippet"]["title"])?,
+                            at: text(&i["snippet"]["publishedAt"]),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Where a broadcast's video stands, from `videos.list?part=liveStreamingDetails`.

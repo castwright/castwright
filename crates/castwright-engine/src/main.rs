@@ -2762,12 +2762,14 @@ fn start_youtube_chat(
 }
 
 /// Start reading YouTube viewers and subscribers for `broadcast` (#220) into the data channel,
-/// replacing any reader from an earlier go-live. Its own thread, like the chat reader.
+/// replacing any reader from an earlier go-live. Its own thread, like the chat reader. New
+/// subscribers become `sub` events (#546) when there's a stream events store to take them.
 #[cfg(media)]
 fn start_youtube_counts(
     broadcast: &str,
     session: &Arc<castwright_engine::youtube_session::Session>,
     data: &Arc<castwright_core::data::DataStore>,
+    events_api: &std::sync::OnceLock<castwright_api::Api>,
     counts: &Mutex<Option<castwright_engine::youtube_counts::Reader>>,
     sign_ins: castwright_engine::youtube_chat::SignIns,
 ) {
@@ -2777,13 +2779,21 @@ fn start_youtube_counts(
         .unwrap_or_else(|| Ledger::open(None, castwright_engine::youtube_chat::DAILY_QUOTA));
     // The earlier reader stops (and nulls its viewers) before the new one starts writing.
     counts.lock().unwrap().take();
-    let reader = Reader::spawn_with_sign_ins(
+    let new_subs = events_api.get().cloned().map(|api| {
+        Arc::new(move |e: castwright_core::stream_events::StreamEvent| {
+            api.record_stream_event(e)
+                .map(|v| v.get("event").is_some())
+                .map_err(|e| e.message)
+        }) as castwright_engine::youtube_chat::Sink
+    });
+    let reader = Reader::spawn_with(
         broadcast.to_string(),
         session.connector(),
         ledger,
         data.clone(),
         Config::default(),
         Some(sign_ins),
+        new_subs,
     );
     info!(broadcast, "youtube counts");
     *counts.lock().unwrap() = Some(reader);
@@ -3108,7 +3118,7 @@ impl LiveControl {
                         &chat,
                         sign_ins.clone(),
                     );
-                    start_youtube_counts(&b.id, &s, &data, &counts, sign_ins.clone());
+                    start_youtube_counts(&b.id, &s, &data, &events_api, &counts, sign_ins.clone());
                 }
                 // Each broadcast on its own thread: one that won't go on air keeps trying for
                 // as long as the output is live, without holding up the next (#512).

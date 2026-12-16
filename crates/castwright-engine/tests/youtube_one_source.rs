@@ -420,6 +420,7 @@ impl Rig {
                 quota_wait: Duration::from_millis(50),
                 retry: Duration::from_millis(50),
                 retry_max: Duration::from_millis(200),
+                ..castwright_engine::youtube_counts::Config::default()
             },
             None,
         );

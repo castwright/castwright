@@ -228,9 +228,18 @@ pub fn money(micros: u64, currency: &str) -> String {
     }
 }
 
+/// The template `e` uses when the config gives none: its kind's, except that YouTube calls a
+/// follow a subscribe (#546).
+pub fn default_template_for(e: &StreamEvent) -> &'static str {
+    match (e.kind, e.platform) {
+        (Kind::Follow, crate::stream_events::Platform::Youtube) => "{user} subscribed",
+        (k, _) => default_template(k),
+    }
+}
+
 /// What `e`'s alert says, from `template` (or the kind's default).
 pub fn render(template: Option<&str>, e: &StreamEvent) -> String {
-    let t = template.unwrap_or_else(|| default_template(e.kind));
+    let t = template.unwrap_or_else(|| default_template_for(e));
     let mut vals: Vec<(&str, String)> = vec![("user", e.user.shown().to_owned())];
     match &e.amount {
         Some(Amount::Bits { bits }) => {
@@ -296,6 +305,19 @@ const KEYS: &[&str] = &[
 mod tests {
     use super::*;
     use crate::stream_events::{Platform, User};
+
+    #[test]
+    fn a_youtube_follow_is_a_subscribe() {
+        let mut e: StreamEvent = serde_json::from_value(serde_json::json!({
+            "at": "2026-12-15T20:00:00Z", "platform": "youtube", "kind": "follow",
+            "user": {"display": "Fan"}
+        }))
+        .unwrap();
+        assert_eq!(render(None, &e), "Fan subscribed");
+        e.platform = Platform::Twitch;
+        assert_eq!(render(None, &e), "Fan followed");
+        assert_eq!(render(Some("hi {user}"), &e), "hi Fan");
+    }
 
     fn ev(kind: Kind, amount: Option<Amount>) -> StreamEvent {
         StreamEvent {

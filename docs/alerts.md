@@ -22,7 +22,11 @@ volume = 0.8
 duration_ms = 7000
 ```
 
-The kinds: `follow`, `sub`, `resub`, `gift`, `cheer`, `raid`, `redemption`, `hype_train`, `charity` (Twitch), `super_chat`, `super_sticker`, `member`, `member_milestone`, `member_gift` (YouTube), `donation` — tips from StreamElements, Streamlabs, Ko-fi and Buy Me a Coffee — and `purchase`, merch and store purchases through StreamElements. Template placeholders: `{user}`, `{amount}`, `{count}`, `{bits}`, `{money}`, `{viewers}`, `{tier}`, `{level}`.
+The kinds: `follow`, `sub`, `resub`, `gift`, `cheer`, `raid`, `redemption`, `hype_train`, `charity` (Twitch), `super_chat`, `super_sticker`, `member`, `member_milestone`, `member_gift` (YouTube), `donation` — tips from StreamElements, Streamlabs, Ko-fi and Buy Me a Coffee — and `purchase`, merch and store purchases through StreamElements.
+
+A new YouTube subscriber is a `youtube` `follow` — free, like a Twitch follow — and the box says "{user} subscribed" for it unless `[alerts.kinds.follow] template` says otherwise (a template set there is used for both platforms). The engine looks for new subscribers once a minute while live; YouTube lists only public subscriptions, so someone who keeps theirs private never shows, and a channel alerts once per stream however often it toggles the button.
+
+Template placeholders: `{user}`, `{amount}`, `{count}`, `{bits}`, `{money}`, `{viewers}`, `{tier}`, `{level}`.
 
 ## Page options
 
