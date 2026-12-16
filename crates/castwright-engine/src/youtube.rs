@@ -3,8 +3,10 @@
 //! a broadcast is bound to that key, and a scheduled broadcast is single-use: once it ends,
 //! the key goes nowhere until someone schedules another in Studio. So before going live,
 //! Castwright finds the broadcast bound to the destination's key — the one already live, or
-//! the next scheduled one — or creates and binds a new one, and once the video arrives it puts
-//! the broadcast on air itself if auto-start didn't.
+//! the next scheduled one — or creates and binds a new one. The YouTube output's push waits for
+//! that bind ([`HeldPush`]), because auto-start only fires when video arrives on a stream that
+//! already has a broadcast bound (#523). Once the video arrives it puts the broadcast on air
+//! itself if auto-start didn't.
 //!
 //! Signing in, two ways. Both keep the client id, secret and refresh token together in the
 //! keyring as `castwright/youtube-oauth`; the token is never written to the config.
@@ -1443,6 +1445,57 @@ fn without_auto_stop(mut details: Value) -> Value {
         d.insert("enableAutoStop".into(), Value::Bool(false));
     }
     details
+}
+
+/// How long a YouTube output's push waits for its broadcast to be bound before it starts
+/// anyway (#523).
+pub const BIND_WAIT: Duration = Duration::from_secs(15);
+
+/// A YouTube output's push, held until its broadcast is bound (#523). YouTube's auto-start only
+/// fires when the stream goes active with a broadcast already bound to it. Bind after the
+/// video arrives and it never fires, and with auto-start on, YouTube refuses a manual
+/// `transition` with `invalidTransition`: the broadcast sits in `ready` for good. So go-live
+/// finds or creates and binds the broadcast first, then releases the push.
+///
+/// The push starts exactly once: on [`Self::release`] after the bind (or after it failed —
+/// the stream still goes out), or when the wait runs out ([`Self::release_after`]), whichever
+/// comes first. A clone shares the same push.
+#[derive(Clone)]
+pub struct HeldPush(std::sync::Arc<std::sync::Mutex<Option<StartPush>>>);
+
+type StartPush = Box<dyn FnOnce() + Send>;
+
+impl HeldPush {
+    pub fn new(start: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+            start,
+        )))))
+    }
+
+    /// Start the push now, unless it already started. True if this call started it.
+    pub fn release(&self) -> bool {
+        // Taken under the lock, run outside it.
+        let start = self.0.lock().unwrap().take();
+        start.map(|f| f()).is_some()
+    }
+
+    /// Whether the push is still held.
+    pub fn held(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    /// Start the push after `wait` if nothing released it sooner: a slow or hung YouTube API
+    /// delays the YouTube output by at most `wait`, never for good. `on_timeout` runs only if
+    /// this is what started it.
+    pub fn release_after(&self, wait: Duration, on_timeout: impl FnOnce() + Send + 'static) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            if me.release() {
+                on_timeout();
+            }
+        });
+    }
 }
 
 /// The insert body for a new broadcast. Auto-start puts it on air as soon as video arrives;

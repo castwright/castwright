@@ -3,7 +3,8 @@
 //! arrives late, refused transitions and their reasons, a monitor stream, a manual retry, the
 //! quota and going off air first. Then finding the broadcast for a key (#517): a scheduled one
 //! bound to the key's stream is reused and its own stream is read; one bound to another key
-//! is left alone. Nothing here talks to googleapis.com.
+//! is left alone. And the go-live order (#523): a new broadcast is bound before the push
+//! starts, so YouTube's auto-start fires. Nothing here talks to googleapis.com.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -11,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use castwright_engine::youtube::{Api, Broadcast, OnAirEnd, Pace, Progress};
+use castwright_engine::youtube::{Api, Broadcast, HeldPush, OnAirEnd, Pace, Progress};
 use castwright_engine::youtube_chat::Ledger;
 use serde_json::{Value, json};
 
@@ -48,6 +49,23 @@ struct World {
     updated: Vec<String>,
     /// Every stream id whose status was read.
     stream_reads: Vec<String>,
+    /// YouTube's real auto-start (#523): it fires only on the stream's inactive → active edge
+    /// with a broadcast already bound, and while it's on every manual transition is refused
+    /// with `invalidTransition`.
+    auto_start: bool,
+    /// Whether `BROADCAST` is bound to `STREAM`.
+    bound: bool,
+}
+
+impl World {
+    /// The push starts and YouTube receives video.
+    fn video_arrives(&mut self) {
+        let edge = self.stream != "active";
+        self.stream = "active".into();
+        if edge && self.auto_start && self.bound && self.life_cycle == "ready" {
+            self.life_cycle = "live".into();
+        }
+    }
 }
 
 impl Default for World {
@@ -66,6 +84,8 @@ impl Default for World {
             inserted: 0,
             updated: Vec::new(),
             stream_reads: Vec::new(),
+            auto_start: false,
+            bound: false,
         }
     }
 }
@@ -118,6 +138,7 @@ fn answer(world: &Shared, method: &str, target: &str) -> (u16, Value) {
         ("POST", "/youtube/v3/liveBroadcasts/bind") => {
             let (id, stream) = (q("id").unwrap(), q("streamId").unwrap());
             w.binds.push((id.clone(), stream.clone()));
+            w.bound = id == BROADCAST && stream == STREAM;
             (
                 200,
                 json!({"id": id, "contentDetails": {"boundStreamId": stream}}),
@@ -173,6 +194,13 @@ fn answer(world: &Shared, method: &str, target: &str) -> (u16, Value) {
             assert_eq!(q("id").as_deref(), Some(BROADCAST), "{target}");
             let to = q("broadcastStatus").unwrap_or_default();
             w.transitions.push(to.clone());
+            if w.auto_start {
+                return (
+                    403,
+                    json!({"error": {"code": 403, "message": "Invalid transition",
+                        "errors": [{"reason": "invalidTransition"}]}}),
+                );
+            }
             match w.answers.pop_front().flatten() {
                 Some(reason) => (
                     403,
@@ -532,4 +560,96 @@ fn a_broadcast_bound_to_another_key_is_left_alone_and_a_new_one_is_bound() {
         .expect("on air");
     assert!(p.receiving);
     assert!(w.lock().unwrap().stream_reads.iter().all(|s| s == STREAM));
+}
+
+#[test]
+fn a_new_broadcast_bound_before_the_push_goes_live_by_auto_start() {
+    // #523: nothing scheduled on the key, so go-live creates a broadcast. The YouTube push is
+    // held until it's bound, then the video arrives and auto-start puts it on air.
+    let w = world(World {
+        auto_start: true,
+        ..Default::default()
+    });
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let w2 = w.clone();
+    let push = HeldPush::new(move || w2.lock().unwrap().video_arrives());
+    push.release_after(Duration::from_secs(60), || panic!("the bind released it"));
+    let b = api.prepare(KEY, &Default::default()).expect("prepared");
+    assert_eq!(b.source, "created");
+    assert_eq!(
+        w.lock().unwrap().stream,
+        "inactive",
+        "no video before the bind"
+    );
+    assert!(push.release());
+    let p = api
+        .bring_on_air(&b, &quick(), &|| true, &no_kick(), &mut |_| {})
+        .expect("on air");
+    assert_eq!(p.life_cycle, "live");
+    assert_eq!(p.attempts, 0, "auto-start did it");
+    assert!(p.receiving);
+    assert!(w.lock().unwrap().transitions.is_empty());
+}
+
+#[test]
+fn pushing_before_the_bind_leaves_a_new_broadcast_waiting() {
+    // The 12-14 and 12-15 18:50 runs: the video was already arriving when the new broadcast
+    // was bound, so auto-start never fired and every transition was refused.
+    let w = world(World {
+        auto_start: true,
+        ..Default::default()
+    });
+    w.lock().unwrap().video_arrives();
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let b = api.prepare(KEY, &Default::default()).expect("prepared");
+    let until = Instant::now() + Duration::from_millis(300);
+    let r = api.bring_on_air(
+        &b,
+        &quick(),
+        &|| Instant::now() < until,
+        &no_kick(),
+        &mut |_| {},
+    );
+    let Err(OnAirEnd::Stopped(p)) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(p.life_cycle, "ready");
+    assert_eq!(p.refused.unwrap().reason, "invalidTransition");
+}
+
+#[test]
+fn a_held_push_starts_once_and_never_waits_past_its_timeout() {
+    let starts = Arc::new(Mutex::new(0));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    // Released by the bind: starts once, and the timeout does nothing.
+    let s = starts.clone();
+    let push = HeldPush::new(move || *s.lock().unwrap() += 1);
+    let t = timed_out.clone();
+    push.release_after(Duration::from_millis(50), move || {
+        t.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    assert!(push.release());
+    assert!(!push.release(), "already started");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(*starts.lock().unwrap(), 1);
+    assert!(!timed_out.load(std::sync::atomic::Ordering::SeqCst));
+    // A bind that never comes back: the push starts when the wait runs out.
+    let s = starts.clone();
+    let push = HeldPush::new(move || *s.lock().unwrap() += 1);
+    let t = timed_out.clone();
+    push.release_after(Duration::from_millis(50), move || {
+        t.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while push.held() {
+        assert!(Instant::now() < deadline, "never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*starts.lock().unwrap(), 2);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "timeout not reported");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!push.release());
 }
