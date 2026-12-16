@@ -36,9 +36,14 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         println!("castwright-engine {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Before any thread exists, or arenas made before it stay uncapped (#530).
+    let malloc = castwright_engine::malloc::Tuning::from_env();
+    castwright_engine::malloc::cap_arenas(&malloc);
     // Before any thread exists: the environment is set here and only read afterwards.
     #[cfg(all(media, target_os = "macos"))]
     use_bundled_gstreamer();
+    #[cfg(all(media, target_os = "linux"))]
+    use_packaged_plugins();
     // Where platform sign-ins live (#276), settled before anything reads one.
     castwright_engine::secrets::use_sign_ins(castwright_engine::secrets::SignIns::from_env()?);
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -81,10 +86,42 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
+    // Hands the heap's free pages back to the OS while the engine runs (#530).
+    let _trimmer = castwright_engine::malloc::start_trimmer(&malloc);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// Says once what `run_cli` did to glibc's malloc (#530).
+fn log_malloc_tuning() {
+    use castwright_engine::malloc;
+    if !malloc::SUPPORTED {
+        return;
+    }
+    let Some((t, capped)) = malloc::capped() else {
+        return;
+    };
+    // 0 = not trimming.
+    let trim_s = t.trim_every.map_or(0, |d| d.as_secs());
+    match (t.arena_max, t.arena_note) {
+        (Some(n), _) if *capped => info!(
+            arena_max = n,
+            trim_s,
+            trim_above_mib = t.trim_above_mib,
+            "malloc: arenas capped"
+        ),
+        (Some(n), _) => warn!(
+            arena_max = n,
+            ?trim_s,
+            "malloc: glibc refused the arena cap"
+        ),
+        (None, note) => info!(
+            arena_max = note.unwrap_or("unset"),
+            trim_s, "malloc: arena cap left alone"
+        ),
+    }
 }
 
 /// A packaged macOS engine carries its own GStreamer beside it (#347):
@@ -136,6 +173,39 @@ fn use_bundled_gstreamer() {
         {
             std::env::set_var("GST_REGISTRY_1_0", &registry);
         }
+    }
+}
+
+/// The .deb carries plugins Ubuntu doesn't package (RNNoise's `audiornnoise`, from
+/// gst-plugins-rs) in `/usr/lib/castwright/gstreamer-1.0`, beside the engine's resolved path.
+/// They're added to GStreamer's search path ahead of anything already set; the system
+/// plugins still load as usual. A build from source has no such directory and changes nothing.
+#[cfg(all(media, target_os = "linux"))]
+#[allow(unsafe_code)]
+fn use_packaged_plugins() {
+    let Some(plugins) = std::env::current_exe()
+        .and_then(|e| e.canonicalize())
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("gstreamer-1.0")))
+        .filter(|d| d.is_dir())
+    else {
+        return;
+    };
+    // GST_PLUGIN_PATH_1_0 wins over GST_PLUGIN_PATH when set, so keep whichever is in use.
+    let already = std::env::var_os("GST_PLUGIN_PATH_1_0")
+        .or_else(|| std::env::var_os("GST_PLUGIN_PATH"))
+        .filter(|p| !p.is_empty());
+    let mut paths = vec![plugins];
+    if let Some(already) = already {
+        paths.extend(std::env::split_paths(&already));
+    }
+    let Ok(joined) = std::env::join_paths(paths) else {
+        return;
+    };
+    // SAFETY: called from `run_cli` before the tokio runtime or any other thread starts, so
+    // nothing reads the environment while it changes. Source hosts inherit it.
+    unsafe {
+        std::env::set_var("GST_PLUGIN_PATH_1_0", &joined);
     }
 }
 
@@ -332,12 +402,15 @@ fn auto_switch_cli(verb: &str, position: Option<&str>) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// `castwright-engine set-stream-key <name>`: read a key from stdin (one line, nothing echoed
-/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`.
+/// `castwright-engine set-stream-key <name>`: read a secret from stdin (one line, nothing echoed
+/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`
+/// or an RTSP camera's `credentials_ref` (`user:password`).
 fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() {
-        eprintln!("Paste the stream key for `{account}` and press Enter (it won't be shown):");
+        eprintln!(
+            "Paste the stream key (or a camera's user:password) for `{account}` and press Enter (it won't be shown):"
+        );
     }
     let key = if std::io::stdin().is_terminal() {
         rpassword_line()?
@@ -351,7 +424,9 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err("no key given".into());
     }
     castwright_engine::secrets::store(account, key)?;
-    eprintln!("stored — use stream_key_ref = \"keyring:castwright/{account}\"");
+    eprintln!(
+        "stored as \"keyring:castwright/{account}\": use it as a destination's stream_key_ref or an RTSP camera's credentials_ref"
+    );
     Ok(())
 }
 
@@ -580,6 +655,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
+    log_malloc_tuning();
+
     let sign_ins = castwright_engine::secrets::sign_ins();
     if sign_ins.platforms_off {
         warn!(
@@ -653,7 +730,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let now = Instant::now();
         for source in &config.sources {
             match source_unit(source) {
-                Some(unit) => sup.add(source.id.as_str(), unit, now),
+                Some(unit) => add_source(&mut sup, source, unit, now),
                 None => {
                     warn!(source = %source.id, "this build can't run that source kind yet; skipping")
                 }
@@ -734,7 +811,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             current: current.clone(),
             program: program_control.clone(),
             since: Mutex::default(),
-            running: Mutex::default(),
+            running: Arc::default(),
             youtube: Arc::default(),
             youtube_pending: youtube_pending.clone(),
             platforms: platforms.clone(),
@@ -742,6 +819,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             events_api: events_api.clone(),
             youtube_chat: youtube_chat.clone(),
             youtube_counts: Arc::default(),
+            youtube_session: Arc::default(),
             data: data.clone(),
             mix: mix_control.clone(),
         })
@@ -928,6 +1006,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let events_on = stream_events.is_some();
+    // The treat menu (#442): the booth edits it, castwright-relay serves it at /treats.
+    let (treat_menu, warning) =
+        castwright_api::treats::TreatMenu::open(tokens_path().with_file_name("treats-menu.json"));
+    if let Some(w) = warning {
+        warn!("treats: {w}");
+    }
     // Goals (#224) live beside the stream events they count, in `goals.json`.
     let goals = stream_events_dir().filter(|_| events_on).map(|dir| {
         let (rates, problems) = castwright_core::goals::Rates::from_config(&config.extra);
@@ -1013,6 +1097,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .with_tokens_file(tokens_path())
+    .with_treat_menu(treat_menu.clone())
     .with_providers_file(providers_path());
     for p in problems {
         warn!("providers: {p}");
@@ -1115,10 +1200,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Ko-fi through castwright-relay (#243): the engine connects out and acks each event.
     if events_on && !sign_ins.platforms_off {
-        let (cfg, problems) = castwright_engine::relay::Config::from_extra(&config.extra);
+        let (mut cfg, problems) = castwright_engine::relay::Config::from_extra(&config.extra);
         for p in problems {
             warn!("relay: {p}");
         }
+        cfg.menu = Some(treat_menu.subscribe());
         let recorder = api.clone();
         let client = castwright_engine::relay::RelayClient::new();
         client.spawn(
@@ -1146,8 +1232,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
-    if let Some(cfg) = config.auto_switch.clone() {
-        start_auto_switch(cfg, &api);
+    if config.auto_switch.is_some() || castwright_core::switch_rules::any_rules(&config) {
+        start_auto_switch(&config, &api);
     }
     // Mevos' status over mDNS, then every camera's controls (#439, #444).
     castwright_engine::camera_controls::start_mevo();
@@ -1266,6 +1352,21 @@ impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
     }
 }
 
+/// Supervise a source. An audio input backs off further when it keeps failing the same way
+/// — a mic receiver with its transmitter off (castwright#500); cameras keep the quick retries.
+fn add_source(
+    sup: &mut Supervisor,
+    source: &castwright_core::model::Source,
+    unit: Box<dyn castwright_core::unit::Unit>,
+    now: Instant,
+) {
+    use castwright_core::model::SourceKind;
+    match source.kind {
+        SourceKind::PipewireAudio { .. } => sup.add_patient(source.id.as_str(), unit, now),
+        _ => sup.add(source.id.as_str(), unit, now),
+    }
+}
+
 #[cfg(media)]
 fn source_unit(
     source: &castwright_core::model::Source,
@@ -1290,15 +1391,18 @@ fn source_unit(
     if source_hosts() && castwright_media::host::hostable(source) {
         match std::env::current_exe() {
             Ok(exe) => {
-                return Some(castwright_engine::missing_audio::explained(
+                return Some(castwright_engine::stuck_camera::explained(
                     source,
-                    castwright_engine::camera_controls::with_controls(
+                    castwright_engine::missing_audio::explained(
                         source,
-                        castwright_media::host::HostUnit::for_source(
+                        castwright_engine::camera_controls::with_controls(
                             source,
-                            &ctx,
-                            exe,
-                            vec!["source-host".into()],
+                            castwright_media::host::HostUnit::for_source(
+                                source,
+                                &ctx,
+                                exe,
+                                vec!["source-host".into()],
+                            ),
                         ),
                     ),
                 ));
@@ -1310,9 +1414,12 @@ fn source_unit(
         }
     }
     castwright_media::source_unit_in(source, &ctx).map(|u| {
-        castwright_engine::missing_audio::explained(
+        castwright_engine::stuck_camera::explained(
             source,
-            castwright_engine::camera_controls::with_controls(source, u),
+            castwright_engine::missing_audio::explained(
+                source,
+                castwright_engine::camera_controls::with_controls(source, u),
+            ),
         )
     })
 }
@@ -1391,6 +1498,8 @@ fn media_context() -> &'static castwright_media::Context {
         castwright_media::Context {
             tokens: Arc::new(Tokens(FileTokenStore::open(path))),
             browser_gpu: gpu_browser_host(),
+            // RTSP cameras' logins, looked up like stream keys (#540).
+            secrets: Some(Arc::new(castwright_engine::secrets::resolve)),
             ..ctx
         }
     })
@@ -1693,71 +1802,87 @@ async fn follow_program(
     }
 }
 
-/// Auto switching (#415): the arm watcher on a thread of its own, and on Linux the KWin focus
-/// script's D-Bus calls.
+/// Auto switching (#415, #569): switch rules on a clock of their own (`after`,
+/// `source-lost`), the arm watcher on a thread when there's an `[auto_switch]` detector, and
+/// on Linux the KWin focus script's D-Bus calls.
 #[cfg(media)]
-fn start_auto_switch(
-    cfg: castwright_core::auto_switch::AutoSwitchConfig,
-    api: &castwright_api::Api,
-) {
+fn start_auto_switch(config: &castwright_core::Config, api: &castwright_api::Api) {
     use castwright_engine::auto_switch::{Refs, Switcher};
+    let detector = config.auto_switch.clone();
     let Some(dir) = Refs::default_dir() else {
         warn!("auto switch: no state folder for its references; off");
         return;
     };
     let stage = Arc::new(EngineStage {
-        source: cfg.source.to_string(),
+        source: detector.as_ref().map(|d| d.source.to_string()),
         api: api.clone(),
+        started_with: Arc::new(config.clone()),
     });
-    let interval = Duration::from_millis(u64::from(cfg.interval_ms));
-    let switcher = Arc::new(Switcher::new(cfg, Refs::new(dir.clone()), stage));
+    let switcher = Arc::new(Switcher::new(detector, Refs::new(dir.clone()), stage));
     api.set_auto_switch(switcher.clone());
-    let c = switcher.config();
-    info!(
-        source = %c.source, scope = %c.scope_scene, overhead = %c.overhead_scene,
-        refs = %dir.display(), "auto switch: watching the arm"
-    );
-    if !switcher.calibrated() {
+    if let Some(d) = switcher.detector() {
         info!(
-            "auto switch: not calibrated yet (need `in` and `parked` references that differ): `castwright-engine auto-switch calibrate in|parked`"
+            source = %d.source, refs = %dir.display(), "auto switch: watching the arm"
         );
+        if !switcher.calibrated() {
+            info!(
+                "auto switch: not calibrated yet (need `in` and `parked` references that differ): `castwright-engine auto-switch calibrate in|parked`"
+            );
+        }
+        let interval = Duration::from_millis(u64::from(d.interval_ms));
+        let watcher = switcher.clone();
+        let spawned = std::thread::Builder::new()
+            .name("auto-switch".into())
+            .spawn(move || {
+                loop {
+                    watcher.tick();
+                    std::thread::sleep(interval);
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("auto switch: the arm watcher didn't start: {e}");
+        }
     }
-    let watcher = switcher.clone();
+    let clock = switcher.clone();
     let spawned = std::thread::Builder::new()
-        .name("auto-switch".into())
+        .name("switch-rules".into())
         .spawn(move || {
             loop {
-                watcher.tick();
-                std::thread::sleep(interval);
+                clock.poll(std::time::Instant::now());
+                std::thread::sleep(Duration::from_millis(500));
             }
         });
     if let Err(e) = spawned {
-        warn!("auto switch: the arm watcher didn't start: {e}");
+        warn!("auto switch: the rules clock didn't start: {e}");
     }
+    info!("auto switch: switch rules on");
     #[cfg(target_os = "linux")]
     tokio::spawn(focus_bus::serve(switcher));
 }
 
 #[cfg(not(media))]
-fn start_auto_switch(_: castwright_core::auto_switch::AutoSwitchConfig, _: &castwright_api::Api) {
-    warn!("auto switch: this build has no media plane to watch a source with; off");
+fn start_auto_switch(_: &castwright_core::Config, _: &castwright_api::Api) {
+    warn!("auto switch: this build has no media plane to switch scenes in; off");
 }
 
-/// What auto switching sees and switches: the watched source's frames, and program through
-/// the API, as `SetCurrentProgramScene` switches it.
+/// What auto switching sees and switches: the watched source's frames, program and unit
+/// states through the API, and the config as the editor has it.
 #[cfg(media)]
 struct EngineStage {
-    source: String,
+    source: Option<String>,
     api: castwright_api::Api,
+    /// The config the engine started with, for when there's no editable one.
+    started_with: Arc<castwright_core::Config>,
 }
 
 #[cfg(media)]
 impl castwright_engine::auto_switch::Stage for EngineStage {
     fn look(&self) -> Result<Vec<u8>, String> {
         use castwright_engine::auto_switch::LOOK;
+        let source = self.source.as_deref().ok_or("no arm detector")?;
         let src = media_context()
             .frames
-            .get(&self.source)
+            .get(source)
             .ok_or("the source isn't running")?;
         castwright_media::screenshot::rgb(&src, LOOK.0, LOOK.1)
     }
@@ -1766,8 +1891,25 @@ impl castwright_engine::auto_switch::Stage for EngineStage {
         self.api.program_scene()
     }
 
-    fn switch(&self, scene: &str) -> Result<(), String> {
-        self.api.switch_program(scene).map_err(|e| e.message)
+    fn switch(
+        &self,
+        scene: &str,
+        transition: castwright_core::switch_rules::TransitionSpec,
+    ) -> Result<(), String> {
+        self.api
+            .switch_program_with(scene, transition)
+            .map_err(|e| e.message)
+    }
+
+    fn config(&self) -> castwright_core::Config {
+        self.api
+            .config()
+            .unwrap_or_else(|| (*self.started_with).clone())
+    }
+
+    fn source_down(&self, source: &str) -> Option<bool> {
+        let state = self.api.unit_state(source)?;
+        Some(matches!(state.as_str(), "stalled" | "offline" | "failed"))
     }
 }
 
@@ -2093,7 +2235,7 @@ impl Editor {
                 sup.remove(id.as_str());
             }
             match source_unit(source) {
-                Some(unit) => sup.add(id.as_str(), unit, now),
+                Some(unit) => add_source(&mut sup, source, unit, now),
                 None => warn!(source = %source.id, "this build can't run that source kind yet"),
             }
             info!(source = %source.id, "source {}", if restart { "restarted" } else { "added" });
@@ -2643,7 +2785,7 @@ struct LiveControl {
     program: Option<Arc<castwright_media::compositor::ProgramControl>>,
     since: Mutex<Option<std::time::SystemTime>>,
     /// The outputs running for going live and for recording, and the encoders they share.
-    running: Mutex<Running>,
+    running: Arc<Mutex<Running>>,
     /// The YouTube broadcasts this go-live uses, one per destination with `[output.youtube]`.
     youtube: Arc<Mutex<Vec<YouTubeLive>>>,
     /// A stream info change made before the broadcast existed: applied to the first
@@ -2659,6 +2801,9 @@ struct LiveControl {
     youtube_chat: Arc<Mutex<Option<castwright_engine::youtube_chat::Reader>>>,
     /// The same broadcast's viewer and subscriber counts reader, while live (#220).
     youtube_counts: Arc<Mutex<Option<castwright_engine::youtube_counts::Reader>>>,
+    /// The go-live's YouTube sign-in (#555): read from the keyring at go-live, with the stream
+    /// keys, and used by everything YouTube until off air.
+    youtube_session: Arc<Mutex<Option<Arc<castwright_engine::youtube_session::Session>>>>,
     /// The data channel, where the counts go.
     data: Arc<castwright_core::data::DataStore>,
     /// The mixer, for how long each mic has been silent (#423).
@@ -2674,6 +2819,9 @@ struct Running {
     encoders: std::collections::BTreeMap<castwright_core::model::Id, SharedEncoder>,
     live: Option<Started>,
     record: Option<Recording>,
+    /// `[output.youtube]` pushes set up by going live but not started yet: each waits for its
+    /// broadcast to be bound first, so YouTube's auto-start fires (#523).
+    held: std::collections::BTreeMap<String, Box<dyn castwright_core::unit::Unit>>,
 }
 
 #[cfg(media)]
@@ -2718,15 +2866,36 @@ struct YouTubeLive {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// While `waiting`: where putting the broadcast on air has got to (#512). Once `live`: the
+    /// same, with the stream as read when the broadcast went on air (#517). It isn't polled
+    /// after that, so health is as of going live, not now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_air: Option<castwright_engine::youtube::Progress>,
+    /// While `waiting`, why the broadcast isn't live yet, in a sentence: "YouTube is receiving
+    /// video but the broadcast isn't live yet", or YouTube's refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    /// The channel this go-live is signed in as, which owns the destination's key (#555).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<castwright_engine::youtube_session::Channel>,
+    /// What's worth knowing about a reused broadcast: Unlisted or Private, or not at the
+    /// configured latency (#555). Preflight shows them while live.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    /// Set to make the on-air loop poll and try a transition at once.
+    #[serde(skip)]
+    kick: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Start reading YouTube live chat events for `broadcast` (#219), replacing any reader from an
 /// earlier go-live. It runs on its own thread: a failure there costs the events, not the
-/// stream. `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets the shortest reopen gap (20 s; 10 s at
-/// the least).
+/// stream. It reopens as soon as YouTube closes each open, paced by the quota ledger;
+/// `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets a floor between opens, to save quota (#539).
 #[cfg(media)]
 fn start_youtube_chat(
     broadcast: &str,
+    session: &Arc<castwright_engine::youtube_session::Session>,
+    recheck: Arc<std::sync::atomic::AtomicBool>,
     events_api: &std::sync::OnceLock<castwright_api::Api>,
     chat: &Mutex<Option<castwright_engine::youtube_chat::Reader>>,
     sign_ins: castwright_engine::youtube_chat::SignIns,
@@ -2745,6 +2914,7 @@ fn start_youtube_chat(
     // Bans and deleted messages (#256) take events off the overlays, like Twitch's (#259).
     let remover = api.clone();
     let poller = api.clone();
+    let feeder = api.clone();
     let options = Options {
         sign_ins: Some(sign_ins),
         removals: Some(Arc::new(
@@ -2761,10 +2931,21 @@ fn start_youtube_chat(
         polls: Some(Arc::new(move |u: castwright_core::polls::PollUpdate| {
             poller.poll_update(&u)
         })),
+        // Chat as it arrives, to plugins granted `chat:feed:youtube` (#529).
+        feed: Some(Arc::new(
+            move |event: &'static str, data: serde_json::Value| {
+                feeder.youtube_chat_feed(event, data)
+            },
+        )),
+        // The feed says which channel the video is on (#555).
+        channel: Some(session.channel().clone()),
+        // Read the chat id again once the broadcast is live (#555).
+        recheck: Some(recheck),
     };
+    // The go-live's own sign-in (#555), never one of its own.
     let reader = Reader::spawn_with(
         broadcast.to_string(),
-        Arc::new(castwright_engine::youtube::Api::connect),
+        session.connector(),
         ledger,
         Arc::new(move |e: castwright_core::stream_events::StreamEvent| {
             api.record_stream_event(e)
@@ -2779,11 +2960,14 @@ fn start_youtube_chat(
 }
 
 /// Start reading YouTube viewers and subscribers for `broadcast` (#220) into the data channel,
-/// replacing any reader from an earlier go-live. Its own thread, like the chat reader.
+/// replacing any reader from an earlier go-live. Its own thread, like the chat reader. New
+/// subscribers become `sub` events (#546) when there's a stream events store to take them.
 #[cfg(media)]
 fn start_youtube_counts(
     broadcast: &str,
+    session: &Arc<castwright_engine::youtube_session::Session>,
     data: &Arc<castwright_core::data::DataStore>,
+    events_api: &std::sync::OnceLock<castwright_api::Api>,
     counts: &Mutex<Option<castwright_engine::youtube_counts::Reader>>,
     sign_ins: castwright_engine::youtube_chat::SignIns,
 ) {
@@ -2793,28 +2977,145 @@ fn start_youtube_counts(
         .unwrap_or_else(|| Ledger::open(None, castwright_engine::youtube_chat::DAILY_QUOTA));
     // The earlier reader stops (and nulls its viewers) before the new one starts writing.
     counts.lock().unwrap().take();
-    let reader = Reader::spawn_with_sign_ins(
+    let new_subs = events_api.get().cloned().map(|api| {
+        Arc::new(move |e: castwright_core::stream_events::StreamEvent| {
+            api.record_stream_event(e)
+                .map(|v| v.get("event").is_some())
+                .map_err(|e| e.message)
+        }) as castwright_engine::youtube_chat::Sink
+    });
+    let reader = Reader::spawn_with(
         broadcast.to_string(),
-        Arc::new(castwright_engine::youtube::Api::connect),
+        session.connector(),
         ledger,
         data.clone(),
         Config::default(),
         Some(sign_ins),
+        new_subs,
     );
     info!(broadcast, "youtube counts");
     *counts.lock().unwrap() = Some(reader);
 }
 
-/// How long after going live the broadcast may take to go on air.
+/// Preflight's word on YouTube broadcasts that aren't on air while the stream is: a warning
+/// per destination still waiting or failed.
 #[cfg(media)]
-const YOUTUBE_ON_AIR_WITHIN: Duration = Duration::from_secs(120);
+fn youtube_problems(yt: &[YouTubeLive]) -> Vec<castwright_core::preflight::Problem> {
+    use castwright_core::preflight::{Area, Problem, Severity};
+    // A reused broadcast that's Unlisted, Private or at another latency (#555).
+    let notes = yt.iter().flat_map(|e| {
+        e.warnings.iter().map(|w| Problem {
+            severity: Severity::Warning,
+            area: Area::Platform,
+            subject: e.output.clone(),
+            message: format!("YouTube: {w}"),
+        })
+    });
+    let mut out: Vec<Problem> = notes.collect();
+    out.extend(yt.iter().filter_map(|e| {
+        let why = match e.state {
+            "waiting" => e.detail.clone()?,
+            "error" => e.error.clone()?,
+            _ => return None,
+        };
+        Some(Problem {
+            severity: Severity::Warning,
+            area: Area::Platform,
+            subject: e.output.clone(),
+            message: format!("YouTube viewers can't see the stream: {why}"),
+        })
+    }));
+    out
+}
+
+/// Put broadcast `b` (entry `i` of `shared`) on air, for as long as go-live `mine` lasts.
+/// Progress shows on `/live` as it goes. True once it's on air.
+#[cfg(media)]
+fn youtube_on_air(
+    api: &castwright_engine::youtube::Api,
+    b: &castwright_engine::youtube::Broadcast,
+    i: usize,
+    shared: &Mutex<Vec<YouTubeLive>>,
+    generation: &std::sync::atomic::AtomicU64,
+    mine: u64,
+    kick: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use castwright_engine::youtube::{OnAirEnd, Pace};
+    let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
+    let update = |f: &dyn Fn(&mut YouTubeLive)| {
+        if current()
+            && let Some(e) = shared.lock().unwrap().get_mut(i)
+        {
+            f(e);
+        }
+    };
+    let r = api.bring_on_air(b, &Pace::default(), &current, kick, &mut |p| {
+        update(&|e| {
+            if e.state == "waiting" {
+                e.on_air = Some(p.clone());
+                e.detail = Some(p.summary());
+            }
+        })
+    });
+    match r {
+        Ok(p) => {
+            info!(broadcast = %b.id, attempts = p.attempts, active_after_s = ?p.active_after_s, "youtube broadcast on air");
+            update(&|e| {
+                if e.state == "waiting" {
+                    e.state = "live";
+                    e.on_air = Some(p.clone());
+                    e.detail = None;
+                }
+            });
+            true
+        }
+        Err(OnAirEnd::Ended(err)) => {
+            warn!(broadcast = %b.id, "youtube: {err}");
+            update(&|e| {
+                if e.state == "waiting" {
+                    e.state = "error";
+                    e.error = Some(err.clone());
+                    e.detail = None;
+                }
+            });
+            false
+        }
+        Err(OnAirEnd::Stopped(p)) => {
+            warn!(broadcast = %b.id, "youtube: off air before the broadcast went live: {}", p.summary());
+            false
+        }
+    }
+}
 
 #[cfg(media)]
 impl LiveControl {
+    /// The push for YouTube output `id` that going live set up and held (#523), started when
+    /// released, if go-live `mine` is still on and nothing started it yet.
+    fn held_push(&self, id: &str, mine: u64) -> castwright_engine::youtube::HeldPush {
+        let (running, supervisor, generation) = (
+            self.running.clone(),
+            self.supervisor.clone(),
+            self.generation.clone(),
+        );
+        let id = id.to_string();
+        castwright_engine::youtube::HeldPush::new(move || {
+            let mut run = running.lock().unwrap();
+            if generation.load(std::sync::atomic::Ordering::SeqCst) != mine || run.live.is_none() {
+                return; // off air already
+            }
+            if let Some(unit) = run.held.remove(&id) {
+                info!(output = %id, "youtube: starting the push");
+                supervisor.lock().unwrap().add(id, unit, Instant::now());
+            }
+        })
+    }
+
     /// Going live: for each `[output.youtube]` destination, a broadcast bound to its key, put
-    /// on air once the video arrives. Runs beside the go-live, never in front of it: the other
-    /// outputs start at once, and a slow or failing YouTube can't hold them up. Progress and
-    /// failures show on `/live` and in the log.
+    /// on air once the video arrives. The other outputs are already pushing; a YouTube output's
+    /// push waits here until its broadcast is bound, so auto-start sees the stream go active
+    /// with the broadcast in place (#523). If finding or binding fails, the push starts anyway,
+    /// and a slow YouTube API holds it up for [`castwright_engine::youtube::BIND_WAIT`] at
+    /// most. Progress and failures show on `/live` and in the log.
     fn start_youtube(&self) {
         use castwright_core::model::OutputKind;
         // The running profile's destinations only.
@@ -2830,8 +3131,24 @@ impl LiveControl {
                 _ => None,
             })
             .collect();
+        let mine = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        // Every push going live held, released by its bind below or when the wait runs out.
+        let held: Vec<String> = self.running.lock().unwrap().held.keys().cloned().collect();
+        let pushes: std::collections::BTreeMap<String, castwright_engine::youtube::HeldPush> = held
+            .iter()
+            .map(|id| (id.clone(), self.held_push(id, mine)))
+            .collect();
+        for (id, push) in &pushes {
+            let id = id.clone();
+            push.release_after(castwright_engine::youtube::BIND_WAIT, move || {
+                warn!(output = %id, "youtube: no bound broadcast after {}s, pushing anyway", castwright_engine::youtube::BIND_WAIT.as_secs());
+            });
+        }
         if wanted.is_empty() {
             *self.youtube.lock().unwrap() = Vec::new();
+            pushes.values().for_each(|p| {
+                p.release();
+            });
             return;
         }
         *self.youtube.lock().unwrap() = wanted
@@ -2841,6 +3158,11 @@ impl LiveControl {
                 broadcast: None,
                 state: "preparing",
                 error: None,
+                on_air: None,
+                detail: None,
+                channel: None,
+                warnings: Vec::new(),
+                kick: Arc::default(),
             })
             .collect();
         // Stream info shows and changes the first `[output.youtube]` destination's broadcast.
@@ -2854,11 +3176,16 @@ impl LiveControl {
         let generation = self.generation.clone();
         let (events_api, chat) = (self.events_api.clone(), self.youtube_chat.clone());
         let (data, counts) = (self.data.clone(), self.youtube_counts.clone());
-        // A desk sign-in while live reaches the chat and counts readers (#272).
+        let platforms = self.platforms.clone();
+        let session_slot = self.youtube_session.clone();
+        // A desk sign-in while live reaches the chat and counts readers (#272); they only take
+        // it if it's the same channel (#555).
         let sign_ins = self.platforms.youtube_sign_ins();
-        let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
+        // How this go-live signs in: whatever the keyring holds now (#555).
+        let sign_in = self.platforms.youtube_sign_in();
         std::thread::spawn(move || {
-            use castwright_engine::youtube::{Api, Template};
+            use castwright_engine::youtube::Template;
+            use castwright_engine::youtube_session::{KeyError, Live, Session, reuse_note};
             let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
             let update = |i: usize, f: &dyn Fn(&mut YouTubeLive)| {
                 if current()
@@ -2867,7 +3194,17 @@ impl LiveControl {
                     f(e);
                 }
             };
-            let api = Api::connect();
+            // One sign-in for the whole go-live, read now with the keys (#555).
+            let session = Session::open(sign_in);
+            match &session {
+                Ok(s) => {
+                    info!(channel = %s.channel(), "youtube: signed in for this go-live");
+                    if current() {
+                        *session_slot.lock().unwrap() = Some(s.clone());
+                    }
+                }
+                Err(e) => warn!("youtube: couldn't sign in for this go-live: {e}"),
+            }
             for (i, (id, key_ref, yt)) in wanted.iter().enumerate() {
                 let kept = if Some(id) == first.as_ref() {
                     pending.lock().unwrap().clone()
@@ -2887,16 +3224,46 @@ impl LiveControl {
                         .as_ref()
                         .and_then(|k| k.privacy.clone())
                         .or(yt.privacy.clone()),
+                    latency: yt.latency(),
                 };
-                let r = LiveControl::stream_key(key_ref).and_then(|key| match &api {
-                    Ok(api) => api.prepare(&key, &template),
-                    Err(e) => Err(e.clone()),
-                });
-                let b = match r {
-                    Ok(b) => {
-                        info!(output = %id, broadcast = %b.id, source = b.source, "youtube broadcast");
-                        if let (Some(k), Ok(api)) = (&kept, &api) {
-                            match api.update_info(&b.id, k) {
+                let r = LiveControl::stream_key(key_ref)
+                    .map_err(KeyError::Other)
+                    .and_then(|key| match &session {
+                        Ok(s) => s.prepare(&key, key_ref, &template),
+                        Err(e) => Err(KeyError::Other(e.clone())),
+                    });
+                // The key isn't the signed-in channel's: no YouTube for this go-live, rather
+                // than video on one channel and everything else on another (#555).
+                if let Err(KeyError::Mismatch(m)) = &r {
+                    let held = pushes.get(id).is_some_and(|p| p.cancel());
+                    warn!(output = %id, held, "youtube: not going live on YouTube: {m}");
+                    update(i, &|e| {
+                        e.state = "error";
+                        e.error = Some(m.clone());
+                    });
+                    continue;
+                }
+                let r = r.map_err(|e| e.message().to_string());
+                // Bound (or failed to be): the video can go out now (#523).
+                if let Some(push) = pushes.get(id)
+                    && push.release()
+                    && r.is_err()
+                {
+                    warn!(output = %id, "youtube: no broadcast bound, pushing anyway");
+                }
+                let (b, s) = match (r, &session) {
+                    (Ok(b), Ok(s)) => {
+                        info!(output = %id, broadcast = %b.id, source = b.source, channel = %s.channel(), "youtube broadcast");
+                        // Which settings came from Studio (#555).
+                        if let Some(note) = reuse_note(&b) {
+                            info!(broadcast = %b.id, "youtube: reusing a broadcast set up before; its settings: {note}");
+                        }
+                        let warnings = b.reuse_warnings(yt.latency());
+                        for w in &warnings {
+                            warn!(output = %id, "youtube: {w}");
+                        }
+                        if let Some(k) = &kept {
+                            match s.api().update_info(&b.id, k) {
                                 Ok(_) => {
                                     info!(broadcast = %b.id, "youtube: stream info set before going live applied");
                                     *pending.lock().unwrap() = None;
@@ -2906,17 +3273,21 @@ impl LiveControl {
                                 }
                             }
                         }
+                        let channel = s.channel().clone();
                         update(i, &|e| {
                             e.broadcast = Some(b.clone());
                             e.state = "waiting";
+                            e.channel = Some(channel.clone());
+                            e.warnings = warnings.clone();
                         });
-                        if Some(id) == first.as_ref() && current() {
-                            start_youtube_chat(&b.id, &events_api, &chat, sign_ins.clone());
-                            start_youtube_counts(&b.id, &data, &counts, sign_ins.clone());
-                        }
-                        b
+                        (b, s.clone())
                     }
-                    Err(err) => {
+                    (r, session) => {
+                        let err = match (r, session) {
+                            (Err(e), _) => e,
+                            (_, Err(e)) => e.clone(),
+                            _ => unreachable!("both fine is the arm above"),
+                        };
                         warn!(output = %id, "youtube: {err}");
                         update(i, &|e| {
                             e.state = "error";
@@ -2928,28 +3299,111 @@ impl LiveControl {
                 if !current() {
                     return; // off air already: the broadcast stays scheduled
                 }
-                let Ok(api) = &api else { continue };
-                match api.bring_on_air(&b, YOUTUBE_ON_AIR_WITHIN) {
-                    Ok(_) => {
-                        info!(broadcast = %b.id, "youtube broadcast on air");
-                        update(i, &|e| {
-                            if e.state == "waiting" {
-                                e.state = "live";
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        warn!(broadcast = %b.id, "youtube: {err}");
-                        update(i, &|e| {
-                            if e.state == "waiting" {
-                                e.state = "error";
-                                e.error = Some(err.clone());
-                            }
-                        });
-                    }
+                // Chat, counts, polls and stream info all follow this broadcast on this
+                // session (#555).
+                let recheck: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+                if Some(id) == first.as_ref() && current() {
+                    platforms.set_youtube_live(Some(Live {
+                        session: s.clone(),
+                        output: id.clone(),
+                        broadcast: b.id.clone(),
+                    }));
+                    start_youtube_chat(
+                        &b.id,
+                        &s,
+                        recheck.clone(),
+                        &events_api,
+                        &chat,
+                        sign_ins.clone(),
+                    );
+                    start_youtube_counts(&b.id, &s, &data, &events_api, &counts, sign_ins.clone());
                 }
+                // Each broadcast on its own thread: one that won't go on air keeps trying for
+                // as long as the output is live, without holding up the next (#512).
+                let (shared, generation) = (shared.clone(), generation.clone());
+                let kick = shared
+                    .lock()
+                    .unwrap()
+                    .get(i)
+                    .map(|e| e.kick.clone())
+                    .unwrap_or_default();
+                std::thread::spawn(move || {
+                    // Live: the chat reader reads the chat id once more (#555).
+                    if youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick) {
+                        recheck.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
             }
         });
+    }
+
+    /// `live.youtube-retry` (#512): try again now to put each YouTube broadcast on air. A
+    /// waiting one polls and asks YouTube at once; one whose loop gave up (the broadcast ended,
+    /// or YouTube couldn't be reached) starts over. Says what it did per destination.
+    fn retry_youtube_now(&self) -> Result<serde_json::Value, String> {
+        if self.since.lock().unwrap().is_none() {
+            return Err("not live: there's no YouTube broadcast to put on air".into());
+        }
+        let mut all = self.youtube.lock().unwrap();
+        if all.is_empty() {
+            return Err("no `[output.youtube]` destination is live".into());
+        }
+        // Nothing set up yet anywhere and nothing running: start over from finding the
+        // broadcasts, which reuses the one already bound to each key.
+        if all
+            .iter()
+            .all(|e| e.state == "error" && e.broadcast.is_none())
+        {
+            drop(all);
+            info!("youtube: retrying from the start");
+            self.start_youtube();
+            return Ok(serde_json::json!({ "restarted": true }));
+        }
+        let mine = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let mut done = Vec::new();
+        for (i, e) in all.iter_mut().enumerate() {
+            let what = match (e.state, &e.broadcast) {
+                ("waiting", Some(_)) => {
+                    e.kick.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "asked YouTube again"
+                }
+                ("error", Some(b)) => {
+                    e.state = "waiting";
+                    e.error = None;
+                    e.detail = None;
+                    let (b, shared, generation) =
+                        (b.clone(), self.youtube.clone(), self.generation.clone());
+                    let kick = e.kick.clone();
+                    // The go-live's own sign-in (#555).
+                    let session = self.youtube_session.lock().unwrap().clone().ok_or_else(|| {
+                        "no YouTube sign-in for this go-live; go off air and live again".to_string()
+                    });
+                    std::thread::spawn(move || match session {
+                        Ok(s) => {
+                            youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick);
+                        }
+                        Err(err) => {
+                            warn!(broadcast = %b.id, "youtube: {err}");
+                            if generation.load(std::sync::atomic::Ordering::SeqCst) == mine
+                                && let Some(e) = shared.lock().unwrap().get_mut(i)
+                            {
+                                e.state = "error";
+                                e.error = Some(err);
+                            }
+                        }
+                    });
+                    "started over"
+                }
+                ("error", None) => {
+                    "no broadcast yet; retry once every YouTube destination has failed"
+                }
+                ("live", _) => "already live",
+                _ => "still setting up",
+            };
+            info!(output = %e.output, "youtube retry: {what}");
+            done.push(serde_json::json!({ "output": e.output, "result": what }));
+        }
+        Ok(serde_json::json!({ "youtube": done }))
     }
 
     /// Off air: end the broadcasts (`end`), or leave them open for the next go-live.
@@ -2958,13 +3412,23 @@ impl LiveControl {
         if all.iter().all(|e| e.broadcast.is_none()) {
             return;
         }
+        // The go-live's sign-in ends what the go-live started (#555); without one, the stored one.
+        let session = self.youtube_session.lock().unwrap().clone();
         let api = if end {
-            Some(castwright_engine::youtube::Api::connect())
+            Some(match session {
+                Some(s) => Ok(s.api()),
+                None => castwright_engine::youtube_session::Session::open(
+                    self.platforms.youtube_sign_in(),
+                )
+                .map(|s| s.api()),
+            })
         } else {
             None
         };
         for e in all.iter_mut() {
             let Some(b) = &e.broadcast else { continue };
+            // Off air before it went live: say why it never did (#512).
+            let never = (e.state == "waiting").then(|| e.detail.clone()).flatten();
             match &api {
                 None => e.state = "kept",
                 Some(Err(err)) => {
@@ -2981,9 +3445,9 @@ impl LiveControl {
                                 e.state = "ended";
                             }
                             Err(err) => {
-                                warn!(broadcast = %b.id, "youtube: {err}");
+                                warn!(broadcast = %b.id, "youtube: couldn't end the broadcast: {err}");
                                 e.state = "error";
-                                e.error = Some(err);
+                                e.error = Some(err.to_string());
                             }
                         }
                     }
@@ -2994,6 +3458,11 @@ impl LiveControl {
                         e.error = Some(err);
                     }
                 },
+            }
+            if e.state == "kept"
+                && let Some(why) = never
+            {
+                e.error = Some(format!("never went on air: {why}"));
             }
         }
     }
@@ -3038,6 +3507,7 @@ impl LiveControl {
             .map(|o| o.encoder.clone())
             .collect();
         let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
+        let mut held_pushes: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
         // Encoders to start now, and every encoder this use holds.
         let mut new_encoders: Vec<(castwright_core::model::Id, StreamEncoderUnit)> = Vec::new();
         let mut held: Vec<castwright_core::model::Id> = Vec::new();
@@ -3071,17 +3541,29 @@ impl LiveControl {
                     OutputKind::Rtmp {
                         url,
                         stream_key_ref,
+                        bandwidth_test,
                     },
                     Use::Live,
                 ) => {
                     let key = Self::stream_key(stream_key_ref)
                         .map_err(|e| format!("output `{}`: {e}", o.id))?;
                     let (hub, _) = tap(&o.encoder, &mut held)?;
-                    let location = format!("{}/{}", url.trim_end_matches('/'), key);
-                    planned.push((
-                        o.id.as_str().into(),
-                        Box::new(DestinationUnit::new(location, hub)),
-                    ));
+                    let location =
+                        castwright_core::model::rtmp_location(url, &key, *bandwidth_test);
+                    let unit: Box<dyn castwright_core::unit::Unit> =
+                        Box::new(DestinationUnit::new(location, hub));
+                    let unit = if *bandwidth_test {
+                        warn!(output = %o.id, "{} is a bandwidth test: it streams to ingest but won't go on air", o.name);
+                        Box::new(BandwidthTest(unit))
+                    } else {
+                        unit
+                    };
+                    if o.youtube.is_some() {
+                        // Started by `start_youtube` once the broadcast is bound (#523).
+                        held_pushes.push((o.id.as_str().into(), unit));
+                    } else {
+                        planned.push((o.id.as_str().into(), unit));
+                    }
                 }
                 (OutputKind::Recording { dir }, Use::Record) if streamed.contains(&o.encoder) => {
                     let (_, t) = tap(&o.encoder, &mut held)?;
@@ -3117,9 +3599,13 @@ impl LiveControl {
                 e.users += 1;
             }
         }
-        let units: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
+        let mut units: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
         for (id, unit) in planned {
             sup.add(id, unit, now);
+        }
+        for (id, unit) in held_pushes {
+            units.push(id.clone());
+            run.held.insert(id, unit);
         }
         Ok(Started {
             units,
@@ -3131,6 +3617,7 @@ impl LiveControl {
     fn stop_use(&self, run: &mut Running, started: Started) {
         let mut sup = self.supervisor.lock().unwrap();
         for id in &started.units {
+            run.held.remove(id);
             sup.remove(id);
         }
         for id in started.encoders {
@@ -3189,6 +3676,32 @@ impl LiveControl {
     }
 }
 
+/// A destination in Twitch's bandwidth-test mode (castwright#499): labelled
+/// `"mode": "bandwidth-test"` in `/status`, so nobody mistakes it for being on air.
+#[cfg(media)]
+struct BandwidthTest(Box<dyn castwright_core::unit::Unit>);
+
+#[cfg(media)]
+impl castwright_core::unit::Unit for BandwidthTest {
+    fn start(&mut self) -> Result<(), String> {
+        self.0.start()
+    }
+    fn stop(&mut self) {
+        self.0.stop()
+    }
+    fn health(&mut self) -> castwright_core::unit::UnitHealth {
+        self.0.health()
+    }
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        self.0.metrics()
+    }
+    fn labels(&self) -> Vec<(&'static str, String)> {
+        let mut l = self.0.labels();
+        l.push(("mode", "bandwidth-test".into()));
+        l
+    }
+}
+
 #[cfg(media)]
 impl castwright_api::Live for LiveControl {
     fn live_since(&self) -> Option<std::time::SystemTime> {
@@ -3199,17 +3712,20 @@ impl castwright_api::Live for LiveControl {
         let mut since = self.since.lock().unwrap();
         match (live, since.is_some()) {
             (true, false) => {
-                let mut run = self.running.lock().unwrap();
-                let started = self.start_use(&mut run, Use::Live)?;
-                info!(outputs = ?started.units, "live");
-                run.live = Some(started);
-                // Going live records too, unless a recording is already running.
-                if run.record.is_none()
-                    && let Err(e) = self.start_recording(&mut run, true)
-                    && e != "no recording output is set up"
                 {
-                    warn!("recording didn't start: {e}");
+                    let mut run = self.running.lock().unwrap();
+                    let started = self.start_use(&mut run, Use::Live)?;
+                    info!(outputs = ?started.units, held = ?run.held.keys().collect::<Vec<_>>(), "live");
+                    run.live = Some(started);
+                    // Going live records too, unless a recording is already running.
+                    if run.record.is_none()
+                        && let Err(e) = self.start_recording(&mut run, true)
+                        && e != "no recording output is set up"
+                    {
+                        warn!("recording didn't start: {e}");
+                    }
                 }
+                // Starts the YouTube outputs' pushes once their broadcasts are bound (#523).
                 *since = Some(std::time::SystemTime::now());
                 self.start_youtube();
             }
@@ -3232,10 +3748,17 @@ impl castwright_api::Live for LiveControl {
                 self.youtube_chat.lock().unwrap().take();
                 self.youtube_counts.lock().unwrap().take();
                 self.finish_youtube(end_broadcast);
+                // Off air, stream info and polls follow the stored sign-in again (#555).
+                self.youtube_session.lock().unwrap().take();
+                self.platforms.set_youtube_live(None);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn retry_youtube(&self) -> Result<serde_json::Value, String> {
+        self.retry_youtube_now()
     }
 
     fn recording_since(&self) -> Option<std::time::SystemTime> {
@@ -3296,6 +3819,31 @@ impl castwright_api::Live for LiveControl {
                     hardware,
                 ));
         }
+        // On air with a YouTube broadcast that isn't live: viewers see the waiting screen (#512).
+        if self.since.lock().unwrap().is_some() {
+            report
+                .problems
+                .extend(youtube_problems(&self.youtube.lock().unwrap()));
+        } else {
+            // Off air: the stored sign-in must own each YouTube key, and a reused broadcast
+            // that's Unlisted, Private or at another latency is worth a word (#555).
+            use castwright_core::model::OutputKind;
+            let destinations: Vec<_> = check
+                .outputs
+                .iter()
+                .filter(|o| o.enabled)
+                .filter_map(|o| match (&o.youtube, &o.kind) {
+                    (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) => {
+                        Some((o.id.to_string(), stream_key_ref.clone(), yt.latency()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            report
+                .problems
+                .extend(self.platforms.youtube_preflight(&destinations));
+            report.problems.sort_by_key(|p| p.severity);
+        }
         for p in &report.problems {
             info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
         }
@@ -3303,11 +3851,28 @@ impl castwright_api::Live for LiveControl {
     }
 
     fn details(&self) -> serde_json::Value {
+        // Destinations in Twitch's bandwidth-test mode: they stream but never go on air (#499).
+        let tests: Vec<String> = self
+            .current
+            .read()
+            .unwrap()
+            .outputs
+            .iter()
+            .filter(|o| o.enabled && o.kind.bandwidth_test())
+            .map(|o| o.id.to_string())
+            .collect();
         let yt = self.youtube.lock().unwrap();
         if yt.is_empty() {
-            return serde_json::Value::Null;
+            return if tests.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!({ "bandwidth_test": tests })
+            };
         }
         let mut d = serde_json::json!({ "youtube": *yt });
+        if !tests.is_empty() {
+            d["bandwidth_test"] = serde_json::json!(tests);
+        }
         if let Some(r) = &*self.youtube_chat.lock().unwrap() {
             d["youtube_events"] = r.status();
         }

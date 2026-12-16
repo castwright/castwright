@@ -36,6 +36,7 @@ pub const FILES: &[(&str, &str)] = embed!(
     "publish-result.schema.json",
     "scope.schema.json",
     "stream-event.schema.json",
+    "youtube-chat-feed.schema.json",
 );
 
 /// `index.json`: which schema checks each method's params and result and each event's data.

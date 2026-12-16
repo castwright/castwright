@@ -353,12 +353,13 @@ fn every_kind() -> Vec<Kind> {
         HypeTrain,
         Charity,
         Donation,
+        Purchase,
     ];
     for k in all {
         match k {
             Follow | Sub | Resub | Gift | Cheer | SuperChat | SuperSticker | Member
-            | MemberMilestone | MemberGift | Raid | Redemption | HypeTrain | Charity | Donation => {
-            }
+            | MemberMilestone | MemberGift | Raid | Redemption | HypeTrain | Charity | Donation
+            | Purchase => {}
         }
     }
     all.to_vec()
@@ -680,6 +681,8 @@ fn chat_events_match_the_spec() {
         let v: Value = serde_json::from_str(&b.body).unwrap();
         let frame = match (v["method"].as_str(), v["event"].as_str()) {
             (Some("chat.publish"), _) => v["params"].clone(),
+            // The engine's YouTube chat feed (#529) isn't the chat stream.
+            (_, Some(e)) if e.starts_with("chat.youtube.") => continue,
             (_, Some(e)) if e.starts_with("chat.") => v.clone(),
             _ => continue,
         };

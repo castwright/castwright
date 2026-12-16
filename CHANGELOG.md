@@ -1,5 +1,202 @@
 # Changelog
 
+## [0.1.79](https://github.com/castwright/castwright/compare/v0.1.78...v0.1.79) (2026-12-16)
+
+
+### Bug Fixes
+
+* **obs-ab:** received() no longer reuses the round folder name for ffmpeg's result ([f71d779](https://github.com/castwright/castwright/commit/f71d77906144379d5b5319c3b83aef249664b105))
+* **obs-ab:** received() no longer reuses the round folder name for ffmpeg's result ([2a38883](https://github.com/castwright/castwright/commit/2a38883adbd2b4a9c3edaea3db9193a7994c9d4c))
+
+## [0.1.78](https://github.com/castwright/castwright/compare/v0.1.77...v0.1.78) (2026-12-16)
+
+
+### Features
+
+* **output:** a bandwidth-test mode for the Twitch output ([ee2d269](https://github.com/castwright/castwright/commit/ee2d2690baa4fd82168fcc4a93992b3582b96905))
+
+## [0.1.77](https://github.com/castwright/castwright/compare/v0.1.76...v0.1.77) (2026-12-16)
+
+
+### Bug Fixes
+
+* **engine:** set-stream-key says its secret can be an RTSP camera's credentials_ref too ([cb27b10](https://github.com/castwright/castwright/commit/cb27b1025a2651018c60dd73a153a7d38bce898d))
+
+## [0.1.76](https://github.com/castwright/castwright/compare/v0.1.75...v0.1.76) (2026-12-16)
+
+
+### Bug Fixes
+
+* **sources:** back off to 2 min when an audio input keeps failing the same way ([d2f1e0c](https://github.com/castwright/castwright/commit/d2f1e0c5fd6a7adb8ceb7036f058ead58cf61a56))
+
+## [0.1.75](https://github.com/castwright/castwright/compare/v0.1.74...v0.1.75) (2026-12-16)
+
+
+### Features
+
+* **engine:** per-scene switch rules with transitions kept separate ([a074809](https://github.com/castwright/castwright/commit/a074809cdd98b4f3474090ffa98e803699807e4d))
+* **engine:** per-scene switch rules with transitions kept separate ([b038830](https://github.com/castwright/castwright/commit/b03883087e6475ff109ec99a96a9cfae0ea8e11d))
+
+## [0.1.74](https://github.com/castwright/castwright/compare/v0.1.73...v0.1.74) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** one sign-in per go-live, checked against the stream key's channel ([41d2eca](https://github.com/castwright/castwright/commit/41d2eca974518a08099039ed5f2719fbf3b28558))
+
+## [0.1.73](https://github.com/castwright/castwright/compare/v0.1.72...v0.1.73) (2026-12-16)
+
+
+### Bug Fixes
+
+* **overlays:** the engine accepts the alert box's corner, margin, look and size options ([09709fa](https://github.com/castwright/castwright/commit/09709fa96d1d535b44d98428d3938004a3460db8))
+
+## [0.1.72](https://github.com/castwright/castwright/compare/v0.1.71...v0.1.72) (2026-12-16)
+
+
+### Features
+
+* **engine:** keep the treat menu and send it to the relay ([#442](https://github.com/castwright/castwright/issues/442)) ([ff9f4f4](https://github.com/castwright/castwright/commit/ff9f4f47fa73e72cdd0f0d649b73f08f77036be6))
+* **relay:** public treat menu page, set by the engine over its socket ([#442](https://github.com/castwright/castwright/issues/442)) ([6460dbe](https://github.com/castwright/castwright/commit/6460dbe5d9f6e8ffb00a19c22b5414f060562f6a))
+
+## [0.1.71](https://github.com/castwright/castwright/compare/v0.1.70...v0.1.71) (2026-12-16)
+
+
+### Features
+
+* **engine:** YouTube new subscribers as follow events for the alert box ([d60451e](https://github.com/castwright/castwright/commit/d60451e7a989c0d1bcbcd806139933d770ff7124))
+* **engine:** YouTube new subscribers as follow events for the alert box ([aad51a7](https://github.com/castwright/castwright/commit/aad51a7930c30d4b43b68e2c086aa119002983af))
+
+## [0.1.70](https://github.com/castwright/castwright/compare/v0.1.69...v0.1.70) (2026-12-16)
+
+
+### Features
+
+* **events:** purchase kind for StreamElements merch and store purchases ([b16fdad](https://github.com/castwright/castwright/commit/b16fdade3ff3d44e26bc3e3446448084994dccfa))
+
+### Bug Fixes
+
+* **engine:** cap glibc arenas and trim the heap so freed memory goes back to the OS ([10fffef](https://github.com/castwright/castwright/commit/10fffef56a678d60c07e5e5ec796f0956d39b1a3))
+
+## [0.1.69](https://github.com/castwright/castwright/compare/v0.1.68...v0.1.69) (2026-12-16)
+
+
+### Features
+
+* **overlays:** plain look, corner positions and size for the alert box ([bcade83](https://github.com/castwright/castwright/commit/bcade838c4d957494a85905b6203ce269fdd635d))
+
+
+### Bug Fixes
+
+* **overlays:** plain look scales its label and message with size ([e58602f](https://github.com/castwright/castwright/commit/e58602fdc0c744125160b0f7745bfc193839280c))
+
+## [0.1.68](https://github.com/castwright/castwright/compare/v0.1.67...v0.1.68) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** read streamList uncompressed and reopen it as soon as YouTube closes ([5710fd8](https://github.com/castwright/castwright/commit/5710fd836cc7d52e297228e2add222b6bfac9a0f))
+
+## [0.1.67](https://github.com/castwright/castwright/compare/v0.1.66...v0.1.67) (2026-12-16)
+
+
+### Features
+
+* **sources:** RTSP camera source for wired IP cameras ([a38b3d3](https://github.com/castwright/castwright/commit/a38b3d3564438e0b079f15020cffe324562b536e))
+* **sources:** RTSP camera source for wired IP cameras ([49158b3](https://github.com/castwright/castwright/commit/49158b3c51c5e12ec44c1046b640f80ce1317298))
+
+## [0.1.66](https://github.com/castwright/castwright/compare/v0.1.65...v0.1.66) (2026-12-16)
+
+
+### Features
+
+* **youtube:** set a created broadcast's latency, ultra-low by default ([5a154ea](https://github.com/castwright/castwright/commit/5a154eac80768c5ba78d7641f1423e06cae577f1))
+* **youtube:** set a created broadcast's latency, ultra-low by default ([bdf8788](https://github.com/castwright/castwright/commit/bdf8788afba49d0162700d9fc0ba3b263847914b))
+
+## [0.1.65](https://github.com/castwright/castwright/compare/v0.1.64...v0.1.65) (2026-12-16)
+
+
+### Features
+
+* **youtube:** push YouTube chat to plugins from the engine's streamList ([5ee679f](https://github.com/castwright/castwright/commit/5ee679f2d733db9e560c013d825daeafaf32b937))
+
+## [0.1.64](https://github.com/castwright/castwright/compare/v0.1.63...v0.1.64) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** renew the access token before it lapses and once after a refusal ([03de04e](https://github.com/castwright/castwright/commit/03de04e288fadb24f557d56c7aa37e82f7b0911c))
+* **youtube:** renew the access token before it lapses and once after a refusal ([b4a1482](https://github.com/castwright/castwright/commit/b4a14823d1b4238a7ada7904aadc8aed400b96d4))
+
+## [0.1.63](https://github.com/castwright/castwright/compare/v0.1.62...v0.1.63) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** bind the broadcast before the YouTube push starts so auto-start fires ([29df52d](https://github.com/castwright/castwright/commit/29df52d251d632634e38117779f0e385a81529f8))
+* **youtube:** bind the broadcast before the YouTube push starts so auto-start fires ([0b64f08](https://github.com/castwright/castwright/commit/0b64f08c6cd289240825f5033d020522f1f8355c))
+
+## [0.1.62](https://github.com/castwright/castwright/compare/v0.1.61...v0.1.62) (2026-12-16)
+
+
+### Features
+
+* **stats:** report the engine's heap in use and held free ([3871efb](https://github.com/castwright/castwright/commit/3871efbf3879f6f618d0f41132a616721f4abfbb))
+* **stats:** report the engine's heap in use and held free ([320d8cf](https://github.com/castwright/castwright/commit/320d8cfbeec4d12ed27d93fbec29b49e71efca98))
+
+
+### Bug Fixes
+
+* **stats:** allow the one unsafe mallinfo2 call ([556e295](https://github.com/castwright/castwright/commit/556e29596e221faa7dd53c2143391f39621c14f4))
+* **stats:** record libc in the engine's lock entry ([67bb60a](https://github.com/castwright/castwright/commit/67bb60a5579ee7dea46dea7756a0e62508a9177b))
+
+## [0.1.61](https://github.com/castwright/castwright/compare/v0.1.60...v0.1.61) (2026-12-15)
+
+
+### Bug Fixes
+
+* **youtube:** read the bound stream once more when auto-start wins, skip broadcasts on other keys ([67be179](https://github.com/castwright/castwright/commit/67be179de5aa9941d04a7cb2ca939287ce777ed0))
+* **youtube:** read the bound stream once more when auto-start wins, skip broadcasts on other keys ([3a3c4da](https://github.com/castwright/castwright/commit/3a3c4da37a6b063edfc103f900ff0e7d232be3fc))
+
+## [0.1.60](https://github.com/castwright/castwright/compare/v0.1.59...v0.1.60) (2026-12-15)
+
+
+### Features
+
+* **api:** live.youtube-retry puts a waiting YouTube broadcast on air now ([c159b0d](https://github.com/castwright/castwright/commit/c159b0dc4ee981c59e8e8cd3b5d2af4300db3773))
+
+## [0.1.59](https://github.com/castwright/castwright/compare/v0.1.58...v0.1.59) (2026-12-15)
+
+
+### Bug Fixes
+
+* **youtube:** keep putting the broadcast on air while live and say why it isn't ([ddd909c](https://github.com/castwright/castwright/commit/ddd909c9f88126d41450732abee5ac37224ccb20))
+* **youtube:** keep putting the broadcast on air while live and say why it isn't ([260f6ef](https://github.com/castwright/castwright/commit/260f6ef2ea673e36763b032cb541f7de478c1e72))
+
+## [0.1.58](https://github.com/castwright/castwright/compare/v0.1.57...v0.1.58) (2026-12-15)
+
+
+### Bug Fixes
+
+* **engine:** say an SRT camera needs a power cycle when it connects but never sends video ([9409c35](https://github.com/castwright/castwright/commit/9409c3571ad3fa4112491bb7403c37aee85f9379))
+* **engine:** say an SRT camera needs a power cycle when it connects but never sends video ([02f3424](https://github.com/castwright/castwright/commit/02f342455e30be410e3dbe9c5546e83c3c91dfcd))
+
+## [0.1.57](https://github.com/castwright/castwright/compare/v0.1.56...v0.1.57) (2026-12-14)
+
+
+### Features
+
+* **packaging:** ship RNNoise (gst-plugins-rs audiofx) in the engine .deb ([069c10d](https://github.com/castwright/castwright/commit/069c10d9dc4cff9a60a58f1baf0abc03441e5f4d))
+* **packaging:** ship RNNoise (gst-plugins-rs audiofx) in the engine .deb ([0d9bb59](https://github.com/castwright/castwright/commit/0d9bb5978641307e7b650f1adf5685629a92b336))
+
+## [0.1.56](https://github.com/castwright/castwright/compare/v0.1.55...v0.1.56) (2026-12-13)
+
+
+### Bug Fixes
+
+* **media:** a bus joining a running mix starts at its first buffer ([e858e3f](https://github.com/castwright/castwright/commit/e858e3fa759f986c20c2cc61c8e78f001ebd1596))
+* **media:** a bus joining a running mix starts at its first buffer, with headroom for its sends ([73d3eaa](https://github.com/castwright/castwright/commit/73d3eaa59c032e5b818efb8ba5ccd7f321690a84))
+
 ## [0.1.55](https://github.com/castwright/castwright/compare/v0.1.54...v0.1.55) (2026-12-13)
 
 

@@ -7,7 +7,9 @@
 //! event, `status` or the log. Nothing here talks to Google or touches the keyring: sign-ins
 //! are kept in the test's own store.
 
-use std::io::{Read, Write};
+mod common;
+
+use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -136,33 +138,7 @@ fn fake(world: Shared) -> Endpoints {
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            let head_end = loop {
-                if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break i + 4;
-                }
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break req.len(),
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            };
-            let head = String::from_utf8_lossy(&req[..head_end]).to_string();
-            let len = head
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                })
-                .unwrap_or(0);
-            while req.len() < head_end + len {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
-            let body = String::from_utf8_lossy(&req[head_end..]).to_string();
+            let (head, body) = common::read_request(&mut c);
             let mut first = head.lines().next().unwrap_or_default().split(' ');
             let (method, path) = (
                 first.next().unwrap_or_default().to_string(),
@@ -174,10 +150,12 @@ fn fake(world: Shared) -> Endpoints {
                 answer(&mut w, &method, &path, &head.to_ascii_lowercase(), &body)
             };
             let out = out.to_string();
-            let _ = write!(
-                c,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                out.len()
+            common::respond(
+                &mut c,
+                &format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                ),
             );
         }
     });
@@ -245,13 +223,15 @@ async fn serve(mode: Mode, client: Option<Client>) -> Server {
     let endpoints = fake(world.clone());
     let kept: Arc<Mutex<Option<Credentials>>> = Arc::default();
     let platforms = {
-        let (ep, kept_c, kept_s) = (endpoints.clone(), kept.clone(), kept.clone());
+        let (ep, kept_c, kept_s, kept_i) =
+            (endpoints.clone(), kept.clone(), kept.clone(), kept.clone());
         Arc::new(Platforms::new(None).with_youtube(YouTubeSource {
             connect: Arc::new(move || {
                 let creds = kept_c.lock().unwrap().clone().ok_or("not signed in")?;
                 youtube::Api::connect_with(&ep, &creds)
             }),
             stored: Arc::new(move || kept_s.lock().unwrap().is_some()),
+            identity: Arc::new(move || kept_i.lock().unwrap().as_ref().map(|c| c.identity())),
         }))
     };
     let accounts = {

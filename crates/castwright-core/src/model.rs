@@ -202,6 +202,28 @@ pub enum SourceKind {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         controls: BTreeMap<String, i64>,
     },
+    /// An RTSP camera (castwright/castwright#540): most wired IP cameras — security-style
+    /// domes and bullets — offer only RTSP, with H.264 or H.265 over RTP. Video only, as for
+    /// `srt`. Offline after `stall_timeout_s` without frames.
+    Rtsp {
+        /// `rtsp://host:554/path`, with no login in it: that goes in `credentials_ref`.
+        uri: String,
+        /// Where the camera's login lives, `user:password` under a `keyring:…` or `env:…`
+        /// reference, like a stream key. None for a camera without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials_ref: Option<String>,
+        /// RTP over the RTSP connection (`tcp`, the default) or over UDP.
+        #[serde(default)]
+        transport: RtspTransport,
+        /// The jitter buffer, in milliseconds.
+        #[serde(default = "default_rtsp_latency_ms")]
+        latency_ms: u32,
+        /// What the camera sends: `auto` reads it from the camera's stream description.
+        #[serde(default)]
+        codec: RtspCodec,
+        #[serde(default = "default_stall_timeout_s")]
+        stall_timeout_s: u32,
+    },
     /// A media file (video and/or audio).
     Media {
         path: PathBuf,
@@ -424,6 +446,68 @@ pub enum CameraKind {
     Mevo,
 }
 
+/// How an RTSP camera's RTP reaches Castwright.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RtspTransport {
+    /// Interleaved in the RTSP connection: nothing lost on a LAN, no UDP ports to open.
+    #[default]
+    Tcp,
+    Udp,
+}
+
+/// What an RTSP camera sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RtspCodec {
+    /// Whatever the camera's stream description says: H.264 or H.265.
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+/// Why an `rtsp` source's settings won't work, if they won't. Never quotes the `uri`: one
+/// with a login in it would put the password in a log.
+pub fn rtsp_problem(uri: &str, credentials_ref: Option<&str>) -> Option<String> {
+    let rest = uri
+        .strip_prefix("rtsp://")
+        .or_else(|| uri.strip_prefix("rtsps://"));
+    let Some(rest) = rest else {
+        return Some("its uri isn't an rtsp:// or rtsps:// address".into());
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Some(
+            "its uri has a login in it: take the user and password out of the uri and store \
+             them with `castwright-engine set-stream-key <name>` as user:password, then set \
+             credentials_ref = \"keyring:castwright/<name>\""
+                .into(),
+        );
+    }
+    if authority.is_empty() {
+        return Some("its uri has no host".into());
+    }
+    if let Some(r) = credentials_ref
+        && !(r.strip_prefix("keyring:").is_some_and(|k| k.contains('/'))
+            || r.strip_prefix("env:").is_some_and(|v| !v.is_empty()))
+    {
+        return Some(format!(
+            "its credentials_ref `{r}` isn't a keyring:<service>/<account> or env:<VAR> reference"
+        ));
+    }
+    None
+}
+
+/// The user and password in a camera login as stored: `user:password`. The error never
+/// quotes what's stored.
+pub fn split_login(login: &str) -> Result<(String, String), String> {
+    match login.trim_end_matches(['\r', '\n']).split_once(':') {
+        Some((user, password)) if !user.is_empty() => Ok((user.into(), password.into())),
+        _ => Err("the stored login isn't user:password".into()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum V4l2Format {
@@ -450,6 +534,12 @@ fn default_srt_codec() -> Codec {
 }
 fn default_srt_latency_ms() -> u32 {
     300
+}
+/// A low jitter buffer: a wired camera on a LAN needs little.
+pub const DEFAULT_RTSP_LATENCY_MS: u32 = 150;
+
+fn default_rtsp_latency_ms() -> u32 {
+    DEFAULT_RTSP_LATENCY_MS
 }
 /// Seconds without a frame before a source counts as offline. Detection adds up to one
 /// supervisor tick, and the target is offline within 3 s of a source dying, so this stays
@@ -504,6 +594,12 @@ pub struct Scene {
     /// The rig profiles this belongs to. Empty: every profile (shared).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Id>,
+    /// How switching *into* this scene looks, over the show's ([`crate::switch_rules`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<crate::switch_rules::TransitionSpec>,
+    /// Rules that switch program away from this scene by themselves, tried in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switch: Vec<crate::switch_rules::SwitchRule>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -954,7 +1050,7 @@ pub struct Output {
 /// `[output.youtube]` on an RTMP destination: before going live, Castwright makes sure a
 /// YouTube broadcast is bound to the destination's stream key — the next scheduled one, or a
 /// new one from these settings — and puts it on air. YouTube shows nothing for a key with no
-/// broadcast waiting.
+/// broadcast waiting. See `docs/youtube-output.md`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct YouTubeBroadcast {
     /// Title for a broadcast Castwright creates. Default: the latest broadcast's title.
@@ -966,6 +1062,57 @@ pub struct YouTubeBroadcast {
     /// `public`, `unlisted` or `private`. Default: the latest broadcast's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy: Option<String>,
+    /// How far behind live viewers watch a broadcast Castwright creates: `normal`, `low` or
+    /// `ultra-low` (castwright/castwright#536). Default `ultra-low`. A scheduled or reused
+    /// broadcast keeps the latency it was made with. Read it through [`Self::latency`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<String>,
+}
+
+impl YouTubeBroadcast {
+    /// The latency for a broadcast Castwright creates: the default when unset (or not one of
+    /// the names, which validation reports).
+    pub fn latency(&self) -> YouTubeLatency {
+        self.latency
+            .as_deref()
+            .and_then(YouTubeLatency::parse)
+            .unwrap_or_default()
+    }
+}
+
+/// YouTube's `latencyPreference` for a broadcast. Ultra-low plays ~2–5 s behind live but
+/// tops out at 1080p and has no captions; low is ~5–10 s with no 4K; normal is 15–30 s and
+/// supports everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum YouTubeLatency {
+    Normal,
+    Low,
+    #[default]
+    UltraLow,
+}
+
+impl YouTubeLatency {
+    /// The names `[output.youtube] latency` takes.
+    pub const NAMES: [&'static str; 3] = ["normal", "low", "ultra-low"];
+
+    /// From the config's name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "normal" => Some(Self::Normal),
+            "low" => Some(Self::Low),
+            "ultra-low" => Some(Self::UltraLow),
+            _ => None,
+        }
+    }
+
+    /// YouTube's name for it, as `contentDetails.latencyPreference` takes it.
+    pub fn api_value(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Low => "low",
+            Self::UltraLow => "ultraLow",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -993,6 +1140,10 @@ impl From<RawOutput> for Output {
             &r.kind,
             &["id", "name", "encoder", "enabled", "youtube", "profiles"],
         );
+        // An unset `bandwidth_test` isn't written back, so it isn't among the kind's keys.
+        if matches!(r.kind, OutputKind::Rtmp { .. }) {
+            extra.remove("bandwidth_test");
+        }
         Self {
             id: r.id,
             name: r.name,
@@ -1011,9 +1162,42 @@ impl From<RawOutput> for Output {
 pub enum OutputKind {
     /// RTMP(S) to a platform. The stream key is a reference into the system keyring, never
     /// the key itself.
-    Rtmp { url: String, stream_key_ref: String },
+    Rtmp {
+        url: String,
+        stream_key_ref: String,
+        /// Twitch's bandwidth test (castwright/castwright#499): connect with
+        /// `?bandwidthtest=true` after the key, so Twitch takes the whole push through ingest
+        /// but never puts the channel on air — no follower notifications, no go-live post.
+        /// For soaks and ingest checks. Twitch only; another platform would refuse the key.
+        #[serde(default, skip_serializing_if = "is_false")]
+        bandwidth_test: bool,
+    },
     /// A local recording.
     Recording { dir: PathBuf },
+}
+
+impl OutputKind {
+    /// Whether this is an RTMP destination in Twitch's bandwidth-test mode.
+    pub fn bandwidth_test(&self) -> bool {
+        matches!(
+            self,
+            Self::Rtmp {
+                bandwidth_test: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Where an RTMP destination pushes: `{url}/{key}`, with Twitch's `?bandwidthtest=true` after
+/// the key in bandwidth-test mode. The result holds the stream key: never log or show it.
+pub fn rtmp_location(url: &str, key: &str, bandwidth_test: bool) -> String {
+    let mut location = format!("{}/{}", url.trim_end_matches('/'), key);
+    if bandwidth_test {
+        location.push(if key.contains('?') { '&' } else { '?' });
+        location.push_str("bandwidthtest=true");
+    }
+    location
 }
 
 #[cfg(test)]
@@ -1024,6 +1208,47 @@ mod tests {
         toml::from_str(&format!(
             "id = \"intro\"\nname = \"Intro\"\nkind = \"browser\"\nurl = \"file:///intro.html\"\nwidth = 1920\nheight = 1080\n{extra}"
         ))
+    }
+
+    fn rtmp_output(extra: &str) -> Output {
+        toml::from_str(&format!(
+            "id = \"twitch\"\nname = \"Twitch\"\nencoder = \"x\"\nkind = \"rtmp\"\nurl = \"rtmp://live.twitch.tv/app/\"\nstream_key_ref = \"keyring:castwright/twitch\"\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_rtmp_location_is_the_url_and_key_with_the_bandwidth_test_after_the_key() {
+        let url = "rtmp://live.twitch.tv/app/";
+        assert_eq!(
+            rtmp_location(url, "live_fake_KEY", false),
+            "rtmp://live.twitch.tv/app/live_fake_KEY"
+        );
+        assert_eq!(
+            rtmp_location(url, "live_fake_KEY", true),
+            "rtmp://live.twitch.tv/app/live_fake_KEY?bandwidthtest=true"
+        );
+        // A key that already carries a query gets the test added to it.
+        assert_eq!(
+            rtmp_location(url, "live_fake_KEY?x=1", true),
+            "rtmp://live.twitch.tv/app/live_fake_KEY?x=1&bandwidthtest=true"
+        );
+    }
+
+    #[test]
+    fn the_bandwidth_test_is_off_unless_an_rtmp_output_asks_and_isnt_written_back_off() {
+        let o = rtmp_output("");
+        assert!(!o.kind.bandwidth_test());
+        assert!(o.extra.is_empty());
+        assert!(!toml::to_string(&o).unwrap().contains("bandwidth_test"));
+        let o = rtmp_output("bandwidth_test = false");
+        assert!(!o.kind.bandwidth_test());
+        assert!(o.extra.is_empty(), "the kind's key, not an unknown one");
+        let o = rtmp_output("bandwidth_test = true");
+        assert!(o.kind.bandwidth_test());
+        assert!(o.extra.is_empty());
+        let back: Output = toml::from_str(&toml::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
     }
 
     fn paint(s: &Source) -> BrowserPaint {

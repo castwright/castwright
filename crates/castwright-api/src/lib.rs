@@ -30,6 +30,7 @@ pub mod stats;
 mod stream_events;
 mod stream_type;
 mod tokens;
+pub mod treats;
 pub mod ws;
 
 use std::sync::Arc;
@@ -67,6 +68,18 @@ pub enum Transition {
     Fade { duration_ms: u32 },
 }
 
+impl From<castwright_core::switch_rules::TransitionSpec> for Transition {
+    fn from(t: castwright_core::switch_rules::TransitionSpec) -> Self {
+        use castwright_core::switch_rules::{MAX_TRANSITION_MS, TransitionSpec};
+        match t {
+            TransitionSpec::Cut => Self::Cut,
+            TransitionSpec::Fade { ms } => Self::Fade {
+                duration_ms: ms.min(MAX_TRANSITION_MS),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchError {
     UnknownScene(String),
@@ -96,6 +109,12 @@ pub trait Live: Send + Sync {
     /// Check what going live needs (§2.17). Blocks: it opens sockets and asks the keyring.
     fn preflight(&self) -> castwright_core::preflight::Report {
         castwright_core::preflight::Report::default()
+    }
+    /// Try again now to put the YouTube broadcasts on air (`live.youtube-retry`, #512): for
+    /// when YouTube has the video but the broadcast is still on its waiting screen. Says what
+    /// it did per destination. Blocks briefly.
+    fn retry_youtube(&self) -> Result<serde_json::Value, String> {
+        Err("there's no YouTube broadcast to retry".into())
     }
 }
 
@@ -397,15 +416,14 @@ pub struct DuckChange {
 #[derive(Debug, Deserialize)]
 pub(crate) struct SwitchRequest {
     scene: String,
-    #[serde(default = "cut")]
-    transition: TransitionKind,
+    /// Absent: the target scene's transition, else the show's `[transition]`, else a cut
+    /// ([`castwright_core::switch_rules::transition_to`]).
+    #[serde(default)]
+    transition: Option<TransitionKind>,
     #[serde(default = "default_fade_ms")]
     duration_ms: u32,
 }
 
-fn cut() -> TransitionKind {
-    TransitionKind::Cut
-}
 fn default_fade_ms() -> u32 {
     300
 }
@@ -527,6 +545,8 @@ pub(crate) struct AppState {
     polls: polls::SharedPolls,
     /// Opens and closes polls on the platforms, once the engine hands it over.
     poll_platforms: polls::SharedPollPlatforms,
+    /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
+    treats: Option<treats::TreatMenu>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -690,6 +710,18 @@ impl AppState {
         (self.status)()
     }
 
+    /// How a switch to `scene` looks when the request doesn't say: the scene's, the show's,
+    /// else a cut. Without an editable config, a cut.
+    fn default_transition(&self, scene: &str) -> Transition {
+        self.editor.as_ref().map_or(Transition::Cut, |e| {
+            Transition::from(castwright_core::switch_rules::transition_to(
+                &e.config(),
+                scene,
+                None,
+            ))
+        })
+    }
+
     fn get_program(&self) -> Reply {
         let p = self
             .program
@@ -704,10 +736,11 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no program running"))?;
         let transition = match req.transition {
-            TransitionKind::Cut => Transition::Cut,
-            TransitionKind::Fade => Transition::Fade {
+            Some(TransitionKind::Cut) => Transition::Cut,
+            Some(TransitionKind::Fade) => Transition::Fade {
                 duration_ms: req.duration_ms.min(10_000),
             },
+            None => self.default_transition(&req.scene),
         };
         p.switch(&req.scene, transition).map_err(|e| match e {
             SwitchError::UnknownScene(name) => ApiError::not_found(format!("no scene `{name}`")),
@@ -870,6 +903,24 @@ impl AppState {
             .await
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(preflight_json(&report))
+    }
+
+    /// Try again to put the YouTube broadcasts on air. A refusal (not live, no YouTube
+    /// destination) is a 409. Announces `live` with what's changed.
+    async fn retry_youtube(&self) -> Reply {
+        let l = self
+            .live
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let (r, now) = tokio::task::spawn_blocking(move || {
+            let r = l.retry_youtube();
+            (r, live_json(l.as_ref()))
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let r = r.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.emit("live", now);
+        Ok(r)
     }
 
     /// What the platforms say the stream is called. Asks them, so it blocks.
@@ -1540,12 +1591,19 @@ impl Api {
                 device_controls: Arc::default(),
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
+                treats: None,
             },
         }
     }
 
     /// Keeps extra tokens ([`tokens`]) in `path` (ids, scopes and hashes, mode 0600), reading
     /// the ones already there. Without it they live in memory and are gone at the next start.
+    /// Keeps the treat menu ([`treats`]) the booth edits and castwright-relay serves.
+    pub fn with_treat_menu(mut self, menu: treats::TreatMenu) -> Self {
+        self.state.treats = Some(menu);
+        self
+    }
+
     pub fn with_tokens_file(mut self, path: std::path::PathBuf) -> Self {
         self.state.tokens = Arc::new(tokens::TokenStore::open(Some(path)));
         self
@@ -1630,21 +1688,67 @@ impl Api {
         self.state.poll_update(u);
     }
 
+    /// The engine's YouTube chat feed (#529), to `chat:feed:youtube` connections: chat
+    /// messages and removals as the live chat reader gets them, and the reader's state. Names
+    /// other than the four `chat.youtube.*` events are dropped.
+    pub fn youtube_chat_feed(&self, event: &str, data: serde_json::Value) {
+        match event {
+            "chat.youtube.message" => self.state.emit("chat.youtube.message", data),
+            "chat.youtube.delete" => self.state.emit("chat.youtube.delete", data),
+            "chat.youtube.delete-user" => self.state.emit("chat.youtube.delete-user", data),
+            "chat.youtube.feed" => self.state.emit("chat.youtube.feed", data),
+            _ => {}
+        }
+    }
+
     /// The scene on program, if there's a program.
     pub fn program_scene(&self) -> Option<String> {
         self.state.program.as_ref().map(|p| p.current())
     }
 
-    /// Cuts program to `scene` the way `SetCurrentProgramScene` and `POST /program/scene`
-    /// do, announcing `program.scene`.
+    /// Switches program to `scene` the way `SetCurrentProgramScene` and `POST /program/scene`
+    /// do, with the scene's or the show's transition, announcing `program.scene`.
     pub fn switch_program(&self, scene: &str) -> Result<(), ApiError> {
         self.state
             .switch(SwitchRequest {
                 scene: scene.to_string(),
-                transition: TransitionKind::Cut,
+                transition: None,
                 duration_ms: 0,
             })
             .map(|_| ())
+    }
+
+    /// Switches program to `scene` with `transition`, announcing `program.scene`: what switch
+    /// rules use ([`castwright_core::switch_rules`]).
+    pub fn switch_program_with(
+        &self,
+        scene: &str,
+        transition: castwright_core::switch_rules::TransitionSpec,
+    ) -> Result<(), ApiError> {
+        use castwright_core::switch_rules::TransitionSpec;
+        let (kind, duration_ms) = match transition {
+            TransitionSpec::Cut => (TransitionKind::Cut, 0),
+            TransitionSpec::Fade { ms } => (TransitionKind::Fade, ms),
+        };
+        self.state
+            .switch(SwitchRequest {
+                scene: scene.to_string(),
+                transition: Some(kind),
+                duration_ms,
+            })
+            .map(|_| ())
+    }
+
+    /// The config as it stands, when this engine has an editable one.
+    pub fn config(&self) -> Option<castwright_core::Config> {
+        self.state.editor.as_ref().map(|e| e.config())
+    }
+
+    /// A unit's state in `/status` (`live`, `down`, …), if it's there.
+    pub fn unit_state(&self, id: &str) -> Option<String> {
+        (self.state.status)()["units"][id]["state"]
+            .as_str()
+            .map(str::to_string)
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.
@@ -1805,6 +1909,10 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/live/preflight",
             get(|State(s): State<AppState>| async move { s.preflight().await.map(Json) }),
+        )
+        .route(
+            "/live/youtube/retry",
+            post(|State(s): State<AppState>| async move { s.retry_youtube().await.map(Json) }),
         )
         .route(
             "/stream-info",
@@ -2027,6 +2135,7 @@ fn native_router(state: AppState) -> Router {
         .merge(goals::routes())
         .merge(polls::routes())
         .merge(credits::routes())
+        .merge(treats::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())
         .merge(tokens::routes())
@@ -2263,6 +2372,100 @@ mod tests {
             Some(Transition::Cut),
             "cut by default"
         );
+    }
+
+    struct ReadOnlyEditor(castwright_core::Config);
+    impl Editor for ReadOnlyEditor {
+        fn state(&self) -> EditState {
+            EditState {
+                seq: 0,
+                can_undo: false,
+                can_redo: false,
+            }
+        }
+        fn config(&self) -> castwright_core::Config {
+            self.0.clone()
+        }
+        fn apply(
+            &self,
+            _: castwright_core::edit::Op,
+        ) -> Result<castwright_core::edit::Change, String> {
+            Err("read-only".into())
+        }
+        fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+            Err("read-only".into())
+        }
+        fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+            Err("read-only".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_without_a_transition_takes_the_scenes_then_the_shows() {
+        let config = castwright_core::Config::from_toml(
+            r#"schema_version = 1
+[transition]
+type = "fade"
+ms = 250
+[[scene]]
+id = "scope"
+name = "Scope"
+transition = { type = "cut" }
+[[scene]]
+id = "overhead"
+name = "Overhead"
+"#,
+        )
+        .unwrap();
+        let prog = Arc::new(FakeProgram {
+            current: Mutex::new("scope".into()),
+            ..Default::default()
+        });
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    program: Some(prog.clone()),
+                    editor: Some(Arc::new(ReadOnlyEditor(config.clone()))),
+                    ..Default::default()
+                },
+            )
+        };
+        let last = || *prog.last.lock().unwrap();
+        call(
+            app(),
+            post("/program/scene", serde_json::json!({"scene": "overhead"})),
+        )
+        .await;
+        assert_eq!(
+            last(),
+            Some(Transition::Fade { duration_ms: 250 }),
+            "the show's"
+        );
+        call(
+            app(),
+            post("/program/scene", serde_json::json!({"scene": "scope"})),
+        )
+        .await;
+        assert_eq!(last(), Some(Transition::Cut), "the scene's own");
+        call(
+            app(),
+            post(
+                "/program/scene",
+                serde_json::json!({"scene": "overhead", "transition": "cut"}),
+            ),
+        )
+        .await;
+        assert_eq!(last(), Some(Transition::Cut), "a transition asked for wins");
+        let (code, json) = call(
+            app(),
+            Request::get("/auto-switch/kinds")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["kinds"][0]["when"], "arm-in");
     }
 
     #[tokio::test]
@@ -2721,6 +2924,45 @@ mod tests {
         fn details(&self) -> serde_json::Value {
             serde_json::json!({"youtube": [{"output": "youtube", "state": "waiting"}]})
         }
+        fn retry_youtube(&self) -> Result<serde_json::Value, String> {
+            if !self.0.lock().unwrap().0 {
+                return Err("not live".into());
+            }
+            Ok(
+                serde_json::json!({"youtube": [{"output": "youtube", "result": "asked YouTube again"}]}),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_retry_needs_a_live_broadcast() {
+        let live = Arc::new(BroadcastLive(Mutex::new((false, None))));
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    live: Some(live.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (code, json) = call(app(), post("/live/youtube/retry", serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(json["error"], "not live");
+        call(app(), post("/live", serde_json::json!({"live": true}))).await;
+        let (code, json) = call(app(), post("/live/youtube/retry", serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::OK, "{json}");
+        assert_eq!(json["youtube"][0]["result"], "asked YouTube again");
+        // Without a YouTube destination at all: the default refuses.
+        let plain = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                live: Some(Arc::new(FakeLive(Mutex::new(None), true))),
+                ..Default::default()
+            },
+        );
+        let (code, _) = call(plain, post("/live/youtube/retry", serde_json::json!({}))).await;
+        assert_eq!(code, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

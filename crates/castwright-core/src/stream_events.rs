@@ -126,6 +126,9 @@ pub enum Kind {
     HypeTrain,
     Charity,
     Donation,
+    /// Someone bought something: merch or a store item, from StreamElements (#546). Not a tip,
+    /// so it adds to no tip total or goal.
+    Purchase,
 }
 
 impl Kind {
@@ -335,7 +338,10 @@ impl StreamEvent {
         let fits = match (&self.amount, self.kind) {
             (None, _) => true,
             (Some(Amount::Bits { .. }), Cheer) => true,
-            (Some(Amount::Money { .. }), SuperChat | SuperSticker | Donation | Charity) => true,
+            (
+                Some(Amount::Money { .. }),
+                SuperChat | SuperSticker | Donation | Charity | Purchase,
+            ) => true,
             (
                 Some(Amount::Subs { count, .. }),
                 Sub | Resub | Gift | Member | MemberMilestone | MemberGift,
@@ -536,6 +542,10 @@ impl Totals {
 
     fn add(&mut self, e: &StreamEvent) {
         *self.counts.entry(e.kind).or_default() += 1;
+        // A purchase is counted, but it's not support money: no money total (#546).
+        if e.kind == Kind::Purchase {
+            return;
+        }
         if let Some(cents) = e.usd_cents {
             self.usd_cents += cents;
         }
@@ -2163,6 +2173,22 @@ mod tests {
         // Nor does it earn a name in the credits.
         let credits = serde_json::to_string(&s.credits()).unwrap();
         assert_eq!(credits.matches("Alex").count(), 1, "{credits}");
+    }
+
+    #[test]
+    fn a_purchase_is_counted_but_adds_no_money() {
+        let d = TempDir::new();
+        let mut s = live(&d);
+        let mut p = ev(Platform::External, Kind::Purchase, "p1", user("Buyer"));
+        p.amount = Some(Amount::Money {
+            micros: 35_000_000,
+            currency: "USD".into(),
+        });
+        p.usd_cents = Some(3500);
+        rec(&mut s, p);
+        let t = &s.session().unwrap().totals;
+        assert_eq!(t.counts.get(&Kind::Purchase), Some(&1));
+        assert_eq!((t.usd_cents, t.money.get("USD")), (0, None));
     }
 
     #[test]

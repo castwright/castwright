@@ -9,6 +9,7 @@
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
+//! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, polls, credits; overlay pages and the active theme's stylesheet |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
@@ -22,7 +23,7 @@
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, the treat menu, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -49,6 +50,7 @@ pub(crate) const DATA_WRITE_OWN: &str = "data:write:own";
 pub(crate) const EVENTS_READ: &str = "events:read";
 pub(crate) const CHAT_PUBLISH: &str = "chat:publish";
 pub(crate) const CHAT_READ: &str = "chat:read";
+pub(crate) const CHAT_FEED_YOUTUBE: &str = "chat:feed:youtube";
 const SCENES_SWITCH: &str = "scenes:switch";
 const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
@@ -68,6 +70,7 @@ pub const SCOPES: &[&str] = &[
     DATA_WRITE_OWN,
     CHAT_PUBLISH,
     CHAT_READ,
+    CHAT_FEED_YOUTUBE,
     EVENTS_READ,
     ACTIONS_PROVIDE,
     ACTIONS_INVOKE,
@@ -117,6 +120,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
+    ("POST", "/live/youtube/retry", LIVE),
     ("GET", "/stream-info", STATE_READ),
     ("POST", "/stream-info", STREAM_INFO_WRITE),
     ("POST", "/record", RECORD),
@@ -169,6 +173,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/polls/end", ADMIN),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
+    ("GET", "/treats/menu", ADMIN),
+    ("POST", "/treats/menu", ADMIN),
     ("GET", "/import/obs/collections", ADMIN),
     ("POST", "/import/obs/preview", ADMIN),
     ("POST", "/import/obs/apply", ADMIN),
@@ -189,6 +195,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/providers", ADMIN),
     ("POST", "/providers", ADMIN),
     ("GET", "/auto-switch", STATE_READ),
+    ("GET", "/auto-switch/kinds", STATE_READ),
     ("POST", "/auto-switch/calibrate", ADMIN),
     ("POST", "/auto-switch/forget", ADMIN),
     ("GET", "/sources/{id}/controls", STATE_READ),
@@ -207,6 +214,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("live.get", STATE_READ),
     ("live.set", LIVE),
     ("live.preflight", LIVE),
+    ("live.youtube-retry", LIVE),
     ("stream-info.get", STATE_READ),
     ("stream-info.set", STREAM_INFO_WRITE),
     ("accounts.sign-in", ADMIN),
@@ -254,6 +262,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.end", ADMIN),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
+    ("treats.menu.get", ADMIN),
+    ("treats.menu.set", ADMIN),
     ("import.obs.collections", ADMIN),
     ("import.obs.preview", ADMIN),
     ("import.obs.apply", ADMIN),
@@ -304,6 +314,10 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
+        "chat.youtube.message"
+        | "chat.youtube.delete"
+        | "chat.youtube.delete-user"
+        | "chat.youtube.feed" => Some(CHAT_FEED_YOUTUBE),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
         "data.changed" => Some(DATA_READ),
         _ => None,
@@ -353,6 +367,7 @@ mod tests {
             include_str!("goals.rs"),
             include_str!("polls.rs"),
             include_str!("credits.rs"),
+            include_str!("treats.rs"),
             include_str!("import_obs.rs"),
             include_str!("scene_still.rs"),
             include_str!("tokens.rs"),
@@ -561,6 +576,7 @@ mod tests {
             include_str!("lib.rs"),
             include_str!("alerts.rs"),
             include_str!("credits.rs"),
+            include_str!("treats.rs"),
             include_str!("goals.rs"),
             include_str!("import_obs.rs"),
             include_str!("overlay_token.rs"),
@@ -600,6 +616,7 @@ mod tests {
         "providers",
         "scene.item",
         "tokens",
+        "treats.menu",
     ];
 
     #[test]

@@ -4,6 +4,11 @@ Ko-fi, Buy Me a Coffee and Patreon only talk webhooks: they post each tip or ple
 never listens on the internet, so a small relay sits in between. The site posts to the relay,
 the relay holds the tip on disk, and the engine connects out to the relay and picks it up.
 
+**Tips are recorded only while you're live, but none are lost to being off air.** The engine
+doesn't ack a tip it can't record yet; it asks again every 30 seconds, and the relay keeps it on
+disk for up to 24 hours. So a tip from overnight lands on the hit list when the show starts, if
+that's within a day. Older than that, the relay drops it.
+
 Tips become stream events like StreamElements tips do: `platform: external`, with the name,
 amount, currency and message. The message stays off air unless an overlay opts in, like every
 other viewer message.
@@ -68,6 +73,28 @@ A new patron pops up like a sub: alert box, hit list, credits.
   doesn't carry the campaign, the pledge still shows with its tier but doesn't count toward
   the dollar total.
 
+## The treat menu (#442)
+
+Viewers can send Aaron food by buying a delivery-app e-gift card and mailing it to the treats
+inbox (#470). The relay serves the public page that says what's on the menu, which app's card
+to buy and where to send it. **No payment goes through the relay or this page.**
+
+- `GET /treats` is the page. `GET /treats/img/{id}` serves an item's picture.
+- The menu comes only from the engine, over its socket, which gets it from the booth's menu
+  editor (booth#93) through `POST /treats/menu` or `treats.menu.set` (admin only; the engine
+  keeps it in `treats-menu.json` beside its tokens). The engine sends it on every new socket and
+  after every change: `{"type":"menu","menu":{…}}`. The relay answers `{"type":"menu_saved"}`
+  or `{"type":"menu_refused","why":…}`, and keeps it in `menu.json` next to the queue.
+- A menu has a title, the inbox address, a gift card link per app (DoorDash, Uber Eats or
+  Grubhub, `https` only), and up to 60 items: app, restaurant, name, a rough price with
+  delivery, and an optional PNG, JPEG or WebP picture up to 512 KiB.
+- The page says up front that a treat that can't be ordered stays as credit and counts as a
+  tip. It never shows the delivery address, the account or a balance; the menu has no field
+  for them.
+- The page is locked down: a strict Content Security Policy (no scripts, no forms, no outside
+  pictures), `noindex`, and no referrer.
+- No menu yet, or an empty one, shows "No treats on the menu right now."
+
 ## The image
 
 CI publishes the relay as a container image for `linux/amd64` and `linux/arm64`:
@@ -125,6 +152,7 @@ Cloudflare Tunnel route points it at the relay's Service on port 8790.
 - `POST https://relay.example.com/hooks/patreon`: Patreon's webhooks. Add a webhook with
   this URL in Patreon's developer portal and pick `members:create`, `members:pledge:create`
   and `members:pledge:delete`.
+- `GET https://relay.example.com/treats`: the public treat menu. Link it from the stream.
 - `wss://relay.example.com/engine`: the engine's WebSocket. The engine connects out to it and
   authenticates with `Authorization: Bearer <engine token>`.
 
@@ -133,7 +161,7 @@ connection that has been idle for about 100 s, so the relay pings the engine eve
 keep it open.
 
 If Cloudflare Access protects the hostname, exempt `/hooks/kofi`, `/hooks/bmac`,
-`/hooks/patreon` and `/engine`. Ko-fi, BMAC and Patreon can't sign in, and the engine authenticates with its own token. The relay refuses anything without
+`/hooks/patreon`, `/treats` and `/engine`. Viewers, Ko-fi, BMAC and Patreon can't sign in, and the engine authenticates with its own token. The relay refuses anything without
 the right token.
 
 ## Point the engine at it
@@ -196,6 +224,7 @@ and land on the hit list as test events, which never count.
 | `later` | tips that came in off air, waiting for the show |
 | `dropped` | tips that could never be recorded |
 | `restarts`, `retry_in_ms` | new sockets after a drop, and when the next try is |
+| `menu`, `menu_error` | the treat menu at the relay: `sent`, `saved` or `refused` (with why); left out with no menu |
 
 A dropped socket is replaced after a backoff (1 s, doubling to a minute). Nothing is lost
 while it's down; the relay holds the tips.

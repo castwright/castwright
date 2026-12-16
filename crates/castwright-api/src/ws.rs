@@ -223,6 +223,7 @@ impl AppState {
                 self.set_live(r.live, r.end_broadcast, r.force).await
             }
             "live.preflight" => self.preflight().await,
+            "live.youtube-retry" => self.retry_youtube().await,
             "stream-info.get" => self.get_stream_info().await,
             "stream-info.set" => self.set_stream_info(params(p)?).await,
             "accounts.sign-in" => {
@@ -303,6 +304,8 @@ impl AppState {
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
             "credits.get" => self.credits_get(),
             "credits.roll" => self.credits_roll(params(p)?),
+            "treats.menu.get" => self.treats_menu_get(),
+            "treats.menu.set" => self.treats_menu_set(params(p)?),
             "tokens.list" => self.tokens_list(),
             "tokens.revoke" => {
                 let IdParams { id } = params(p)?;

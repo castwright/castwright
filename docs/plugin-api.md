@@ -203,29 +203,29 @@ Every WebSocket method and HTTP route needs one scope. A token carries a set of 
 and a call outside the set gets 403. **The tables below are normative.** The code's copy
 is `crates/castwright-api/src/scopes.rs` (#233), and a test there fails for any route or
 method without an entry. A new method or route adds its row in both places, in the same
-PR. Rows for methods that aren't built yet (`plugin.*`, `plugins.*`) go into the code with
-the issue that builds them (#235, #236).
+PR.
 
 ### The scopes
 
 | Scope | Allows |
 |---|---|
-| `state:read` | Reading the engine's state: status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview and scene stills. |
+| `state:read` | Reading the engine's state: status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching and camera controls. |
 | `data:read` | Reading and watching on-air data keys, and the token's own `plugin.<id>.*`. Only `admin` reads off-air keys. |
 | `data:write:own` | Writing keys under `plugin.<id>.*`. From #238, also the count keys of the slots it provides (section 10). Nothing else. |
 | `chat:publish` | Publishing to the chat stream, for platforms where it's the chat provider. |
 | `chat:read` | Reading the chat stream. |
+| `chat:feed:youtube` | Hearing the engine's own YouTube chat feed while it's live: `chat.youtube.*` events (section 8). |
 | `events:publish:twitch`, `events:publish:youtube`, `events:publish:external` | Publishing stream events for that platform. Twitch and YouTube also need the events slot (section 10). |
 | `events:read` | Reading stream events, totals, goals, polls and credits, the overlay pages, and the active theme's stylesheet. |
 | `actions:provide` | Offering actions and answering `plugin.action`. |
 | `actions:invoke` | Calling any running plugin's actions. |
 | `sources:provide`, `docks:provide` | Offering browser sources and desk docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
-| `scenes:edit` | Reading and editing the scene config. |
+| `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
 | `record:control` | Starting and stopping recording. |
 | `stream-info:write` | Setting the title, category and tags. |
-| `audio:write` | Volume, mute, sync offset, bus sends and ducking settings. |
+| `audio:write` | Volume, mute, sync offset, bus sends, ducking settings and mic filters. |
 | `audio:duck` | Turning a strip's ducking on and off, and nothing else: a deck key. |
 | `audio:monitor` | The headphones: their device, level and mute, and which strips are in them. |
 | `themes:write` | Checking, installing and switching themes. |
@@ -251,13 +251,13 @@ read them. They stay in the keyring.
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set`, `live.preflight` |
+| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
 | `stream-info:write` | `stream-info.set` |
 | `audio:write` | `audio.set` |
 | `audio:duck` | `audio.duck` |
 | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `credits.roll`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
+| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `credits.roll`, `treats.menu.get`, `treats.menu.set`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
 
 `edit.get` is under `scenes:edit` and not `state:read` because the scene config is the whole
 config file. A plugin that wants the scene list reads `catalog.get` or `status.get`.
@@ -269,7 +269,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 |---|---|
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
-| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still` |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls` |
 | `data:read` | `GET /data`, `GET /data/{key}` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
@@ -277,15 +277,15 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /polls`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
-| `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo` |
-| `live:control` | `POST /live`, `GET /live/preflight` |
+| `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
+| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
 | `record:control` | `POST /record` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}` |
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `audio:monitor` | `POST /monitor`, `POST /audio/{source}/monitor` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
-| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `POST /credits/roll`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers` |
+| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, `POST /auto-switch/calibrate`, `POST /auto-switch/forget` |
 
 obs-websocket is separate. It keeps its own password and stays on loopback by default.
 
@@ -295,18 +295,20 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.meters` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.meters`, `source.controls` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
-| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`), `goals`, `goals.test`, `poll`, `credits`, `themes.active` |
+| `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
+| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `stream.error`), `goals`, `goals.test`, `poll`, `credits`, `themes.active` |
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
 | `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.item`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
 
 A plugin connection doesn't get the `hello` snapshot the desk gets. After `plugin.hello` it
 reads what it needs with the `*.get` calls. **Viewers' message text** (a stream event's
 `message`) reaches a non-`admin` token only when it asks with `messages=1` on its
-connection or request. Chat is the exception: `chat:read` is a request for chat text.
+connection or request. Chat is the exception: `chat:read` and `chat:feed:youtube` are a
+request for chat text.
 
 ### Tokens
 
@@ -627,11 +629,13 @@ only running plugins and their actions, which is what a key's property inspector
 
 ## 8. The chat stream
 
-**The engine relays chat. It never reads it.** No IRC, no InnerTube, no live-chat client
-in the engine. A provider (duplexchat, by default) reads chat and publishes it. The engine
-keeps one stream that every client can read: the desk's chat panel, the tablet page, later
-overlays. Replying is the provider's own action (`chat.send`), so the engine never holds a
-sign-in that can write to chat.
+**The engine relays chat. It doesn't publish it.** No IRC, no InnerTube in the engine. A
+provider (duplexchat, by default) reads chat and publishes it. The engine keeps one stream
+that every client can read: the desk's chat panel, the tablet page, later overlays.
+Replying is the provider's own action (`chat.send`), so the engine never holds a sign-in
+that can write to chat. The one thing the engine hands over is YouTube chat it already
+receives for Super Chats and removals: [the YouTube chat feed](#the-youtube-chat-feed), for
+a provider to use.
 
 ### `ChatMessage`
 
@@ -743,6 +747,79 @@ chat to disk or to a log, and a restart forgets it.
 chat overlay page would be an explicit opt-in, the same rule as stream events' message
 text. A provider's own overlay (duplexchat's `plugin://duplexchat/overlay`) is the
 provider's business: it's a browser source the person chose to put in a scene.
+
+### The YouTube chat feed
+
+While it's live, the engine holds YouTube's `liveChatMessages.streamList` open for Super
+Chats, memberships, removals and polls (#219), and YouTube pushes every chat message down it.
+A plugin granted `chat:feed:youtube` hears those messages as they arrive, so a chat provider
+can show YouTube chat without polling for it (#529). The feed costs nothing on top of the
+stream, which is open anyway.
+
+**It isn't the chat stream.** Nothing here reaches `chat.message` by itself. A provider that
+uses the feed publishes what it shows with `chat.publish`, as it does for chat it reads
+itself. There's no `.get` for it, and no history past what YouTube sends on the first open.
+
+```json
+{
+  "event": "chat.youtube.message",
+  "data": {
+    "id": "LCC.CjkKGkNKX2E",
+    "at": "2026-12-07T20:16:03.512Z",
+    "platform": "youtube",
+    "video": "dQw4w9WgXcQ",
+    "user": {
+      "id": "UCx9b0zW2c4n6m8p0r2t4v6x",
+      "display": "Flux Pen",
+      "roles": ["member"],
+      "avatar": "https://yt4.ggpht.com/a/flux-pen.jpg"
+    },
+    "parts": [{ "type": "text", "text": "is that the 2019 board again? :_benchwave:" }],
+    "kind": "chat",
+    "type": "textMessageEvent"
+  }
+}
+```
+
+- The `ChatMessage` fields, minus `channel` and `provider`, plus `video` (the broadcast it's
+  from), `type` (YouTube's own: `textMessageEvent`, `superChatEvent`, `superStickerEvent`,
+  `newSponsorEvent`, `memberMilestoneChatEvent`, `membershipGiftingEvent`,
+  `giftMembershipReceivedEvent`; an open list) and `user.avatar` when there's one.
+- Roles: `broadcaster`, `moderator`, `member`, `verified`.
+- `parts` is text only, as the Data API gives it: a custom emoji is its `:shortcode:`. A
+  sticker or a new member has no text, so `parts` can be empty.
+- A paid or membership item is `kind: "highlight"`, with `amount` (`"$5.00"`) and `tier`
+  for Super Chats and Stickers, and `system`, YouTube's own line for it.
+- Removals come as `chat.youtube.delete` (a deleted message) and `chat.youtube.delete-user`
+  (a ban or a timeout), shaped like `chat.delete` and `chat.delete-user`:
+
+```json
+{ "event": "chat.youtube.delete-user", "data": { "platform": "youtube", "user": { "id": "UCq3V1Xf0dZ1oD4mJ8m8m8mQ" } } }
+```
+
+**When the feed is healthy.** Each message is handed on as YouTube pushes it. YouTube
+closes each open after about 10 s, and the engine reopens as soon as it does, while the
+day's quota affords it (#539): the quota ledger spreads what's left of the day over a 6-hour
+stream, so on a fresh day that's an open about every 12 s, stretched toward 60 s as the
+quota runs down. Chat sent while no open is held arrives with the next one. Each open costs
+5 units, so a fresh day runs about 1,500 units an hour live. The engine's
+`CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets a floor between opens to spend less, at the cost of
+latency. After each open the engine says so:
+
+```json
+{ "event": "chat.youtube.feed", "data": { "state": "reading", "video": "dQw4w9WgXcQ", "channel": { "id": "UCx9b0zW2c4n6m8p0r2t4v6x", "title": "The Bench" }, "expect_s": 80 } }
+```
+
+`state` is `reading`, `paused` (the quota), `error` (it's retrying), `ended` (the chat is
+over) or `stopped` (off air). The next `chat.youtube.feed` comes within `expect_s` seconds,
+or the feed is gone. `ended` and `stopped` have `expect_s: 0`. There's no feed while the
+engine is off air or has no YouTube sign-in, so a provider keeps its own reader for then.
+
+**`video` and `channel` are what the engine is live on** (#555). The engine goes live on the
+channel that owns its stream key, and refuses YouTube when its sign-in is another channel's,
+so this is the stream viewers are watching. The broadcast can be Unlisted, so a provider
+should follow it by `video` rather than look for it on a channel page. `channel` is left out by
+engines older than this change.
 
 ## 9. Stream events from a plugin
 
@@ -989,6 +1066,7 @@ schemas and every event to its data schema, for code generators.
 | `chat-message.schema.json` | `ChatMessage` |
 | `chat-event.schema.json` | `chat.*` events, and `chat.publish`'s params |
 | `chat-get.schema.json` | `chat.get` and its result |
+| `youtube-chat-feed.schema.json` | `chat.youtube.*` events |
 | `stream-event.schema.json` | `StreamEvent` (#214), and `Removal` under `$defs/removal` |
 | `publish-result.schema.json` | What `chat.publish`, `stream-events.publish` and `stream-events.remove` answer |
 | `error.schema.json` | The `error` of an error frame |

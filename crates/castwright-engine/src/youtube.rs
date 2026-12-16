@@ -3,8 +3,10 @@
 //! a broadcast is bound to that key, and a scheduled broadcast is single-use: once it ends,
 //! the key goes nowhere until someone schedules another in Studio. So before going live,
 //! Castwright finds the broadcast bound to the destination's key — the one already live, or
-//! the next scheduled one — or creates and binds a new one, and once the video arrives it puts
-//! the broadcast on air itself if auto-start didn't.
+//! the next scheduled one — or creates and binds a new one. The YouTube output's push waits for
+//! that bind ([`HeldPush`]), because auto-start only fires when video arrives on a stream that
+//! already has a broadcast bound (#523). Once the video arrives it puts the broadcast on air
+//! itself if auto-start didn't.
 //!
 //! Signing in, two ways. Both keep the client id, secret and refresh token together in the
 //! keyring as `castwright/youtube-oauth`; the token is never written to the config.
@@ -51,6 +53,17 @@ pub struct Credentials {
     /// can't reuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device: bool,
+}
+
+impl Credentials {
+    /// Which sign-in this is, as a number to compare: the client and its refresh token,
+    /// hashed. Never shown or written anywhere; it only tells two sign-ins apart (#555).
+    pub fn identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&self.client_id, &self.refresh_token).hash(&mut h);
+        h.finish()
+    }
 }
 
 impl std::fmt::Debug for Credentials {
@@ -106,7 +119,9 @@ impl Default for Endpoints {
 pub struct Broadcast {
     pub id: String,
     pub title: String,
-    /// The `liveStream` it's bound to (the destination's key).
+    /// The `liveStream` it's bound to (the destination's key): for a broadcast that was
+    /// already there, its own `contentDetails.boundStreamId`, which [`pick_bound`] only takes
+    /// when it is the key's stream. Every status read goes to this id.
     #[serde(skip)]
     pub stream_id: String,
     /// `created` (made by Castwright for this go-live), `scheduled` or `live`.
@@ -114,6 +129,55 @@ pub struct Broadcast {
     /// The broadcast ends when the stream stops (set in Studio). A short test stop then uses
     /// the broadcast up.
     pub auto_stop: bool,
+    /// The broadcast has a monitor stream, so YouTube wants `ready → testing → live`; without
+    /// one it's `ready → live` (`liveBroadcasts.transition`).
+    #[serde(skip)]
+    pub monitor: bool,
+    /// `public`, `unlisted` or `private`, as YouTube has it (empty when it didn't say).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub privacy: String,
+    /// YouTube's `latencyPreference`: `normal`, `low` or `ultraLow` (empty when it didn't say).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub latency: String,
+}
+
+impl Broadcast {
+    /// What's worth a warning about a broadcast set up in Studio that a go-live reuses (#555):
+    /// it isn't public, or it doesn't play at the configured latency. A broadcast Castwright
+    /// made has the config's settings, so it never gets one.
+    pub fn reuse_warnings(&self, want: castwright_core::model::YouTubeLatency) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.source == "created" {
+            return out;
+        }
+        if matches!(self.privacy.as_str(), "unlisted" | "private") {
+            out.push(format!(
+                "the YouTube broadcast it reuses, \"{}\" ({}), is {}: only people with the link{} can watch. Change it in Studio, or set `privacy` with stream info",
+                self.title,
+                self.id,
+                self.privacy,
+                if self.privacy == "private" { " and access" } else { "" },
+            ));
+        }
+        if !self.latency.is_empty() && self.latency != want.api_value() {
+            out.push(format!(
+                "the YouTube broadcast it reuses, \"{}\" ({}), plays at {} latency, not the configured {}. Studio's setting wins for a broadcast set up there",
+                self.title,
+                self.id,
+                latency_name(&self.latency),
+                latency_name(want.api_value()),
+            ));
+        }
+        out
+    }
+}
+
+/// `ultraLow` → `ultra-low`, the config's spelling.
+fn latency_name(api: &str) -> &str {
+    match api {
+        "ultraLow" => "ultra-low",
+        other => other,
+    }
 }
 
 /// What to use for a broadcast Castwright creates.
@@ -122,11 +186,15 @@ pub struct Template {
     pub title: Option<String>,
     pub description: Option<String>,
     pub privacy: Option<String>,
+    /// How far behind live it plays (#536). Only a created broadcast gets it: one that was
+    /// scheduled or made in Studio keeps its own.
+    pub latency: castwright_core::model::YouTubeLatency,
 }
 
 pub struct Api {
     agent: ureq::Agent,
-    token: String,
+    /// The access token, renewed before it lapses and after a refusal (#528).
+    auth: Auth,
     /// What the token was granted, from the refresh's answer (empty when it didn't say).
     scopes: Vec<String>,
     /// Where the Data API answers; tests point it at a local server.
@@ -146,11 +214,18 @@ impl Api {
     /// Sign in with `creds` against `endpoints`.
     pub fn connect_with(endpoints: &Endpoints, creds: &Credentials) -> Result<Self, String> {
         let agent = agent();
-        let (token, scopes) = refresh(&agent, &endpoints.token, creds)?;
+        let fresh = refresh(&agent, &endpoints.token, creds)?;
+        let renew_at = Some(fresh.renew_at());
         Ok(Self {
             agent,
-            token,
-            scopes,
+            auth: Auth {
+                renew: Some((endpoints.token.clone(), creds.clone())),
+                now: std::sync::Mutex::new(Token {
+                    access: fresh.access,
+                    renew_at,
+                }),
+            },
+            scopes: fresh.scopes,
             base: endpoints.api.clone(),
             stream_base: endpoints.stream.clone(),
             ledger: crate::youtube_chat::shared_ledger(),
@@ -163,7 +238,7 @@ impl Api {
     }
 
     /// An API at `base` (both hosts) with an access token already in hand, counting into
-    /// `ledger`. For tests against a local stand-in.
+    /// `ledger`. It never renews the token. For tests against a local stand-in.
     pub fn at(
         base: &str,
         token: &str,
@@ -171,7 +246,13 @@ impl Api {
     ) -> Self {
         Self {
             agent: agent(),
-            token: token.into(),
+            auth: Auth {
+                renew: None,
+                now: std::sync::Mutex::new(Token {
+                    access: token.into(),
+                    renew_at: None,
+                }),
+            },
             scopes: Vec::new(),
             base: base.into(),
             stream_base: base.into(),
@@ -183,6 +264,62 @@ impl Api {
     fn charge(&self, method: &str, path: &str) {
         if let Some(l) = &self.ledger {
             l.charge(crate::youtube_chat::cost(method, path));
+        }
+    }
+
+    /// The access token to send now, renewed first when it's near its end. Callers wait while
+    /// one of them renews, so a lapse costs one refresh however many threads share the `Api`.
+    fn access(&self) -> String {
+        let mut t = self.auth.now.lock().unwrap_or_else(|e| e.into_inner());
+        if t.renew_at.is_some_and(|at| std::time::Instant::now() >= at) {
+            self.renew(&mut t, "near its end");
+        }
+        t.access.clone()
+    }
+
+    /// Get a new access token into `t`. A failed renewal keeps the old token (it may still
+    /// have a few minutes) and tries again on a call after [`RENEW_RETRY`].
+    fn renew(&self, t: &mut Token, why: &str) -> bool {
+        let Some((url, creds)) = &self.auth.renew else {
+            return false;
+        };
+        // Signing in again isn't a Data API call: nothing is charged.
+        match refresh(&self.agent, url, creds) {
+            Ok(fresh) => {
+                t.renew_at = Some(fresh.renew_at());
+                t.access = fresh.access;
+                tracing::debug!(why, "youtube: access token renewed");
+                true
+            }
+            Err(e) => {
+                t.renew_at = Some(std::time::Instant::now() + RENEW_RETRY);
+                tracing::warn!("youtube: couldn't renew the access token: {e}");
+                false
+            }
+        }
+    }
+
+    /// `call` with the access token; if YouTube refuses it (401), renew the token once and
+    /// call once more. A token another caller already replaced isn't renewed again.
+    fn send(
+        &self,
+        call: impl Fn(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let used = self.access();
+        let resp = call(&format!("Bearer {used}"))?;
+        if resp.status().as_u16() != 401 {
+            return Ok(resp);
+        }
+        let retry = {
+            let mut t = self.auth.now.lock().unwrap_or_else(|e| e.into_inner());
+            (t.access != used || self.renew(&mut t, "refused")).then(|| t.access.clone())
+        };
+        match retry {
+            Some(access) => {
+                drop(resp);
+                call(&format!("Bearer {access}"))
+            }
+            None => Ok(resp),
         }
     }
 
@@ -209,17 +346,23 @@ impl Api {
         use crate::youtube_chat::{OpenError, Splitter};
         use std::io::Read;
         self.charge("GET", "liveChat/messages/stream");
-        let mut req = stream_agent()
-            .get(&format!("{}/liveChat/messages/stream", self.stream_base))
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .query("liveChatId", chat)
-            .query("part", "snippet")
-            .query("part", "authorDetails");
-        if let Some(p) = page {
-            req = req.query("pageToken", p);
-        }
-        let mut resp = req
-            .call()
+        let agent = stream_agent();
+        let mut resp = self
+            .send(|auth| {
+                let mut req = agent
+                    .get(&format!("{}/liveChat/messages/stream", self.stream_base))
+                    .header("Authorization", auth)
+                    // Uncompressed: a compressor in front of a stream may hold each message
+                    // until it has enough to flush, which turns the push into batches (#539).
+                    .header("Accept-Encoding", "identity")
+                    .query("liveChatId", chat)
+                    .query("part", "snippet")
+                    .query("part", "authorDetails");
+                if let Some(p) = page {
+                    req = req.query("pageToken", p);
+                }
+                req.call()
+            })
             .map_err(|e| OpenError::Other(format!("YouTube live chat: {e}")))?;
         let status = resp.status().as_u16();
         let mut reader = resp.body_mut().as_reader();
@@ -308,6 +451,22 @@ impl Api {
         )
     }
 
+    /// The signed-in channel's newest public subscribers, newest first
+    /// (`subscriptions.list?myRecentSubscribers=true`, 1 unit, one page of 50). A subscriber
+    /// who keeps their subscriptions private never shows here. For the new-subscriber alerts
+    /// (#546).
+    pub fn recent_subscribers(&self) -> Result<Vec<Subscriber>, crate::youtube_chat::OpenError> {
+        let l = self.get_checked(
+            "subscriptions",
+            &[
+                ("part", "snippet,subscriberSnippet"),
+                ("myRecentSubscribers", "true"),
+                ("maxResults", "50"),
+            ],
+        )?;
+        Ok(Subscriber::from_list(&l))
+    }
+
     /// The signed-in channel's subscriber count (`channels.list?part=statistics&mine=true`,
     /// 1 unit). YouTube rounds it to 3 significant figures; `None` when the channel hides it.
     pub fn subscribers(&self) -> Result<Option<u64>, crate::youtube_chat::OpenError> {
@@ -341,15 +500,17 @@ impl Api {
     ) -> Result<Value, crate::youtube_chat::OpenError> {
         use crate::youtube_chat::OpenError;
         self.charge("GET", path);
-        let mut req = self
-            .agent
-            .get(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        let mut resp = req
-            .call()
+        let mut resp = self
+            .send(|auth| {
+                let mut req = self
+                    .agent
+                    .get(&format!("{}/{path}", self.base))
+                    .header("Authorization", auth);
+                for (k, v) in query {
+                    req = req.query(*k, *v);
+                }
+                req.call()
+            })
             .map_err(|e| OpenError::Other(format!("YouTube {path}: {e}")))?;
         let status = resp.status().as_u16();
         let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
@@ -366,14 +527,17 @@ impl Api {
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         self.charge("GET", path);
-        let mut req = self
-            .agent
-            .get(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        read(req.call(), path)
+        let r = self.send(|auth| {
+            let mut req = self
+                .agent
+                .get(&format!("{}/{path}", self.base))
+                .header("Authorization", auth);
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            req.call()
+        });
+        read(r, path)
     }
 
     fn post(
@@ -383,30 +547,35 @@ impl Api {
         body: Option<Value>,
     ) -> Result<Value, String> {
         self.charge("POST", path);
-        let mut req = self
-            .agent
-            .post(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        let r = match body {
-            Some(b) => req.send_json(b),
-            None => req.header("Content-Length", "0").send_empty(),
-        };
+        let r = self.send(|auth| {
+            let mut req = self
+                .agent
+                .post(&format!("{}/{path}", self.base))
+                .header("Authorization", auth);
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            match &body {
+                Some(b) => req.send_json(b),
+                None => req.header("Content-Length", "0").send_empty(),
+            }
+        });
         read(r, path)
     }
 
     fn put(&self, path: &str, query: &[(&str, &str)], body: Value) -> Result<Value, String> {
         self.charge("PUT", path);
-        let mut req = self
-            .agent
-            .put(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        read(req.send_json(body), path)
+        let r = self.send(|auth| {
+            let mut req = self
+                .agent
+                .put(&format!("{}/{path}", self.base))
+                .header("Authorization", auth);
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            req.send_json(&body)
+        });
+        read(r, path)
     }
 
     /// Turn a broadcast's auto-stop off, so only a real end completes it: with it on, YouTube
@@ -428,14 +597,20 @@ impl Api {
 
     /// The `liveStream` whose key is `key`.
     fn stream_for(&self, key: &str) -> Result<String, String> {
+        self.find_stream(key)?.ok_or_else(|| {
+            "no YouTube stream key matches this destination's key — was it deleted in Studio?"
+                .into()
+        })
+    }
+
+    /// The signed-in channel's `liveStream` whose key is `key`, or `None` when none of its
+    /// streams has that key: the key belongs to another channel, or was deleted (#555).
+    pub fn find_stream(&self, key: &str) -> Result<Option<String>, String> {
         let list = self.get(
             "liveStreams",
             &[("part", "id,cdn"), ("mine", "true"), ("maxResults", "50")],
         )?;
-        stream_with_key(&list, key).ok_or_else(|| {
-            "no YouTube stream key matches this destination's key — was it deleted in Studio?"
-                .into()
-        })
+        Ok(stream_with_key(&list, key))
     }
 
     /// A broadcast's title, description, privacy and tags.
@@ -569,6 +744,12 @@ impl Api {
     /// `None` when one would be created.
     pub fn inspect(&self, key: &str) -> Result<Option<Broadcast>, String> {
         let stream_id = self.stream_for(key)?;
+        self.inspect_stream(&stream_id)
+    }
+
+    /// [`Self::inspect`] for the `liveStream` already found.
+    pub fn inspect_stream(&self, stream_id: &str) -> Result<Option<Broadcast>, String> {
+        let stream_id = stream_id.to_string();
         let mut candidates = Vec::new();
         for status in ["active", "upcoming"] {
             let list = self.get(
@@ -582,12 +763,25 @@ impl Api {
             )?;
             candidates.extend(list["items"].as_array().cloned().unwrap_or_default());
         }
-        Ok(pick_bound(&candidates, &stream_id))
+        let picked = pick_bound(&candidates, &stream_id);
+        if picked.is_none() {
+            for b in bound_elsewhere(&candidates, &stream_id) {
+                tracing::info!(broadcast = %b, stream = %stream_id, "youtube: skipping a broadcast bound to another stream key");
+            }
+        }
+        Ok(picked)
     }
 
     /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
     pub fn prepare(&self, key: &str, template: &Template) -> Result<Broadcast, String> {
-        if let Some(mut b) = self.inspect(key)? {
+        let stream_id = self.stream_for(key)?;
+        self.prepare_on(&stream_id, template)
+    }
+
+    /// [`Self::prepare`] for the `liveStream` already found (#555: the go-live's session found
+    /// it, and checked it's the signed-in channel's).
+    pub fn prepare_on(&self, stream_id: &str, template: &Template) -> Result<Broadcast, String> {
+        if let Some(mut b) = self.inspect_stream(stream_id)? {
             if b.auto_stop {
                 match self.disable_auto_stop(&b.id) {
                     Ok(()) => b.auto_stop = false,
@@ -598,7 +792,7 @@ impl Api {
             }
             return Ok(b);
         }
-        let stream_id = self.stream_for(key)?;
+        let stream_id = stream_id.to_string();
         // Nothing waiting: make one from the template, falling back on the latest broadcast's
         // settings (what Studio's "Reuse settings" does).
         let latest = self
@@ -642,6 +836,12 @@ impl Api {
             stream_id,
             source: "created",
             auto_stop: false,
+            monitor: false,
+            privacy: made["status"]["privacyStatus"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            latency: template.latency.api_value().to_string(),
         })
     }
 
@@ -654,49 +854,394 @@ impl Api {
             .to_string())
     }
 
+    /// What YouTube says about the stream it ingests: its `streamStatus` (`active` once video
+    /// arrives), `healthStatus.status` and the configuration issues it lists (a keyframe gap
+    /// that's too long, a bitrate that's too low, …).
+    pub fn stream_status(&self, stream_id: &str) -> Result<StreamStatus, String> {
+        let l = self.get("liveStreams", &[("part", "status"), ("id", stream_id)])?;
+        Ok(StreamStatus::from_list(&l))
+    }
+
     /// Whether YouTube is receiving video on the stream.
     pub fn stream_active(&self, stream_id: &str) -> Result<bool, String> {
-        let l = self.get("liveStreams", &[("part", "status"), ("id", stream_id)])?;
-        Ok(l["items"][0]["status"]["streamStatus"].as_str() == Some("active"))
+        Ok(self.stream_status(stream_id)?.status == "active")
     }
 
-    pub fn transition(&self, id: &str, to: &str) -> Result<(), String> {
-        self.post(
-            "liveBroadcasts/transition",
-            &[("broadcastStatus", to), ("id", id), ("part", "status")],
-            None,
-        )
-        .map(|_| ())
+    /// Move broadcast `id` to `to` (`testing`, `live`, `complete`). A refusal carries
+    /// YouTube's own reason (`errorStreamInactive`, `invalidTransition`, …).
+    pub fn transition(&self, id: &str, to: &str) -> Result<(), Refusal> {
+        let path = "liveBroadcasts/transition";
+        self.charge("POST", path);
+        let r = self.send(|auth| {
+            self.agent
+                .post(&format!("{}/{path}", self.base))
+                .header("Authorization", auth)
+                .query("broadcastStatus", to)
+                .query("id", id)
+                .query("part", "status")
+                .header("Content-Length", "0")
+                .send_empty()
+        });
+        let mut resp = r.map_err(|e| Refusal {
+            reason: "network".into(),
+            message: format!("YouTube {path}: {e}"),
+        })?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(Refusal::from_answer(&body, status))
+        }
     }
 
-    /// Once the video arrives, put the broadcast on air if auto-start hasn't. Returns the last
-    /// status seen. Gives up after `within`.
-    pub fn bring_on_air(&self, b: &Broadcast, within: Duration) -> Result<String, String> {
-        let until = std::time::Instant::now() + within;
-        let mut last = String::new();
-        while std::time::Instant::now() < until {
-            last = self.life_cycle(&b.id)?;
-            match last.as_str() {
-                "live" | "liveStarting" => return Ok(last),
-                "complete" | "revoked" | "gone" => {
-                    return Err(format!("the broadcast is {last} — schedule a new one"));
-                }
-                "ready" if self.stream_active(&b.stream_id)? => {
-                    // Straight to live works when the broadcast has no monitor stream; with one
-                    // YouTube wants a test phase first.
-                    if self.transition(&b.id, "live").is_err() {
-                        let _ = self.transition(&b.id, "testing");
+    /// Read the bound stream's status into `p`: whether YouTube receives video, its health and
+    /// the configuration issues it lists (each logged once through `once`). True when this
+    /// read is the first to find the stream `active`.
+    fn read_stream(
+        &self,
+        b: &Broadcast,
+        start: std::time::Instant,
+        p: &mut Progress,
+        once: &mut dyn FnMut(String) -> bool,
+    ) -> bool {
+        match self.stream_status(&b.stream_id) {
+            Ok(st) => {
+                for issue in &st.issues {
+                    if once(format!("issue:{issue}")) {
+                        tracing::warn!(broadcast = %b.id, "youtube stream: {issue}");
                     }
                 }
-                "testing" => {
-                    let _ = self.transition(&b.id, "live");
+                let active = st.status == "active";
+                let arrived = active && !p.receiving;
+                if arrived {
+                    let after = start.elapsed().as_secs();
+                    tracing::info!(broadcast = %b.id, stream = %b.stream_id, after_s = after, "youtube: receiving video");
+                    p.active_after_s.get_or_insert(after);
                 }
-                _ => {}
+                p.receiving = active;
+                p.stream = Some(st.status);
+                p.health = st.health;
+                p.issues = st.issues;
+                arrived
             }
-            std::thread::sleep(Duration::from_secs(3));
+            Err(e) => {
+                if once(format!("read:{e}")) {
+                    tracing::warn!(broadcast = %b.id, "youtube: couldn't read the stream's status: {e}");
+                }
+                p.read_error = Some(e);
+                false
+            }
         }
-        Err(format!("still `{last}` after {}s", within.as_secs()))
     }
+
+    /// Whether the day's quota has `units` left (always, without a ledger).
+    fn quota_left(&self, units: u64) -> bool {
+        self.ledger.as_ref().is_none_or(|l| l.left() >= units)
+    }
+
+    /// Put the broadcast on air once YouTube receives the video, if auto-start hasn't, and keep
+    /// at it for as long as `keep_going` says the output is live (#512). Each poll reads the
+    /// broadcast's life cycle (1 unit) and, while it waits, the stream's status (1 unit); a
+    /// transition (50 units) is only tried while the stream is active, backing off after each
+    /// refusal, and never once the day's quota is down to what ending the broadcast needs.
+    /// `kick` (a manual retry) polls and tries a transition at once, active or not.
+    ///
+    /// `progress` hears every poll. Ok once the broadcast is `live` or `liveStarting`.
+    pub fn bring_on_air(
+        &self,
+        b: &Broadcast,
+        pace: &Pace,
+        keep_going: &dyn Fn() -> bool,
+        kick: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(&Progress),
+    ) -> Result<Progress, OnAirEnd> {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut p = Progress::default();
+        // What's been logged at WARN: each distinct reason once, the rest at DEBUG.
+        let mut logged = std::collections::HashSet::new();
+        let mut once = |key: String| logged.insert(key);
+        let mut gap = pace.poll;
+        let mut retry = pace.retry;
+        let mut next_try = start;
+        let mut forced = kick.swap(false, Ordering::SeqCst);
+        loop {
+            if !keep_going() {
+                return Err(OnAirEnd::Stopped(Box::new(p)));
+            }
+            let now = Instant::now();
+            match self.life_cycle(&b.id) {
+                Err(e) => {
+                    if once(format!("read:{e}")) {
+                        tracing::warn!(broadcast = %b.id, "youtube: couldn't read the broadcast's status: {e}");
+                    }
+                    p.read_error = Some(e);
+                }
+                Ok(lc) => {
+                    p.read_error = None;
+                    if lc != p.life_cycle {
+                        tracing::info!(broadcast = %b.id, from = %p.life_cycle, to = %lc, "youtube broadcast life cycle");
+                        p.life_cycle = lc.clone();
+                    }
+                    match lc.as_str() {
+                        "live" | "liveStarting" => {
+                            // Auto-start can beat the polls: the stream turned active between
+                            // two reads, and the last one saw it `inactive`. Read it once more,
+                            // so `/live` and the log say what YouTube is actually getting, not
+                            // what it had before the video arrived (#517).
+                            if !p.receiving {
+                                self.read_stream(b, start, &mut p, &mut once);
+                            }
+                            progress(&p);
+                            return Ok(p);
+                        }
+                        "complete" | "revoked" | "gone" => {
+                            return Err(OnAirEnd::Ended(format!(
+                                "the broadcast is {lc} — schedule a new one"
+                            )));
+                        }
+                        "ready" | "testing" => {
+                            if self.read_stream(b, start, &mut p, &mut once) {
+                                // Video just arrived: try now, from the shortest wait.
+                                next_try = now;
+                                retry = pace.retry;
+                            }
+                            // With a monitor stream YouTube wants a test phase first.
+                            let to = match (lc.as_str(), b.monitor) {
+                                ("ready", true) => "testing",
+                                _ => "live",
+                            };
+                            if (p.receiving || forced) && now >= next_try {
+                                // Keep one transition's worth for ending the broadcast.
+                                if !self.quota_left(2 * TRANSITION_COST) {
+                                    if !p.quota_held {
+                                        tracing::warn!(broadcast = %b.id, "youtube: today's quota is nearly spent; not asking YouTube to go live");
+                                    }
+                                    p.quota_held = true;
+                                } else {
+                                    p.quota_held = false;
+                                    p.attempts += 1;
+                                    match self.transition(&b.id, to) {
+                                        Ok(()) => {
+                                            tracing::info!(broadcast = %b.id, to, "youtube: transition accepted");
+                                            p.refused = None;
+                                            next_try = now + pace.retry;
+                                            gap = pace.poll;
+                                        }
+                                        // Already on its way there.
+                                        Err(r) if r.reason == "redundantTransition" => {
+                                            p.refused = None;
+                                            next_try = now + pace.retry;
+                                            gap = pace.poll;
+                                        }
+                                        Err(r) => {
+                                            if once(format!("refused:{}", r.reason)) {
+                                                tracing::warn!(broadcast = %b.id, to, reason = %r.reason, "youtube refused the transition: {}", r.message);
+                                            } else {
+                                                tracing::debug!(broadcast = %b.id, to, reason = %r.reason, "youtube refused the transition again");
+                                            }
+                                            p.refused = Some(r);
+                                            next_try = now + retry;
+                                            retry = (retry * 2).min(pace.retry_max);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // `created` (not bound yet), `testStarting`: wait.
+                        _ => {}
+                    }
+                }
+            }
+            forced = false;
+            progress(&p);
+            let due = Instant::now() + gap;
+            while Instant::now() < due {
+                if !keep_going() {
+                    return Err(OnAirEnd::Stopped(Box::new(p)));
+                }
+                if kick.swap(false, Ordering::SeqCst) {
+                    tracing::info!(broadcast = %b.id, "youtube: retrying now");
+                    forced = true;
+                    next_try = Instant::now();
+                    retry = pace.retry;
+                    gap = pace.poll;
+                    break;
+                }
+                std::thread::sleep(pace.tick.min(due.saturating_duration_since(Instant::now())));
+            }
+            if start.elapsed() >= pace.fast_for {
+                gap = (gap * 2).min(pace.poll_max);
+            }
+        }
+    }
+}
+
+/// What a `liveBroadcasts.transition` costs.
+const TRANSITION_COST: u64 = 50;
+
+/// How [`Api::bring_on_air`] paces itself.
+#[derive(Debug, Clone)]
+pub struct Pace {
+    /// The gap between polls at first.
+    pub poll: Duration,
+    /// After this long, the gap doubles on each poll…
+    pub fast_for: Duration,
+    /// …up to this.
+    pub poll_max: Duration,
+    /// The wait after a refused transition, doubling on each refusal…
+    pub retry: Duration,
+    /// …up to this.
+    pub retry_max: Duration,
+    /// How often it checks for off-air and a manual retry while it waits.
+    pub tick: Duration,
+}
+
+impl Default for Pace {
+    /// 5 s polls for the first two minutes, then out to one a minute (2 units a minute); a
+    /// refused transition waits 15 s, then twice as long each time, up to 10 min (at most 6
+    /// tries, 300 units, an hour).
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(5),
+            fast_for: Duration::from_secs(120),
+            poll_max: Duration::from_secs(60),
+            retry: Duration::from_secs(15),
+            retry_max: Duration::from_secs(600),
+            tick: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Why YouTube said no: its reason code (`errorStreamInactive`, `invalidTransition`,
+/// `quotaExceeded`, …, or `network`) and its message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Refusal {
+    pub reason: String,
+    pub message: String,
+}
+
+impl Refusal {
+    fn from_answer(body: &Value, status: u16) -> Self {
+        Self {
+            reason: body["error"]["errors"][0]["reason"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}")),
+            message: api_error(body, status),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.reason)
+    }
+}
+
+/// A `liveStreams.list?part=status` item, boiled down.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamStatus {
+    /// `active`, `inactive`, `ready`, `created`, `error`, or `gone` when YouTube lists none.
+    pub status: String,
+    /// `good`, `ok`, `bad`, `noData`.
+    pub health: Option<String>,
+    /// Each configuration issue as `type: description`.
+    pub issues: Vec<String>,
+}
+
+impl StreamStatus {
+    fn from_list(l: &Value) -> Self {
+        let st = &l["items"][0]["status"];
+        let issues = st["healthStatus"]["configurationIssues"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| {
+                        let kind = i["type"].as_str()?;
+                        Some(match i["description"].as_str().or(i["reason"].as_str()) {
+                            Some(d) if !d.is_empty() => format!("{kind}: {d}"),
+                            _ => kind.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            status: st["streamStatus"].as_str().unwrap_or("gone").to_string(),
+            health: st["healthStatus"]["status"].as_str().map(str::to_string),
+            issues,
+        }
+    }
+}
+
+/// Where [`Api::bring_on_air`] has got to, for `/live` and the log.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Progress {
+    /// The broadcast's `lifeCycleStatus`, as last read.
+    pub life_cycle: String,
+    /// The bound stream's `streamStatus`, as last read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    /// YouTube is receiving video (the stream is `active`).
+    pub receiving: bool,
+    /// The stream's health, as YouTube rates it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// The configuration issues YouTube lists for the stream.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    /// How many seconds in the stream first read `active`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_after_s: Option<u64>,
+    /// Transitions asked for.
+    pub attempts: u32,
+    /// YouTube's latest refusal, cleared when one is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refusal>,
+    /// The latest failure to read a status (the network, the quota), cleared by a good read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
+    /// Transitions are held back: today's quota is down to what ending the broadcast needs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quota_held: bool,
+}
+
+impl Progress {
+    /// Why the broadcast isn't live yet, in a sentence.
+    pub fn summary(&self) -> String {
+        let stream = self.stream.as_deref().unwrap_or("unknown");
+        let mut s = match (self.receiving, &self.refused) {
+            (true, None) => "YouTube is receiving video but the broadcast isn't live yet".into(),
+            (true, Some(r)) => {
+                format!("YouTube is receiving video but refused to put the broadcast on air: {r}")
+            }
+            (false, None) => {
+                format!("YouTube isn't receiving video on this stream key yet (stream `{stream}`)")
+            }
+            (false, Some(r)) => format!(
+                "YouTube isn't receiving video on this stream key (stream `{stream}`) and refused to go live: {r}"
+            ),
+        };
+        if self.quota_held {
+            s.push_str("; today's YouTube quota is nearly spent, so Castwright stopped asking");
+        }
+        if let Some(e) = &self.read_error {
+            s.push_str(&format!("; the last status check failed: {e}"));
+        }
+        s
+    }
+}
+
+/// Why [`Api::bring_on_air`] stopped short of live.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnAirEnd {
+    /// The broadcast ended or went away: nothing more to try.
+    Ended(String),
+    /// The output went off air first; where it had got to.
+    Stopped(Box<Progress>),
 }
 
 fn agent() -> ureq::Agent {
@@ -707,7 +1252,8 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// For `streamList`: the server holds each open for about 10 s, pushing messages as they come.
+/// For `streamList`: the server holds each open for about 10 s (a 30 s deadline at most),
+/// pushing messages as they come. The body is read as it arrives, never to its end first.
 fn stream_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
@@ -743,12 +1289,39 @@ fn api_error(body: &Value, status: u16) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
-/// A fresh access token for `c`, and the scopes Google says it carries.
-fn refresh(
-    agent: &ureq::Agent,
-    token_url: &str,
-    c: &Credentials,
-) -> Result<(String, Vec<String>), String> {
+/// How long an access token lasts when Google doesn't say (it always has: ~3599 s).
+const TOKEN_LIFE: Duration = Duration::from_secs(3600);
+/// After a failed renewal, how long the old token is used before trying again.
+const RENEW_RETRY: Duration = Duration::from_secs(30);
+
+/// How to sign in again, and the token in hand (#528).
+struct Auth {
+    /// The token endpoint and the sign-in; `None` for a token that's never renewed.
+    renew: Option<(String, Credentials)>,
+    now: std::sync::Mutex<Token>,
+}
+
+struct Token {
+    access: String,
+    /// When to get a new one: 80% into its life, so a slow renewal still beats the lapse.
+    renew_at: Option<std::time::Instant>,
+}
+
+/// A refresh's answer.
+struct Fresh {
+    access: String,
+    scopes: Vec<String>,
+    life: Duration,
+}
+
+impl Fresh {
+    fn renew_at(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.life.mul_f64(0.8)
+    }
+}
+
+/// A fresh access token for `c`, how long it lasts and the scopes Google says it carries.
+fn refresh(agent: &ureq::Agent, token_url: &str, c: &Credentials) -> Result<Fresh, String> {
     let r = agent.post(token_url).send_form([
         ("client_id", c.client_id.as_str()),
         ("client_secret", c.client_secret.as_str()),
@@ -767,7 +1340,14 @@ fn refresh(
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    Ok((token, scopes))
+    let life = body["expires_in"]
+        .as_u64()
+        .map_or(TOKEN_LIFE, Duration::from_secs);
+    Ok(Fresh {
+        access: token,
+        scopes,
+        life,
+    })
 }
 
 /// Whether a YouTube sign-in is stored (reads the keyring).
@@ -787,6 +1367,12 @@ pub fn stored_login_client() -> Result<Option<(String, String)>, String> {
         .map(|c| (c.client_id, c.client_secret)))
 }
 
+/// The sign-in stored in the keyring now (#555): read again at every go-live and every
+/// off-air stream info call, so a switch made while the engine runs is what they use.
+pub fn stored_credentials() -> Result<Credentials, String> {
+    load()
+}
+
 fn load() -> Result<Credentials, String> {
     let raw = crate::secrets::load_sign_in(KEYRING_ACCOUNT)?.ok_or_else(|| {
         "not signed in to YouTube — run `castwright-engine youtube-login`".to_string()
@@ -794,6 +1380,48 @@ fn load() -> Result<Credentials, String> {
     serde_json::from_str(&raw).map_err(|_| {
         "the stored YouTube sign-in is unreadable — run `castwright-engine youtube-login`".into()
     })
+}
+
+/// One of the channel's newest subscribers, from [`Api::recent_subscribers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscriber {
+    /// The subscription's own id: new for each subscribe, so a resubscribe is new again.
+    pub id: String,
+    /// The subscriber's channel id, if they have a channel.
+    pub channel: Option<String>,
+    /// The subscriber's channel name.
+    pub name: String,
+    /// When they subscribed, RFC 3339.
+    pub at: Option<String>,
+}
+
+impl Subscriber {
+    /// A `subscriptions.list` answer's items, in YouTube's order. Items without an id or a
+    /// name are left out.
+    pub fn from_list(v: &Value) -> Vec<Subscriber> {
+        let text = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        v["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| {
+                        Some(Subscriber {
+                            id: text(&i["id"])?,
+                            channel: text(&i["subscriberSnippet"]["channelId"]),
+                            name: text(&i["subscriberSnippet"]["title"])?,
+                            at: text(&i["snippet"]["publishedAt"]),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Where a broadcast's video stands, from `videos.list?part=liveStreamingDetails`.
@@ -1013,6 +1641,11 @@ fn stream_with_key(list: &Value, key: &str) -> Option<String> {
 
 /// The broadcast to use from those listed: one already on air on this stream, else the
 /// soonest scheduled one bound to it.
+///
+/// A broadcast bound to a different stream is skipped, never rebound (#517). It belongs to
+/// another key — another encoder, or one set up in Studio — and rebinding would take it away
+/// from that key; a live one would lose its video mid-stream. With nothing waiting on this
+/// key, [`Api::prepare`] makes a new broadcast and binds that.
 fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
     let bound = |b: &&Value| b["contentDetails"]["boundStreamId"].as_str() == Some(stream_id);
     let state = |b: &Value| {
@@ -1049,10 +1682,35 @@ fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
             .as_str()
             .unwrap_or_default()
             .to_string(),
-        stream_id: stream_id.to_string(),
+        // The broadcast's own binding, which `bound` checked is the key's stream.
+        stream_id: b["contentDetails"]["boundStreamId"].as_str()?.to_string(),
         source,
         auto_stop: b["contentDetails"]["enableAutoStop"].as_bool() == Some(true),
+        monitor: b["contentDetails"]["monitorStream"]["enableMonitorStream"].as_bool()
+            == Some(true),
+        privacy: b["status"]["privacyStatus"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        latency: b["contentDetails"]["latencyPreference"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
     })
+}
+
+/// The ids of the listed broadcasts bound to a stream other than `stream_id`, for the log: why
+/// a go-live made a new broadcast while one was scheduled.
+fn bound_elsewhere<'a>(items: &'a [Value], stream_id: &str) -> Vec<&'a str> {
+    items
+        .iter()
+        .filter(|b| {
+            b["contentDetails"]["boundStreamId"]
+                .as_str()
+                .is_some_and(|s| s != stream_id)
+        })
+        .filter_map(|b| b["id"].as_str())
+        .collect()
 }
 
 /// A broadcast's `contentDetails` ready to send back with auto-stop off: the fields YouTube
@@ -1066,8 +1724,67 @@ fn without_auto_stop(mut details: Value) -> Value {
     details
 }
 
+/// How long a YouTube output's push waits for its broadcast to be bound before it starts
+/// anyway (#523).
+pub const BIND_WAIT: Duration = Duration::from_secs(15);
+
+/// A YouTube output's push, held until its broadcast is bound (#523). YouTube's auto-start only
+/// fires when the stream goes active with a broadcast already bound to it. Bind after the
+/// video arrives and it never fires, and with auto-start on, YouTube refuses a manual
+/// `transition` with `invalidTransition`: the broadcast sits in `ready` for good. So go-live
+/// finds or creates and binds the broadcast first, then releases the push.
+///
+/// The push starts exactly once: on [`Self::release`] after the bind (or after it failed —
+/// the stream still goes out), or when the wait runs out ([`Self::release_after`]), whichever
+/// comes first. A clone shares the same push.
+#[derive(Clone)]
+pub struct HeldPush(std::sync::Arc<std::sync::Mutex<Option<StartPush>>>);
+
+type StartPush = Box<dyn FnOnce() + Send>;
+
+impl HeldPush {
+    pub fn new(start: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+            start,
+        )))))
+    }
+
+    /// Start the push now, unless it already started. True if this call started it.
+    pub fn release(&self) -> bool {
+        // Taken under the lock, run outside it.
+        let start = self.0.lock().unwrap().take();
+        start.map(|f| f()).is_some()
+    }
+
+    /// Never start the push (#555: the key isn't the signed-in channel's). True if it was
+    /// still held, so nothing went out; false if it had started already.
+    pub fn cancel(&self) -> bool {
+        self.0.lock().unwrap().take().is_some()
+    }
+
+    /// Whether the push is still held.
+    pub fn held(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    /// Start the push after `wait` if nothing released it sooner: a slow or hung YouTube API
+    /// delays the YouTube output by at most `wait`, never for good. `on_timeout` runs only if
+    /// this is what started it.
+    pub fn release_after(&self, wait: Duration, on_timeout: impl FnOnce() + Send + 'static) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            if me.release() {
+                on_timeout();
+            }
+        });
+    }
+}
+
 /// The insert body for a new broadcast. Auto-start puts it on air as soon as video arrives;
-/// auto-stop is off, so only a real end (not a QA stop) completes it.
+/// auto-stop is off, so only a real end (not a QA stop) completes it. The latency is the
+/// template's. DVR stays on at every latency: YouTube's docs don't restrict it, only
+/// captions, >1080p and a broadcast delay, none of which this sets.
 fn new_broadcast(t: &Template, latest: Option<&Value>, start: String) -> Value {
     let from_latest = |path: [&str; 2]| {
         latest
@@ -1096,7 +1813,7 @@ fn new_broadcast(t: &Template, latest: Option<&Value>, start: String) -> Value {
             "enableAutoStart": true,
             "enableAutoStop": false,
             "enableDvr": true,
-            "latencyPreference": "normal",
+            "latencyPreference": t.latency.api_value(),
             "monitorStream": { "enableMonitorStream": false }
         }
     })
@@ -1637,6 +2354,13 @@ mod tests {
         with_live.push(b("now", "s1", "live", "2026-12-02T00:00:00Z", false));
         assert_eq!(pick_bound(&with_live, "s1").unwrap().source, "live");
         assert_eq!(pick_bound(&items, "s3"), None, "nothing bound to this key");
+        assert!(!got.monitor);
+        let mut studio = b("studio", "s4", "ready", "2026-12-03T00:00:00Z", false);
+        studio["contentDetails"]["monitorStream"] = json!({"enableMonitorStream": true});
+        assert!(
+            pick_bound(&[studio], "s4").unwrap().monitor,
+            "Studio's monitor stream is read"
+        );
     }
 
     #[test]
@@ -1650,9 +2374,8 @@ mod tests {
         let latest = json!({"snippet": {"title": "Work from THE BENCH", "description": "repairs"},
                             "status": {"privacyStatus": "unlisted"}});
         let t = Template {
-            title: None,
-            description: None,
             privacy: Some("public".into()),
+            ..Template::default()
         };
         let body = new_broadcast(&t, Some(&latest), "2026-12-03T05:00:00Z".into());
         assert_eq!(body["snippet"]["title"], "Work from THE BENCH");
@@ -1672,6 +2395,31 @@ mod tests {
             ),
             (Some("Live"), Some("public"))
         );
+    }
+
+    #[test]
+    fn a_new_broadcast_asks_for_the_templates_latency_and_keeps_dvr() {
+        use castwright_core::model::YouTubeLatency as L;
+        let fresh = new_broadcast(&Template::default(), None, "x".into());
+        assert_eq!(fresh["contentDetails"]["latencyPreference"], "ultraLow");
+        for (latency, sent) in [
+            (L::Normal, "normal"),
+            (L::Low, "low"),
+            (L::UltraLow, "ultraLow"),
+        ] {
+            let t = Template {
+                latency,
+                ..Template::default()
+            };
+            let d = &new_broadcast(&t, None, "x".into())["contentDetails"];
+            assert_eq!(d["latencyPreference"], sent);
+            assert_eq!(d["enableDvr"], true, "DVR stays on at {sent}");
+            assert!(
+                d.get("enableLowLatency").is_none(),
+                "ultraLow wants it absent"
+            );
+            assert!(d["monitorStream"].get("broadcastStreamDelayMs").is_none());
+        }
     }
 
     #[test]

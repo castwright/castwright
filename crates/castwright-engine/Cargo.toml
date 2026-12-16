@@ -47,6 +47,10 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 [dev-dependencies]
 # The relay in-process, for the engine ↔ relay test (#243).
 castwright-relay = { path = "../castwright-relay" }
+# The YouTube chat feed (#529) against the plugin API's schemas.
+boon = "0.6"
+# A compressing streamList stand-in (#539).
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 # statvfs, for the free space preflight checks; process groups and signals for plugins.
@@ -56,6 +60,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 castwright-media = { workspace = true, features = ["gst"] }
 # The KWin focus script's calls to auto switching (#415), on the session bus.
 zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+# glibc's malloc counters (`mallinfo2`) for the heap stats (#518).
+libc = "0.2"
 
 # The source-host tests read the frames a host sends back.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

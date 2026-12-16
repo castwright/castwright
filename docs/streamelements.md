@@ -1,9 +1,14 @@
-# StreamElements tips
+# StreamElements tips and purchases
 
-The engine reads tips from StreamElements and records them as stream events:
+The engine reads tips and merch purchases from StreamElements and records them as stream events. A tip is
 `platform: external`, `kind: donation`, with the name, amount, currency and message. The
 message stays off air unless an overlay opts in, like every other viewer message. Tips count
 toward goals and session totals like any other donation.
+
+**Tips and purchases are recorded only while you're live.** Off air the engine takes only test
+events, so a real tip or purchase that comes in then is dropped — StreamElements doesn't send
+it again. (Ko-fi, Buy Me a Coffee
+and Patreon are different: the [relay](relay.md) holds those until the show starts.)
 
 The engine connects out to StreamElements' Socket API (`realtime.streamelements.com`), so no
 public URL or port forward is needed.
@@ -29,8 +34,14 @@ overlay token, name the method: `castwright-engine streamelements-login oauth2` 
 ## What's kept, and what isn't
 
 - **Tips** (`event` of type `tip`) become donations.
+- **Merch and store purchases** (`merch`, `purchase`) become `purchase` events: an alert and a
+  hit-list line, but not a tip, so they add to no tip total or goal. The message is the
+  buyer's, else what they bought (`Hoodie, Sticker ×3`). A purchase with no price (a
+  membership comes as `-1`) still makes an alert. The alert is off until
+  `[alerts.kinds.purchase] enabled = true` — see [the alert box](alerts.md#purchases).
 - **The emulate button** in StreamElements sends `event:test`. A test tip is kept with
   `test: true`: it plays the alert box but never reaches totals, goals or the leaderboard.
+  A test purchase works the same way.
   A test tip carries no currency, so it takes `[streamelements] currency` (default `USD`).
 - **Follows, subs, cheers, raids and the rest** that StreamElements relays from Twitch are
   ignored. EventSub is the source for those, so nothing is counted twice.
@@ -45,7 +56,7 @@ overlay token, name the method: `castwright-engine streamelements-login oauth2` 
 | `signed_in` | a token is stored |
 | `message` | why it's waiting or offline |
 | `channel` | the StreamElements channel id, once authenticated |
-| `tips`, `tests`, `ignored` | tips kept, test tips, and relayed events ignored, since the engine started |
+| `tips`, `purchases`, `tests`, `ignored` | tips and purchases received (off-air ones included, though they aren't recorded), tests, and relayed events ignored, since the engine started |
 | `restarts`, `retry_in_ms` | new sockets after a drop, and when the next try is |
 
 A dropped socket is replaced after a backoff (1 s, doubling to a minute). Tips sent while it's

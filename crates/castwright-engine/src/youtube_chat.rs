@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! YouTube live chat events (castwright/castwright#219): Super Chats, Super Stickers, new
 //! members, milestones and gifted memberships from the broadcast's live chat, recorded as
-//! [`StreamEvent`]s. Plain chat is left to duplexchat. A moderator's ban or deleted message
-//! becomes a [`Removal`] (#256), the same model Twitch's chat removals use (#259).
+//! [`StreamEvent`]s. A moderator's ban or deleted message becomes a [`Removal`] (#256), the
+//! same model Twitch's chat removals use (#259).
 //!
-//! The reader holds `liveChatMessages.streamList` open. YouTube closes each open after about
-//! 10 s and bills 5 units per open, however busy the chat (measured in R19, #213), so the
-//! reader reopens on a cadence with the last page token: 20 s by default, stretched toward
-//! 60 s as the day's quota runs down. Never `liveChatMessages.list`: polling it burns the day.
+//! Plain chat isn't recorded: the chat stream is a provider's (duplexchat's). But every chat
+//! item, removal and the reader's state also goes to the chat feed (#529), `chat.youtube.*`
+//! events for plugins granted `chat:feed:youtube`, so a provider can show YouTube chat as
+//! it arrives instead of polling for it.
+//!
+//! The reader holds `liveChatMessages.streamList` open and reads each message as it's pushed.
+//! YouTube closes each open after about 10 s and bills 5 units per open, however busy the
+//! chat (measured in R19, #213), so the reader reopens with the last page token as soon as
+//! YouTube closes, while the day's quota affords it (#539): the ledger spreads what's left
+//! over the planned stream, stretching the cadence toward 60 s as it runs down. Chat sent
+//! while no open is held waits for the next one. Never `liveChatMessages.list`: polling it
+//! burns the day.
 //!
 //! The [`Ledger`] counts every YouTube call, the broadcast ones too, per Pacific day (when
 //! YouTube resets the quota). At 70 % it warns; at 90 % the reader stops reopening, so going
@@ -132,6 +140,12 @@ impl Ledger {
         let mut t = self.today.lock().unwrap();
         roll(&mut t, now);
         t.units
+    }
+
+    /// Units left of today's whole budget, the 10 % past the cut included: going live and
+    /// ending a broadcast may use those.
+    pub fn left(&self) -> u64 {
+        self.budget.saturating_sub(self.used())
     }
 
     fn cut(&self) -> u64 {
@@ -576,6 +590,160 @@ fn item_type(item: &Value) -> &str {
     item["snippet"]["type"].as_str().unwrap_or("?")
 }
 
+// ---------- the chat feed (#529) ----------
+
+/// One chat message for plugins holding `chat:feed:youtube`.
+pub const FEED_MESSAGE: &str = "chat.youtube.message";
+/// One message is gone (a `tombstone`).
+pub const FEED_DELETE: &str = "chat.youtube.delete";
+/// Everything from one user is gone (a ban or a timeout).
+pub const FEED_DELETE_USER: &str = "chat.youtube.delete-user";
+/// The feed's state, after every open and when it stops.
+pub const FEED_STATE: &str = "chat.youtube.feed";
+
+/// Text in a feed message, at most: the plugin API's chat limit (`docs/plugin-api.md` §8).
+const FEED_TEXT_BYTES: usize = 2048;
+
+/// Where the chat feed goes: an event name ([`FEED_MESSAGE`] and the rest) and its data.
+pub type FeedSink = Arc<dyn Fn(&'static str, Value) + Send + Sync>;
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn clip_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// A chat item as the feed's message, in the plugin API's `ChatMessage` shape plus YouTube's
+/// own `type`, the `video` it's on, and for paid and membership items their `amount`, `tier`
+/// and YouTube's one-line `system` text. `None` for removals, polls and the kinds no chat
+/// shows (mode changes, the chat ending). The text is the platform's own: custom emoji come
+/// as their `:shortcode:`, which is all the Data API gives.
+pub fn to_feed_message(item: &Value, video: &str) -> Option<Value> {
+    let s = &item["snippet"];
+    let kind = s["type"].as_str()?;
+    let details = match kind {
+        "textMessageEvent" => "textMessageDetails",
+        "superChatEvent" => "superChatDetails",
+        "superStickerEvent" => "superStickerDetails",
+        "newSponsorEvent" => "newSponsorDetails",
+        "memberMilestoneChatEvent" => "memberMilestoneChatDetails",
+        "membershipGiftingEvent" => "membershipGiftingDetails",
+        "giftMembershipReceivedEvent" => "giftMembershipReceivedDetails",
+        _ => return None,
+    };
+    let d = &s[details];
+    let id = item["id"].as_str().filter(|i| !i.is_empty())?;
+    if id.chars().count() > MAX_PLATFORM_ID {
+        return None;
+    }
+    let at = s["publishedAt"].as_str()?;
+    parse_rfc3339(at)?;
+    let a = &item["authorDetails"];
+    let user_id = a["channelId"]
+        .as_str()
+        .or(s["authorChannelId"].as_str())
+        .filter(|c| !c.is_empty())?;
+    let display = a["displayName"].as_str().filter(|n| !n.is_empty())?;
+    let roles: Vec<&str> = [
+        ("isChatOwner", "broadcaster"),
+        ("isChatModerator", "moderator"),
+        ("isChatSponsor", "member"),
+        ("isVerified", "verified"),
+    ]
+    .into_iter()
+    .filter(|(k, _)| a[*k] == true)
+    .map(|(_, r)| r)
+    .collect();
+    let mut user = json!({"id": clip(user_id, MAX_NAME), "display": clip(display, MAX_NAME),
+                          "roles": roles});
+    if let Some(p) = a["profileImageUrl"]
+        .as_str()
+        .filter(|p| p.starts_with("https://") && p.len() <= 500)
+    {
+        user["avatar"] = p.into();
+    }
+    let text = match kind {
+        "textMessageEvent" => d["messageText"].as_str(),
+        _ => d["userComment"].as_str(),
+    }
+    .or(s["textMessageDetails"]["messageText"].as_str())
+    .map(|t| clip_bytes(t, FEED_TEXT_BYTES))
+    .filter(|t| !t.is_empty());
+    if kind == "textMessageEvent" && text.is_none() {
+        return None;
+    }
+    let parts: Vec<Value> = text
+        .map(|t| json!({"type": "text", "text": t}))
+        .into_iter()
+        .collect();
+    let mut m = json!({
+        "id": id,
+        "at": at,
+        "platform": "youtube",
+        "video": clip(video, MAX_NAME),
+        "user": user,
+        "parts": parts,
+        "kind": if kind == "textMessageEvent" { "chat" } else { "highlight" },
+        "type": kind,
+    });
+    if let Some(amount) = d["amountDisplayString"].as_str().filter(|a| !a.is_empty()) {
+        m["amount"] = clip(amount, MAX_NAME).into();
+    }
+    if let Some(tier) = d["tier"].as_u64() {
+        m["tier"] = tier.into();
+    }
+    if kind != "textMessageEvent"
+        && let Some(line) = s["displayMessage"].as_str().filter(|l| !l.is_empty())
+    {
+        m["system"] = clip_bytes(line, FEED_TEXT_BYTES).into();
+    }
+    Some(m)
+}
+
+/// A removal as the feed's event: a `tombstone` is [`FEED_DELETE`] of that message, a
+/// `userBannedEvent` [`FEED_DELETE_USER`] of the banned channel. The same shapes as the chat
+/// stream's `chat.delete` and `chat.delete-user`.
+pub fn to_feed_removal(item: &Value) -> Option<(&'static str, Value)> {
+    let r = to_removal(item)?;
+    match (r.event_id, r.user.id) {
+        (Some(id), _) => Some((FEED_DELETE, json!({"platform": "youtube", "id": id}))),
+        (None, Some(user)) => Some((
+            FEED_DELETE_USER,
+            json!({"platform": "youtube", "user": {"id": user}}),
+        )),
+        _ => None,
+    }
+}
+
+/// How long past an open's planned start the next state should arrive by: the longest an
+/// open can last (the stream agent's 60 s) plus a margin.
+const FEED_SLACK: Duration = Duration::from_secs(70);
+
+/// The feed's state as [`FEED_STATE`]'s data: `reading` (another open is coming), `paused`
+/// (quota), `error` (it's retrying), `ended` or `stopped`. `expect_s`: the next state arrives
+/// within that many seconds, or the feed is gone; `0` once it has stopped.
+fn feed_state(state: &str, video: &str, next: Option<Duration>) -> Value {
+    let expect = next.map_or(0, |n| (n + FEED_SLACK).as_secs());
+    json!({"state": state, "video": video, "expect_s": expect})
+}
+
+impl Shared {
+    /// [`feed_state`] with the channel the video is on, when the reader knows it (#555).
+    fn feed_state(&self, state: &str, video: &str, next: Option<Duration>) -> Value {
+        let mut v = feed_state(state, video, next);
+        if let Some(c) = &self.channel {
+            v["channel"] = json!({"id": clip(&c.id, MAX_NAME), "title": clip(&c.title, MAX_NAME)});
+        }
+        v
+    }
+}
+
 // ---------- the reader ----------
 
 /// Where events go: `Ok(true)` for a new one, `Ok(false)` for one already recorded.
@@ -586,12 +754,13 @@ pub type RemovalSink = Arc<dyn Fn(Removal) -> Result<(), String> + Send + Sync>;
 /// Where a poll's counts go (#443).
 pub type PollSink = Arc<dyn Fn(PollUpdate) + Send + Sync>;
 /// Signs in (again, after a token expires).
-pub type Connect = Arc<dyn Fn() -> Result<crate::youtube::Api, String> + Send + Sync>;
+pub type Connect = Arc<dyn Fn() -> Result<Arc<crate::youtube::Api>, String> + Send + Sync>;
 
 /// How often to reopen.
 #[derive(Debug, Clone)]
 pub struct Cadence {
-    /// The shortest gap between opens (default 20 s; never under 10 s outside tests).
+    /// The shortest time from one open to the next (default none: reopen as soon as YouTube
+    /// closes, paced only by the quota ledger; #539).
     pub min: Duration,
     /// The longest (60 s).
     pub max: Duration,
@@ -604,7 +773,7 @@ pub struct Cadence {
 impl Default for Cadence {
     fn default() -> Self {
         Self {
-            min: Duration::from_secs(20),
+            min: Duration::ZERO,
             max: Duration::from_secs(60),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_secs(5),
@@ -613,11 +782,12 @@ impl Default for Cadence {
 }
 
 impl Cadence {
-    /// The default cadence with its shortest gap set to `min` (at least 10 s).
+    /// The default cadence with a floor of `min` between opens, to spend less quota at the
+    /// cost of latency.
     pub fn with_min(min: Duration) -> Self {
         let d = Self::default();
         Self {
-            min: min.clamp(Duration::from_secs(10), d.max),
+            min: min.min(d.max),
             ..d
         }
     }
@@ -631,8 +801,11 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub opens: u64,
-    /// New events recorded.
+    /// New events recorded: paid and membership items only, never plain chat.
     pub events: u64,
+    /// Every chat item YouTube sent, plain chat included (#555): what tells a quiet chat from a
+    /// reader that hears nothing.
+    pub messages: u64,
     /// Bans and deleted messages passed on as removals (#256).
     pub removals: u64,
     /// Super Chats the backfill on start added (#257): ones the live chat didn't have.
@@ -657,6 +830,21 @@ struct Shared {
     chat: Mutex<Option<String>>,
     /// Whether it was tried: once per reader, a restart after a panic included.
     backfill_tried: AtomicBool,
+    /// The chat feed for plugins (#529).
+    feed: Option<FeedSink>,
+    /// The channel the broadcast is on, for the feed (#555).
+    channel: Option<crate::youtube_session::Channel>,
+    /// Read the broadcast's live chat id again before the next open (#555).
+    recheck: Option<Arc<AtomicBool>>,
+}
+
+impl Shared {
+    /// Tell the feed, if there is one.
+    fn feed(&self, event: &'static str, data: Value) {
+        if let Some(f) = &self.feed {
+            f(event, data);
+        }
+    }
 }
 
 /// What a [`Reader`] takes besides its events sink.
@@ -673,6 +861,15 @@ pub struct Options {
     /// Poll tallies from `activePollItem` and closed `pollEvent`s (#443); without one
     /// they're skipped.
     pub polls: Option<PollSink>,
+    /// The chat feed for plugins (#529): every chat message, removal and the reader's state,
+    /// as `chat.youtube.*` events; without one there's no feed.
+    pub feed: Option<FeedSink>,
+    /// The channel the broadcast is on, sent with the feed's state (#555).
+    pub channel: Option<crate::youtube_session::Channel>,
+    /// Set it to have the reader read the broadcast's live chat id again before its next open,
+    /// and switch to it if YouTube changed it: the engine sets it once the broadcast goes live,
+    /// in case a monitor-stream broadcast's chat isn't the same in `testing` and `live` (#555).
+    pub recheck: Option<Arc<AtomicBool>>,
 }
 
 /// Bumps on each new YouTube sign-in ([`crate::stream_info::Platforms::youtube_sign_ins`]).
@@ -772,6 +969,9 @@ impl Reader {
             backfill_tried: AtomicBool::new(false),
             polls: options.polls,
             chat: Mutex::new(None),
+            feed: options.feed,
+            channel: options.channel,
+            recheck: options.recheck,
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -834,6 +1034,8 @@ fn supervise(
             let mut st = shared.status.lock().unwrap();
             st.state = state;
             st.error = error;
+            let next = (state == "error").then_some(wait);
+            shared.feed(FEED_STATE, shared.feed_state(state, broadcast, next));
         };
         match r {
             Ok(Exit::Stopped) => return set("stopped", None),
@@ -891,15 +1093,29 @@ fn run(
     };
     let mut sign_ins = shared.sign_ins.clone();
 
-    // Sign in and find the chat.
-    let (mut api, chat) = loop {
+    // Sign in and find the chat. The sign-in is kept across tries: only a new one, or a
+    // refusal, signs in again (#555).
+    let mut signed: Option<Arc<crate::youtube::Api>> = None;
+    let (mut api, mut chat) = loop {
         if stop.load(Ordering::SeqCst) {
             return Exit::Stopped;
         }
-        let found = connect().and_then(|api| match api.live_chat_id(broadcast) {
+        let api = match signed.take() {
+            Some(a) => Ok(a),
+            None => connect(),
+        };
+        let found = api.and_then(|api| match api.live_chat_id(broadcast) {
             Ok(Some(chat)) => Ok((api, chat)),
-            Ok(None) => Err("the broadcast has no live chat (yet)".into()),
-            Err(e) => Err(e),
+            Ok(None) => {
+                signed = Some(api);
+                Err("the broadcast has no live chat (yet)".into())
+            }
+            Err(e) => {
+                if !crate::stream_info::expired(&e) {
+                    signed = Some(api);
+                }
+                Err(e)
+            }
         });
         match found {
             Ok(f) => break f,
@@ -911,6 +1127,7 @@ fn run(
                     Nap::Stopped => return Exit::Stopped,
                     Nap::SignedIn => {
                         tracing::info!("new YouTube sign-in; looking for the live chat again");
+                        signed = None;
                         failures = 0;
                     }
                     Nap::Slept => {}
@@ -920,6 +1137,7 @@ fn run(
     };
     failures = 0;
     let mut renew = false;
+    tracing::debug!(broadcast, live_chat = %chat, "youtube live chat found");
     *shared.chat.lock().unwrap() = Some(chat.clone());
 
     loop {
@@ -941,10 +1159,33 @@ fn run(
                 }
             }
         }
+        // Gone live: the chat id may not be the one read before (#555).
+        if shared
+            .recheck
+            .as_ref()
+            .is_some_and(|r| r.swap(false, Ordering::SeqCst))
+        {
+            match api.live_chat_id(broadcast) {
+                Ok(Some(now)) if now != chat => {
+                    tracing::info!(broadcast, was = %chat, now = %now, "youtube live chat: the broadcast's live chat changed when it went live; reading the new one");
+                    chat = now;
+                    *shared.page.lock().unwrap() = None;
+                    *shared.chat.lock().unwrap() = Some(chat.clone());
+                }
+                Ok(_) => {
+                    tracing::debug!(broadcast, live_chat = %chat, "youtube live chat: the same live chat now the broadcast is live")
+                }
+                Err(e) => tracing::warn!("youtube live chat: couldn't check the live chat id: {e}"),
+            }
+        }
         if !ledger.events_allowed() {
             set(
                 "paused",
                 Some("90 % of today's YouTube quota is used; events wait for tomorrow".into()),
+            );
+            shared.feed(
+                FEED_STATE,
+                shared.feed_state("paused", broadcast, Some(cadence.max)),
             );
             if !sleep(cadence.max, stop) {
                 return Exit::Stopped;
@@ -970,6 +1211,9 @@ fn run(
                     continue;
                 }
                 // In order: a ban or tombstone after an event in the same page takes it away.
+                if let Some((event, data)) = to_feed_removal(item) {
+                    shared.feed(event, data);
+                }
                 if let Some(r) = to_removal(item) {
                     let Some(remove) = &shared.removals else {
                         continue;
@@ -982,6 +1226,11 @@ fn run(
                         }
                     }
                     continue;
+                }
+                if shared.feed.is_some()
+                    && let Some(m) = to_feed_message(item, broadcast)
+                {
+                    shared.feed(FEED_MESSAGE, m);
                 }
                 let Some(e) = to_event(item) else { continue };
                 let kind = item_type(item).to_string();
@@ -1003,8 +1252,17 @@ fn run(
             let mut st = shared.status.lock().unwrap();
             st.opens += 1;
             st.events += new;
+            st.messages += seen;
             st.removals += removals;
         }
+        tracing::debug!(
+            live_chat = %chat,
+            messages = seen,
+            new,
+            ok = r.is_ok(),
+            took_ms = opened.elapsed().as_millis() as u64,
+            "youtube live chat open"
+        );
         if new > 0 {
             tracing::info!(new, messages = seen, "youtube live chat events");
         }
@@ -1031,6 +1289,10 @@ fn run(
             },
             Err(OpenError::Quota) => {
                 set("paused", Some("YouTube says the quota is used up".into()));
+                shared.feed(
+                    FEED_STATE,
+                    shared.feed_state("paused", broadcast, Some(cadence.max * 5)),
+                );
                 match nap(cadence.max * 5, stop, &mut sign_ins) {
                     Nap::Stopped => return Exit::Stopped,
                     Nap::SignedIn => renew = true,
@@ -1060,7 +1322,10 @@ fn run(
             ledger.gap(left, cadence.min, cadence.max)
         };
         shared.status.lock().unwrap().gap_s = gap.as_secs();
-        match nap(gap.saturating_sub(opened.elapsed()), stop, &mut sign_ins) {
+        let wait = gap.saturating_sub(opened.elapsed());
+        let state = if failures > 0 { "error" } else { "reading" };
+        shared.feed(FEED_STATE, shared.feed_state(state, broadcast, Some(wait)));
+        match nap(wait, stop, &mut sign_ins) {
             Nap::Stopped => return Exit::Stopped,
             Nap::SignedIn => renew = true,
             Nap::Slept => {}
@@ -1158,6 +1423,10 @@ mod tests {
         let six_h = Duration::from_secs(6 * 3600);
         let l = Ledger::open(None, DAILY_QUOTA);
         assert_eq!(l.gap(six_h, min, max), min, "a fresh day affords 20 s");
+        // With no floor (the default, #539): 1,800 opens over 6 h, one every 12 s.
+        let d = Cadence::default();
+        assert_eq!(d.min, Duration::ZERO);
+        assert_eq!(l.gap(six_h, d.min, d.max), Duration::from_secs(12));
         l.charge(6_000);
         // 3,000 units left under the cut = 600 opens over 6 h = 36 s.
         assert_eq!(l.gap(six_h, min, max), Duration::from_secs(36));
@@ -1167,7 +1436,11 @@ mod tests {
         assert!(l.events_allowed(), "8,800 + 5 is still under 9,000");
         l.charge(196);
         assert!(!l.events_allowed(), "8,996 + 5 crosses the 90 % cut");
-        assert_eq!(Cadence::with_min(Duration::from_secs(1)).min.as_secs(), 10);
+        assert_eq!(Cadence::with_min(Duration::from_secs(1)).min.as_secs(), 1);
+        assert_eq!(
+            Cadence::with_min(Duration::from_secs(600)).min,
+            Cadence::default().max
+        );
     }
 
     #[test]
@@ -1470,13 +1743,31 @@ mod tests {
                 let mut c = conn.unwrap();
                 let mut req = Vec::new();
                 let mut buf = [0u8; 4096];
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let end = loop {
+                    if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break req.len(),
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&req[..end]).to_string();
+                // Read any body too: closing with unread bytes makes Windows send a reset.
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while req.len() < end + length {
                     match c.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => req.extend_from_slice(&buf[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&req).to_string();
                 let path = head.split(' ').nth(1).unwrap_or_default().to_string();
                 let (status, chunks) = {
                     let mut f = st.lock().unwrap();
@@ -1493,6 +1784,11 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 let _ = write!(c, "0\r\n\r\n");
+                // Close our side cleanly so the client reads the whole answer first.
+                let _ = c.flush();
+                let _ = c.shutdown(std::net::Shutdown::Write);
+                let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = c.read(&mut buf);
             }
         });
         (base, state)
@@ -1542,11 +1838,11 @@ mod tests {
     fn connect_to(base: &str, ledger: &Arc<Ledger>) -> Connect {
         let (base, ledger) = (base.to_string(), ledger.clone());
         Arc::new(move || {
-            Ok(crate::youtube::Api::at(
+            Ok(Arc::new(crate::youtube::Api::at(
                 &base,
                 "test-token",
                 Some(ledger.clone()),
-            ))
+            )))
         })
     }
 
@@ -1646,6 +1942,40 @@ mod tests {
             ledger.used() > OPEN_COST * opens,
             "5 per open, and the lookup"
         );
+    }
+
+    #[test]
+    fn by_default_it_reopens_as_soon_as_youtube_closes() {
+        let opened = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let o = opened.clone();
+        let (base, _) = fake(Box::new(move |path, _| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            o.lock().unwrap().push(Instant::now());
+            let resp = json!({"items": [], "nextPageToken": "P"}).to_string();
+            (200, vec!["[".into(), resp, "]".into()])
+        }));
+        // A day with quota to spare: the ledger doesn't hold it back (#539).
+        let ledger = Ledger::open(None, 100_000_000);
+        let (sink, _) = store();
+        let r = Reader::spawn(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            sink,
+            Cadence::default(),
+        );
+        wait_for("three opens", || opened.lock().unwrap().len() >= 3);
+        r.stop();
+        let at = opened.lock().unwrap();
+        for w in at.windows(2) {
+            assert!(
+                w[1] - w[0] < Duration::from_secs(2),
+                "reopened {:?} after the last open, not at once",
+                w[1] - w[0]
+            );
+        }
     }
 
     /// A `superChatEvents.list` item (#257).
@@ -1987,6 +2317,230 @@ mod tests {
         assert_eq!(r.status()["events"], 0, "a poll isn't a stream event");
     }
 
+    /// The plugin API's schemas, compiled, to check the feed's events against.
+    fn feed_schema() -> (boon::Schemas, boon::SchemaIndex) {
+        let base =
+            "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/";
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/plugin/v1");
+        let mut c = boon::Compiler::new();
+        c.enable_format_assertions();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            if name.ends_with(".schema.json") {
+                let v: Value =
+                    serde_json::from_slice(&std::fs::read(dir.join(&name)).unwrap()).unwrap();
+                c.add_resource(&format!("{base}{name}"), v).unwrap();
+            }
+        }
+        let mut schemas = boon::Schemas::new();
+        let idx = c
+            .compile(
+                &format!("{base}youtube-chat-feed.schema.json"),
+                &mut schemas,
+            )
+            .unwrap();
+        (schemas, idx)
+    }
+
+    fn fits(schemas: &boon::Schemas, idx: boon::SchemaIndex, event: &str, data: &Value) {
+        let frame = json!({"event": event, "data": data});
+        if let Err(e) = schemas.validate(&frame, idx) {
+            panic!("{frame} doesn't fit youtube-chat-feed.schema.json: {e:#}");
+        }
+    }
+
+    /// #529: every chat item the overlays show becomes a feed message, in the plugin API's
+    /// shape; removals become deletes; polls and unknown kinds don't reach the feed.
+    #[test]
+    fn chat_items_map_to_the_feed() {
+        let (schemas, idx) = feed_schema();
+        let all = every_kind();
+        let mut owner = all[0].clone();
+        owner["authorDetails"]["isChatOwner"] = true.into();
+        owner["authorDetails"]["isChatModerator"] = true.into();
+        owner["authorDetails"]["isVerified"] = true.into();
+        let m = to_feed_message(&owner, "B1").unwrap();
+        assert_eq!(
+            m,
+            json!({"id": "M1", "at": "2026-12-06T09:00:01+00:00", "platform": "youtube",
+                   "video": "B1",
+                   "user": {"id": "UCviewer", "display": "Viewer One",
+                            "roles": ["broadcaster", "moderator", "verified"],
+                            "avatar": "https://x.invalid/p.jpg"},
+                   "parts": [{"type": "text", "text": "hi"}],
+                   "kind": "chat", "type": "textMessageEvent"})
+        );
+        fits(&schemas, idx, FEED_MESSAGE, &m);
+
+        let sc = to_feed_message(&all[1], "B1").unwrap();
+        assert_eq!(
+            (&sc["kind"], &sc["amount"], &sc["tier"], &sc["system"]),
+            (
+                &json!("highlight"),
+                &json!("$5.00"),
+                &json!(2),
+                &json!("shown")
+            )
+        );
+        assert_eq!(
+            sc["parts"],
+            json!([{"type": "text", "text": "for the bench"}])
+        );
+        // A sticker and a new member have no text of their own.
+        let sticker = to_feed_message(&all[2], "B1").unwrap();
+        assert_eq!(sticker["parts"], json!([]));
+        let mut member = all[3].clone();
+        member["authorDetails"]["isChatSponsor"] = true.into();
+        let member = to_feed_message(&member, "B1").unwrap();
+        assert_eq!(member["user"]["roles"], json!(["member"]));
+        for item in &all[..7] {
+            let m = to_feed_message(item, "B1").expect("every chat kind");
+            fits(&schemas, idx, FEED_MESSAGE, &m);
+        }
+
+        assert_eq!(
+            to_feed_message(&all[7], "B1"),
+            None,
+            "a ban isn't a message"
+        );
+        assert_eq!(to_feed_message(&all[8], "B1"), None, "nor a tombstone");
+        let (ban, data) = to_feed_removal(&all[7]).unwrap();
+        assert_eq!(
+            (ban, &data),
+            (
+                FEED_DELETE_USER,
+                &json!({"platform": "youtube", "user": {"id": "UCtroll"}})
+            )
+        );
+        fits(&schemas, idx, ban, &data);
+        let (gone, data) = to_feed_removal(&all[8]).unwrap();
+        assert_eq!(
+            (gone, &data),
+            (FEED_DELETE, &json!({"platform": "youtube", "id": "M9"}))
+        );
+        fits(&schemas, idx, gone, &data);
+        assert_eq!(to_feed_removal(&all[0]), None);
+
+        let poll = json!({"id": "P-1", "snippet": {"type": "pollEvent", "pollDetails": {}}});
+        assert_eq!(to_feed_message(&poll, "B1"), None);
+        let ended = msg("E", "chatEndedEvent", ("", Value::Null), ("UCx", "X"));
+        assert_eq!(to_feed_message(&ended, "B1"), None);
+        let mut empty = all[0].clone();
+        empty["snippet"]["textMessageDetails"]["messageText"] = "".into();
+        assert_eq!(to_feed_message(&empty, "B1"), None, "no empty lines");
+        let mut long = all[0].clone();
+        long["snippet"]["textMessageDetails"]["messageText"] = "é".repeat(1500).into();
+        let text = to_feed_message(&long, "B1").unwrap()["parts"][0]["text"].clone();
+        assert_eq!(
+            text.as_str().unwrap().len(),
+            2048,
+            "cut to 2048 bytes, whole characters"
+        );
+        let mut http = all[0].clone();
+        http["authorDetails"]["profileImageUrl"] = "http://x.invalid/p.jpg".into();
+        assert!(
+            to_feed_message(&http, "B1").unwrap()["user"]
+                .get("avatar")
+                .is_none()
+        );
+
+        for (state, next) in [
+            ("reading", Some(Duration::from_secs(10))),
+            ("stopped", None),
+        ] {
+            fits(&schemas, idx, FEED_STATE, &feed_state(state, "B1", next));
+            // With the channel the video is on (#555).
+            let mut with = feed_state(state, "B1", next);
+            with["channel"] = json!({"id": "UC-bench", "title": "The Bench"});
+            fits(&schemas, idx, FEED_STATE, &with);
+        }
+        assert_eq!(
+            feed_state("reading", "B1", Some(Duration::from_secs(10)))["expect_s"],
+            80
+        );
+    }
+
+    /// #529: over the stream, the feed hears each chat item once and in order, removals
+    /// whether or not there's a removal sink, its state after each open, and `stopped` at
+    /// the end.
+    #[test]
+    fn the_feed_hears_chat_removals_and_the_readers_state() {
+        let (base, _) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            let all = every_kind();
+            let items = match f.opens.len() {
+                1 => vec![all[0].clone(), all[1].clone(), all[7].clone()],
+                2 => vec![all[8].clone()],
+                _ => vec![],
+            };
+            let next = format!("P{}", f.opens.len());
+            (
+                200,
+                vec![json!({"items": items, "nextPageToken": next}).to_string()],
+            )
+        }));
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let heard = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let h = heard.clone();
+        let feed: FeedSink = Arc::new(move |event: &'static str, data: Value| {
+            h.lock().unwrap().push((event.to_string(), data));
+        });
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            Arc::new(|_| Ok(true)),
+            quick(),
+            Options {
+                feed: Some(feed),
+                ..Options::default()
+            },
+        );
+        wait_for("three opens", || r.status()["opens"].as_u64() >= Some(3));
+        r.stop();
+        wait_for("stopped", || {
+            heard
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(_, d)| d["state"] == "stopped")
+        });
+        let heard = heard.lock().unwrap();
+        let said: Vec<String> = heard
+            .iter()
+            .filter(|(e, _)| e != FEED_STATE)
+            .map(|(e, d)| format!("{e} {}", d["id"].as_str().unwrap_or("-")))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "chat.youtube.message M1",
+                "chat.youtube.message M2",
+                "chat.youtube.delete-user -",
+                "chat.youtube.delete M9",
+            ]
+        );
+        let states: Vec<&Value> = heard
+            .iter()
+            .filter(|(e, _)| e == FEED_STATE)
+            .map(|(_, d)| d)
+            .collect();
+        assert!(states.len() >= 3, "{states:?}");
+        assert_eq!(states[0]["state"], "reading");
+        assert_eq!(states[0]["video"], "B1");
+        assert!(states[0]["expect_s"].as_u64().unwrap() >= 70);
+        // The first state follows the first open's messages.
+        let first = heard.iter().position(|(e, _)| e == FEED_STATE).unwrap();
+        assert_eq!(first, 3);
+        assert_eq!(
+            *states.last().unwrap(),
+            &json!({"state": "stopped", "video": "B1", "expect_s": 0})
+        );
+    }
+
     #[test]
     fn without_a_removal_sink_bans_and_tombstones_are_skipped() {
         let (base, _) = fake(Box::new(|path, _| {
@@ -2071,7 +2625,7 @@ mod tests {
         let (s, b, l) = (signins.clone(), base.clone(), ledger.clone());
         let connect: Connect = Arc::new(move || {
             *s.lock().unwrap() += 1;
-            Ok(crate::youtube::Api::at(&b, "t", Some(l.clone())))
+            Ok(Arc::new(crate::youtube::Api::at(&b, "t", Some(l.clone()))))
         });
         let (sink, _) = store();
         let r = Reader::spawn("B1".into(), connect, ledger, sink, quick());
@@ -2156,7 +2710,7 @@ mod tests {
             if !s.load(Ordering::SeqCst) {
                 return Err("not signed in to YouTube".into());
             }
-            Ok(crate::youtube::Api::at(&b, "t", Some(l.clone())))
+            Ok(Arc::new(crate::youtube::Api::at(&b, "t", Some(l.clone()))))
         });
         let (tx, rx) = tokio::sync::watch::channel(0u64);
         let (sink, got) = store();

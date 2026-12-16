@@ -564,3 +564,35 @@ class Driver(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
+class ReceivedTest(unittest.TestCase):
+    """received() decodes what reached the listener. It used to reuse `d` (the round's folder)
+    for the ffmpeg result, so writing received.json crashed and every short-run row came out
+    blank."""
+
+    def test_writes_received_json(self):
+        import subprocess
+        rd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, rd)
+        # 6 s at 30 fps: 3 s of a moving test pattern, then 3 s of a still colour
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+             "-f", "lavfi", "-i", "color=c=gray:size=320x180:rate=30:duration=3",
+             "-filter_complex", "[0][1]concat=n=2:v=1", "-c:v", "libx264", "-g", "60",
+             "-f", "flv", os.path.join(rd, "received.flv")], check=True)
+        t0 = 1000.0
+        ev = [{"ev": "start", "t": t0}, {"ev": "measure", "t": t0 + 0.5},
+              {"ev": "scene", "scene": "overhead-camera", "t": t0},
+              {"ev": "scene_end", "scene": "overhead-camera", "t": t0 + 3},
+              {"ev": "scene", "scene": "ending", "t": t0 + 3},
+              {"ev": "scene_end", "scene": "ending", "t": t0 + 5.9}]
+        with open(os.path.join(rd, "drive.jsonl"), "w") as f:
+            f.writelines(json.dumps(e) + "\n" for e in ev)
+        res = abtool.received(rd)
+        self.assertTrue(os.path.exists(os.path.join(rd, "received.json")))
+        self.assertGreater(res["avg_fps"], 29)
+        self.assertLess(res["camera_repeats_pct"], 20)
+        self.assertGreater(res["repeats_by_scene_pct"]["ending"], 80)

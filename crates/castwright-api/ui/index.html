@@ -840,6 +840,7 @@ function pill(u) {
 function meta(u, role) {
   if (!u) return "";
   const bits = [];
+  if (u.mode === "bandwidth-test") bits.push("bandwidth test, not on air");
   // GStreamer errors trail a long debug suffix; the first sentence is the useful part.
   if (u.state === "offline" && u.reason) bits.push(u.reason.split(" (")[0]);
   if (u.state === "offline" && u.retry_in_ms) bits.push(`retry in ${Math.ceil(u.retry_in_ms / 1000)} s`);

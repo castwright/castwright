@@ -4,6 +4,11 @@
 #   cargo build --release --locked -p castwright-engine -p castwright-browser
 #   packaging/linux/build-deb.sh [target/release] [dist]
 #
+# GST_RS_PLUGINS names a directory of gst-plugins-rs plugins Ubuntu doesn't package (RNNoise's
+# libgstrsaudiofx.so); they go in /usr/lib/castwright/gstreamer-1.0, where the engine adds
+# them to GStreamer's search path. Without it the package builds without them, and noise
+# suppression says it isn't installed.
+#
 # Everything goes in /usr/lib/castwright: the engine, the CEF browser helper and CEF's runtime
 # files. The engine looks for castwright-browser next to its own (resolved) path and re-runs
 # itself for each source host, and the helper finds libcef.so through its $ORIGIN rpath, so
@@ -74,6 +79,20 @@ chmod 0755 "$lib"/*.so*
 strip --strip-unneeded "$lib/libcef.so"
 echo "CEF runtime: $cef files, $(ls "$lib/locales" | wc -l) locales"
 
+gst_rs=0
+if [[ -n "${GST_RS_PLUGINS:-}" ]]; then
+  install -d "$lib/gstreamer-1.0"
+  for f in "$GST_RS_PLUGINS"/libgst*.so; do
+    install -m 0644 "$f" "$lib/gstreamer-1.0/"
+    strip --strip-unneeded "$lib/gstreamer-1.0/$(basename "$f")"
+    gst_rs=$((gst_rs + 1))
+  done
+  [[ $gst_rs -gt 0 ]] || { echo "no libgst*.so in GST_RS_PLUGINS=$GST_RS_PLUGINS"; exit 1; }
+  echo "gst-plugins-rs: $gst_rs plugins"
+else
+  echo "GST_RS_PLUGINS isn't set: no RNNoise in this package"
+fi
+
 ln -s ../lib/castwright/castwright-engine "$root/usr/bin/castwright-engine"
 install -m 0644 "$repo/packaging/linux/castwright-engine.service" "$root/usr/lib/systemd/user/"
 # The KWin script that reports window focus to [auto_switch] (#415). Off until turned on in
@@ -94,6 +113,12 @@ doc="$root/usr/share/doc/$pkg"
   echo
   echo "Files: usr/lib/castwright/libcef.so usr/lib/castwright/*.pak usr/lib/castwright/locales/*"
   echo "License: BSD-3-Clause (Chromium Embedded Framework) and Chromium's third-party licences"
+  if [[ $gst_rs -gt 0 ]]; then
+    echo
+    echo "Files: usr/lib/castwright/gstreamer-1.0/*"
+    echo "Source: https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs"
+    echo "License: MPL-2.0 (gst-plugins-rs), with RNNoise's model via nnnoiseless (BSD-3-Clause)"
+  fi
 } > "$doc/copyright"
 install -m 0644 "$src/LICENSE" "$doc/LICENSE"
 [[ -f "$src/LICENSE-NDI-EXCEPTION.md" ]] && install -m 0644 "$src/LICENSE-NDI-EXCEPTION.md" "$doc/"

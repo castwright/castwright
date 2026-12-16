@@ -337,6 +337,72 @@ name = "A"
     );
 }
 
+const YT_OUTPUT: &str = r##"schema_version = 1
+[[encoder]]
+id = "e"
+codec = "h264"
+width = 1920
+height = 1080
+fps = 30
+bitrate_kbps = 6000
+[[output]]
+id = "yt"
+name = "YouTube"
+encoder = "e"
+kind = "rtmp"
+url = "rtmps://a.rtmps.youtube.com/live2"
+stream_key_ref = "keyring:castwright/youtube"
+[output.youtube]
+"##;
+
+#[test]
+fn youtube_latency_defaults_to_ultra_low_and_takes_the_three_names() {
+    use castwright_core::model::YouTubeLatency;
+    let latency = |line: &str| {
+        let c = Config::from_toml(&format!("{YT_OUTPUT}{line}\n")).unwrap();
+        let yt = c.outputs[0].youtube.clone().expect("[output.youtube]");
+        (yt.latency(), yt.latency.clone())
+    };
+    assert_eq!(latency(""), (YouTubeLatency::UltraLow, None));
+    assert_eq!(latency(r#"latency = "normal""#).0, YouTubeLatency::Normal);
+    assert_eq!(latency(r#"latency = "low""#).0, YouTubeLatency::Low);
+    let (l, raw) = latency(r#"latency = "ultra-low""#);
+    assert_eq!(l, YouTubeLatency::UltraLow);
+    assert_eq!(l.api_value(), "ultraLow");
+
+    // It round-trips, and an unset one stays unset.
+    let c = Config::from_toml(&format!("{YT_OUTPUT}latency = \"low\"\n")).unwrap();
+    let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(
+        again.outputs[0]
+            .youtube
+            .as_ref()
+            .unwrap()
+            .latency
+            .as_deref(),
+        Some("low")
+    );
+    assert_eq!(raw.as_deref(), Some("ultra-low"));
+    let plain = Config::from_toml(YT_OUTPUT).unwrap().to_toml().unwrap();
+    assert!(!plain.contains("latency"), "{plain}");
+}
+
+#[test]
+fn a_bad_youtube_latency_is_a_problem() {
+    let text = format!("{YT_OUTPUT}latency = \"ultraLow\"\n");
+    assert_eq!(
+        problems(&text),
+        [Problem::YouTubeLatency {
+            output: id("yt"),
+            latency: "ultraLow".into()
+        }]
+    );
+    assert_eq!(
+        Config::from_toml(&text).unwrap_err().to_string(),
+        "config has 1 problem(s):\n  - output `yt` has YouTube latency `ultraLow`; use `normal`, `low`, `ultra-low`"
+    );
+}
+
 #[test]
 fn problems_read_as_plain_english() {
     let err = Config::from_toml("schema_version = 1\n[[scene]]\nid = \"a\"\nname = \"A\"\n  [[scene.items]]\n  source = \"ghost\"\n")
@@ -605,4 +671,159 @@ fn items_toggled_while_running_decide_audio_and_page_rate() {
     let la = [id("logic-analyzer")];
     assert!(!on(c.browser_activity(&la), "hud-meter"));
     assert!(on(c.browser_activity_with(&la, &show), "hud-meter"));
+}
+
+fn rtsp(lines: &str) -> String {
+    format!(
+        "schema_version = 1\n[[source]]\nid = \"cam\"\nname = \"Overhead\"\nkind = \"rtsp\"\n{lines}\n"
+    )
+}
+
+#[test]
+fn an_rtsp_camera_defaults_to_tcp_a_low_latency_and_auto_codec() {
+    use castwright_core::model::{DEFAULT_RTSP_LATENCY_MS, RtspCodec, RtspTransport};
+    let c = Config::from_toml(&rtsp(
+        "uri = \"rtsp://192.0.2.64:554/Streaming/Channels/101\"",
+    ))
+    .unwrap();
+    assert_eq!(
+        c.source(&id("cam")).unwrap().kind,
+        SourceKind::Rtsp {
+            uri: "rtsp://192.0.2.64:554/Streaming/Channels/101".into(),
+            credentials_ref: None,
+            transport: RtspTransport::Tcp,
+            latency_ms: DEFAULT_RTSP_LATENCY_MS,
+            codec: RtspCodec::Auto,
+            stall_timeout_s: 2,
+        }
+    );
+    const { assert!(DEFAULT_RTSP_LATENCY_MS <= 200) };
+
+    let c = Config::from_toml(&rtsp(
+        "uri = \"rtsp://cam.lan/h264\"\ncredentials_ref = \"keyring:castwright/overhead\"\n\
+         transport = \"udp\"\nlatency_ms = 80\ncodec = \"hevc\"\nstall_timeout_s = 4\naudio = \"drop\"",
+    ))
+    .unwrap();
+    let s = c.source(&id("cam")).unwrap();
+    assert_eq!(s.audio, AudioPolicy::Drop);
+    let SourceKind::Rtsp {
+        credentials_ref,
+        transport,
+        latency_ms,
+        codec,
+        stall_timeout_s,
+        ..
+    } = &s.kind
+    else {
+        panic!("{:?}", s.kind)
+    };
+    assert_eq!(
+        (
+            credentials_ref.as_deref(),
+            *transport,
+            *latency_ms,
+            *codec,
+            *stall_timeout_s
+        ),
+        (
+            Some("keyring:castwright/overhead"),
+            RtspTransport::Udp,
+            80,
+            RtspCodec::Hevc,
+            4
+        )
+    );
+    // It round-trips, with no unknown keys left over.
+    let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(again.source(&id("cam")), c.source(&id("cam")));
+    assert!(again.source(&id("cam")).unwrap().extra.is_empty());
+    assert!(
+        s.kind.controls().is_none(),
+        "an RTSP camera has no controls"
+    );
+}
+
+#[test]
+fn an_rtsp_uri_with_a_login_in_it_is_refused_without_quoting_it() {
+    let text = rtsp("uri = \"rtsp://admin:hunter2-secret@192.0.2.64:554/Streaming/Channels/101\"");
+    let p = problems(&text);
+    assert!(
+        matches!(&p[..], [Problem::Rtsp { source, .. }] if source == &id("cam")),
+        "{p:?}"
+    );
+    let err = Config::from_toml(&text).unwrap_err().to_string();
+    assert!(
+        err.contains("source `cam`: its uri has a login in it"),
+        "{err}"
+    );
+    assert!(err.contains("credentials_ref"), "{err}");
+    assert!(
+        !err.contains("hunter2") && !format!("{p:?}").contains("hunter2"),
+        "the password never reaches a message: {err}"
+    );
+}
+
+#[test]
+fn bad_rtsp_settings_are_problems() {
+    let why = |lines: &str| match &problems(&rtsp(lines))[..] {
+        [Problem::Rtsp { why, .. }] => why.clone(),
+        p => panic!("{p:?}"),
+    };
+    assert_eq!(
+        why("uri = \"http://192.0.2.64/video\""),
+        "its uri isn't an rtsp:// or rtsps:// address"
+    );
+    assert_eq!(why("uri = \"rtsp:///path\""), "its uri has no host");
+    assert_eq!(
+        why("uri = \"rtsp://h/p\"\ncredentials_ref = \"admin:pw\""),
+        "its credentials_ref `admin:pw` isn't a keyring:<service>/<account> or env:<VAR> reference"
+    );
+    // MJPEG isn't a codec it takes: that's a parse error, not a problem.
+    assert!(Config::from_toml(&rtsp("uri = \"rtsp://h/p\"\ncodec = \"mjpeg\"")).is_err());
+    assert!(
+        Config::from_toml(&rtsp(
+            "uri = \"rtsps://h/p\"\ncredentials_ref = \"env:CAM_LOGIN\""
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_camera_login_splits_into_user_and_password() {
+    use castwright_core::model::split_login;
+    assert_eq!(
+        split_login("admin:pa:ss\n"),
+        Ok(("admin".into(), "pa:ss".into()))
+    );
+    let e = split_login("hunter2-no-colon").unwrap_err();
+    assert!(!e.contains("hunter2"), "{e}");
+    assert!(split_login(":pw").is_err());
+}
+
+/// What the API sends for a camera (the config, as JSON) holds the login's reference and
+/// nothing resolved from it: the engine never puts the login in the config.
+#[test]
+fn an_rtsp_camera_as_the_api_sends_it_holds_only_the_logins_reference() {
+    let c = Config::from_toml(&rtsp(
+        "uri = \"rtsp://192.0.2.64/x\"\ncredentials_ref = \"keyring:castwright/overhead\"",
+    ))
+    .unwrap();
+    let v = serde_json::to_value(c.source(&id("cam")).unwrap()).unwrap();
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "codec",
+            "credentials_ref",
+            "id",
+            "kind",
+            "latency_ms",
+            "name",
+            "stall_timeout_s",
+            "transport",
+            "uri"
+        ]
+    );
+    assert_eq!(v["credentials_ref"], "keyring:castwright/overhead");
 }

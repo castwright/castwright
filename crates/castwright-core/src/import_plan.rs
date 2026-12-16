@@ -502,6 +502,8 @@ mod tests {
                 .map(|s| toml::from_str::<SceneItem>(&format!("source = \"{s}\"")).unwrap())
                 .collect(),
             profiles: vec![],
+            transition: None,
+            switch: vec![],
             extra: Default::default(),
         }
     }

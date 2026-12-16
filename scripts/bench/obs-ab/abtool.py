@@ -1007,12 +1007,12 @@ def received(rd, nominal=30.0, sub=None):
         # Exact repeats: a frame whose decoded picture is identical to the one before it
         # (mpdecimate keeps a frame when any 8x8 block differs at all). On a camera scene the
         # picture always moves, so a repeat there is a frame the app didn't render anew.
-        d = subprocess.run(
+        dec = subprocess.run(
             ["ffmpeg", "-hide_banner", "-nostats", "-threads", "2", "-i", flv, "-an",
              "-vf", "mpdecimate=hi=1:lo=1:frac=0", "-loglevel", "debug", "-f", "null", "-"],
             capture_output=True, text=True)
         marks = [(m.group(1), float(m.group(2))) for m in re.finditer(
-            r"mpdecimate.* (keep|drop) pts:\S+ pts_time:([0-9.]+)", d.stderr)]
+            r"mpdecimate.* (keep|drop) pts:\S+ pts_time:([0-9.]+)", dec.stderr)]
         per = {}
         scene_ev = [e for e in ev if e["ev"] in ("scene", "scene_end")]
         windows, cur = [], None

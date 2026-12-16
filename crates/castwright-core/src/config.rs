@@ -63,6 +63,13 @@ pub struct Config {
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_switch: Option<crate::auto_switch::AutoSwitchConfig>,
+    /// The show's transition ([`crate::switch_rules`]): how switches look unless a rule or
+    /// the target scene says otherwise. Absent: a cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<crate::switch_rules::TransitionSpec>,
+    /// Switch rules that fire from any scene ([`crate::switch_rules`]), after the scene's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switch: Vec<crate::switch_rules::SwitchRule>,
     /// Mix buses beside Program ([`crate::audio`]): headphones, a guest send.
     #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
     pub buses: Vec<crate::audio::Bus>,
@@ -131,6 +138,8 @@ pub enum Problem {
     AutoSwitch(String),
     /// Something wrong with the mix buses, said in full.
     Audio(String),
+    /// Something wrong with a transition or a switch rule, said in full.
+    Switch(String),
     ZeroSize {
         what: String,
     },
@@ -165,9 +174,19 @@ pub enum Problem {
         output: Id,
         encoder: Id,
     },
+    /// `[output.youtube] latency` isn't one of the names.
+    YouTubeLatency {
+        output: Id,
+        latency: String,
+    },
     BadColor {
         source: Id,
         color: String,
+    },
+    /// An `rtsp` source's `uri` or `credentials_ref` won't work. `why` never quotes the uri.
+    Rtsp {
+        source: Id,
+        why: String,
     },
     UnknownProgramScene {
         scene: Id,
@@ -231,9 +250,10 @@ impl fmt::Display for Problem {
             }
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
             Problem::StreamType(why) => f.write_str(why),
-            Problem::Alerts(why) | Problem::AutoSwitch(why) | Problem::Audio(why) => {
-                f.write_str(why)
-            }
+            Problem::Alerts(why)
+            | Problem::AutoSwitch(why)
+            | Problem::Audio(why)
+            | Problem::Switch(why) => f.write_str(why),
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -288,6 +308,13 @@ impl fmt::Display for Problem {
             Problem::UnknownEncoder { output, encoder } => {
                 write!(f, "output `{output}` uses unknown encoder `{encoder}`")
             }
+            Problem::YouTubeLatency { output, latency } => write!(
+                f,
+                "output `{output}` has YouTube latency `{latency}`; use {}",
+                crate::model::YouTubeLatency::NAMES
+                    .map(|n| format!("`{n}`"))
+                    .join(", ")
+            ),
             Problem::UnknownProgramScene { scene } => {
                 write!(f, "`program_scene` names unknown scene `{scene}`")
             }
@@ -335,6 +362,7 @@ impl fmt::Display for Problem {
             Problem::InProfile { profile, problem } => {
                 write!(f, "in profile `{profile}`: {problem}")
             }
+            Problem::Rtsp { source, why } => write!(f, "source `{source}`: {why}"),
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -375,6 +403,8 @@ impl Config {
             stream_types: Vec::new(),
             alerts: Default::default(),
             auto_switch: None,
+            transition: None,
+            switch: Vec::new(),
             buses: Vec::new(),
             audio: Default::default(),
             extra: toml::Table::new(),
@@ -672,6 +702,11 @@ impl Config {
         if let Some(a) = &self.auto_switch {
             problems.extend(a.problems(self).into_iter().map(Problem::AutoSwitch));
         }
+        problems.extend(
+            crate::switch_rules::problems(self)
+                .into_iter()
+                .map(Problem::Switch),
+        );
         problems
     }
 
@@ -834,6 +869,21 @@ impl Config {
             }
         }
 
+        for src in &self.sources {
+            if let crate::model::SourceKind::Rtsp {
+                uri,
+                credentials_ref,
+                ..
+            } = &src.kind
+                && let Some(why) = crate::model::rtsp_problem(uri, credentials_ref.as_deref())
+            {
+                problems.push(Problem::Rtsp {
+                    source: src.id.clone(),
+                    why,
+                });
+            }
+        }
+
         self.validate_fallbacks(&source_ids, &mut problems);
 
         let encoder_ids: BTreeSet<&Id> = self.encoders.iter().map(|e| &e.id).collect();
@@ -842,6 +892,14 @@ impl Config {
                 problems.push(Problem::UnknownEncoder {
                     output: o.id.clone(),
                     encoder: o.encoder.clone(),
+                });
+            }
+            if let Some(latency) = o.youtube.as_ref().and_then(|y| y.latency.as_ref())
+                && crate::model::YouTubeLatency::parse(latency).is_none()
+            {
+                problems.push(Problem::YouTubeLatency {
+                    output: o.id.clone(),
+                    latency: latency.clone(),
                 });
             }
         }

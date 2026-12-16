@@ -4,6 +4,10 @@ Castwright exists because OBS kept falling over mid-stream. "It's better" needs 
 
 **Short version:** we've run it three times. The first run found that Castwright held its camera frames where OBS didn't, but at almost twice OBS's CPU and encoder time. We fixed what it found and ran it again, which turned up one more problem: a handful of dropped frames per round. We fixed that too. **In the third run, Castwright matched OBS on what viewers get and on CPU, while using less VRAM and leaving the rest of the bench lighter.** It still spends a little more encoder time.
 
+Since then, Castwright has run for an hour on loopback and two and a half hours live on Twitch and YouTube, losing one 24-frame burst on YouTube. Those runs turned up problems around the video instead: YouTube not going on air, memory held by the allocator, and YouTube viewer delay. They're all fixed, and the memory fix held flat through a live hour. See [Since then](#since-then-longer-runs-and-real-platforms).
+
+**A fourth run against OBS, overnight on 2026-12-16,** included two hours per app to two destinations with crashed browser renderers. Neither app lost a frame, and Castwright kept its CPU and VRAM lead. It also turned up one open question: Castwright's camera picture held still between keyframes for that whole run, which didn't happen again the next morning. See [Fourth run](#fourth-run-overnight-2026-12-16).
+
 | | First run (12-09) | Second run (12-10) | Third run (12-10) |
 |---|---|---|---|
 | Castwright frames lost, per 5½-min round | 3–8 gaps | 11–16 | **0, 1, 1** |
@@ -180,11 +184,143 @@ Run `2026-12-10b`, 15:59–16:39, three rounds per app, on a quiet bench (load a
 
 **The last two lost frames came from somewhere else.** Neither was counted at the encoder's input, so they're upstream of it, most likely in how frames are paced onto the 30 fps grid. One a round is rare enough to leave for now.
 
+## Fourth run: overnight, 2026-12-16
+
+The first OBS rounds since the third run, on Castwright 0.1.70. Two runs back to back, 02:15–06:58, with nobody at the bench:
+
+- **Short:** the usual three 5-minute rounds per app (`2026-12-16-obs-ab-short`).
+- **Long:** two hours per app, streaming to two loopback destinations at once, with a browser renderer killed at 30, 60 and 90 minutes (`2026-12-16-obs-ab-long`). It's the longest head-to-head yet.
+
+### What viewers get
+
+The short run's received-side numbers were lost to a harness bug: it crashed writing each round's `received.json` ([#585](https://github.com/castwright/castwright/pull/585), fixed). The long run measures what arrives separately, so it's unaffected.
+
+| Long run, 2 hours | OBS | Castwright |
+|---|---|---|
+| Received fps, average (both destinations) | 30.0 | 30.0 |
+| Received fps, worst 3 s | 30.0 | 30.0 |
+| Frames lost, whole run (destination 1 / 2) | 0 / 0 | 0 / 0 |
+| Frames lost in the 60 s after each renderer kill | 0 | 0 |
+| Second destination up at every check | 24/24 | 24/24 |
+| Repeated frames on camera scenes (destination 1 / 2) | 0.07% / 0.48% | **93.3% / 93.3%** |
+| Self-reported skipped (render / output) | 814 / 1147 | 6 / 0 |
+
+**The 93% isn't explained yet.** Between keyframes, Castwright's camera picture stopped changing: only the first few frames after each 2-second keyframe differed. A frozen picture can't be a dropped frame, so it doesn't show up in the frames-lost rows. But a viewer would see a still camera, so it counts.
+
+Two rechecks at 07:12 and 07:19 the same morning didn't reproduce it, on 0.1.77 in daylight:
+- **One 5-minute round:** 0.0% repeated camera frames, 0 frames lost.
+- **Ten minutes of the long run's mode** (two destinations, repeats counted as frames arrive): 0.0%, 0 lost.
+
+That leaves two suspects: something in 0.1.70, or something about the room or the cameras in the dark. 0.1.66 couldn't load the current bench config, so a straight build-to-build comparison wasn't possible. The next overnight long run on the current build settles it. Data for the rechecks is in [`data/2026-12-16-recheck/`](data/2026-12-16-recheck/).
+
+### What it costs
+
+| | OBS, short | Castwright, short | OBS, long | Castwright, long |
+|---|---|---|---|---|
+| App CPU, % of one core | 135.9 | 137.1 | 129.6 | 129.2 |
+| App CPU, p95 | 160.7 | 160.7 | — | — |
+| System CPU, % of all 8 cores | 59.8 | **40.2** | 66.0 | **43.3** |
+| App video-encoder time, % of wall | 20.0 | 24.2 | — | — |
+| App GPU (GFX) time, % of wall | 18.7 | 16.0 | — | — |
+| App memory (PSS) | 1064 MiB | 998 MiB | 1058 → 996 MiB | 987 → 971 MiB |
+| App VRAM | 454 MiB | 367 MiB | 453 → 483 MiB | 367 MiB, flat |
+
+### What it means
+
+**Two hours, two destinations, three crashed renderers, and neither app lost a frame.** That's the bar a stream has to clear, and both cleared it.
+
+**The cost picture held.** Same CPU as OBS, the bench about 20 points lighter, about 90 MiB less VRAM, and VRAM flat where OBS's crept up 30 MiB. Castwright's p95 CPU now matches OBS's. In the third run it was about 35 points higher. The encoder gap is still there, at 24% against 20%.
+
+**The repeated camera frames are the open question.** Until a run reproduces it or rules it out, it's on the list below.
+
+## Since then: longer runs and real platforms
+
+The A/B answers one question: is Castwright as good as OBS for five minutes on loopback? A real stream runs for hours, on Twitch and YouTube. So the next runs were longer, and two of them went live for real. They're Castwright only, with no OBS round, so nothing in this section is a comparison.
+
+### One hour on loopback: 2026-12-13
+
+Build `abf2bb8`, run `ov471-20261213-193335`. The native alert and poll overlays were drawing, chat ran under synthetic load, and the stream went to two loopback destinations. No faults were injected.
+
+| | Result |
+|---|---|
+| Frames lost (destination 1 / 2) | 0 / 0 |
+| Longest gap | 0 ms |
+| Received fps | 30.0 on both |
+| Self-reported skipped (render / output) | 8 / 0 |
+| App CPU, % of one core | 141 |
+| System CPU, % of all 8 cores | 52.4 (benchhud was using about 2 cores that hour) |
+| App memory (PSS) | 936 → 1122 MiB over the first 11 minutes of warm-up, then about 20 MiB an hour |
+| App VRAM | flat at 367 MiB |
+
+An hour with alerts drawing and chat flowing, and not one frame lost.
+
+### Thirty minutes live: 2026-12-14
+
+Castwright 0.1.58 on the real setup: the real cameras and overlays, going out to real Twitch and YouTube with a TEST STREAM title. The run covered every scene, native polls on both platforms, every alert kind, and the browser sources reloading when their scene comes on program.
+
+| | Result |
+|---|---|
+| Program fps, average (worst minute) | 30.1 (29.3) |
+| Frames missed by the compositor | 0 |
+| Frames dropped, Twitch / YouTube | 0 / 0 |
+| Bitrate, average | 4.85 Mbps |
+| Engine CPU, average | 45% of one core |
+
+The video was clean. It turned up two problems that loopback can't show:
+
+- **YouTube stayed on its waiting screen.** Twitch viewers saw everything, and YouTube viewers saw "starting soon" for the whole run. There were two causes:
+  - The engine gave up putting the broadcast on air after two minutes ([#512](https://github.com/castwright/castwright/issues/512), fixed in 0.1.59).
+  - Castwright started sending video before it attached the new broadcast to the stream. YouTube's auto-start only fires when video arrives at a broadcast that's already attached, so it never fired ([#523](https://github.com/castwright/castwright/issues/523), fixed in 0.1.63).
+
+  Now a brand-new broadcast goes live by itself 11–13 seconds after go-live, in three runs out of three.
+- **Memory climbed about 8 MiB a minute,** from 443 to 730 MiB in 30 minutes. That led to the next run.
+
+### Sixty minutes live: 2026-12-15
+
+Castwright 0.1.62, which reports how much of its heap is actually in use, and how much is freed but still held by the memory allocator ([#521](https://github.com/castwright/castwright/pull/521)). Same real setup, sampled once a minute.
+
+| | 18:57 | 19:12 | 19:27 | 19:42 | 19:57 |
+|---|---|---|---|---|---|
+| Engine memory (RSS) | 439 MiB | 555 MiB | 612 MiB | 708 MiB | 747 MiB |
+| Heap in use | 46 MiB | 48 MiB | 48 MiB | 48 MiB | 49 MiB |
+| Freed but held | 94 MiB | 203 MiB | 260 MiB | 355 MiB | 394 MiB |
+
+Program averaged 30.1 fps (worst 29.3) with 0 frames missed and 0 dropped on either platform, at an average of 41% of one core.
+
+**It's not a leak.** Memory in use held flat at 46–49 MiB for the whole hour. All of the growth was glibc's allocator keeping memory it had freed, about 5 MiB a minute, and it hadn't levelled off after an hour.
+
+- **The stopgap:** a `MALLOC_ARENA_MAX=2` line in the bench's start script. With it, freed-but-held memory stayed at 24–29 MiB through the short live checks that followed.
+- **The proper fix:** the engine now caps the allocator's arenas itself and hands freed memory back on a timer, so no setting is needed ([#530](https://github.com/castwright/castwright/issues/530), in 0.1.70).
+
+### Sixty minutes live, memory fix: 2026-12-16
+
+Castwright 0.1.77, which has #530 built in, with the `MALLOC_ARENA_MAX` line taken out of the start script. Same real setup, Twitch and YouTube, 07:31–08:32, sampled once a minute.
+
+| | 07:32 | 07:47 | 08:02 | 08:17 | 08:31 |
+|---|---|---|---|---|---|
+| Engine memory (RSS) | 248 MiB | 260 MiB | 249 MiB | 240 MiB | 246 MiB |
+| Heap in use | 39 MiB | 42 MiB | 43 MiB | 44 MiB | 50 MiB |
+| Freed but held | 22 MiB | 31 MiB | 30 MiB | 33 MiB | 35 MiB |
+
+**Memory stayed flat.** It held at 236–261 MiB for the whole hour, against 439 → 747 MiB before the fix. Freed-but-held memory stayed under 40 MiB.
+
+Program averaged 30.0 fps with no frames missed during the run. Twitch dropped none. YouTube dropped 24 frames in one hitch at 08:19, when both outputs went about a second without new frames ([#588](https://github.com/castwright/castwright/issues/588)). It's the first dropped frame in two and a half hours live, and the cause isn't known yet. The new YouTube broadcast went on air 6 seconds after video arrived.
+
+### YouTube viewer delay
+
+This isn't a performance number, but it's what YouTube viewers feel. Castwright created its broadcasts at YouTube's normal latency, which put the YouTube player 22–27 seconds behind: that's how long a chat message took to show on the overlay as seen on YouTube. New broadcasts now default to ultra-low latency ([#536](https://github.com/castwright/castwright/issues/536), in 0.1.66), and the same check came in at 6 seconds.
+
+### What it means
+
+**Across an hour on loopback and two and a half hours live, Castwright lost one burst of 24 frames, on one platform.** What the longer, live runs mostly turned up was everything around the video: YouTube going on air, memory over time, and how far behind YouTube viewers are. All three are fixed, and the memory fix has now held for a live hour.
+
 ## What's next
 
+- **The overnight repeated camera frames:** run the long A/B overnight again on the current build, to find out whether it's the build or the dark.
+- **A multi-hour live run.** The longest live run so far is an hour.
+- **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
 - **The encoder-time gap that's left:** 24% against OBS's 20%, with the same encode on the same video block.
-- **Castwright's spikier CPU:** a higher p95 than OBS at the same average.
-- **More OBS rounds** to put a number on how often it falls over. One bad round in eight so far.
+- **More OBS rounds** to put a number on how often it falls over. One bad round in eleven so far, plus two clean hours.
 
 ## Running it yourself
 
