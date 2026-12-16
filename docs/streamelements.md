@@ -1,6 +1,6 @@
-# StreamElements tips
+# StreamElements tips and purchases
 
-The engine reads tips from StreamElements and records them as stream events:
+The engine reads tips and merch purchases from StreamElements and records them as stream events. A tip is
 `platform: external`, `kind: donation`, with the name, amount, currency and message. The
 message stays off air unless an overlay opts in, like every other viewer message. Tips count
 toward goals and session totals like any other donation.
@@ -36,9 +36,11 @@ overlay token, name the method: `castwright-engine streamelements-login oauth2` 
 - **Merch and store purchases** (`merch`, `purchase`) become `purchase` events: an alert and a
   hit-list line, but not a tip, so they add to no tip total or goal. The message is the
   buyer's, else what they bought (`Hoodie, Sticker ×3`). A purchase with no price (a
-  membership comes as `-1`) still makes an alert.
+  membership comes as `-1`) still makes an alert. The alert is off until
+  `[alerts.kinds.purchase] enabled = true` — see [the alert box](alerts.md#purchases).
 - **The emulate button** in StreamElements sends `event:test`. A test tip is kept with
   `test: true`: it plays the alert box but never reaches totals, goals or the leaderboard.
+  A test purchase works the same way.
   A test tip carries no currency, so it takes `[streamelements] currency` (default `USD`).
 - **Follows, subs, cheers, raids and the rest** that StreamElements relays from Twitch are
   ignored. EventSub is the source for those, so nothing is counted twice.

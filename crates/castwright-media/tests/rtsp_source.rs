@@ -70,6 +70,8 @@ enum Sends {
 
 /// A fake IP camera: one RTSP server on loopback.
 struct Camera {
+    /// The port it listens on: picked by the OS, so parallel test runs never collide.
+    port: u16,
     stop: Arc<AtomicBool>,
     conns: Arc<Mutex<Vec<TcpStream>>>,
     /// Whether anyone ever asked to set up the audio track.
@@ -78,8 +80,33 @@ struct Camera {
 }
 
 impl Camera {
-    fn start(port: u16, sends: Sends) -> Camera {
-        let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the fake camera");
+    /// A camera on a free port the OS picks.
+    fn start(sends: Sends) -> Camera {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the fake camera");
+        Camera::serve_on(listener, sends)
+    }
+
+    /// The same camera back on the port it had. Something else may have grabbed the port while
+    /// the camera was away — another test's outgoing connection can land on it — so keep trying
+    /// until it's free rather than failing on the first `AddrInUse`.
+    fn restart(port: u16, sends: Sends) -> Camera {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("rebind the fake camera on {port}: {e}"),
+            }
+        };
+        Camera::serve_on(listener, sends)
+    }
+
+    fn serve_on(listener: TcpListener, sends: Sends) -> Camera {
+        let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let conns: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
@@ -101,6 +128,7 @@ impl Camera {
             })
         };
         Camera {
+            port,
             stop,
             conns,
             audio_setup,
@@ -319,8 +347,8 @@ fn an_rtsp_camera_goes_live_without_its_audio_and_comes_back_after_a_restart() {
     if !have_everything() {
         return;
     }
-    let port = 47_554;
-    let cam = Camera::start(port, Sends::H264);
+    let cam = Camera::start(Sends::H264);
+    let port = cam.port;
     let mut u = unit(&camera_source(port, Some("env:GOOD")));
     let mut seen = Vec::new();
     u.start().unwrap();
@@ -358,12 +386,12 @@ fn an_rtsp_camera_goes_live_without_its_audio_and_comes_back_after_a_restart() {
     });
     eprintln!("retry with the camera away: {h:?}");
     assert!(
-        matches!(&h, UnitHealth::Failed(r) if r.starts_with("can't connect to 127.0.0.1:47554")),
+        matches!(&h, UnitHealth::Failed(r) if r.starts_with(&format!("can't connect to 127.0.0.1:{port}"))),
         "{h:?}"
     );
 
     // The camera comes back; the supervisor's restart (stop + start) reconnects.
-    let cam = Camera::start(port, Sends::H264);
+    let cam = Camera::restart(port, Sends::H264);
     u.stop();
     u.start().unwrap();
     let h = wait_for(u.as_mut(), 15, &mut seen, |h| {
@@ -383,8 +411,8 @@ fn a_wrong_or_missing_login_says_so_without_showing_it() {
     if !have_everything() {
         return;
     }
-    let port = 47_555;
-    let cam = Camera::start(port, Sends::H264);
+    let cam = Camera::start(Sends::H264);
+    let port = cam.port;
     let mut seen = Vec::new();
     for (r, want) in [
         (
@@ -410,8 +438,8 @@ fn an_mjpeg_camera_is_refused() {
     if !have_everything() || gst::ElementFactory::find("rtpjpegpay").is_none() {
         return;
     }
-    let port = 47_556;
-    let cam = Camera::start(port, Sends::Mjpeg);
+    let cam = Camera::start(Sends::Mjpeg);
+    let port = cam.port;
     let mut u = unit(&camera_source(port, Some("env:GOOD")));
     let mut seen = Vec::new();
     u.start().unwrap();

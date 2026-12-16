@@ -29,6 +29,8 @@ Keep commits to a single line. Context goes in the PR description.
 - Branch names: `<type>/<short-slug>` — `feat/srt-input`, `fix/mixer-drift`, `spike/r12-mevo-hevc-srt`.
 - PR titles follow the same Conventional Commits format.
 - PRs merge with a merge commit. No squash, no rebase.
+- Don't merge `main` into a PR branch just to keep it current. Merge it in only for a conflict, or when a throwaway local merge shows the two don't build or test together.
+- If `main` was merged in, check before merging that release-please can still see the PR's commits. A commit dated before the last release can drop out of the next changelog. Add a `BEGIN_COMMIT_OVERRIDE` block to the PR body only for the commits it can't see.
 - Runtime changes need a test plan in the PR: which rig or OS, what you ran, what you saw. If it touches sources, destinations or devices, include a failure-injection step — kill it, unplug it, drop the network.
 
 ## License

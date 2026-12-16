@@ -26,7 +26,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+# test-util: the polls timer test runs on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 http-body-util.workspace = true
 tokio-tungstenite = "0.29"
