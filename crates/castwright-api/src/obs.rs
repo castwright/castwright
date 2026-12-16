@@ -39,7 +39,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     ApiError, AppState, PROGRAM, SceneItemInfo, ScreenshotError, Shot, ShotFormat, StripChange,
-    SwitchRequest, TransitionKind,
+    SwitchRequest,
 };
 
 /// The obs-websocket version whose protocol this follows.
@@ -760,7 +760,7 @@ impl AppState {
                 };
                 self.switch(SwitchRequest {
                     scene: id,
-                    transition: TransitionKind::Cut,
+                    transition: None,
                     duration_ms: 0,
                 })
                 .map(|_| None)

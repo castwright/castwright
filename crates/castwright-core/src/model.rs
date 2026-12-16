@@ -594,6 +594,12 @@ pub struct Scene {
     /// The rig profiles this belongs to. Empty: every profile (shared).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Id>,
+    /// How switching *into* this scene looks, over the show's ([`crate::switch_rules`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<crate::switch_rules::TransitionSpec>,
+    /// Rules that switch program away from this scene by themselves, tried in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switch: Vec<crate::switch_rules::SwitchRule>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }

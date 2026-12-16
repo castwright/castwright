@@ -29,9 +29,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use castwright_core::Config;
 use castwright_core::auto_switch::AutoSwitchConfig;
 use castwright_core::model::Id;
+use castwright_core::switch_rules::{Rule, Target, TransitionSpec, When, rules_for, transition_to};
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -235,38 +238,21 @@ impl Decider {
     }
 }
 
-/// What a change of focus asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    Scene(Id),
-    /// The HUD: whichever camera scene the arm says.
-    Camera,
-}
-
-/// Turns window activations into at most one [`Target`] per change of app.
-#[derive(Debug, Clone)]
+/// Turns window activations into one change of app at a time: the app's names (lower case)
+/// when a different app got focus, else nothing.
+#[derive(Debug, Clone, Default)]
 pub struct Focus {
-    /// Window class (lower case) → scene.
-    apps: BTreeMap<String, Id>,
-    hud: String,
     /// The app that had focus last time.
     last: Option<String>,
 }
 
 impl Focus {
-    pub fn new(apps: BTreeMap<String, Id>, hud: &str) -> Self {
-        Self {
-            apps: apps
-                .into_iter()
-                .map(|(k, v)| (k.trim().to_lowercase(), v))
-                .collect(),
-            hud: hud.trim().to_lowercase(),
-            last: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// KWin's `resourceClass` and `desktopFileName` for the window that got focus.
-    pub fn feed(&mut self, resource_class: &str, desktop_file: &str) -> Option<Target> {
+    pub fn feed(&mut self, resource_class: &str, desktop_file: &str) -> Option<Vec<String>> {
         let names: Vec<String> = [resource_class, desktop_file]
             .into_iter()
             .filter(|n| !n.is_empty())
@@ -277,10 +263,7 @@ impl Focus {
             return None; // another window of the same app: not a change of focus
         }
         self.last = Some(app.clone());
-        if let Some(scene) = names.iter().find_map(|n| self.apps.get(n)) {
-            return Some(Target::Scene(scene.clone()));
-        }
-        names.contains(&self.hud).then_some(Target::Camera)
+        Some(names)
     }
 }
 
@@ -393,8 +376,12 @@ pub trait Stage: Send + Sync {
     fn look(&self) -> Result<Vec<u8>, String>;
     /// The scene on program.
     fn scene(&self) -> Option<String>;
-    /// Cuts program to `scene`.
-    fn switch(&self, scene: &str) -> Result<(), String>;
+    /// Switches program to `scene`.
+    fn switch(&self, scene: &str, transition: TransitionSpec) -> Result<(), String>;
+    /// The config as it stands now: rules and transitions are read from it on each event.
+    fn config(&self) -> Config;
+    /// Whether `source` is down (stalled, offline or failed); `None` when it isn't known.
+    fn source_down(&self, source: &str) -> Option<bool>;
 }
 
 /// What a look and the arm watcher keep between looks.
@@ -408,40 +395,65 @@ struct Watch {
     same: u32,
 }
 
-/// The arm watcher and the focus follower, sharing the arm's position and a lock so one
-/// doesn't switch between the other reading the scene and setting it.
+/// The current visit to a scene, for `after` and `source-lost`.
+struct Visit {
+    scene: Option<String>,
+    since: Instant,
+    /// Rules that already fired this visit: each fires once per visit.
+    fired: Vec<Rule>,
+    /// When each watched source went down, kept across visits.
+    down_since: BTreeMap<String, Instant>,
+}
+
+/// Switch rules ([`castwright_core::switch_rules`]) run from three feeds: the arm watcher
+/// (`arm-in`, `arm-parked`), window focus (`focus`) and a clock ([`Switcher::poll`]: `after`,
+/// `source-lost`). Each event tries the rules of the scene on program, then the show-wide
+/// ones; the first that matches switches. One lock keeps two feeds from switching between
+/// the other reading the scene and setting it.
 pub struct Switcher {
-    cfg: AutoSwitchConfig,
+    detector: Option<AutoSwitchConfig>,
     refs: Refs,
     stage: Arc<dyn Stage>,
     watch: Mutex<Watch>,
     focus: Mutex<Focus>,
+    visit: Mutex<Visit>,
     switching: Mutex<()>,
 }
 
 impl Switcher {
-    pub fn new(cfg: AutoSwitchConfig, refs: Refs, stage: Arc<dyn Stage>) -> Self {
-        let marks = refs.marks(cfg.mat);
+    /// `detector` is `[auto_switch]`: the arm watcher. Without it, the arm rules never fire
+    /// and calibrating is refused.
+    pub fn new(detector: Option<AutoSwitchConfig>, refs: Refs, stage: Arc<dyn Stage>) -> Self {
+        let (marks, hold) = detector
+            .as_ref()
+            .map_or((Marks::default(), 1), |d| (refs.marks(d.mat), d.hold));
         let limits = limits(&marks);
         Self {
-            focus: Mutex::new(Focus::new(cfg.apps.clone(), &cfg.hud)),
+            focus: Mutex::new(Focus::new()),
             watch: Mutex::new(Watch {
-                decider: Decider::new(cfg.hold),
+                decider: Decider::new(hold),
                 arm: None,
                 marks,
                 limits,
                 last: None,
                 same: 0,
             }),
+            visit: Mutex::new(Visit {
+                scene: None,
+                since: Instant::now(),
+                fired: Vec::new(),
+                down_since: BTreeMap::new(),
+            }),
             switching: Mutex::new(()),
-            cfg,
+            detector,
             refs,
             stage,
         }
     }
 
-    pub fn config(&self) -> &AutoSwitchConfig {
-        &self.cfg
+    /// The arm detector, if there is one.
+    pub fn detector(&self) -> Option<&AutoSwitchConfig> {
+        self.detector.as_ref()
     }
 
     /// Whether both positions are calibrated and can be told apart.
@@ -449,16 +461,20 @@ impl Switcher {
         self.watch.lock().unwrap().limits.is_some()
     }
 
-    /// The camera scene for the arm's last sure position: overhead until it's sure.
-    pub fn camera(&self) -> Id {
+    /// The older `[auto_switch]` HUD target: the camera scene for the arm's last sure
+    /// position, overhead until it's sure. `None` without `scope_scene`/`overhead_scene`.
+    pub fn camera(&self) -> Option<Id> {
+        let d = self.detector.as_ref()?;
         match self.watch.lock().unwrap().arm {
-            Some(Arm::In) => self.cfg.scope_scene.clone(),
-            _ => self.cfg.overhead_scene.clone(),
+            Some(Arm::In) => d.scope_scene.clone(),
+            _ => d.overhead_scene.clone(),
         }
     }
 
-    /// One look: measure, decide, and switch on a confirmed change. Returns the change.
+    /// One look: measure, decide, and on a confirmed change fire the arm rules. Returns the
+    /// change.
     pub fn tick(&self) -> Option<Arm> {
+        let d = self.detector.as_ref()?;
         let rgb = self.stage.look().ok()?;
         let change = {
             let mut w = self.watch.lock().unwrap();
@@ -472,13 +488,13 @@ impl Switcher {
             if w.same == STALE {
                 info!(
                     "auto switch: the picture from `{}` has not changed for {STALE} looks; holding off until it moves",
-                    self.cfg.source
+                    d.source
                 );
             }
             let seen = if w.same >= STALE {
                 None
             } else {
-                let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, self.cfg.mat);
+                let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, d.mat);
                 classify(white, blue, w.limits.as_ref())
             };
             let change = w.decider.feed(seen);
@@ -488,123 +504,241 @@ impl Switcher {
             change
         };
         if let Some(arm) = change {
-            self.arm_moved(arm);
+            let want = match arm {
+                Arm::In => When::ArmIn,
+                Arm::Parked => When::ArmParked,
+            };
+            let why = format!("arm {}", arm.as_str());
+            if self.fire(&why, |r| r.when == want).is_none() {
+                info!(
+                    "{why}: no rule for it on `{}`, leaving it alone",
+                    self.stage.scene().unwrap_or_default()
+                );
+            }
         }
         change
     }
 
-    fn arm_moved(&self, arm: Arm) {
-        let _one = self.switching.lock().unwrap();
-        let (want, other) = match arm {
-            Arm::In => (&self.cfg.scope_scene, &self.cfg.overhead_scene),
-            Arm::Parked => (&self.cfg.overhead_scene, &self.cfg.scope_scene),
-        };
-        let scene = self.stage.scene().unwrap_or_default();
-        if scene == other.as_str() {
-            match self.stage.switch(want.as_str()) {
-                Ok(()) => info!("arm {}: {scene} -> {want}", arm.as_str()),
-                Err(e) => info!("arm {}: {scene} -> {want} FAILED: {e}", arm.as_str()),
-            }
-        } else {
-            info!("arm {}: scene is `{scene}`, leaving it alone", arm.as_str());
-        }
-    }
-
-    /// A window got focus. Switches when it's a change of app that means something; returns
-    /// the scene it switched to.
+    /// A window got focus. On a change of app, fires the first `focus` rule naming it;
+    /// returns the scene it switched to.
     pub fn focus(&self, resource_class: &str, desktop_file: &str) -> Option<String> {
-        let target = self
+        let names = self
             .focus
             .lock()
             .unwrap()
             .feed(resource_class, desktop_file)?;
-        let who = if resource_class.is_empty() {
-            desktop_file
-        } else {
-            resource_class
+        let who = names.first().cloned().unwrap_or_default();
+        self.fire(&format!("focus {who}"), |r| match &r.when {
+            When::Focus { app } => names.contains(&app.trim().to_lowercase()),
+            _ => false,
+        })
+    }
+
+    /// The clock: `after` and `source-lost` rules on the scene on program, as of `now`. Each
+    /// fires once per visit to the scene. Returns the scene it switched to.
+    pub fn poll(&self, now: Instant) -> Option<String> {
+        let scene = self.stage.scene()?;
+        let config = self.stage.config();
+        let rules = rules_for(&config, &scene);
+        let due = {
+            let mut v = self.visit.lock().unwrap();
+            if v.scene.as_deref() != Some(scene.as_str()) {
+                v.scene = Some(scene.clone());
+                v.since = now;
+                v.fired.clear();
+            }
+            let watched: Vec<&Id> = rules
+                .iter()
+                .filter_map(|r| match &r.when {
+                    When::SourceLost { source, .. } => Some(source),
+                    _ => None,
+                })
+                .collect();
+            for source in watched {
+                if self.stage.source_down(source.as_str()) == Some(true) {
+                    v.down_since.entry(source.to_string()).or_insert(now);
+                } else {
+                    v.down_since.remove(source.as_str());
+                }
+            }
+            let since = v.since;
+            let due = rules.into_iter().find(|r| {
+                !v.fired.contains(r)
+                    && match &r.when {
+                        When::After { seconds } => {
+                            now.saturating_duration_since(since)
+                                >= Duration::from_secs(u64::from(*seconds))
+                        }
+                        When::SourceLost { source, after_ms } => {
+                            v.down_since.get(source.as_str()).is_some_and(|t| {
+                                now.saturating_duration_since(*t)
+                                    >= Duration::from_millis(u64::from(*after_ms))
+                            })
+                        }
+                        _ => false,
+                    }
+            })?;
+            v.fired.push(due.clone());
+            due
+        };
+        let why = match &due.when {
+            When::After { seconds } => format!("after {seconds} s"),
+            When::SourceLost { source, .. } => format!("{source} lost"),
+            w => w.kind().to_string(),
         };
         let _one = self.switching.lock().unwrap();
-        let want = match target {
-            Target::Scene(s) => s,
-            Target::Camera => self.camera(),
-        };
+        if self.stage.scene().as_deref() != Some(scene.as_str()) {
+            return None; // switched meanwhile: the rule was for the scene it left
+        }
+        self.go(&config, &scene, &due, &why)
+    }
+
+    /// Tries the rules of the scene on program, then the show-wide ones, and switches on the
+    /// first that `pick` takes.
+    fn fire(&self, why: &str, pick: impl Fn(&Rule) -> bool) -> Option<String> {
+        let _one = self.switching.lock().unwrap();
         let scene = self.stage.scene().unwrap_or_default();
-        if scene == want.as_str() {
+        let config = self.stage.config();
+        let rule = rules_for(&config, &scene).into_iter().find(|r| pick(r))?;
+        self.go(&config, &scene, &rule, why)
+    }
+
+    fn go(&self, config: &Config, scene: &str, rule: &Rule, why: &str) -> Option<String> {
+        let to = match &rule.to {
+            Target::Scene(id) => id.clone(),
+            Target::Camera => self.camera()?,
+        };
+        if to.as_str() == scene {
             return None;
         }
-        match self.stage.switch(want.as_str()) {
+        let transition = transition_to(config, to.as_str(), rule.transition);
+        match self.stage.switch(to.as_str(), transition) {
             Ok(()) => {
-                info!("focus {who}: {scene} -> {want}");
-                Some(want.to_string())
+                info!("{why}: {scene} -> {to}");
+                // A new visit starts at the clock's next look, even if program comes back
+                // to `scene` before then.
+                self.visit.lock().unwrap().scene = None;
+                Some(to.to_string())
             }
             Err(e) => {
-                info!("focus {who}: {scene} -> {want} FAILED: {e}");
+                info!("{why}: {scene} -> {to} FAILED: {e}");
                 None
             }
         }
     }
 
+    fn need_detector(&self) -> Result<&AutoSwitchConfig, String> {
+        self.detector
+            .as_ref()
+            .ok_or_else(|| "there's no arm detector: add [auto_switch] with its source".into())
+    }
+
     /// Reads the references again after they changed, and starts the decider over so it
     /// takes a fresh baseline instead of acting on old news.
-    fn reload(&self) -> Option<Limits> {
-        let marks = self.refs.marks(self.cfg.mat);
+    fn reload(&self, d: &AutoSwitchConfig) -> Option<Limits> {
+        let marks = self.refs.marks(d.mat);
         let lim = limits(&marks);
         let mut w = self.watch.lock().unwrap();
         w.marks = marks;
         w.limits = lim;
-        w.decider = Decider::new(self.cfg.hold);
+        w.decider = Decider::new(d.hold);
         lim
     }
 
     fn describe(&self) -> Value {
+        let scene = self.stage.scene();
+        let rules: Vec<Value> = scene
+            .as_deref()
+            .map(|s| rules_for(&self.stage.config(), s))
+            .unwrap_or_default()
+            .iter()
+            .map(rule_json)
+            .collect();
+        let in_scene = {
+            let v = self.visit.lock().unwrap();
+            (v.scene == scene).then(|| v.since.elapsed().as_secs_f64())
+        };
+        let mut out = json!({
+            "scene": scene,
+            "rules": rules,
+            "in_scene_s": in_scene,
+        });
+        let Some(d) = &self.detector else {
+            out["detector"] = Value::Null;
+            return out;
+        };
         let w = self.watch.lock().unwrap();
         let refs = |m: &[(f64, f64)]| -> Vec<Value> {
             m.iter()
                 .map(|(white, blue)| json!({ "white": white, "blue": blue }))
                 .collect()
         };
-        json!({
-            "source": self.cfg.source,
-            "scope_scene": self.cfg.scope_scene,
-            "overhead_scene": self.cfg.overhead_scene,
-            "references": { "in": refs(&w.marks.arm_in), "parked": refs(&w.marks.parked) },
-            "limits": w.limits.map(|l| json!({
-                "in_white": l.in_white,
-                "parked_white": l.parked_white,
-                "blue_floor": l.blue_floor,
-            })),
-            "calibrated": w.limits.is_some(),
-            "arm": w.arm.map(Arm::as_str),
-            "frozen": w.same >= STALE,
-        })
+        for (k, v) in [
+            ("source", json!(d.source)),
+            ("scope_scene", json!(d.scope_scene)),
+            ("overhead_scene", json!(d.overhead_scene)),
+            (
+                "references",
+                json!({ "in": refs(&w.marks.arm_in), "parked": refs(&w.marks.parked) }),
+            ),
+            (
+                "limits",
+                json!(w.limits.map(|l| json!({
+                    "in_white": l.in_white,
+                    "parked_white": l.parked_white,
+                    "blue_floor": l.blue_floor,
+                }))),
+            ),
+            ("calibrated", json!(w.limits.is_some())),
+            ("arm", json!(w.arm.map(Arm::as_str))),
+            ("frozen", json!(w.same >= STALE)),
+        ] {
+            out[k] = v;
+        }
+        out
     }
+}
+
+/// A rule as `/auto-switch` shows it: its `when` and settings, `to`, and its transition.
+fn rule_json(r: &Rule) -> Value {
+    let mut v = serde_json::to_value(&r.when).unwrap_or_else(|_| json!({}));
+    v["to"] = match &r.to {
+        Target::Scene(id) => json!(id),
+        Target::Camera => json!("(camera)"),
+    };
+    if let Some(t) = r.transition {
+        v["transition"] = json!(t);
+    }
+    v
 }
 
 impl castwright_api::auto_switch::AutoSwitch for Switcher {
     fn status(&self) -> Result<Value, String> {
         let mut out = self.describe();
-        out["scene"] = json!(self.stage.scene());
-        match self.stage.look() {
-            Ok(rgb) => {
-                let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, self.cfg.mat);
-                let lim = self.watch.lock().unwrap().limits;
-                out["white"] = json!(white);
-                out["blue"] = json!(blue);
-                out["sees"] = json!(classify(white, blue, lim.as_ref()).map(Arm::as_str));
+        if let Some(d) = &self.detector {
+            match self.stage.look() {
+                Ok(rgb) => {
+                    let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, d.mat);
+                    let lim = self.watch.lock().unwrap().limits;
+                    out["white"] = json!(white);
+                    out["blue"] = json!(blue);
+                    out["sees"] = json!(classify(white, blue, lim.as_ref()).map(Arm::as_str));
+                }
+                Err(e) => out["look_error"] = json!(e),
             }
-            Err(e) => out["look_error"] = json!(e),
         }
         Ok(out)
     }
 
     fn calibrate(&self, position: &str) -> Result<Value, String> {
+        let d = self.need_detector()?;
         let arm = Arm::parse(position).ok_or("position is in or parked")?;
         let rgb = self
             .stage
             .look()
-            .map_err(|e| format!("no picture from `{}`: {e}", self.cfg.source))?;
+            .map_err(|e| format!("no picture from `{}`: {e}", d.source))?;
         let path = self.refs.save(arm, &rgb)?;
-        let lim = self.reload();
+        let lim = self.reload(d);
         info!(
             "auto switch: saved `{position}` reference {}{}",
             path.display(),
@@ -620,9 +754,10 @@ impl castwright_api::auto_switch::AutoSwitch for Switcher {
     }
 
     fn forget(&self, position: &str) -> Result<Value, String> {
+        let d = self.need_detector()?;
         let arm = Arm::parse(position).ok_or("position is in or parked")?;
         let removed = self.refs.forget(arm);
-        self.reload();
+        self.reload(d);
         info!("auto switch: removed {removed} `{position}` reference(s)");
         let mut out = self.describe();
         out["removed"] = json!(removed);
@@ -759,38 +894,91 @@ mod tests {
         assert_eq!(d.feed(Some(Parked)), Some(Parked));
     }
 
-    fn apps() -> BTreeMap<String, Id> {
-        [
-            ("org.sigrok.PulseView", "logic"),
-            ("openboardview", "board"),
-            ("burnwright", "chip"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), Id::new(v)))
-        .collect()
-    }
-
     #[test]
-    fn focus_maps_apps_once_per_change() {
-        let mut f = Focus::new(apps(), "BenchHud");
-        let scene = |s: &str| Some(Target::Scene(Id::new(s)));
-        assert_eq!(f.feed("org.sigrok.pulseview", ""), scene("logic"));
+    fn focus_reports_each_change_of_app_once() {
+        let mut f = Focus::new();
+        let names = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            f.feed("org.sigrok.PulseView", ""),
+            names(&["org.sigrok.pulseview"])
+        );
         assert_eq!(f.feed("org.sigrok.pulseview", ""), None, "same app again");
-        assert_eq!(f.feed("benchhud", ""), Some(Target::Camera));
-        // The desktop file name counts too.
-        assert_eq!(f.feed("OpenBoardView-bin", "openboardview"), scene("board"));
-        // Another app: nothing, but it's the new last app.
-        assert_eq!(f.feed("konsole", "org.kde.konsole"), None);
-        assert_eq!(f.feed("org.sigrok.pulseview", ""), scene("logic"));
+        assert_eq!(
+            f.feed("OpenBoardView-bin", "openboardview"),
+            names(&["openboardview-bin", "openboardview"])
+        );
         assert_eq!(f.feed("", ""), None);
-        assert_eq!(f.feed("", "burnwright"), scene("chip"));
+        assert_eq!(f.feed("", "burnwright"), names(&["burnwright"]));
     }
 
-    /// A stage with a scene on program, the look it's showing, and the switches it made.
+    /// The bench's scenes and its older `[auto_switch]` table.
+    const BENCH: &str = r##"
+schema_version = 1
+[[source]]
+id = "mevo"
+name = "Mevo"
+kind = "color"
+color = "#000000"
+[[source]]
+id = "pixy"
+name = "Pixy"
+kind = "color"
+color = "#000000"
+[[scene]]
+id = "scope"
+name = "Scope"
+[[scene]]
+id = "overhead"
+name = "Overhead"
+[[scene]]
+id = "logic"
+name = "Logic"
+[[scene]]
+id = "board"
+name = "Board"
+[[scene]]
+id = "chip"
+name = "Chip"
+[[scene]]
+id = "intro"
+name = "Intro"
+
+[auto_switch]
+source = "mevo"
+scope_scene = "scope"
+overhead_scene = "overhead"
+interval_ms = 1000
+[auto_switch.apps]
+"org.sigrok.PulseView" = "logic"
+openboardview = "board"
+burnwright = "chip"
+"##;
+
+    /// A stage with a scene on program, the look it's showing, the config, which sources
+    /// are down, and the switches it made.
     struct Fake {
         scene: Mutex<String>,
         look: Mutex<Option<Vec<u8>>>,
+        config: Mutex<Config>,
+        down: Mutex<Vec<String>>,
         switches: Mutex<Vec<String>>,
+        transitions: Mutex<Vec<TransitionSpec>>,
+    }
+
+    impl Fake {
+        fn new(config: Config, scene: &str) -> Arc<Self> {
+            Arc::new(Self {
+                scene: Mutex::new(scene.into()),
+                look: Mutex::new(Some(look(0.0, 0))),
+                config: Mutex::new(config),
+                down: Mutex::default(),
+                switches: Mutex::default(),
+                transitions: Mutex::default(),
+            })
+        }
+        fn switches(&self) -> Vec<String> {
+            self.switches.lock().unwrap().clone()
+        }
     }
 
     impl Stage for Fake {
@@ -804,33 +992,31 @@ mod tests {
         fn scene(&self) -> Option<String> {
             Some(self.scene.lock().unwrap().clone())
         }
-        fn switch(&self, scene: &str) -> Result<(), String> {
+        fn switch(&self, scene: &str, t: TransitionSpec) -> Result<(), String> {
             *self.scene.lock().unwrap() = scene.into();
             self.switches.lock().unwrap().push(scene.into());
+            self.transitions.lock().unwrap().push(t);
             Ok(())
         }
+        fn config(&self) -> Config {
+            self.config.lock().unwrap().clone()
+        }
+        fn source_down(&self, source: &str) -> Option<bool> {
+            Some(self.down.lock().unwrap().iter().any(|s| s == source))
+        }
+    }
+
+    fn bench() -> Config {
+        Config::from_toml(BENCH).unwrap()
     }
 
     fn cfg() -> AutoSwitchConfig {
-        AutoSwitchConfig {
-            source: Id::new("mevo"),
-            scope_scene: Id::new("scope"),
-            overhead_scene: Id::new("overhead"),
-            mat: MAT,
-            interval_ms: 1000,
-            hold: 3,
-            hud: "benchhud".into(),
-            apps: apps(),
-        }
+        bench().auto_switch.unwrap()
     }
 
     fn rig(dir: &Path) -> (Arc<Fake>, Switcher) {
-        let fake = Arc::new(Fake {
-            scene: Mutex::new("overhead".into()),
-            look: Mutex::new(Some(look(0.0, 0))),
-            switches: Mutex::default(),
-        });
-        let s = Switcher::new(cfg(), Refs::new(dir.to_path_buf()), fake.clone());
+        let fake = Fake::new(bench(), "overhead");
+        let s = Switcher::new(Some(cfg()), Refs::new(dir.to_path_buf()), fake.clone());
         (fake, s)
     }
 
@@ -857,7 +1043,7 @@ mod tests {
         // Not calibrated: nothing happens.
         show(&fake, &s, 0.6, 5);
         assert!(!s.calibrated());
-        assert!(fake.switches.lock().unwrap().is_empty());
+        assert!(fake.switches().is_empty());
         // Calibrate parked, then in.
         *fake.look.lock().unwrap() = Some(look(0.0, 0));
         s.calibrate("parked").unwrap();
@@ -869,12 +1055,12 @@ mod tests {
         assert_eq!(show(&fake, &s, 0.0, 3), [None, None, None]);
         // Swung in: after three looks, overhead → scope.
         assert_eq!(show(&fake, &s, 0.5, 3), [None, None, Some(Arm::In)]);
-        assert_eq!(*fake.switches.lock().unwrap(), ["scope"]);
-        assert_eq!(s.camera(), Id::new("scope"));
+        assert_eq!(fake.switches(), ["scope"]);
+        assert_eq!(s.camera(), Some(Id::new("scope")));
         // A scene picked by hand isn't fought.
         *fake.scene.lock().unwrap() = "logic".into();
         assert_eq!(show(&fake, &s, 0.0, 3), [None, None, Some(Arm::Parked)]);
-        assert_eq!(*fake.switches.lock().unwrap(), ["scope"]);
+        assert_eq!(fake.switches(), ["scope"]);
         assert_eq!(&*fake.scene.lock().unwrap(), "logic");
         // Forgetting a position stops the arm.
         let st = s.forget("in").unwrap();
@@ -886,17 +1072,13 @@ mod tests {
     #[test]
     fn a_frozen_picture_holds_off() {
         let dir = tempdir("stale");
-        let fake = Arc::new(Fake {
-            scene: Mutex::new("overhead".into()),
-            look: Mutex::new(Some(look(0.0, 0))),
-            switches: Mutex::default(),
-        });
+        let fake = Fake::new(bench(), "overhead");
         // A hold longer than STALE, so a frozen picture can't confirm a change on its own.
         let s = Switcher::new(
-            AutoSwitchConfig {
+            Some(AutoSwitchConfig {
                 hold: STALE + 10,
                 ..cfg()
-            },
+            }),
             Refs::new(dir.clone()),
             fake.clone(),
         );
@@ -909,12 +1091,12 @@ mod tests {
         for _ in 0..(3 * STALE) {
             assert_eq!(s.tick(), None);
         }
-        assert!(fake.switches.lock().unwrap().is_empty());
+        assert!(fake.switches().is_empty());
         assert_eq!(s.status().unwrap()["frozen"], true);
         // The picture moves again: the arm counts.
         let moved = show(&fake, &s, 0.5, STALE + 15);
         assert!(moved.contains(&Some(Arm::In)), "{moved:?}");
-        assert_eq!(*fake.switches.lock().unwrap(), ["scope"]);
+        assert_eq!(fake.switches(), ["scope"]);
         assert_eq!(s.status().unwrap()["frozen"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -936,10 +1118,171 @@ mod tests {
         *fake.look.lock().unwrap() = Some(look(0.5, 0));
         s.calibrate("in").unwrap();
         show(&fake, &s, 0.5, 3);
-        assert_eq!(s.camera(), Id::new("scope"));
+        assert_eq!(s.camera(), Some(Id::new("scope")));
         s.focus("burnwright", "");
         assert_eq!(s.focus("benchhud", ""), Some("scope".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A config with no `[auto_switch]`: rules only.
+    fn rules_only(extra: &str) -> Config {
+        let base = BENCH.split("[auto_switch]").next().unwrap();
+        Config::from_toml(&format!("{base}\n{extra}")).unwrap()
+    }
+
+    fn add(c: &mut Config, scene: &str, rule: &str) {
+        let r: castwright_core::switch_rules::SwitchRule = toml::from_str(rule).unwrap();
+        c.scenes
+            .iter_mut()
+            .find(|s| s.id.as_str() == scene)
+            .unwrap()
+            .switch
+            .push(r);
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+    }
+
+    #[test]
+    fn after_fires_once_per_visit_with_its_transition() {
+        let mut c = rules_only("[transition]\ntype = \"fade\"\nms = 250\n");
+        add(
+            &mut c,
+            "intro",
+            "when = \"after\"\nseconds = 90\nto = \"overhead\"\ntransition = { type = \"fade\", ms = 800 }",
+        );
+        add(
+            &mut c,
+            "logic",
+            "when = \"after\"\nseconds = 5\nto = \"intro\"",
+        );
+        let fake = Fake::new(c, "intro");
+        let s = Switcher::new(None, Refs::new(tempdir("after")), fake.clone());
+        let t0 = Instant::now();
+        assert_eq!(s.poll(t0), None);
+        assert_eq!(s.poll(t0 + Duration::from_secs(89)), None);
+        assert_eq!(
+            s.poll(t0 + Duration::from_secs(90)),
+            Some("overhead".into())
+        );
+        assert_eq!(
+            *fake.transitions.lock().unwrap(),
+            [TransitionSpec::Fade { ms: 800 }],
+            "the rule's own transition"
+        );
+        // Overhead has no rules: it stays put however long.
+        assert_eq!(s.poll(t0 + Duration::from_secs(10_000)), None);
+        // Picked by hand: a new visit, so the clock starts again.
+        *fake.scene.lock().unwrap() = "logic".into();
+        let t1 = t0 + Duration::from_secs(20_000);
+        assert_eq!(s.poll(t1), None);
+        assert_eq!(s.poll(t1 + Duration::from_secs(5)), Some("intro".into()));
+        assert_eq!(
+            fake.transitions.lock().unwrap()[1],
+            TransitionSpec::Fade { ms: 250 },
+            "no rule or scene transition: the show's"
+        );
+        // Back in intro: its rule fires again on this new visit.
+        let t2 = t1 + Duration::from_secs(5);
+        assert_eq!(s.poll(t2), None);
+        assert_eq!(
+            s.poll(t2 + Duration::from_secs(90)),
+            Some("overhead".into())
+        );
+        assert_eq!(fake.switches(), ["overhead", "intro", "overhead"]);
+    }
+
+    #[test]
+    fn source_lost_falls_back_after_its_grace_and_counts_from_the_loss() {
+        let mut c = rules_only("");
+        add(
+            &mut c,
+            "overhead",
+            "when = \"source-lost\"\nsource = \"mevo\"\nafter_ms = 3000\nto = \"chip\"",
+        );
+        c.scenes
+            .iter_mut()
+            .find(|s| s.id.as_str() == "chip")
+            .unwrap()
+            .transition = Some(TransitionSpec::Fade { ms: 400 });
+        let fake = Fake::new(c, "overhead");
+        let s = Switcher::new(None, Refs::new(tempdir("lost")), fake.clone());
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(s.poll(at(0)), None);
+        // Down for a moment and back: nothing.
+        fake.down.lock().unwrap().push("mevo".into());
+        assert_eq!(s.poll(at(1000)), None);
+        fake.down.lock().unwrap().clear();
+        assert_eq!(s.poll(at(2000)), None);
+        // Down and staying down: after 3 s of it, fall back.
+        fake.down.lock().unwrap().push("mevo".into());
+        assert_eq!(s.poll(at(5000)), None);
+        assert_eq!(s.poll(at(7000)), None);
+        assert_eq!(s.poll(at(8000)), Some("chip".into()));
+        assert_eq!(
+            *fake.transitions.lock().unwrap(),
+            [TransitionSpec::Fade { ms: 400 }],
+            "the target scene's transition"
+        );
+        // Picked back by hand while it's still down: it's been down well over 3 s, so it
+        // falls back again on the next look of this new visit.
+        *fake.scene.lock().unwrap() = "overhead".into();
+        assert_eq!(s.poll(at(9000)), Some("chip".into()));
+        // Once it's back, overhead holds.
+        fake.down.lock().unwrap().clear();
+        *fake.scene.lock().unwrap() = "overhead".into();
+        assert_eq!(s.poll(at(20_000)), None);
+        assert_eq!(s.poll(at(40_000)), None);
+    }
+
+    #[test]
+    fn scene_rules_come_before_show_wide_ones_and_old_keys() {
+        let mut c = bench();
+        // Show-wide: PulseView goes to the board scene…
+        c.switch.push(
+            toml::from_str("when = \"focus\"\napp = \"org.sigrok.pulseview\"\nto = \"board\"")
+                .unwrap(),
+        );
+        // …but from chip it goes to intro.
+        add(
+            &mut c,
+            "chip",
+            "when = \"focus\"\napp = \"ORG.SIGROK.PULSEVIEW\"\nto = \"intro\"",
+        );
+        let fake = Fake::new(c, "overhead");
+        let s = Switcher::new(Some(cfg()), Refs::new(tempdir("order")), fake.clone());
+        assert_eq!(
+            s.focus("org.sigrok.pulseview", ""),
+            Some("board".into()),
+            "show-wide before [auto_switch].apps"
+        );
+        assert_eq!(
+            s.focus("burnwright", ""),
+            Some("chip".into()),
+            "the old apps table still works"
+        );
+        assert_eq!(
+            s.focus("org.sigrok.pulseview", ""),
+            Some("intro".into()),
+            "the scene's own rule first"
+        );
+    }
+
+    #[test]
+    fn without_a_detector_the_arm_is_off_and_calibrating_says_why() {
+        let mut c = rules_only("");
+        add(
+            &mut c,
+            "intro",
+            "when = \"after\"\nseconds = 1\nto = \"overhead\"",
+        );
+        let fake = Fake::new(c, "intro");
+        let s = Switcher::new(None, Refs::new(tempdir("nodetector")), fake.clone());
+        assert_eq!(s.tick(), None);
+        assert!(s.calibrate("in").unwrap_err().contains("no arm detector"));
+        let st = s.status().unwrap();
+        assert_eq!(st["detector"], Value::Null);
+        assert_eq!(st["rules"][0]["when"], "after");
+        assert_eq!(st["rules"][0]["to"], "overhead");
     }
 
     #[test]

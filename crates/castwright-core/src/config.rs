@@ -63,6 +63,13 @@ pub struct Config {
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_switch: Option<crate::auto_switch::AutoSwitchConfig>,
+    /// The show's transition ([`crate::switch_rules`]): how switches look unless a rule or
+    /// the target scene says otherwise. Absent: a cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<crate::switch_rules::TransitionSpec>,
+    /// Switch rules that fire from any scene ([`crate::switch_rules`]), after the scene's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switch: Vec<crate::switch_rules::SwitchRule>,
     /// Mix buses beside Program ([`crate::audio`]): headphones, a guest send.
     #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
     pub buses: Vec<crate::audio::Bus>,
@@ -131,6 +138,8 @@ pub enum Problem {
     AutoSwitch(String),
     /// Something wrong with the mix buses, said in full.
     Audio(String),
+    /// Something wrong with a transition or a switch rule, said in full.
+    Switch(String),
     ZeroSize {
         what: String,
     },
@@ -241,9 +250,10 @@ impl fmt::Display for Problem {
             }
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
             Problem::StreamType(why) => f.write_str(why),
-            Problem::Alerts(why) | Problem::AutoSwitch(why) | Problem::Audio(why) => {
-                f.write_str(why)
-            }
+            Problem::Alerts(why)
+            | Problem::AutoSwitch(why)
+            | Problem::Audio(why)
+            | Problem::Switch(why) => f.write_str(why),
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -393,6 +403,8 @@ impl Config {
             stream_types: Vec::new(),
             alerts: Default::default(),
             auto_switch: None,
+            transition: None,
+            switch: Vec::new(),
             buses: Vec::new(),
             audio: Default::default(),
             extra: toml::Table::new(),
@@ -690,6 +702,11 @@ impl Config {
         if let Some(a) = &self.auto_switch {
             problems.extend(a.problems(self).into_iter().map(Problem::AutoSwitch));
         }
+        problems.extend(
+            crate::switch_rules::problems(self)
+                .into_iter()
+                .map(Problem::Switch),
+        );
         problems
     }
 
