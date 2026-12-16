@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.73](https://github.com/castwright/castwright/compare/v0.1.72...v0.1.73) (2026-12-16)
+
+
+### Bug Fixes
+
+* **overlays:** the engine accepts the alert box's corner, margin, look and size options ([09709fa](https://github.com/castwright/castwright/commit/09709fa96d1d535b44d98428d3938004a3460db8))
+
 ## [0.1.72](https://github.com/castwright/castwright/compare/v0.1.71...v0.1.72) (2026-12-16)
 
 
