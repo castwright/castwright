@@ -21,7 +21,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts.
 - **Auto scene switching.** Opt-in: the engine watches a camera for the scope arm swinging in or parking, follows window focus, and cuts scenes to match. No outside service, no screenshot round trip. Set-up is under [Ubuntu](#ubuntu).
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
-- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, [an alert box](docs/alerts.md), a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. A poll runs on Twitch and YouTube at once, and viewers vote in the poll their app already shows, with one combined result on stream. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
+- **Stream events and overlays, built in.** Twitch follows, subs, gifts and bits, YouTube subscribers, Super Chats and memberships — plus merch purchases and tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, [an alert box](docs/alerts.md), a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. A poll runs on Twitch and YouTube at once, and viewers vote in the poll their app already shows, with one combined result on stream. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
 - **Themes you can share.** A theme is data — design tokens and a little CSS, never script — and the engine checks every one before it serves it. A `.cwtheme` package brings its own fonts and images along. See [themes/README.md](themes/README.md).
 - **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, call a plugin's action, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
@@ -68,7 +68,8 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 - [Sources](docs/sources.md) — RTSP cameras: the address, the login, and setting the camera up
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off
 - [Signing in to YouTube](docs/youtube-sign-in.md)
-- [StreamElements tips](docs/streamelements.md)
+- [The alert box](docs/alerts.md) — which events alert, the page options, and moving from StreamElements alerts
+- [StreamElements tips and purchases](docs/streamelements.md)
 - [Streamlabs tips](docs/streamlabs.md)
 - [Ko-fi, Buy Me a Coffee and Patreon through castwright-relay](docs/relay.md)
 - [Themes](themes/README.md)
