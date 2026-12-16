@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.76](https://github.com/castwright/castwright/compare/v0.1.75...v0.1.76) (2026-12-16)
+
+
+### Bug Fixes
+
+* **sources:** back off to 2 min when an audio input keeps failing the same way ([d2f1e0c](https://github.com/castwright/castwright/commit/d2f1e0c5fd6a7adb8ceb7036f058ead58cf61a56))
+
 ## [0.1.75](https://github.com/castwright/castwright/compare/v0.1.74...v0.1.75) (2026-12-16)
 
 
