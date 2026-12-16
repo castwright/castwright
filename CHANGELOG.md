@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.63](https://github.com/castwright/castwright/compare/v0.1.62...v0.1.63) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** bind the broadcast before the YouTube push starts so auto-start fires ([29df52d](https://github.com/castwright/castwright/commit/29df52d251d632634e38117779f0e385a81529f8))
+* **youtube:** bind the broadcast before the YouTube push starts so auto-start fires ([0b64f08](https://github.com/castwright/castwright/commit/0b64f08c6cd289240825f5033d020522f1f8355c))
+
 ## [0.1.62](https://github.com/castwright/castwright/compare/v0.1.61...v0.1.62) (2026-12-16)
 
 
