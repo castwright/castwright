@@ -986,6 +986,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let events_on = stream_events.is_some();
+    // The treat menu (#442): the booth edits it, castwright-relay serves it at /treats.
+    let (treat_menu, warning) =
+        castwright_api::treats::TreatMenu::open(tokens_path().with_file_name("treats-menu.json"));
+    if let Some(w) = warning {
+        warn!("treats: {w}");
+    }
     // Goals (#224) live beside the stream events they count, in `goals.json`.
     let goals = stream_events_dir().filter(|_| events_on).map(|dir| {
         let (rates, problems) = castwright_core::goals::Rates::from_config(&config.extra);
@@ -1071,6 +1077,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .with_tokens_file(tokens_path())
+    .with_treat_menu(treat_menu.clone())
     .with_providers_file(providers_path());
     for p in problems {
         warn!("providers: {p}");
@@ -1173,10 +1180,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Ko-fi through castwright-relay (#243): the engine connects out and acks each event.
     if events_on && !sign_ins.platforms_off {
-        let (cfg, problems) = castwright_engine::relay::Config::from_extra(&config.extra);
+        let (mut cfg, problems) = castwright_engine::relay::Config::from_extra(&config.extra);
         for p in problems {
             warn!("relay: {p}");
         }
+        cfg.menu = Some(treat_menu.subscribe());
         let recorder = api.clone();
         let client = castwright_engine::relay::RelayClient::new();
         client.spawn(

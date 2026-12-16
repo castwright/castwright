@@ -76,7 +76,9 @@ to buy and where to send it. **No payment goes through the relay or this page.**
 
 - `GET /treats` is the page. `GET /treats/img/{id}` serves an item's picture.
 - The menu comes only from the engine, over its socket, which gets it from the booth's menu
-  editor (booth#93): `{"type":"menu","menu":{…}}`. The relay answers `{"type":"menu_saved"}`
+  editor (booth#93) through `POST /treats/menu` or `treats.menu.set` (admin only; the engine
+  keeps it in `treats-menu.json` beside its tokens). The engine sends it on every new socket and
+  after every change: `{"type":"menu","menu":{…}}`. The relay answers `{"type":"menu_saved"}`
   or `{"type":"menu_refused","why":…}`, and keeps it in `menu.json` next to the queue.
 - A menu has a title, the inbox address, a gift card link per app (DoorDash, Uber Eats or
   Grubhub, `https` only), and up to 60 items: app, restaurant, name, a rough price with
@@ -217,6 +219,7 @@ and land on the hit list as test events, which never count.
 | `later` | tips that came in off air, waiting for the show |
 | `dropped` | tips that could never be recorded |
 | `restarts`, `retry_in_ms` | new sockets after a drop, and when the next try is |
+| `menu`, `menu_error` | the treat menu at the relay: `sent`, `saved` or `refused` (with why); left out with no menu |
 
 A dropped socket is replaced after a backoff (1 s, doubling to a minute). Nothing is lost
 while it's down; the relay holds the tips.

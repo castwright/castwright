@@ -30,6 +30,7 @@ pub mod stats;
 mod stream_events;
 mod stream_type;
 mod tokens;
+pub mod treats;
 pub mod ws;
 
 use std::sync::Arc;
@@ -483,6 +484,8 @@ pub(crate) struct AppState {
     polls: polls::SharedPolls,
     /// Opens and closes polls on the platforms, once the engine hands it over.
     poll_platforms: polls::SharedPollPlatforms,
+    /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
+    treats: Option<treats::TreatMenu>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -1486,12 +1489,19 @@ impl Api {
                 device_controls: Arc::default(),
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
+                treats: None,
             },
         }
     }
 
     /// Keeps extra tokens ([`tokens`]) in `path` (ids, scopes and hashes, mode 0600), reading
     /// the ones already there. Without it they live in memory and are gone at the next start.
+    /// Keeps the treat menu ([`treats`]) the booth edits and castwright-relay serves.
+    pub fn with_treat_menu(mut self, menu: treats::TreatMenu) -> Self {
+        self.state.treats = Some(menu);
+        self
+    }
+
     pub fn with_tokens_file(mut self, path: std::path::PathBuf) -> Self {
         self.state.tokens = Arc::new(tokens::TokenStore::open(Some(path)));
         self
@@ -1972,6 +1982,7 @@ fn native_router(state: AppState) -> Router {
         .merge(goals::routes())
         .merge(polls::routes())
         .merge(credits::routes())
+        .merge(treats::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())
         .merge(tokens::routes())
