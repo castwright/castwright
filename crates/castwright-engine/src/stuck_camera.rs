@@ -20,18 +20,20 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(60);
 /// How the SRT unit's reason starts when the handshake is up but no video comes.
 const NO_VIDEO: &str = "connected, but no video";
 
-/// `unit`, saying its camera needs a power cycle once it's stuck. Only SRT sources are wrapped.
+/// `unit`, saying its camera needs a power cycle once it's stuck. Only network cameras (SRT and
+/// RTSP sources) are wrapped.
 pub fn explained(source: &Source, unit: Box<dyn Unit>) -> Box<dyn Unit> {
     with_wait(source, unit, STUCK_AFTER)
 }
 
 pub fn with_wait(source: &Source, unit: Box<dyn Unit>, after: Duration) -> Box<dyn Unit> {
-    let SourceKind::Srt { camera, .. } = &source.kind else {
-        return unit;
-    };
-    let camera = match camera {
-        Some(CameraKind::Mevo) => "the Mevo",
-        _ => "the camera",
+    let camera = match &source.kind {
+        SourceKind::Srt {
+            camera: Some(CameraKind::Mevo),
+            ..
+        } => "the Mevo",
+        SourceKind::Srt { .. } | SourceKind::Rtsp { .. } => "the camera",
+        _ => return unit,
     };
     Box::new(Stuck {
         inner: unit,
@@ -229,7 +231,20 @@ mod tests {
         .unwrap();
         let mut u = with_wait(&pixy, Box::new(Fake(h.clone())), Duration::ZERO);
         try_once(&mut u, &h, NO);
-        assert_eq!(try_once(&mut u, &h, NO), NO, "only SRT sources are wrapped");
+        assert_eq!(
+            try_once(&mut u, &h, NO),
+            NO,
+            "only network cameras are wrapped"
+        );
+
+        // An RTSP camera says the same "connected, but no video" (#540).
+        let ipcam: Source = toml::from_str(
+            "id = \"ipcam\"\nname = \"Overhead\"\nkind = \"rtsp\"\nuri = \"rtsp://192.0.2.64/x\"\n",
+        )
+        .unwrap();
+        let mut u = with_wait(&ipcam, Box::new(Fake(h.clone())), Duration::ZERO);
+        try_once(&mut u, &h, NO);
+        assert!(try_once(&mut u, &h, NO).ends_with("the camera looks stuck — power-cycle it"));
     }
 
     #[test]

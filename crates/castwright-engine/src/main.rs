@@ -1418,6 +1418,8 @@ fn media_context() -> &'static castwright_media::Context {
         castwright_media::Context {
             tokens: Arc::new(Tokens(FileTokenStore::open(path))),
             browser_gpu: gpu_browser_host(),
+            // RTSP cameras' logins, looked up like stream keys (#540).
+            secrets: Some(Arc::new(castwright_engine::secrets::resolve)),
             ..ctx
         }
     })

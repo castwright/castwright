@@ -202,6 +202,28 @@ pub enum SourceKind {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         controls: BTreeMap<String, i64>,
     },
+    /// An RTSP camera (castwright/castwright#540): most wired IP cameras — security-style
+    /// domes and bullets — offer only RTSP, with H.264 or H.265 over RTP. Video only, as for
+    /// `srt`. Offline after `stall_timeout_s` without frames.
+    Rtsp {
+        /// `rtsp://host:554/path`, with no login in it: that goes in `credentials_ref`.
+        uri: String,
+        /// Where the camera's login lives, `user:password` under a `keyring:…` or `env:…`
+        /// reference, like a stream key. None for a camera without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials_ref: Option<String>,
+        /// RTP over the RTSP connection (`tcp`, the default) or over UDP.
+        #[serde(default)]
+        transport: RtspTransport,
+        /// The jitter buffer, in milliseconds.
+        #[serde(default = "default_rtsp_latency_ms")]
+        latency_ms: u32,
+        /// What the camera sends: `auto` reads it from the camera's stream description.
+        #[serde(default)]
+        codec: RtspCodec,
+        #[serde(default = "default_stall_timeout_s")]
+        stall_timeout_s: u32,
+    },
     /// A media file (video and/or audio).
     Media {
         path: PathBuf,
@@ -424,6 +446,68 @@ pub enum CameraKind {
     Mevo,
 }
 
+/// How an RTSP camera's RTP reaches Castwright.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RtspTransport {
+    /// Interleaved in the RTSP connection: nothing lost on a LAN, no UDP ports to open.
+    #[default]
+    Tcp,
+    Udp,
+}
+
+/// What an RTSP camera sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RtspCodec {
+    /// Whatever the camera's stream description says: H.264 or H.265.
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+/// Why an `rtsp` source's settings won't work, if they won't. Never quotes the `uri`: one
+/// with a login in it would put the password in a log.
+pub fn rtsp_problem(uri: &str, credentials_ref: Option<&str>) -> Option<String> {
+    let rest = uri
+        .strip_prefix("rtsp://")
+        .or_else(|| uri.strip_prefix("rtsps://"));
+    let Some(rest) = rest else {
+        return Some("its uri isn't an rtsp:// or rtsps:// address".into());
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Some(
+            "its uri has a login in it: take the user and password out of the uri and store \
+             them with `castwright-engine set-stream-key <name>` as user:password, then set \
+             credentials_ref = \"keyring:castwright/<name>\""
+                .into(),
+        );
+    }
+    if authority.is_empty() {
+        return Some("its uri has no host".into());
+    }
+    if let Some(r) = credentials_ref
+        && !(r.strip_prefix("keyring:").is_some_and(|k| k.contains('/'))
+            || r.strip_prefix("env:").is_some_and(|v| !v.is_empty()))
+    {
+        return Some(format!(
+            "its credentials_ref `{r}` isn't a keyring:<service>/<account> or env:<VAR> reference"
+        ));
+    }
+    None
+}
+
+/// The user and password in a camera login as stored: `user:password`. The error never
+/// quotes what's stored.
+pub fn split_login(login: &str) -> Result<(String, String), String> {
+    match login.trim_end_matches(['\r', '\n']).split_once(':') {
+        Some((user, password)) if !user.is_empty() => Ok((user.into(), password.into())),
+        _ => Err("the stored login isn't user:password".into()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum V4l2Format {
@@ -450,6 +534,12 @@ fn default_srt_codec() -> Codec {
 }
 fn default_srt_latency_ms() -> u32 {
     300
+}
+/// A low jitter buffer: a wired camera on a LAN needs little.
+pub const DEFAULT_RTSP_LATENCY_MS: u32 = 150;
+
+fn default_rtsp_latency_ms() -> u32 {
+    DEFAULT_RTSP_LATENCY_MS
 }
 /// Seconds without a frame before a source counts as offline. Detection adds up to one
 /// supervisor tick, and the target is offline within 3 s of a source dying, so this stays

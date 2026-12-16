@@ -65,6 +65,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 ## Docs
 
 - [Plugin API, v1](docs/plugin-api.md) — the contract between the engine, plugins and the clients that manage them
+- [Sources](docs/sources.md) — RTSP cameras: the address, the login, and setting the camera up
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off
 - [Signing in to YouTube](docs/youtube-sign-in.md)
 - [StreamElements tips](docs/streamelements.md)

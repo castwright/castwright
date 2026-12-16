@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.67](https://github.com/castwright/castwright/compare/v0.1.66...v0.1.67) (2026-12-16)
+
+
+### Features
+
+* **sources:** RTSP camera source for wired IP cameras ([a38b3d3](https://github.com/castwright/castwright/commit/a38b3d3564438e0b079f15020cffe324562b536e))
+* **sources:** RTSP camera source for wired IP cameras ([49158b3](https://github.com/castwright/castwright/commit/49158b3c51c5e12ec44c1046b640f80ce1317298))
+
 ## [0.1.66](https://github.com/castwright/castwright/compare/v0.1.65...v0.1.66) (2026-12-16)
 
 
