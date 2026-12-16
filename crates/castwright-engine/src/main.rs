@@ -36,6 +36,9 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         println!("castwright-engine {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Before any thread exists, or arenas made before it stay uncapped (#530).
+    let malloc = castwright_engine::malloc::Tuning::from_env();
+    castwright_engine::malloc::cap_arenas(&malloc);
     // Before any thread exists: the environment is set here and only read afterwards.
     #[cfg(all(media, target_os = "macos"))]
     use_bundled_gstreamer();
@@ -83,10 +86,42 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
+    // Hands the heap's free pages back to the OS while the engine runs (#530).
+    let _trimmer = castwright_engine::malloc::start_trimmer(&malloc);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// Says once what `run_cli` did to glibc's malloc (#530).
+fn log_malloc_tuning() {
+    use castwright_engine::malloc;
+    if !malloc::SUPPORTED {
+        return;
+    }
+    let Some((t, capped)) = malloc::capped() else {
+        return;
+    };
+    // 0 = not trimming.
+    let trim_s = t.trim_every.map_or(0, |d| d.as_secs());
+    match (t.arena_max, t.arena_note) {
+        (Some(n), _) if *capped => info!(
+            arena_max = n,
+            trim_s,
+            trim_above_mib = t.trim_above_mib,
+            "malloc: arenas capped"
+        ),
+        (Some(n), _) => warn!(
+            arena_max = n,
+            ?trim_s,
+            "malloc: glibc refused the arena cap"
+        ),
+        (None, note) => info!(
+            arena_max = note.unwrap_or("unset"),
+            trim_s, "malloc: arena cap left alone"
+        ),
+    }
 }
 
 /// A packaged macOS engine carries its own GStreamer beside it (#347):
@@ -614,6 +649,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+
+    log_malloc_tuning();
 
     let sign_ins = castwright_engine::secrets::sign_ins();
     if sign_ins.platforms_off {
