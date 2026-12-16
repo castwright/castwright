@@ -4,7 +4,8 @@
 //! and a `tombstone`. Each takes its events off `/stream-events` and the overlay socket, while
 //! the money stays in the totals. Nothing here talks to googleapis.com.
 
-use std::io::{Read, Write};
+mod common;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -71,15 +72,7 @@ fn fake_youtube(removals: Arc<AtomicBool>) -> String {
         let mut sent_removals = false;
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
-            let head = String::from_utf8_lossy(&req).to_string();
+            let (head, _) = common::read_request(&mut c);
             let path = head.split(' ').nth(1).unwrap_or_default().to_string();
             let body = if path.starts_with("/liveBroadcasts") {
                 json!({"items": [{"id": "B1", "snippet": {"liveChatId": "CHAT"}}]})
@@ -102,10 +95,12 @@ fn fake_youtube(removals: Arc<AtomicBool>) -> String {
                 json!({"items": [], "nextPageToken": if sent_removals { "P2" } else { "P1" }})
             };
             let body = body.to_string();
-            let _ = write!(
-                c,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+            common::respond(
+                &mut c,
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
             );
         }
     });

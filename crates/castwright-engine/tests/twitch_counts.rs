@@ -3,7 +3,8 @@
 //! and a sub between polls, a refused sign-in (401) and a rate limit (429). Nothing here talks
 //! to twitch.tv: the reader only gets the fake's URL and a made-up token.
 
-use std::io::{Read, Write};
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,15 +60,7 @@ fn fake(world: Shared) -> String {
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
-            let head = String::from_utf8_lossy(&req).to_string();
+            let (head, _) = common::read_request(&mut c);
             let target = head
                 .lines()
                 .next()
@@ -121,10 +114,12 @@ fn fake(world: Shared) -> String {
                 }
             };
             let out = body.to_string();
-            let _ = write!(
-                c,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                out.len()
+            common::respond(
+                &mut c,
+                &format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                ),
             );
         }
     });

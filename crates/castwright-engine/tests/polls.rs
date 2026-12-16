@@ -4,7 +4,8 @@
 //! no), a sign-in from before polls, YouTube without a live chat, and the counts each
 //! platform reports, mapped to one shape. Nothing here talks to twitch.tv or googleapis.com.
 
-use std::io::{Read, Write};
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use castwright_api::polls::PollPlatforms;
@@ -91,33 +92,7 @@ fn fake(world: Shared) -> String {
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            let head_end = loop {
-                if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break i + 4;
-                }
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break req.len(),
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            };
-            let head = String::from_utf8_lossy(&req[..head_end]).to_string();
-            let len = head
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                })
-                .unwrap_or(0);
-            while req.len() < head_end + len {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
-            let body = String::from_utf8_lossy(&req[head_end..]).to_string();
+            let (head, body) = common::read_request(&mut c);
             let mut first = head.lines().next().unwrap_or_default().split(' ');
             let (method, path) = (
                 first.next().unwrap_or_default().to_string(),
@@ -129,10 +104,12 @@ fn fake(world: Shared) -> String {
                 answer(&w, &method, &path, &body)
             };
             let out = out.to_string();
-            let _ = write!(
-                c,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                out.len()
+            common::respond(
+                &mut c,
+                &format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                ),
             );
         }
     });

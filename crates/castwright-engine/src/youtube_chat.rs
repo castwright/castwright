@@ -1476,13 +1476,31 @@ mod tests {
                 let mut c = conn.unwrap();
                 let mut req = Vec::new();
                 let mut buf = [0u8; 4096];
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let end = loop {
+                    if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break req.len(),
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&req[..end]).to_string();
+                // Read any body too: closing with unread bytes makes Windows send a reset.
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while req.len() < end + length {
                     match c.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => req.extend_from_slice(&buf[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&req).to_string();
                 let path = head.split(' ').nth(1).unwrap_or_default().to_string();
                 let (status, chunks) = {
                     let mut f = st.lock().unwrap();
@@ -1499,6 +1517,11 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 let _ = write!(c, "0\r\n\r\n");
+                // Close our side cleanly so the client reads the whole answer first.
+                let _ = c.flush();
+                let _ = c.shutdown(std::net::Shutdown::Write);
+                let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = c.read(&mut buf);
             }
         });
         (base, state)
