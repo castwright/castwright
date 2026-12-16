@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What an SRT camera does while its source is down (castwright/castwright#436).
+//! What a network camera (SRT or RTSP) does while its source is down
+//! (castwright/castwright#436).
 //!
 //! The supervisor logs every unit going down and coming back. For a network camera that's
 //! only half the story: was it off the network (Wi-Fi dropped, the camera asleep or off), or
@@ -22,11 +23,12 @@ pub const EVERY: Duration = Duration::from_secs(30);
 /// How long a camera is pinged for, at most, while it stays down.
 pub const FOR: Duration = Duration::from_secs(600);
 
-/// The host in an SRT or UDP source's URI: `srt://192.168.7.33:4201?…` → `192.168.7.33`.
+/// The host in an SRT, UDP or RTSP source's URI: `srt://192.168.7.33:4201?…` →
+/// `192.168.7.33`.
 pub fn camera_host(uri: &str) -> Option<String> {
-    let rest = uri
-        .strip_prefix("srt://")
-        .or_else(|| uri.strip_prefix("udp://"))?;
+    let rest = ["srt://", "udp://", "rtsp://", "rtsps://"]
+        .iter()
+        .find_map(|p| uri.strip_prefix(p))?;
     let authority = rest.split(['/', '?']).next()?;
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
     let host = if let Some(v6) = authority.strip_prefix('[') {
@@ -93,7 +95,11 @@ impl Watcher {
             match t {
                 Transition::Down { id, .. } => {
                     let Some(host) = config.sources.iter().find_map(|s| match &s.kind {
-                        SourceKind::Srt { uri, .. } if s.id.as_str() == id => camera_host(uri),
+                        SourceKind::Srt { uri, .. } | SourceKind::Rtsp { uri, .. }
+                            if s.id.as_str() == id =>
+                        {
+                            camera_host(uri)
+                        }
                         _ => None,
                     }) else {
                         continue;
@@ -239,6 +245,11 @@ mod tests {
             "a listener has no camera to ping"
         );
         assert_eq!(h("rtmp://a/b"), None);
+        assert_eq!(
+            h("rtsp://192.0.2.64:554/Streaming/Channels/101").as_deref(),
+            Some("192.0.2.64")
+        );
+        assert_eq!(h("rtsps://cam.lan/x").as_deref(), Some("cam.lan"));
     }
 
     #[test]
@@ -253,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn only_srt_sources_are_watched_and_back_stops_it() {
+    fn only_network_cameras_are_watched_and_back_stops_it() {
         let config = Config::from_toml(
             r#"
 schema_version = 1
@@ -270,6 +281,11 @@ uri = "srt://192.0.2.1:4201"
 id = "pixy"
 name = "PIXY"
 kind = "test-pattern"
+[[source]]
+id = "ipcam"
+name = "Overhead"
+kind = "rtsp"
+uri = "rtsp://192.0.2.64/x"
 "#,
         )
         .unwrap();
@@ -301,5 +317,24 @@ kind = "test-pattern"
         );
         assert!(!flag.load(Ordering::Relaxed), "back stops the pinging");
         assert!(w.down.is_empty());
+        w.handle(
+            &[Transition::Down {
+                id: "ipcam".into(),
+                reason: "no new frames".into(),
+            }],
+            &config,
+        );
+        assert!(
+            w.down.contains_key("ipcam"),
+            "an RTSP camera is watched too"
+        );
+        w.handle(
+            &[Transition::Back {
+                id: "ipcam".into(),
+                after: Duration::from_secs(5),
+                restarts: 1,
+            }],
+            &config,
+        );
     }
 }

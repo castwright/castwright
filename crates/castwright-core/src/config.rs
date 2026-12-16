@@ -174,6 +174,11 @@ pub enum Problem {
         source: Id,
         color: String,
     },
+    /// An `rtsp` source's `uri` or `credentials_ref` won't work. `why` never quotes the uri.
+    Rtsp {
+        source: Id,
+        why: String,
+    },
     UnknownProgramScene {
         scene: Id,
     },
@@ -347,6 +352,7 @@ impl fmt::Display for Problem {
             Problem::InProfile { profile, problem } => {
                 write!(f, "in profile `{profile}`: {problem}")
             }
+            Problem::Rtsp { source, why } => write!(f, "source `{source}`: {why}"),
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -843,6 +849,21 @@ impl Config {
                         color: color.clone(),
                     });
                 }
+            }
+        }
+
+        for src in &self.sources {
+            if let crate::model::SourceKind::Rtsp {
+                uri,
+                credentials_ref,
+                ..
+            } = &src.kind
+                && let Some(why) = crate::model::rtsp_problem(uri, credentials_ref.as_deref())
+            {
+                problems.push(Problem::Rtsp {
+                    source: src.id.clone(),
+                    why,
+                });
             }
         }
 

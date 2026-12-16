@@ -325,7 +325,7 @@ pub fn serve() -> i32 {
         Ok(None) => return 0,
         Err(e) => return fail(format!("couldn't read the source: {e}")),
     };
-    let (source, caps, token) = match parse_config(&cfg.payload) {
+    let (source, caps, token, secrets) = match parse_config(&cfg.payload) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
@@ -356,6 +356,13 @@ pub fn serve() -> i32 {
         data: None,
         // Browser sources never run in a source host (`hostable`).
         plugin_urls: None,
+        // Only what the engine looked up for this source: the host reads no keyring.
+        secrets: Some(Arc::new(move |r: &str| {
+            secrets
+                .get(r)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("`{r}` wasn't handed to the source host")))
+        })),
     };
     if !super::hostable(&source) {
         return fail("this kind of source can't run in a source host".into());
@@ -406,12 +413,33 @@ pub fn serve() -> i32 {
     }
 }
 
-fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps, Option<String>), String> {
+/// What the engine looked up for a source host: reference → what it holds, or why not.
+type HandedSecrets = std::collections::HashMap<String, Result<String, String>>;
+
+fn parse_config(
+    payload: &[u8],
+) -> Result<(Source, MediaCaps, Option<String>, HandedSecrets), String> {
     let v: serde_json::Value =
         serde_json::from_slice(payload).map_err(|e| format!("the source settings: {e}"))?;
     let source = serde_json::from_value(v["source"].clone())
         .map_err(|e| format!("the source settings: {e}"))?;
     let flag = |k: &str| v[k].as_bool().unwrap_or(false);
+    // Read by hand, never through serde's errors, which can quote a value.
+    let secrets = v["secrets"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(r, s)| {
+                    let got = match (s["value"].as_str(), s["error"].as_str()) {
+                        (Some(v), _) => Ok(v.to_string()),
+                        (None, Some(e)) => Err(e.to_string()),
+                        (None, None) => Err(format!("`{r}` came without a value")),
+                    };
+                    (r.clone(), got)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok((
         source,
         MediaCaps {
@@ -422,10 +450,41 @@ fn parse_config(payload: &[u8]) -> Result<(Source, MediaCaps, Option<String>), S
             videotoolbox: flag("videotoolbox"),
         },
         v["token"].as_str().map(String::from),
+        secrets,
     ))
 }
 
-fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec<u8>, String> {
+/// The references a source needs looked up before its host starts: an RTSP camera's login.
+fn secret_refs(source: &Source) -> Vec<&str> {
+    match &source.kind {
+        castwright_core::model::SourceKind::Rtsp {
+            credentials_ref: Some(r),
+            ..
+        } => vec![r.as_str()],
+        _ => vec![],
+    }
+}
+
+fn config(
+    source: &Source,
+    caps: MediaCaps,
+    token: Option<String>,
+    secrets: Option<&crate::rtsp::Secrets>,
+) -> Result<Vec<u8>, String> {
+    let handed: serde_json::Map<String, serde_json::Value> = secret_refs(source)
+        .into_iter()
+        .map(|r| {
+            let got = match secrets {
+                Some(resolve) => resolve(r),
+                None => Err("nothing here can look it up".into()),
+            };
+            let entry = match got {
+                Ok(v) => serde_json::json!({ "value": v }),
+                Err(e) => serde_json::json!({ "error": e }),
+            };
+            (r.to_string(), entry)
+        })
+        .collect();
     serde_json::to_vec(&serde_json::json!({
         "source": source,
         "va": caps.va,
@@ -434,6 +493,7 @@ fn config(source: &Source, caps: MediaCaps, token: Option<String>) -> Result<Vec
         "dmabuf": caps.dmabuf,
         "videotoolbox": caps.videotoolbox,
         "token": token,
+        "secrets": handed,
     }))
     .map_err(|e| e.to_string())
 }
@@ -523,6 +583,8 @@ pub struct HostUnit {
     args: Vec<String>,
     mailbox: Mailbox,
     tokens: Arc<dyn TokenStore>,
+    /// Looks up the source's secrets (an RTSP camera's login) at each spawn.
+    secrets: Option<crate::rtsp::Secrets>,
     child: Option<Child>,
     sock: Option<Arc<Socket>>,
     reader: Option<JoinHandle<()>>,
@@ -541,6 +603,7 @@ impl HostUnit {
             args,
             mailbox: Mailbox::default(),
             tokens: Arc::new(crate::window_capture::MemoryTokenStore::default()),
+            secrets: None,
             child: None,
             sock: None,
             reader: None,
@@ -569,6 +632,12 @@ impl HostUnit {
         self
     }
 
+    /// Look secrets up here (the engine's keyring) and hand them to the host over its socket.
+    pub fn with_secrets(mut self, secrets: Option<crate::rtsp::Secrets>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
     /// Run `source` in a host and register its mailbox with the compositor's frames.
     pub fn for_source(
         source: &Source,
@@ -576,8 +645,9 @@ impl HostUnit {
         program: PathBuf,
         args: Vec<String>,
     ) -> Box<dyn Unit> {
-        let unit =
-            Self::new(source.clone(), ctx.caps, program, args).with_tokens(ctx.tokens.clone());
+        let unit = Self::new(source.clone(), ctx.caps, program, args)
+            .with_tokens(ctx.tokens.clone())
+            .with_secrets(ctx.secrets.clone());
         if source.kind.has_video() {
             ctx.frames
                 .insert(source.id.as_str(), FrameSource::Mailbox(unit.mailbox()));
@@ -615,6 +685,7 @@ impl HostUnit {
             &self.source,
             self.caps,
             self.tokens.load(self.source.id.as_str()),
+            self.secrets.as_ref(),
         )?;
         if let Err(e) = sock.send(&Message::with_payload(Kind::Config, payload), None) {
             let mut child = child;
@@ -943,4 +1014,75 @@ fn add_video_meta(b: &mut gst::BufferRef, h: &Header) -> Result<(), String> {
     )
     .map(|_| ())
     .map_err(|e| format!("frame layout: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera(credentials_ref: Option<&str>) -> Source {
+        let mut v = serde_json::json!({
+            "id": "cam", "name": "Cam", "kind": "rtsp", "uri": "rtsp://192.0.2.64/x",
+        });
+        if let Some(r) = credentials_ref {
+            v["credentials_ref"] = r.into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_cameras_login_is_handed_to_its_host_and_nothing_else_is() {
+        let secrets: crate::rtsp::Secrets = Arc::new(|r| match r {
+            "keyring:castwright/cam" => Ok("admin:hunter2-secret".into()),
+            _ => Err("not in the keyring".into()),
+        });
+        let caps = MediaCaps::default();
+        let p = config(
+            &camera(Some("keyring:castwright/cam")),
+            caps,
+            None,
+            Some(&secrets),
+        )
+        .unwrap();
+        let (source, _, _, handed) = parse_config(&p).unwrap();
+        assert_eq!(source, camera(Some("keyring:castwright/cam")));
+        assert_eq!(
+            handed.get("keyring:castwright/cam"),
+            Some(&Ok("admin:hunter2-secret".to_string()))
+        );
+        assert_eq!(handed.len(), 1);
+
+        // A lookup that fails reaches the host as the reason, not a value.
+        let p = config(
+            &camera(Some("keyring:castwright/gone")),
+            caps,
+            None,
+            Some(&secrets),
+        )
+        .unwrap();
+        let (_, _, _, handed) = parse_config(&p).unwrap();
+        assert_eq!(
+            handed.get("keyring:castwright/gone"),
+            Some(&Err("not in the keyring".to_string()))
+        );
+
+        // Nothing is looked up for a camera without a login, or any other source.
+        let asked = Arc::new(Mutex::new(0));
+        let counting: crate::rtsp::Secrets = {
+            let asked = asked.clone();
+            Arc::new(move |_| {
+                *asked.lock().unwrap() += 1;
+                Err("asked".into())
+            })
+        };
+        let pattern: Source = serde_json::from_value(
+            serde_json::json!({"id": "bars", "name": "Bars", "kind": "test-pattern"}),
+        )
+        .unwrap();
+        for s in [camera(None), pattern] {
+            let p = config(&s, caps, None, Some(&counting)).unwrap();
+            assert!(parse_config(&p).unwrap().3.is_empty());
+        }
+        assert_eq!(*asked.lock().unwrap(), 0);
+    }
 }
