@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.62](https://github.com/castwright/castwright/compare/v0.1.61...v0.1.62) (2026-12-16)
+
+
+### Features
+
+* **stats:** report the engine's heap in use and held free ([3871efb](https://github.com/castwright/castwright/commit/3871efbf3879f6f618d0f41132a616721f4abfbb))
+* **stats:** report the engine's heap in use and held free ([320d8cf](https://github.com/castwright/castwright/commit/320d8cfbeec4d12ed27d93fbec29b49e71efca98))
+
+
+### Bug Fixes
+
+* **stats:** allow the one unsafe mallinfo2 call ([556e295](https://github.com/castwright/castwright/commit/556e29596e221faa7dd53c2143391f39621c14f4))
+* **stats:** record libc in the engine's lock entry ([67bb60a](https://github.com/castwright/castwright/commit/67bb60a5579ee7dea46dea7756a0e62508a9177b))
+
 ## [0.1.61](https://github.com/castwright/castwright/compare/v0.1.60...v0.1.61) (2026-12-15)
 
 
