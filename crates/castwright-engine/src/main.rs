@@ -402,12 +402,15 @@ fn auto_switch_cli(verb: &str, position: Option<&str>) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// `castwright-engine set-stream-key <name>`: read a key from stdin (one line, nothing echoed
-/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`.
+/// `castwright-engine set-stream-key <name>`: read a secret from stdin (one line, nothing echoed
+/// back) and store it as `keyring:castwright/<name>`, ready for a destination's `stream_key_ref`
+/// or an RTSP camera's `credentials_ref` (`user:password`).
 fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() {
-        eprintln!("Paste the stream key for `{account}` and press Enter (it won't be shown):");
+        eprintln!(
+            "Paste the stream key (or a camera's user:password) for `{account}` and press Enter (it won't be shown):"
+        );
     }
     let key = if std::io::stdin().is_terminal() {
         rpassword_line()?
@@ -421,7 +424,9 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Err("no key given".into());
     }
     castwright_engine::secrets::store(account, key)?;
-    eprintln!("stored — use stream_key_ref = \"keyring:castwright/{account}\"");
+    eprintln!(
+        "stored as \"keyring:castwright/{account}\": use it as a destination's stream_key_ref or an RTSP camera's credentials_ref"
+    );
     Ok(())
 }
 
