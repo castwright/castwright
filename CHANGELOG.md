@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.64](https://github.com/castwright/castwright/compare/v0.1.63...v0.1.64) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** renew the access token before it lapses and once after a refusal ([03de04e](https://github.com/castwright/castwright/commit/03de04e288fadb24f557d56c7aa37e82f7b0911c))
+* **youtube:** renew the access token before it lapses and once after a refusal ([b4a1482](https://github.com/castwright/castwright/commit/b4a14823d1b4238a7ada7904aadc8aed400b96d4))
+
 ## [0.1.63](https://github.com/castwright/castwright/compare/v0.1.62...v0.1.63) (2026-12-16)
 
 
