@@ -12,7 +12,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 
 ## What it's for
 
-- **Crash isolation.** Sources — browser pages, cameras and capture cards, screen and window capture, SRT network cameras — run as isolated child processes. One dies, the program doesn't.
+- **Crash isolation.** Sources — browser pages, cameras and capture cards, screen and window capture, SRT and RTSP network cameras — run as isolated child processes. One dies, the program doesn't.
 - **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube (or any RTMP(S) platform) and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
@@ -148,7 +148,7 @@ Twitch and YouTube sign-ins live in the system keyring, under the service `castw
 - `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements, Streamlabs and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
 - `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube, StreamElements, Streamlabs and the Ko-fi relay ([docs/relay.md](docs/relay.md)) out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
 - `CASTWRIGHT_COMPOSITOR_VA=off` keeps the compositor off VA-API. It reads the program back to system memory instead of rendering into VA frames. Without it, the compositor uses VA frames only when the encoders are VA too. With software encoders (`x264enc`, `x265enc`) it always reads back. Use it on a machine where VA is suspect (castwright/castwright#186). It doesn't change `CASTWRIGHT_VA_JPEG` or `CASTWRIGHT_VA_DMABUF`.
-- `CASTWRIGHT_SOURCE_VA=off` keeps the sources off VA-API. SRT cameras decode on the CPU (`avdec_h265`, `avdec_h264`), and window captures convert with `videoconvert`, so no source host opens a VA context. The encoders and the compositor still use VA. Use it on a machine where VA is suspect (castwright/castwright#186).
+- `CASTWRIGHT_SOURCE_VA=off` keeps the sources off VA-API. SRT and RTSP cameras decode on the CPU (`avdec_h265`, `avdec_h264`), and window captures convert with `videoconvert`, so no source host opens a VA context. The encoders and the compositor still use VA. Use it on a machine where VA is suspect (castwright/castwright#186).
 
 ```bash
 CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off castwright-engine
