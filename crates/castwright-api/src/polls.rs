@@ -505,7 +505,9 @@ mod tests {
         assert_eq!(got["result"]["recent"][0]["question"], "Next drop?");
     }
 
-    #[tokio::test]
+    // The clock is paused: the poll's timer fires only when the test moves the clock on, so
+    // the votes below always land first, however slow the runner.
+    #[tokio::test(start_paused = true)]
     async fn the_timer_ends_it_and_a_tie_is_a_tie() {
         let fake = Arc::new(Fake::default());
         let api = api(Some(fake.clone()));
@@ -514,21 +516,34 @@ mod tests {
         assert_eq!(r["result"]["poll"]["state"], "open", "{r}");
         api.poll_update(&update(Side::Twitch, &[3, 1], false));
         api.poll_update(&update(Side::Youtube, &[0, 2], false));
-        // Wait for YouTube's final tally too, not just the closes: the fake records a close
-        // as it's called, and the tally it hands back is applied once both closes return.
-        let mut got = json!({});
-        for _ in 0..500 {
-            got = rpc(&api, &admin, "polls.get", json!({})).await;
-            if got["result"]["poll"]["state"] == "ended"
-                && got["result"]["poll"]["counts"] == json!([5, 8])
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // The 15 s are up.
+        tokio::time::advance(super::TIMER_SECOND * 15).await;
+        // Wait for the end to finish: the platforms closed *and* YouTube's final tally merged.
+        // `close` is called before its counts land, so the closed list alone isn't enough.
+        // The clock is paused, so the wait is a real-time sleep on a blocking thread.
+        let ended = |api: &Api| {
+            let polls = api.state.polls.lock().unwrap();
+            polls.open().is_none()
+                && polls
+                    .current()
+                    .is_some_and(|p| super::view(Some(p))["counts"] == json!([5, 8]))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ended(&api) && std::time::Instant::now() < deadline {
+            tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            })
+            .await
+            .unwrap();
         }
+        let got = rpc(&api, &admin, "polls.get", json!({})).await;
         let poll = &got["result"]["poll"];
         assert_eq!(poll["state"], "ended", "{got}");
-        assert_eq!(fake.closed.lock().unwrap().len(), 2);
+        assert_eq!(
+            fake.closed.lock().unwrap().len(),
+            2,
+            "both platforms closed"
+        );
         // YouTube's final [2, 7] with Twitch's [3, 1]: 5 to 8. Then Twitch's own end event.
         api.poll_update(&update(Side::Twitch, &[6, 2], true));
         let got = rpc(&api, &admin, "polls.get", json!({})).await;
