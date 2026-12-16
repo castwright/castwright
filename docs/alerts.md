@@ -35,9 +35,9 @@ Add these to the overlay URL (`/overlays/alerts?token=…&look=plain`):
 | Option | Default | What it does |
 |---|---|---|
 | `position` | `center` | Where the box sits in the page: `center`, `top`, `bottom`, `left`, `right`, or a corner — `top-left`, `top-right`, `bottom-left`, `bottom-right`. Text lines up with the side it sits on. |
-| `margin` | `0.6em` | Space between the box and the page's edges, in px. |
+| `margin` | `13` | Space between the box and the page's edges, in px. Left out, it's 0.6em — 13 px at the stock font size. |
 | `look` | `card` | `card` is a themed panel with a coloured kind label and a time bar. `plain` is white text with a 1 px dark outline and a soft shadow, and nothing behind it — for an alert laid straight over the camera. |
-| `size` | 30 px card, 36 px plain | The alert's main line, in px. In the plain look the kind label and the message scale with it. |
+| `size` | `0` (30 px card, 36 px plain) | The alert's main line, in px. In the plain look the kind label and the message scale with it. |
 | `text` | `off` | `on` shows the viewer's message under the alert. |
 | `sound` | `on` | `off` mutes the alert sounds on this copy of the page. |
 

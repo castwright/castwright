@@ -150,11 +150,47 @@ pub const PAGES: &[Page] = &[
             PageOption {
                 name: "position",
                 kind: OptionKind::Choice {
-                    choices: &["top", "center", "bottom"],
+                    choices: &[
+                        "center",
+                        "top",
+                        "bottom",
+                        "left",
+                        "right",
+                        "top-left",
+                        "top-right",
+                        "bottom-left",
+                        "bottom-right",
+                    ],
                 },
                 default: "center",
                 label: "Position",
-                help: "Where the alert sits in the browser source.",
+                help: "Where the alert sits in the browser source: a side or a corner. Text \
+                       lines up with the side it sits on.",
+            },
+            PageOption {
+                name: "margin",
+                kind: OptionKind::Int { min: 0, max: 400 },
+                default: "13",
+                label: "Margin",
+                help: "Space between the alert and the browser source's edges, in px.",
+            },
+            PageOption {
+                name: "look",
+                kind: OptionKind::Choice {
+                    choices: &["card", "plain"],
+                },
+                default: "card",
+                label: "Look",
+                help: "card: a themed panel with a coloured label and a time bar. plain: \
+                       white outlined text with nothing behind it, for over a camera.",
+            },
+            PageOption {
+                name: "size",
+                kind: OptionKind::Int { min: 0, max: 200 },
+                default: "0",
+                label: "Text size",
+                help: "The alert's main line, in px (8 at the least). 0 uses the look's own \
+                       size (30 card, 36 plain).",
             },
         ],
         html: include_str!("../ui/overlays/alerts.html"),
@@ -725,6 +761,39 @@ mod tests {
                 .is_ok()
         );
         assert!(p.check(&q(&[("end", "bounce")])).is_err());
+    }
+
+    /// #546: the alert page's own options pass the server's check, so a corner or the plain
+    /// look loads the page instead of an error.
+    #[test]
+    fn alert_corners_and_looks_are_allowed() {
+        let p = page("alerts").unwrap();
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        p.check(&q(&[
+            ("position", "bottom-right"),
+            ("margin", "0"),
+            ("look", "plain"),
+            ("size", "36"),
+            ("text", "on"),
+        ]))
+        .unwrap();
+        for bad in [
+            ("position", "middle"),
+            ("look", "fancy"),
+            ("margin", "-1"),
+            ("size", "500"),
+        ] {
+            assert!(p.check(&q(&[bad])).is_err(), "{bad:?}");
+        }
+        let js = include_str!("../ui/overlays/assets/alerts.js");
+        for name in ["position", "margin", "look", "size"] {
+            assert!(js.contains(&format!("C.option(\"{name}\"")), "{name}");
+        }
     }
 
     #[test]
