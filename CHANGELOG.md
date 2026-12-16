@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.74](https://github.com/castwright/castwright/compare/v0.1.73...v0.1.74) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** one sign-in per go-live, checked against the stream key's channel ([41d2eca](https://github.com/castwright/castwright/commit/41d2eca974518a08099039ed5f2719fbf3b28558))
+
 ## [0.1.73](https://github.com/castwright/castwright/compare/v0.1.72...v0.1.73) (2026-12-16)
 
 
