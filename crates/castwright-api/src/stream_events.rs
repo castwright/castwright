@@ -180,7 +180,14 @@ fn test_amount(kind: Kind) -> Option<Amount> {
             tier: None,
         },
         Raid => Amount::Viewers { viewers: 42 },
-        Follow | Redemption | HypeTrain => return None,
+        // A test hype train says its level, as a real one does (#546).
+        HypeTrain => Amount::HypeTrain {
+            level: 2,
+            total: 1500,
+            goal: Some(2000),
+            ended: false,
+        },
+        Follow | Redemption => return None,
     })
 }
 
