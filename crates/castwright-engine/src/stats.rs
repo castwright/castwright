@@ -67,8 +67,9 @@ impl Sampler {
                 .and_then(|t| parse_rss_kib(&t))
                 .map(|kib| kib / 1024);
             #[cfg(target_env = "gnu")]
+            #[allow(unsafe_code)]
             {
-                // SAFETY: mallinfo2 only reads the allocator's counters.
+                // SAFETY: mallinfo2 takes nothing and only reads the allocator's counters.
                 let m = unsafe { libc::mallinfo2() };
                 let (used, free) = heap_bytes(m.uordblks, m.hblkhd, m.fordblks);
                 s.heap_in_use_mib = Some((used >> 20) as u64);
