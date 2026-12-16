@@ -55,6 +55,17 @@ pub struct Credentials {
     pub device: bool,
 }
 
+impl Credentials {
+    /// Which sign-in this is, as a number to compare: the client and its refresh token,
+    /// hashed. Never shown or written anywhere; it only tells two sign-ins apart (#555).
+    pub fn identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&self.client_id, &self.refresh_token).hash(&mut h);
+        h.finish()
+    }
+}
+
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
@@ -122,6 +133,51 @@ pub struct Broadcast {
     /// one it's `ready → live` (`liveBroadcasts.transition`).
     #[serde(skip)]
     pub monitor: bool,
+    /// `public`, `unlisted` or `private`, as YouTube has it (empty when it didn't say).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub privacy: String,
+    /// YouTube's `latencyPreference`: `normal`, `low` or `ultraLow` (empty when it didn't say).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub latency: String,
+}
+
+impl Broadcast {
+    /// What's worth a warning about a broadcast set up in Studio that a go-live reuses (#555):
+    /// it isn't public, or it doesn't play at the configured latency. A broadcast Castwright
+    /// made has the config's settings, so it never gets one.
+    pub fn reuse_warnings(&self, want: castwright_core::model::YouTubeLatency) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.source == "created" {
+            return out;
+        }
+        if matches!(self.privacy.as_str(), "unlisted" | "private") {
+            out.push(format!(
+                "the YouTube broadcast it reuses, \"{}\" ({}), is {}: only people with the link{} can watch. Change it in Studio, or set `privacy` with stream info",
+                self.title,
+                self.id,
+                self.privacy,
+                if self.privacy == "private" { " and access" } else { "" },
+            ));
+        }
+        if !self.latency.is_empty() && self.latency != want.api_value() {
+            out.push(format!(
+                "the YouTube broadcast it reuses, \"{}\" ({}), plays at {} latency, not the configured {}. Studio's setting wins for a broadcast set up there",
+                self.title,
+                self.id,
+                latency_name(&self.latency),
+                latency_name(want.api_value()),
+            ));
+        }
+        out
+    }
+}
+
+/// `ultraLow` → `ultra-low`, the config's spelling.
+fn latency_name(api: &str) -> &str {
+    match api {
+        "ultraLow" => "ultra-low",
+        other => other,
+    }
 }
 
 /// What to use for a broadcast Castwright creates.
@@ -541,14 +597,20 @@ impl Api {
 
     /// The `liveStream` whose key is `key`.
     fn stream_for(&self, key: &str) -> Result<String, String> {
+        self.find_stream(key)?.ok_or_else(|| {
+            "no YouTube stream key matches this destination's key — was it deleted in Studio?"
+                .into()
+        })
+    }
+
+    /// The signed-in channel's `liveStream` whose key is `key`, or `None` when none of its
+    /// streams has that key: the key belongs to another channel, or was deleted (#555).
+    pub fn find_stream(&self, key: &str) -> Result<Option<String>, String> {
         let list = self.get(
             "liveStreams",
             &[("part", "id,cdn"), ("mine", "true"), ("maxResults", "50")],
         )?;
-        stream_with_key(&list, key).ok_or_else(|| {
-            "no YouTube stream key matches this destination's key — was it deleted in Studio?"
-                .into()
-        })
+        Ok(stream_with_key(&list, key))
     }
 
     /// A broadcast's title, description, privacy and tags.
@@ -682,6 +744,12 @@ impl Api {
     /// `None` when one would be created.
     pub fn inspect(&self, key: &str) -> Result<Option<Broadcast>, String> {
         let stream_id = self.stream_for(key)?;
+        self.inspect_stream(&stream_id)
+    }
+
+    /// [`Self::inspect`] for the `liveStream` already found.
+    pub fn inspect_stream(&self, stream_id: &str) -> Result<Option<Broadcast>, String> {
+        let stream_id = stream_id.to_string();
         let mut candidates = Vec::new();
         for status in ["active", "upcoming"] {
             let list = self.get(
@@ -706,7 +774,14 @@ impl Api {
 
     /// Make sure a broadcast is bound to `key`, creating and binding one if none is.
     pub fn prepare(&self, key: &str, template: &Template) -> Result<Broadcast, String> {
-        if let Some(mut b) = self.inspect(key)? {
+        let stream_id = self.stream_for(key)?;
+        self.prepare_on(&stream_id, template)
+    }
+
+    /// [`Self::prepare`] for the `liveStream` already found (#555: the go-live's session found
+    /// it, and checked it's the signed-in channel's).
+    pub fn prepare_on(&self, stream_id: &str, template: &Template) -> Result<Broadcast, String> {
+        if let Some(mut b) = self.inspect_stream(stream_id)? {
             if b.auto_stop {
                 match self.disable_auto_stop(&b.id) {
                     Ok(()) => b.auto_stop = false,
@@ -717,7 +792,7 @@ impl Api {
             }
             return Ok(b);
         }
-        let stream_id = self.stream_for(key)?;
+        let stream_id = stream_id.to_string();
         // Nothing waiting: make one from the template, falling back on the latest broadcast's
         // settings (what Studio's "Reuse settings" does).
         let latest = self
@@ -762,6 +837,11 @@ impl Api {
             source: "created",
             auto_stop: false,
             monitor: false,
+            privacy: made["status"]["privacyStatus"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            latency: template.latency.api_value().to_string(),
         })
     }
 
@@ -1287,6 +1367,12 @@ pub fn stored_login_client() -> Result<Option<(String, String)>, String> {
         .map(|c| (c.client_id, c.client_secret)))
 }
 
+/// The sign-in stored in the keyring now (#555): read again at every go-live and every
+/// off-air stream info call, so a switch made while the engine runs is what they use.
+pub fn stored_credentials() -> Result<Credentials, String> {
+    load()
+}
+
 fn load() -> Result<Credentials, String> {
     let raw = crate::secrets::load_sign_in(KEYRING_ACCOUNT)?.ok_or_else(|| {
         "not signed in to YouTube — run `castwright-engine youtube-login`".to_string()
@@ -1602,6 +1688,14 @@ fn pick_bound(items: &[Value], stream_id: &str) -> Option<Broadcast> {
         auto_stop: b["contentDetails"]["enableAutoStop"].as_bool() == Some(true),
         monitor: b["contentDetails"]["monitorStream"]["enableMonitorStream"].as_bool()
             == Some(true),
+        privacy: b["status"]["privacyStatus"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        latency: b["contentDetails"]["latencyPreference"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -1660,6 +1754,12 @@ impl HeldPush {
         // Taken under the lock, run outside it.
         let start = self.0.lock().unwrap().take();
         start.map(|f| f()).is_some()
+    }
+
+    /// Never start the push (#555: the key isn't the signed-in channel's). True if it was
+    /// still held, so nothing went out; false if it had started already.
+    pub fn cancel(&self) -> bool {
+        self.0.lock().unwrap().take().is_some()
     }
 
     /// Whether the push is still held.

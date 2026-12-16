@@ -801,6 +801,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             events_api: events_api.clone(),
             youtube_chat: youtube_chat.clone(),
             youtube_counts: Arc::default(),
+            youtube_session: Arc::default(),
             data: data.clone(),
             mix: mix_control.clone(),
         })
@@ -2610,6 +2611,9 @@ struct LiveControl {
     youtube_chat: Arc<Mutex<Option<castwright_engine::youtube_chat::Reader>>>,
     /// The same broadcast's viewer and subscriber counts reader, while live (#220).
     youtube_counts: Arc<Mutex<Option<castwright_engine::youtube_counts::Reader>>>,
+    /// The go-live's YouTube sign-in (#555): read from the keyring at go-live, with the stream
+    /// keys, and used by everything YouTube until off air.
+    youtube_session: Arc<Mutex<Option<Arc<castwright_engine::youtube_session::Session>>>>,
     /// The data channel, where the counts go.
     data: Arc<castwright_core::data::DataStore>,
     /// The mixer, for how long each mic has been silent (#423).
@@ -2681,6 +2685,13 @@ struct YouTubeLive {
     /// video but the broadcast isn't live yet", or YouTube's refusal.
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    /// The channel this go-live is signed in as, which owns the destination's key (#555).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<castwright_engine::youtube_session::Channel>,
+    /// What's worth knowing about a reused broadcast: Unlisted or Private, or not at the
+    /// configured latency (#555). Preflight shows them while live.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     /// Set to make the on-air loop poll and try a transition at once.
     #[serde(skip)]
     kick: Arc<std::sync::atomic::AtomicBool>,
@@ -2693,6 +2704,8 @@ struct YouTubeLive {
 #[cfg(media)]
 fn start_youtube_chat(
     broadcast: &str,
+    session: &Arc<castwright_engine::youtube_session::Session>,
+    recheck: Arc<std::sync::atomic::AtomicBool>,
     events_api: &std::sync::OnceLock<castwright_api::Api>,
     chat: &Mutex<Option<castwright_engine::youtube_chat::Reader>>,
     sign_ins: castwright_engine::youtube_chat::SignIns,
@@ -2734,10 +2747,15 @@ fn start_youtube_chat(
                 feeder.youtube_chat_feed(event, data)
             },
         )),
+        // The feed says which channel the video is on (#555).
+        channel: Some(session.channel().clone()),
+        // Read the chat id again once the broadcast is live (#555).
+        recheck: Some(recheck),
     };
+    // The go-live's own sign-in (#555), never one of its own.
     let reader = Reader::spawn_with(
         broadcast.to_string(),
-        Arc::new(castwright_engine::youtube::Api::connect),
+        session.connector(),
         ledger,
         Arc::new(move |e: castwright_core::stream_events::StreamEvent| {
             api.record_stream_event(e)
@@ -2757,6 +2775,7 @@ fn start_youtube_chat(
 #[cfg(media)]
 fn start_youtube_counts(
     broadcast: &str,
+    session: &Arc<castwright_engine::youtube_session::Session>,
     data: &Arc<castwright_core::data::DataStore>,
     events_api: &std::sync::OnceLock<castwright_api::Api>,
     counts: &Mutex<Option<castwright_engine::youtube_counts::Reader>>,
@@ -2777,7 +2796,7 @@ fn start_youtube_counts(
     });
     let reader = Reader::spawn_with(
         broadcast.to_string(),
-        Arc::new(castwright_engine::youtube::Api::connect),
+        session.connector(),
         ledger,
         data.clone(),
         Config::default(),
@@ -2793,25 +2812,34 @@ fn start_youtube_counts(
 #[cfg(media)]
 fn youtube_problems(yt: &[YouTubeLive]) -> Vec<castwright_core::preflight::Problem> {
     use castwright_core::preflight::{Area, Problem, Severity};
-    yt.iter()
-        .filter_map(|e| {
-            let why = match e.state {
-                "waiting" => e.detail.clone()?,
-                "error" => e.error.clone()?,
-                _ => return None,
-            };
-            Some(Problem {
-                severity: Severity::Warning,
-                area: Area::Platform,
-                subject: e.output.clone(),
-                message: format!("YouTube viewers can't see the stream: {why}"),
-            })
+    // A reused broadcast that's Unlisted, Private or at another latency (#555).
+    let notes = yt.iter().flat_map(|e| {
+        e.warnings.iter().map(|w| Problem {
+            severity: Severity::Warning,
+            area: Area::Platform,
+            subject: e.output.clone(),
+            message: format!("YouTube: {w}"),
         })
-        .collect()
+    });
+    let mut out: Vec<Problem> = notes.collect();
+    out.extend(yt.iter().filter_map(|e| {
+        let why = match e.state {
+            "waiting" => e.detail.clone()?,
+            "error" => e.error.clone()?,
+            _ => return None,
+        };
+        Some(Problem {
+            severity: Severity::Warning,
+            area: Area::Platform,
+            subject: e.output.clone(),
+            message: format!("YouTube viewers can't see the stream: {why}"),
+        })
+    }));
+    out
 }
 
 /// Put broadcast `b` (entry `i` of `shared`) on air, for as long as go-live `mine` lasts.
-/// Progress shows on `/live` as it goes.
+/// Progress shows on `/live` as it goes. True once it's on air.
 #[cfg(media)]
 fn youtube_on_air(
     api: &castwright_engine::youtube::Api,
@@ -2821,7 +2849,7 @@ fn youtube_on_air(
     generation: &std::sync::atomic::AtomicU64,
     mine: u64,
     kick: &std::sync::atomic::AtomicBool,
-) {
+) -> bool {
     use castwright_engine::youtube::{OnAirEnd, Pace};
     let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
     let update = |f: &dyn Fn(&mut YouTubeLive)| {
@@ -2849,6 +2877,7 @@ fn youtube_on_air(
                     e.detail = None;
                 }
             });
+            true
         }
         Err(OnAirEnd::Ended(err)) => {
             warn!(broadcast = %b.id, "youtube: {err}");
@@ -2859,9 +2888,11 @@ fn youtube_on_air(
                     e.detail = None;
                 }
             });
+            false
         }
         Err(OnAirEnd::Stopped(p)) => {
             warn!(broadcast = %b.id, "youtube: off air before the broadcast went live: {}", p.summary());
+            false
         }
     }
 }
@@ -2939,6 +2970,8 @@ impl LiveControl {
                 error: None,
                 on_air: None,
                 detail: None,
+                channel: None,
+                warnings: Vec::new(),
                 kick: Arc::default(),
             })
             .collect();
@@ -2953,10 +2986,16 @@ impl LiveControl {
         let generation = self.generation.clone();
         let (events_api, chat) = (self.events_api.clone(), self.youtube_chat.clone());
         let (data, counts) = (self.data.clone(), self.youtube_counts.clone());
-        // A desk sign-in while live reaches the chat and counts readers (#272).
+        let platforms = self.platforms.clone();
+        let session_slot = self.youtube_session.clone();
+        // A desk sign-in while live reaches the chat and counts readers (#272); they only take
+        // it if it's the same channel (#555).
         let sign_ins = self.platforms.youtube_sign_ins();
+        // How this go-live signs in: whatever the keyring holds now (#555).
+        let sign_in = self.platforms.youtube_sign_in();
         std::thread::spawn(move || {
-            use castwright_engine::youtube::{Api, Template};
+            use castwright_engine::youtube::Template;
+            use castwright_engine::youtube_session::{KeyError, Live, Session, reuse_note};
             let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
             let update = |i: usize, f: &dyn Fn(&mut YouTubeLive)| {
                 if current()
@@ -2965,7 +3004,17 @@ impl LiveControl {
                     f(e);
                 }
             };
-            let api = Api::connect().map(Arc::new);
+            // One sign-in for the whole go-live, read now with the keys (#555).
+            let session = Session::open(sign_in);
+            match &session {
+                Ok(s) => {
+                    info!(channel = %s.channel(), "youtube: signed in for this go-live");
+                    if current() {
+                        *session_slot.lock().unwrap() = Some(s.clone());
+                    }
+                }
+                Err(e) => warn!("youtube: couldn't sign in for this go-live: {e}"),
+            }
             for (i, (id, key_ref, yt)) in wanted.iter().enumerate() {
                 let kept = if Some(id) == first.as_ref() {
                     pending.lock().unwrap().clone()
@@ -2987,10 +3036,24 @@ impl LiveControl {
                         .or(yt.privacy.clone()),
                     latency: yt.latency(),
                 };
-                let r = LiveControl::stream_key(key_ref).and_then(|key| match &api {
-                    Ok(api) => api.prepare(&key, &template),
-                    Err(e) => Err(e.clone()),
-                });
+                let r = LiveControl::stream_key(key_ref)
+                    .map_err(KeyError::Other)
+                    .and_then(|key| match &session {
+                        Ok(s) => s.prepare(&key, key_ref, &template),
+                        Err(e) => Err(KeyError::Other(e.clone())),
+                    });
+                // The key isn't the signed-in channel's: no YouTube for this go-live, rather
+                // than video on one channel and everything else on another (#555).
+                if let Err(KeyError::Mismatch(m)) = &r {
+                    let held = pushes.get(id).is_some_and(|p| p.cancel());
+                    warn!(output = %id, held, "youtube: not going live on YouTube: {m}");
+                    update(i, &|e| {
+                        e.state = "error";
+                        e.error = Some(m.clone());
+                    });
+                    continue;
+                }
+                let r = r.map_err(|e| e.message().to_string());
                 // Bound (or failed to be): the video can go out now (#523).
                 if let Some(push) = pushes.get(id)
                     && push.release()
@@ -2998,11 +3061,19 @@ impl LiveControl {
                 {
                     warn!(output = %id, "youtube: no broadcast bound, pushing anyway");
                 }
-                let b = match r {
-                    Ok(b) => {
-                        info!(output = %id, broadcast = %b.id, source = b.source, "youtube broadcast");
-                        if let (Some(k), Ok(api)) = (&kept, &api) {
-                            match api.update_info(&b.id, k) {
+                let (b, s) = match (r, &session) {
+                    (Ok(b), Ok(s)) => {
+                        info!(output = %id, broadcast = %b.id, source = b.source, channel = %s.channel(), "youtube broadcast");
+                        // Which settings came from Studio (#555).
+                        if let Some(note) = reuse_note(&b) {
+                            info!(broadcast = %b.id, "youtube: reusing a broadcast set up before; its settings: {note}");
+                        }
+                        let warnings = b.reuse_warnings(yt.latency());
+                        for w in &warnings {
+                            warn!(output = %id, "youtube: {w}");
+                        }
+                        if let Some(k) = &kept {
+                            match s.api().update_info(&b.id, k) {
                                 Ok(_) => {
                                     info!(broadcast = %b.id, "youtube: stream info set before going live applied");
                                     *pending.lock().unwrap() = None;
@@ -3012,23 +3083,21 @@ impl LiveControl {
                                 }
                             }
                         }
+                        let channel = s.channel().clone();
                         update(i, &|e| {
                             e.broadcast = Some(b.clone());
                             e.state = "waiting";
+                            e.channel = Some(channel.clone());
+                            e.warnings = warnings.clone();
                         });
-                        if Some(id) == first.as_ref() && current() {
-                            start_youtube_chat(&b.id, &events_api, &chat, sign_ins.clone());
-                            start_youtube_counts(
-                                &b.id,
-                                &data,
-                                &events_api,
-                                &counts,
-                                sign_ins.clone(),
-                            );
-                        }
-                        b
+                        (b, s.clone())
                     }
-                    Err(err) => {
+                    (r, session) => {
+                        let err = match (r, session) {
+                            (Err(e), _) => e,
+                            (_, Err(e)) => e.clone(),
+                            _ => unreachable!("both fine is the arm above"),
+                        };
                         warn!(output = %id, "youtube: {err}");
                         update(i, &|e| {
                             e.state = "error";
@@ -3040,10 +3109,28 @@ impl LiveControl {
                 if !current() {
                     return; // off air already: the broadcast stays scheduled
                 }
-                let Ok(api) = &api else { continue };
+                // Chat, counts, polls and stream info all follow this broadcast on this
+                // session (#555).
+                let recheck: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+                if Some(id) == first.as_ref() && current() {
+                    platforms.set_youtube_live(Some(Live {
+                        session: s.clone(),
+                        output: id.clone(),
+                        broadcast: b.id.clone(),
+                    }));
+                    start_youtube_chat(
+                        &b.id,
+                        &s,
+                        recheck.clone(),
+                        &events_api,
+                        &chat,
+                        sign_ins.clone(),
+                    );
+                    start_youtube_counts(&b.id, &s, &data, &events_api, &counts, sign_ins.clone());
+                }
                 // Each broadcast on its own thread: one that won't go on air keeps trying for
                 // as long as the output is live, without holding up the next (#512).
-                let (api, shared, generation) = (api.clone(), shared.clone(), generation.clone());
+                let (shared, generation) = (shared.clone(), generation.clone());
                 let kick = shared
                     .lock()
                     .unwrap()
@@ -3051,7 +3138,10 @@ impl LiveControl {
                     .map(|e| e.kick.clone())
                     .unwrap_or_default();
                 std::thread::spawn(move || {
-                    youtube_on_air(&api, &b, i, &shared, &generation, mine, &kick)
+                    // Live: the chat reader reads the chat id once more (#555).
+                    if youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick) {
+                        recheck.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 });
             }
         });
@@ -3094,8 +3184,14 @@ impl LiveControl {
                     let (b, shared, generation) =
                         (b.clone(), self.youtube.clone(), self.generation.clone());
                     let kick = e.kick.clone();
-                    std::thread::spawn(move || match castwright_engine::youtube::Api::connect() {
-                        Ok(api) => youtube_on_air(&api, &b, i, &shared, &generation, mine, &kick),
+                    // The go-live's own sign-in (#555).
+                    let session = self.youtube_session.lock().unwrap().clone().ok_or_else(|| {
+                        "no YouTube sign-in for this go-live; go off air and live again".to_string()
+                    });
+                    std::thread::spawn(move || match session {
+                        Ok(s) => {
+                            youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick);
+                        }
                         Err(err) => {
                             warn!(broadcast = %b.id, "youtube: {err}");
                             if generation.load(std::sync::atomic::Ordering::SeqCst) == mine
@@ -3126,8 +3222,16 @@ impl LiveControl {
         if all.iter().all(|e| e.broadcast.is_none()) {
             return;
         }
+        // The go-live's sign-in ends what the go-live started (#555); without one, the stored one.
+        let session = self.youtube_session.lock().unwrap().clone();
         let api = if end {
-            Some(castwright_engine::youtube::Api::connect())
+            Some(match session {
+                Some(s) => Ok(s.api()),
+                None => castwright_engine::youtube_session::Session::open(
+                    self.platforms.youtube_sign_in(),
+                )
+                .map(|s| s.api()),
+            })
         } else {
             None
         };
@@ -3419,6 +3523,9 @@ impl castwright_api::Live for LiveControl {
                 self.youtube_chat.lock().unwrap().take();
                 self.youtube_counts.lock().unwrap().take();
                 self.finish_youtube(end_broadcast);
+                // Off air, stream info and polls follow the stored sign-in again (#555).
+                self.youtube_session.lock().unwrap().take();
+                self.platforms.set_youtube_live(None);
             }
             _ => {}
         }
@@ -3492,6 +3599,25 @@ impl castwright_api::Live for LiveControl {
             report
                 .problems
                 .extend(youtube_problems(&self.youtube.lock().unwrap()));
+        } else {
+            // Off air: the stored sign-in must own each YouTube key, and a reused broadcast
+            // that's Unlisted, Private or at another latency is worth a word (#555).
+            use castwright_core::model::OutputKind;
+            let destinations: Vec<_> = check
+                .outputs
+                .iter()
+                .filter(|o| o.enabled)
+                .filter_map(|o| match (&o.youtube, &o.kind) {
+                    (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) => {
+                        Some((o.id.to_string(), stream_key_ref.clone(), yt.latency()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            report
+                .problems
+                .extend(self.platforms.youtube_preflight(&destinations));
+            report.problems.sort_by_key(|p| p.severity);
         }
         for p in &report.problems {
             info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);

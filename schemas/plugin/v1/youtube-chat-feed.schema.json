@@ -101,7 +101,21 @@
       "required": ["state", "video", "expect_s"],
       "properties": {
         "state": { "enum": ["reading", "paused", "error", "ended", "stopped"] },
-        "video": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "video": {
+          "description": "The broadcast (video) the engine is live on and reading. It can be Unlisted: follow it by id, not by searching the channel.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "channel": {
+          "description": "The YouTube channel that video is on, the one the engine's stream key and sign-in belong to (#555). Older engines leave it out.",
+          "type": "object",
+          "required": ["id", "title"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+            "title": { "type": "string", "maxLength": 200 }
+          }
+        },
         "expect_s": {
           "description": "The next chat.youtube.feed arrives within this many seconds, or the feed is gone. 0 once it has stopped or ended.",
           "type": "integer",

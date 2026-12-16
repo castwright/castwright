@@ -200,7 +200,7 @@ async fn a_youtube_ban_and_tombstone_take_events_off_the_feed_and_the_overlays()
     let (recorder, remover) = (api.clone(), api.clone());
     let reader = Reader::spawn_with(
         "B1".into(),
-        Arc::new(move || Ok(YouTube::at(&base, "fake-token", Some(l.clone())))),
+        Arc::new(move || Ok(Arc::new(YouTube::at(&base, "fake-token", Some(l.clone()))))),
         ledger,
         Arc::new(move |e: StreamEvent| {
             recorder

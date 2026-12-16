@@ -279,6 +279,8 @@ fn broadcast(monitor: bool) -> Broadcast {
         source: "created",
         auto_stop: false,
         monitor,
+        privacy: "public".into(),
+        latency: "ultraLow".into(),
     }
 }
 

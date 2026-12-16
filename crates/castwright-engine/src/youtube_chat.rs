@@ -733,6 +733,17 @@ fn feed_state(state: &str, video: &str, next: Option<Duration>) -> Value {
     json!({"state": state, "video": video, "expect_s": expect})
 }
 
+impl Shared {
+    /// [`feed_state`] with the channel the video is on, when the reader knows it (#555).
+    fn feed_state(&self, state: &str, video: &str, next: Option<Duration>) -> Value {
+        let mut v = feed_state(state, video, next);
+        if let Some(c) = &self.channel {
+            v["channel"] = json!({"id": clip(&c.id, MAX_NAME), "title": clip(&c.title, MAX_NAME)});
+        }
+        v
+    }
+}
+
 // ---------- the reader ----------
 
 /// Where events go: `Ok(true)` for a new one, `Ok(false)` for one already recorded.
@@ -743,7 +754,7 @@ pub type RemovalSink = Arc<dyn Fn(Removal) -> Result<(), String> + Send + Sync>;
 /// Where a poll's counts go (#443).
 pub type PollSink = Arc<dyn Fn(PollUpdate) + Send + Sync>;
 /// Signs in (again, after a token expires).
-pub type Connect = Arc<dyn Fn() -> Result<crate::youtube::Api, String> + Send + Sync>;
+pub type Connect = Arc<dyn Fn() -> Result<Arc<crate::youtube::Api>, String> + Send + Sync>;
 
 /// How often to reopen.
 #[derive(Debug, Clone)]
@@ -790,8 +801,11 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub opens: u64,
-    /// New events recorded.
+    /// New events recorded: paid and membership items only, never plain chat.
     pub events: u64,
+    /// Every chat item YouTube sent, plain chat included (#555): what tells a quiet chat from a
+    /// reader that hears nothing.
+    pub messages: u64,
     /// Bans and deleted messages passed on as removals (#256).
     pub removals: u64,
     /// Super Chats the backfill on start added (#257): ones the live chat didn't have.
@@ -818,6 +832,10 @@ struct Shared {
     backfill_tried: AtomicBool,
     /// The chat feed for plugins (#529).
     feed: Option<FeedSink>,
+    /// The channel the broadcast is on, for the feed (#555).
+    channel: Option<crate::youtube_session::Channel>,
+    /// Read the broadcast's live chat id again before the next open (#555).
+    recheck: Option<Arc<AtomicBool>>,
 }
 
 impl Shared {
@@ -846,6 +864,12 @@ pub struct Options {
     /// The chat feed for plugins (#529): every chat message, removal and the reader's state,
     /// as `chat.youtube.*` events; without one there's no feed.
     pub feed: Option<FeedSink>,
+    /// The channel the broadcast is on, sent with the feed's state (#555).
+    pub channel: Option<crate::youtube_session::Channel>,
+    /// Set it to have the reader read the broadcast's live chat id again before its next open,
+    /// and switch to it if YouTube changed it: the engine sets it once the broadcast goes live,
+    /// in case a monitor-stream broadcast's chat isn't the same in `testing` and `live` (#555).
+    pub recheck: Option<Arc<AtomicBool>>,
 }
 
 /// Bumps on each new YouTube sign-in ([`crate::stream_info::Platforms::youtube_sign_ins`]).
@@ -946,6 +970,8 @@ impl Reader {
             polls: options.polls,
             chat: Mutex::new(None),
             feed: options.feed,
+            channel: options.channel,
+            recheck: options.recheck,
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -1009,7 +1035,7 @@ fn supervise(
             st.state = state;
             st.error = error;
             let next = (state == "error").then_some(wait);
-            shared.feed(FEED_STATE, feed_state(state, broadcast, next));
+            shared.feed(FEED_STATE, shared.feed_state(state, broadcast, next));
         };
         match r {
             Ok(Exit::Stopped) => return set("stopped", None),
@@ -1067,15 +1093,29 @@ fn run(
     };
     let mut sign_ins = shared.sign_ins.clone();
 
-    // Sign in and find the chat.
-    let (mut api, chat) = loop {
+    // Sign in and find the chat. The sign-in is kept across tries: only a new one, or a
+    // refusal, signs in again (#555).
+    let mut signed: Option<Arc<crate::youtube::Api>> = None;
+    let (mut api, mut chat) = loop {
         if stop.load(Ordering::SeqCst) {
             return Exit::Stopped;
         }
-        let found = connect().and_then(|api| match api.live_chat_id(broadcast) {
+        let api = match signed.take() {
+            Some(a) => Ok(a),
+            None => connect(),
+        };
+        let found = api.and_then(|api| match api.live_chat_id(broadcast) {
             Ok(Some(chat)) => Ok((api, chat)),
-            Ok(None) => Err("the broadcast has no live chat (yet)".into()),
-            Err(e) => Err(e),
+            Ok(None) => {
+                signed = Some(api);
+                Err("the broadcast has no live chat (yet)".into())
+            }
+            Err(e) => {
+                if !crate::stream_info::expired(&e) {
+                    signed = Some(api);
+                }
+                Err(e)
+            }
         });
         match found {
             Ok(f) => break f,
@@ -1087,6 +1127,7 @@ fn run(
                     Nap::Stopped => return Exit::Stopped,
                     Nap::SignedIn => {
                         tracing::info!("new YouTube sign-in; looking for the live chat again");
+                        signed = None;
                         failures = 0;
                     }
                     Nap::Slept => {}
@@ -1096,6 +1137,7 @@ fn run(
     };
     failures = 0;
     let mut renew = false;
+    tracing::debug!(broadcast, live_chat = %chat, "youtube live chat found");
     *shared.chat.lock().unwrap() = Some(chat.clone());
 
     loop {
@@ -1117,6 +1159,25 @@ fn run(
                 }
             }
         }
+        // Gone live: the chat id may not be the one read before (#555).
+        if shared
+            .recheck
+            .as_ref()
+            .is_some_and(|r| r.swap(false, Ordering::SeqCst))
+        {
+            match api.live_chat_id(broadcast) {
+                Ok(Some(now)) if now != chat => {
+                    tracing::info!(broadcast, was = %chat, now = %now, "youtube live chat: the broadcast's live chat changed when it went live; reading the new one");
+                    chat = now;
+                    *shared.page.lock().unwrap() = None;
+                    *shared.chat.lock().unwrap() = Some(chat.clone());
+                }
+                Ok(_) => {
+                    tracing::debug!(broadcast, live_chat = %chat, "youtube live chat: the same live chat now the broadcast is live")
+                }
+                Err(e) => tracing::warn!("youtube live chat: couldn't check the live chat id: {e}"),
+            }
+        }
         if !ledger.events_allowed() {
             set(
                 "paused",
@@ -1124,7 +1185,7 @@ fn run(
             );
             shared.feed(
                 FEED_STATE,
-                feed_state("paused", broadcast, Some(cadence.max)),
+                shared.feed_state("paused", broadcast, Some(cadence.max)),
             );
             if !sleep(cadence.max, stop) {
                 return Exit::Stopped;
@@ -1191,8 +1252,17 @@ fn run(
             let mut st = shared.status.lock().unwrap();
             st.opens += 1;
             st.events += new;
+            st.messages += seen;
             st.removals += removals;
         }
+        tracing::debug!(
+            live_chat = %chat,
+            messages = seen,
+            new,
+            ok = r.is_ok(),
+            took_ms = opened.elapsed().as_millis() as u64,
+            "youtube live chat open"
+        );
         if new > 0 {
             tracing::info!(new, messages = seen, "youtube live chat events");
         }
@@ -1221,7 +1291,7 @@ fn run(
                 set("paused", Some("YouTube says the quota is used up".into()));
                 shared.feed(
                     FEED_STATE,
-                    feed_state("paused", broadcast, Some(cadence.max * 5)),
+                    shared.feed_state("paused", broadcast, Some(cadence.max * 5)),
                 );
                 match nap(cadence.max * 5, stop, &mut sign_ins) {
                     Nap::Stopped => return Exit::Stopped,
@@ -1254,7 +1324,7 @@ fn run(
         shared.status.lock().unwrap().gap_s = gap.as_secs();
         let wait = gap.saturating_sub(opened.elapsed());
         let state = if failures > 0 { "error" } else { "reading" };
-        shared.feed(FEED_STATE, feed_state(state, broadcast, Some(wait)));
+        shared.feed(FEED_STATE, shared.feed_state(state, broadcast, Some(wait)));
         match nap(wait, stop, &mut sign_ins) {
             Nap::Stopped => return Exit::Stopped,
             Nap::SignedIn => renew = true,
@@ -1768,11 +1838,11 @@ mod tests {
     fn connect_to(base: &str, ledger: &Arc<Ledger>) -> Connect {
         let (base, ledger) = (base.to_string(), ledger.clone());
         Arc::new(move || {
-            Ok(crate::youtube::Api::at(
+            Ok(Arc::new(crate::youtube::Api::at(
                 &base,
                 "test-token",
                 Some(ledger.clone()),
-            ))
+            )))
         })
     }
 
@@ -2379,6 +2449,10 @@ mod tests {
             ("stopped", None),
         ] {
             fits(&schemas, idx, FEED_STATE, &feed_state(state, "B1", next));
+            // With the channel the video is on (#555).
+            let mut with = feed_state(state, "B1", next);
+            with["channel"] = json!({"id": "UC-bench", "title": "The Bench"});
+            fits(&schemas, idx, FEED_STATE, &with);
         }
         assert_eq!(
             feed_state("reading", "B1", Some(Duration::from_secs(10)))["expect_s"],
@@ -2551,7 +2625,7 @@ mod tests {
         let (s, b, l) = (signins.clone(), base.clone(), ledger.clone());
         let connect: Connect = Arc::new(move || {
             *s.lock().unwrap() += 1;
-            Ok(crate::youtube::Api::at(&b, "t", Some(l.clone())))
+            Ok(Arc::new(crate::youtube::Api::at(&b, "t", Some(l.clone()))))
         });
         let (sink, _) = store();
         let r = Reader::spawn("B1".into(), connect, ledger, sink, quick());
@@ -2636,7 +2710,7 @@ mod tests {
             if !s.load(Ordering::SeqCst) {
                 return Err("not signed in to YouTube".into());
             }
-            Ok(crate::youtube::Api::at(&b, "t", Some(l.clone())))
+            Ok(Arc::new(crate::youtube::Api::at(&b, "t", Some(l.clone()))))
         });
         let (tx, rx) = tokio::sync::watch::channel(0u64);
         let (sink, got) = store();
