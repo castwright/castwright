@@ -94,7 +94,7 @@ impl Strip {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripStatus {
     pub strip: Strip,
-    /// Peak level over the last ~300 ms, dBFS (-inf when silent or down).
+    /// Peak level over the last 300-600 ms, dBFS (-inf when silent or down).
     pub peak_db: f64,
     /// How long its source has sent nothing but exact digital zero, before volume and mute;
     /// `None` while the strip isn't running. A real mic's noise floor is never exact zero, so
@@ -132,7 +132,7 @@ impl BusSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BusStatus {
     pub id: String,
-    /// Peak of the bus's mix over the last ~300 ms, dBFS (-inf when silent or not running).
+    /// Peak of the bus's mix over the last 300-600 ms, dBFS (-inf when silent or not running).
     pub peak_db: f64,
 }
 
@@ -145,6 +145,61 @@ const BUS_LATENCY_NS: u64 = 40_000_000;
 const SEND_QUEUE_NS: u64 = 200_000_000;
 
 type Peak = Arc<Mutex<(f32, Instant)>>;
+
+/// A meter's peak hold: the loudest sample of the current window and of the one before, and
+/// when it last saw a buffer. Reading both windows keeps a steady level steady: with one
+/// window that only moved on a louder sample, a constant tone read -inf for the moment
+/// between its window running out and the next buffer, which under load is tens of ms.
+#[derive(Debug, Clone, Copy)]
+struct PeakHold {
+    cur: f32,
+    prev: f32,
+    start: Instant,
+    last: Option<Instant>,
+}
+
+impl PeakHold {
+    fn new() -> Self {
+        Self {
+            cur: 0.0,
+            prev: 0.0,
+            start: Instant::now(),
+            last: None,
+        }
+    }
+
+    fn record(&mut self, value: f32, now: Instant) {
+        let age = now.saturating_duration_since(self.start);
+        if age >= PEAK_WINDOW {
+            self.prev = if age < 2 * PEAK_WINDOW { self.cur } else { 0.0 };
+            self.cur = value;
+            self.start = now;
+        } else {
+            self.cur = self.cur.max(value);
+        }
+        self.last = Some(now);
+    }
+
+    /// The loudest sample of the last one to two windows; zero once buffers stop coming.
+    fn read(&self, now: Instant) -> f32 {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) <= PEAK_WINDOW => {
+                if now.saturating_duration_since(self.start) < PEAK_WINDOW {
+                    self.cur.max(self.prev)
+                } else {
+                    self.cur
+                }
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+type Meter = Arc<Mutex<PeakHold>>;
+
+fn new_meter() -> Meter {
+    Arc::new(Mutex::new(PeakHold::new()))
+}
 
 /// One tap of a strip into a mix: a tee's request pad, through a leaky queue for buses (none
 /// for Program, which plays in the strip's own thread exactly as before), out of the strip's
@@ -187,8 +242,8 @@ struct Entry {
     /// Whether its source is on program. A strip off program is silent whatever its own mute
     /// says; the API's `mute` stays the operator's.
     on_air: bool,
-    /// Peak over the current window, written by the strip's meter probe.
-    peak: Peak,
+    /// Peak hold, written by the strip's meter probe.
+    peak: Meter,
     /// When the strip last heard a sample that wasn't exact zero (or attached, if never).
     heard: Arc<Mutex<Instant>>,
     /// The latest buffer's peak as metered, for strips this one ducks.
@@ -203,7 +258,7 @@ impl Entry {
         Self {
             strip,
             on_air: true,
-            peak: Arc::new(Mutex::new((0.0, Instant::now()))),
+            peak: new_meter(),
             heard: Arc::new(Mutex::new(Instant::now())),
             level: Arc::new(Mutex::new((0.0, Instant::now()))),
             duck: Arc::new(Mutex::new(Duck::default())),
@@ -237,7 +292,7 @@ struct LiveBus {
 
 struct BusEntry {
     id: String,
-    peak: Peak,
+    peak: Meter,
     live: Option<LiveBus>,
 }
 
@@ -355,7 +410,7 @@ impl MixerControl {
             }
             let mut bus = BusEntry {
                 id: spec.id.clone(),
-                peak: Arc::new(Mutex::new((0.0, Instant::now()))),
+                peak: new_meter(),
                 live: None,
             };
             if let Some(p) = &pipeline {
@@ -978,9 +1033,8 @@ impl Gate {
     }
 }
 
-fn peak_db(peak: &Peak) -> f64 {
-    let (p, at) = *peak.lock().unwrap();
-    let p = if at.elapsed() > PEAK_WINDOW { 0.0 } else { p };
+fn peak_db(peak: &Meter) -> f64 {
+    let p = peak.lock().unwrap().read(Instant::now());
     if p > 0.0 {
         20.0 * f64::from(p).log10()
     } else {
@@ -995,15 +1049,12 @@ fn all_zero(bytes: &[u8]) -> bool {
     words.iter().all(|w| u64::from_ne_bytes(*w) == 0) && rest.iter().all(|&b| b == 0)
 }
 
-fn record_peak(peak: &Mutex<(f32, Instant)>, value: f32) {
-    let mut p = peak.lock().unwrap();
-    if p.1.elapsed() > PEAK_WINDOW || value > p.0 {
-        *p = (value, Instant::now());
-    }
+fn record_peak(peak: &Meter, value: f32) {
+    peak.lock().unwrap().record(value, Instant::now());
 }
 
 /// Meter whatever passes `pad` into `peak`.
-fn meter_pad(pad: &gst::Pad, peak: &Peak) {
+fn meter_pad(pad: &gst::Pad, peak: &Meter) {
     let peak = peak.clone();
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         if let Some(buf) = info.buffer()
@@ -1159,6 +1210,7 @@ fn unlink_running(bin: &gst::Bin, l: Link) {
         let _ = l.tee_pad.unlink(&peer);
     }
     if let Some(q) = &l.queue {
+        q.set_locked_state(true);
         let _ = q.set_state(gst::State::Null);
     }
     let _ = l.ghost.unlink(&l.mix_pad);
@@ -1299,7 +1351,7 @@ fn detach(live: LiveStrip) {
 
 /// Start a bus's mix in the running pipeline: its own `audiomixer` with a silent live source
 /// for a clock, out to the bus's channel.
-fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, String> {
+fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Meter) -> Result<LiveBus, String> {
     let err = |e: &dyn std::fmt::Display| format!("bus `{id}`: {e}");
     let caps: gst::Caps = MIX_CAPS.parse().map_err(|e| err(&e))?;
     let make = |factory: &str| {
@@ -1329,6 +1381,12 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
     meter.set_property("silent", true);
     let sink = make("interaudiosink")?;
     sink.set_property("sync", false);
+    // Never waits to preroll. A sink that does, added to the running pipeline, takes the
+    // whole pipeline out of PLAYING until it prerolls; when it does (or when it's removed
+    // first), the pipeline sets every element back to PLAYING from its own thread. That
+    // races whatever is being torn down: a bus or a send set to NULL comes back to PLAYING
+    // and is disposed with its threads still running.
+    sink.set_property("async", false);
     sink.set_property("channel", bus_channel(id));
     let elements = vec![silence, silence_caps, mix.clone(), mix_caps, meter, sink];
     pipeline.add_many(&elements).map_err(|e| err(&e))?;
@@ -1354,6 +1412,8 @@ fn attach_bus(pipeline: &gst::Bin, id: &str, peak: &Peak) -> Result<LiveBus, Str
 /// Stop a bus's mix and take it out of the pipeline. Its strips' sends must be gone first.
 fn detach_bus(live: LiveBus) {
     for el in &live.elements {
+        // Locked, so no state change of the pipeline's can start it again before it's out.
+        el.set_locked_state(true);
         let _ = el.set_state(gst::State::Null);
     }
     if let Some(pipeline) = live.mix.parent().and_downcast::<gst::Bin>() {
@@ -1413,7 +1473,7 @@ impl MixerUnit {
     /// they join later.
     pub fn description(&self) -> String {
         format!(
-            "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false channel={PROGRAM_AUDIO_CHANNEL} \
+            "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false async=false channel={PROGRAM_AUDIO_CHANNEL} \
              audiotestsrc is-live=true wave=silence ! {MIX_CAPS} ! mix. "
         )
     }
@@ -1530,8 +1590,8 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("interaudiosink sync=false channel=cw-program-audio"),
-            "unsynced: {d}"
+            d.contains("interaudiosink sync=false async=false channel=cw-program-audio"),
+            "unsynced, and never holds the pipeline for preroll: {d}"
         );
         assert!(d.contains("audiotestsrc is-live=true wave=silence"), "{d}");
         assert!(
@@ -1867,5 +1927,40 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         assert_eq!(peak_f32(&buf), 0.75);
+    }
+
+    #[test]
+    fn a_steady_level_reads_steady_and_silence_reads_silent() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut m = PeakHold::new();
+        m.start = t0;
+        assert_eq!(m.read(t0), 0.0, "nothing heard yet");
+        // A tone whose buffer peaks wobble a little, a buffer every 10 ms, read in between
+        // and right across every window's edge.
+        for i in 0..200u64 {
+            m.record(if i % 2 == 0 { 0.2 } else { 0.1999 }, ms(i * 10));
+            for late in [1, 5, 9] {
+                let r = m.read(ms(i * 10 + late));
+                assert!(r >= 0.1999, "at {} ms: {r}", i * 10 + late);
+            }
+        }
+        // Buffers come in bursts under load: 30 ms apart, still steady.
+        for i in 0..40u64 {
+            let at = 2000 + i * 30;
+            m.record(0.2, ms(at));
+            assert!(m.read(ms(at + 29)) >= 0.2, "at {} ms", at + 29);
+        }
+        // Silence that keeps coming: gone within two windows.
+        for i in 0..70u64 {
+            m.record(0.0, ms(3200 + i * 10));
+        }
+        assert_eq!(m.read(ms(3200 + 69 * 10 + 1)), 0.0);
+        // A strip that stops sending reads silent a window after its last buffer.
+        let mut m = PeakHold::new();
+        m.start = t0;
+        m.record(0.5, ms(10));
+        assert_eq!(m.read(ms(200)), 0.5);
+        assert_eq!(m.read(ms(311)), 0.0);
     }
 }
