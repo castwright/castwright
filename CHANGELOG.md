@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.65](https://github.com/castwright/castwright/compare/v0.1.64...v0.1.65) (2026-12-16)
+
+
+### Features
+
+* **youtube:** push YouTube chat to plugins from the engine's streamList ([5ee679f](https://github.com/castwright/castwright/commit/5ee679f2d733db9e560c013d825daeafaf32b937))
+
 ## [0.1.64](https://github.com/castwright/castwright/compare/v0.1.63...v0.1.64) (2026-12-16)
 
 
