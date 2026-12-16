@@ -19,7 +19,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart. The log says when each one went down and how long it was out, and preflight warns when a live mic sends pure digital silence — a wireless transmitter that's off, say.
 - **A mixer with buses.** Program plus named buses, each its own mix of the same strips with pre- or post-fader sends, and a bus can play out a device of its own. Music ducks under the mic and comes back when you stop talking. A mic strip can take a noise gate and RNNoise noise suppression (the `.deb` carries the RNNoise plugin, since Ubuntu doesn't package it). All of it changes live, on air. See [docs/audio.md](docs/audio.md).
 - **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts. See [docs/sources.md](docs/sources.md#camera-controls).
-- **Auto scene switching.** Opt-in: the engine watches a camera for the scope arm swinging in or parking, follows window focus, and cuts scenes to match. No outside service, no screenshot round trip. See [docs/auto-switch.md](docs/auto-switch.md).
+- **Scene switch rules and transitions.** A scene can switch away by itself: after so many seconds, when a camera drops, when an app gets focus, or when the scope arm swings in or parks (a camera watching the bench). How a switch looks — a cut or a fade — is set per scene or for the whole show, and switches by hand use it too. See [docs/auto-switch.md](docs/auto-switch.md).
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
 - **Stream events and overlays, built in.** Twitch follows, subs, gifts and bits, YouTube subscribers, Super Chats and memberships — plus merch purchases and tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, [an alert box](docs/alerts.md), a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. [A poll](docs/polls.md) runs on Twitch and YouTube at once, and viewers vote in the poll their app already shows, with one combined result on stream. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
 - **Themes you can share.** A theme is data — design tokens and a little CSS, never script — and the engine checks every one before it serves it. A `.cwtheme` package brings its own fonts and images along. See [themes/README.md](themes/README.md).
@@ -68,7 +68,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 - [Sources](docs/sources.md) — RTSP cameras, camera controls (USB, PIXY, Mevo), and the browser source's GPU paint and reload
 - [Audio](docs/audio.md) — mix buses, ducking, and the mic's noise gate and noise suppression
 - [Polls](docs/polls.md) — one poll on Twitch and YouTube, the overlay, and why a platform might sit one out
-- [Auto scene switching](docs/auto-switch.md) — the scope arm, window focus, and calibrating
+- [Switch rules and transitions](docs/auto-switch.md) — per-scene rules, cuts and fades, the arm detector and window focus
 - [The alert box](docs/alerts.md) — which events alert, the page options, and moving from StreamElements alerts
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off
 - [Signing in to YouTube](docs/youtube-sign-in.md)
@@ -115,7 +115,7 @@ systemctl --user enable --now castwright-engine
 journalctl --user -u castwright-engine -f
 ```
 
-**Auto scene switching** is opt-in: an `[auto_switch]` table in the config (the keys are in [docs/auto-switch.md](docs/auto-switch.md)) watches a camera for the scope arm swinging in or parking, and follows window focus. Calibrate the arm on the running engine — `castwright-engine auto-switch calibrate in` with the arm over the work, `calibrate parked` with it parked, `auto-switch status` to see what it sees. Focus needs the `castwright-focus` KWin script the package installs: turn it on in System Settings → Window Management → KWin Scripts.
+**Switch rules** are opt-in, per scene ([docs/auto-switch.md](docs/auto-switch.md)). The scope arm rules need an `[auto_switch]` table: it watches a camera for the arm swinging in or parking. Calibrate the arm on the running engine — `castwright-engine auto-switch calibrate in` with the arm over the work, `calibrate parked` with it parked, `auto-switch status` to see what it sees. `focus` rules need the `castwright-focus` KWin script the package installs: turn it on in System Settings → Window Management → KWin Scripts.
 
 ### macOS
 

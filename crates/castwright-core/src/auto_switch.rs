@@ -30,6 +30,11 @@
 //! ```
 //!
 //! No `[auto_switch]` table: neither runs.
+//!
+//! The table is the arm detector (`source`, `mat`, `interval_ms`, `hold`). `scope_scene`,
+//! `overhead_scene`, `apps` and `hud` are the older way to say where to go, and are read as
+//! switch rules ([`crate::switch_rules`]); new configs can leave them out and put
+//! `arm-in`/`arm-parked`/`focus` rules on scenes instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,10 +58,14 @@ const INTERVAL_RANGE_MS: std::ops::RangeInclusive<u32> = 100..=60_000;
 pub struct AutoSwitchConfig {
     /// The source to watch: the camera that sees the mat and the arm.
     pub source: Id,
-    /// The scene for the arm swung in.
-    pub scope_scene: Id,
+    /// The scene for the arm swung in. Older form: read as an `arm-parked` rule on this
+    /// scene and an `arm-in` rule on `overhead_scene` ([`crate::switch_rules::legacy_rules`]).
+    /// Leave both out and put `arm-in`/`arm-parked` rules on scenes instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_scene: Option<Id>,
     /// The scene for the arm parked.
-    pub overhead_scene: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhead_scene: Option<Id>,
     /// Where the mat is in the picture: left, top, right, bottom, as fractions of the frame.
     #[serde(default = "default_mat", skip_serializing_if = "is_default_mat")]
     pub mat: [f64; 4],
@@ -117,12 +126,21 @@ impl AutoSwitchConfig {
             ("scope_scene", &self.scope_scene),
             ("overhead_scene", &self.overhead_scene),
         ] {
-            if !scenes.contains(id) {
+            if let Some(id) = id
+                && !scenes.contains(id)
+            {
                 out.push(format!("auto_switch.{key} `{id}` isn't a scene"));
             }
         }
-        if self.scope_scene == self.overhead_scene {
-            out.push("auto_switch.scope_scene and overhead_scene are the same scene".into());
+        match (&self.scope_scene, &self.overhead_scene) {
+            (Some(a), Some(b)) if a == b => {
+                out.push("auto_switch.scope_scene and overhead_scene are the same scene".into());
+            }
+            (Some(_), None) | (None, Some(_)) => out.push(
+                "auto_switch.scope_scene and overhead_scene go together: set both, or neither and use arm-in/arm-parked rules"
+                    .into(),
+            ),
+            _ => {}
         }
         for (app, id) in &self.apps {
             if !scenes.contains(id) {

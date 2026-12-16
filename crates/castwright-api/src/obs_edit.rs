@@ -653,6 +653,8 @@ impl AppState {
                                 name: name.to_string(),
                                 items: Vec::new(),
                                 profiles: Vec::new(),
+                                transition: None,
+                                switch: Vec::new(),
                                 extra: toml::Table::new(),
                             },
                         },

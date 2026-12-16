@@ -531,6 +531,8 @@ impl Importer<'_> {
             name,
             items,
             profiles: Vec::new(),
+            transition: None,
+            switch: Vec::new(),
             extra: toml::Table::new(),
         }
     }
