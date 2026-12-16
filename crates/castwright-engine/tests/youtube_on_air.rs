@@ -697,3 +697,52 @@ fn a_held_push_starts_once_and_never_waits_past_its_timeout() {
     }
     assert!(!push.release());
 }
+
+/// `liveStarting` isn't where the status stays (#587): reads go on until YouTube says `live`,
+/// and stop there.
+#[test]
+fn live_starting_is_followed_until_live() {
+    let w = world(World {
+        life_cycle: "liveStarting".into(),
+        ..Default::default()
+    });
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let reads = Arc::new(Mutex::new(0u32));
+    let (w2, r2) = (w.clone(), reads.clone());
+    let mut seen = Vec::new();
+    let last = api.follow_to_live(
+        BROADCAST,
+        &quick(),
+        &move || {
+            // YouTube flips to live on the third read.
+            let mut n = r2.lock().unwrap();
+            *n += 1;
+            if *n >= 3 {
+                w2.lock().unwrap().life_cycle = "live".into();
+            }
+            true
+        },
+        &mut |lc| seen.push(lc.to_string()),
+    );
+    assert_eq!(last.as_deref(), Some("live"));
+    assert_eq!(seen.last().map(String::as_str), Some("live"));
+    // Stopped once it read `live`: no more polling after that.
+    let before = *reads.lock().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(*reads.lock().unwrap(), before);
+}
+
+/// Off air while it's still starting: it stops reading at once.
+#[test]
+fn following_stops_when_the_output_goes_off_air() {
+    let w = world(World {
+        life_cycle: "liveStarting".into(),
+        ..Default::default()
+    });
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let until = Instant::now() + Duration::from_millis(150);
+    let start = Instant::now();
+    let last = api.follow_to_live(BROADCAST, &quick(), &|| Instant::now() < until, &mut |_| {});
+    assert_eq!(last.as_deref(), Some("liveStarting"));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
