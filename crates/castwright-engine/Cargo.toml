@@ -49,6 +49,8 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 castwright-relay = { path = "../castwright-relay" }
 # The YouTube chat feed (#529) against the plugin API's schemas.
 boon = "0.6"
+# A compressing streamList stand-in (#539).
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 # statvfs, for the free space preflight checks; process groups and signals for plugins.

@@ -672,3 +672,158 @@ fn items_toggled_while_running_decide_audio_and_page_rate() {
     assert!(!on(c.browser_activity(&la), "hud-meter"));
     assert!(on(c.browser_activity_with(&la, &show), "hud-meter"));
 }
+
+fn rtsp(lines: &str) -> String {
+    format!(
+        "schema_version = 1\n[[source]]\nid = \"cam\"\nname = \"Overhead\"\nkind = \"rtsp\"\n{lines}\n"
+    )
+}
+
+#[test]
+fn an_rtsp_camera_defaults_to_tcp_a_low_latency_and_auto_codec() {
+    use castwright_core::model::{DEFAULT_RTSP_LATENCY_MS, RtspCodec, RtspTransport};
+    let c = Config::from_toml(&rtsp(
+        "uri = \"rtsp://192.0.2.64:554/Streaming/Channels/101\"",
+    ))
+    .unwrap();
+    assert_eq!(
+        c.source(&id("cam")).unwrap().kind,
+        SourceKind::Rtsp {
+            uri: "rtsp://192.0.2.64:554/Streaming/Channels/101".into(),
+            credentials_ref: None,
+            transport: RtspTransport::Tcp,
+            latency_ms: DEFAULT_RTSP_LATENCY_MS,
+            codec: RtspCodec::Auto,
+            stall_timeout_s: 2,
+        }
+    );
+    const { assert!(DEFAULT_RTSP_LATENCY_MS <= 200) };
+
+    let c = Config::from_toml(&rtsp(
+        "uri = \"rtsp://cam.lan/h264\"\ncredentials_ref = \"keyring:castwright/overhead\"\n\
+         transport = \"udp\"\nlatency_ms = 80\ncodec = \"hevc\"\nstall_timeout_s = 4\naudio = \"drop\"",
+    ))
+    .unwrap();
+    let s = c.source(&id("cam")).unwrap();
+    assert_eq!(s.audio, AudioPolicy::Drop);
+    let SourceKind::Rtsp {
+        credentials_ref,
+        transport,
+        latency_ms,
+        codec,
+        stall_timeout_s,
+        ..
+    } = &s.kind
+    else {
+        panic!("{:?}", s.kind)
+    };
+    assert_eq!(
+        (
+            credentials_ref.as_deref(),
+            *transport,
+            *latency_ms,
+            *codec,
+            *stall_timeout_s
+        ),
+        (
+            Some("keyring:castwright/overhead"),
+            RtspTransport::Udp,
+            80,
+            RtspCodec::Hevc,
+            4
+        )
+    );
+    // It round-trips, with no unknown keys left over.
+    let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(again.source(&id("cam")), c.source(&id("cam")));
+    assert!(again.source(&id("cam")).unwrap().extra.is_empty());
+    assert!(
+        s.kind.controls().is_none(),
+        "an RTSP camera has no controls"
+    );
+}
+
+#[test]
+fn an_rtsp_uri_with_a_login_in_it_is_refused_without_quoting_it() {
+    let text = rtsp("uri = \"rtsp://admin:hunter2-secret@192.0.2.64:554/Streaming/Channels/101\"");
+    let p = problems(&text);
+    assert!(
+        matches!(&p[..], [Problem::Rtsp { source, .. }] if source == &id("cam")),
+        "{p:?}"
+    );
+    let err = Config::from_toml(&text).unwrap_err().to_string();
+    assert!(
+        err.contains("source `cam`: its uri has a login in it"),
+        "{err}"
+    );
+    assert!(err.contains("credentials_ref"), "{err}");
+    assert!(
+        !err.contains("hunter2") && !format!("{p:?}").contains("hunter2"),
+        "the password never reaches a message: {err}"
+    );
+}
+
+#[test]
+fn bad_rtsp_settings_are_problems() {
+    let why = |lines: &str| match &problems(&rtsp(lines))[..] {
+        [Problem::Rtsp { why, .. }] => why.clone(),
+        p => panic!("{p:?}"),
+    };
+    assert_eq!(
+        why("uri = \"http://192.0.2.64/video\""),
+        "its uri isn't an rtsp:// or rtsps:// address"
+    );
+    assert_eq!(why("uri = \"rtsp:///path\""), "its uri has no host");
+    assert_eq!(
+        why("uri = \"rtsp://h/p\"\ncredentials_ref = \"admin:pw\""),
+        "its credentials_ref `admin:pw` isn't a keyring:<service>/<account> or env:<VAR> reference"
+    );
+    // MJPEG isn't a codec it takes: that's a parse error, not a problem.
+    assert!(Config::from_toml(&rtsp("uri = \"rtsp://h/p\"\ncodec = \"mjpeg\"")).is_err());
+    assert!(
+        Config::from_toml(&rtsp(
+            "uri = \"rtsps://h/p\"\ncredentials_ref = \"env:CAM_LOGIN\""
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_camera_login_splits_into_user_and_password() {
+    use castwright_core::model::split_login;
+    assert_eq!(
+        split_login("admin:pa:ss\n"),
+        Ok(("admin".into(), "pa:ss".into()))
+    );
+    let e = split_login("hunter2-no-colon").unwrap_err();
+    assert!(!e.contains("hunter2"), "{e}");
+    assert!(split_login(":pw").is_err());
+}
+
+/// What the API sends for a camera (the config, as JSON) holds the login's reference and
+/// nothing resolved from it: the engine never puts the login in the config.
+#[test]
+fn an_rtsp_camera_as_the_api_sends_it_holds_only_the_logins_reference() {
+    let c = Config::from_toml(&rtsp(
+        "uri = \"rtsp://192.0.2.64/x\"\ncredentials_ref = \"keyring:castwright/overhead\"",
+    ))
+    .unwrap();
+    let v = serde_json::to_value(c.source(&id("cam")).unwrap()).unwrap();
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "codec",
+            "credentials_ref",
+            "id",
+            "kind",
+            "latency_ms",
+            "name",
+            "stall_timeout_s",
+            "transport",
+            "uri"
+        ]
+    );
+    assert_eq!(v["credentials_ref"], "keyring:castwright/overhead");
+}

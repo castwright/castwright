@@ -28,6 +28,7 @@ pub mod output;
 #[cfg(feature = "gst")]
 pub mod pipeline;
 pub mod pixy_hid;
+pub mod rtsp;
 #[cfg(feature = "gst")]
 pub mod scene_still;
 #[cfg(feature = "gst")]
@@ -532,6 +533,25 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
                 tail_for(tail, caps)
             ))
         }
+        // The decoder is plugged in when the camera's stream shows up (`rtsp`).
+        SourceKind::Rtsp {
+            uri,
+            transport,
+            latency_ms,
+            ..
+        } => Some(rtsp::pipeline(
+            uri,
+            *transport,
+            *latency_ms,
+            &tail_for(
+                if rtsp::decodes_to_va(caps) {
+                    FROM_VA
+                } else {
+                    SYSTEM
+                },
+                caps,
+            ),
+        )),
         SourceKind::Media { path, .. } if is_audio_file(path) => Some(format!(
             "uridecodebin3 uri={} ! {}",
             quoted(&file_uri(path)),
@@ -619,6 +639,8 @@ pub struct Context {
     pub data: Option<std::sync::Arc<castwright_core::data::DataStore>>,
     /// Running plugins' `base_url`s, for browser sources at `plugin://` URLs (#239).
     pub plugin_urls: Option<std::sync::Arc<dyn castwright_core::plugin_url::BaseUrls>>,
+    /// Looks up `keyring:…`/`env:…` references: RTSP cameras' logins (#540).
+    pub secrets: Option<rtsp::Secrets>,
 }
 
 #[cfg(feature = "gst")]
@@ -637,6 +659,7 @@ impl Context {
             on_frame: None,
             data: None,
             plugin_urls: None,
+            secrets: None,
         }
     }
 }
@@ -795,11 +818,37 @@ pub fn source_unit_in(
     let stall = match &source.kind {
         SourceKind::Srt {
             stall_timeout_s, ..
+        }
+        | SourceKind::Rtsp {
+            stall_timeout_s, ..
         } => std::time::Duration::from_secs(u64::from(*stall_timeout_s)),
         _ => std::time::Duration::from_secs(u64::from(
             castwright_core::model::DEFAULT_STALL_TIMEOUT_S,
         )),
     };
+    if let SourceKind::Rtsp {
+        uri,
+        codec,
+        credentials_ref,
+        ..
+    } = &source.kind
+    {
+        let unit = rtsp::RtspUnit::new(
+            desc,
+            stall,
+            uri,
+            *codec,
+            caps,
+            credentials_ref.clone(),
+            ctx.secrets.clone(),
+        )
+        .on_frame(ctx.on_frame.clone());
+        ctx.frames.insert(
+            source.id.as_str(),
+            frames::FrameSource::Mailbox(unit.mailbox()),
+        );
+        return Some(Box::new(unit));
+    }
     let looping = matches!(source.kind, SourceKind::Media { looping: true, .. });
     let mut unit = pipeline::PipelineUnit::new(desc, stall)
         .looping(looping)

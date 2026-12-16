@@ -172,6 +172,20 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
             continue;
         }
         let name = &src.name;
+        // A camera's login is looked up like a stream key: whether it's there, never what.
+        if let SourceKind::Rtsp {
+            credentials_ref: Some(reference),
+            ..
+        } = &src.kind
+            && let Err(e) = facts.key(reference)
+        {
+            add(
+                down,
+                Area::Key,
+                src.id.as_str(),
+                sentence(format!("{name} has no camera login: {e}")),
+            );
+        }
         match facts.source(src.id.as_str()) {
             // A live mic that sends exact zero: the device is up but nothing reaches it. A
             // real mic's noise floor is never exact zero; music files can be, so only inputs.
@@ -569,6 +583,44 @@ dir = "/rec"
         assert!(
             r.refusal()
                 .starts_with("Not going live: Twitch has no stream key")
+        );
+    }
+
+    #[test]
+    fn an_rtsp_camera_on_program_without_its_login_is_fatal() {
+        let text = CONFIG
+            .replacen(
+                "[[scene]]",
+                "[[source]]\nid = \"ipcam\"\nname = \"Overhead\"\nkind = \"rtsp\"\n\
+             uri = \"rtsp://192.0.2.64:554/Streaming/Channels/101\"\n\
+             credentials_ref = \"keyring:castwright/overhead\"\n\n\
+             [[scene]]",
+                1,
+            )
+            .replacen(
+                "[[scene.items]]\nsource = \"pixy\"",
+                "[[scene.items]]\nsource = \"pixy\"\n\n[[scene.items]]\nsource = \"ipcam\"",
+                1,
+            );
+        let config = Config::from_toml(&text).unwrap();
+        let mut f = all_well();
+        f.sources.insert("ipcam", SourceState::Live);
+        assert_eq!(check(&config, &Id::new("main"), &f).problems, vec![]);
+        f.missing_keys = vec!["keyring:castwright/overhead"];
+        let r = check(&config, &Id::new("main"), &f);
+        let got: Vec<_> = r
+            .problems
+            .iter()
+            .map(|p| (p.severity, p.area, p.subject.as_str(), p.message.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                Severity::Fatal,
+                Area::Key,
+                "ipcam",
+                "Overhead has no camera login: not in the keyring."
+            )]
         );
     }
 
