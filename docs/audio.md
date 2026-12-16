@@ -83,3 +83,15 @@ comes from gst-plugins-rs, which Ubuntu doesn't package, so the engine `.deb` ca
 (`libgstrsaudiofx.so`, in `/usr/lib/castwright/gstreamer-1.0`). An engine built from source
 doesn't have it: install gst-plugins-rs's `audiofx` plugin yourself, or `noise-suppression`
 shows up in `filters_dropped` as not installed.
+
+## When a mic won't open
+
+A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless
+receiver whose transmitter is off, say — backs off further than other sources: it tries again
+after 1, 2, 4, 8, 16, 32 and 64 seconds, then every 2 minutes. So once the transmitter is back
+on, the mic can take up to 2 minutes to return. Restart the source to try at once.
+
+A different failure drops back to the usual schedule, which tops out at 8 seconds, and so does
+a mic that's stayed up for 30 seconds. Cameras, outputs and the mixer always keep the 8-second
+cap. While it waits, the source shows `offline` with the reason and `retry_in_ms`, and each
+wait over 8 seconds gets one log line.
