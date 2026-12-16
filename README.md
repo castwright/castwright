@@ -40,7 +40,7 @@ What it isn't: an OBS clone. Scope comes from one real rig — a repair bench �
 
 ## Against OBS
 
-We ran OBS and Castwright head to head on the bench, with the same scenes, the same encode and the same measurements. Then we fixed what each run found and ran it again, three times in all. In the latest run Castwright matched OBS on what viewers get (2 lost frames in three rounds, OBS none) and on CPU (1.40 cores against 1.41). It used about 90 MiB less VRAM, the whole bench ran 15 points lighter with it, and it spent a little more video-encoder time. In eight OBS rounds, one fell behind for the whole round and covered it by repeating a fifth of its camera frames while its stream still showed 30 fps. Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
+We ran OBS and Castwright head to head on the bench, with the same scenes, the same encode and the same measurements. Then we fixed what each run found and ran it again, three times in all. In the latest run Castwright matched OBS on what viewers get (2 lost frames in three rounds, OBS none) and on CPU (1.40 cores against 1.41). It used about 90 MiB less VRAM, the whole bench ran 15 points lighter with it, and it spent a little more video-encoder time. In eight OBS rounds, one fell behind for the whole round and covered it by repeating a fifth of its camera frames while its stream still showed 30 fps. An overnight fourth run added two hours per app to two destinations, with a browser renderer killed three times: neither app lost a frame, and the whole bench ran at 43% CPU with Castwright against 66% with OBS. It also left one open question — Castwright's camera picture held still between keyframes for that run, and two rechecks the next morning didn't reproduce it. Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
 
 ## What's in here
 
@@ -162,7 +162,7 @@ To push to Twitch without going on air — a soak, an ingest check — set `band
 
 ### Memory on Linux
 
-glibc's malloc keeps freed memory in per-thread arenas and doesn't hand it back. Live, that showed up as resident memory climbing ~5 MiB a minute while the heap in use stayed flat (castwright/castwright#518). So on Linux with glibc the engine caps itself at 2 arenas at startup, checks the heap once a minute, and calls `malloc_trim` when it holds 32 MiB or more free. `stats.get` → `engine` shows the effect: `heap_free_mib` should stay flat.
+glibc's malloc keeps freed memory in per-thread arenas and doesn't hand it back. Live, that showed up as resident memory climbing ~5 MiB a minute while the heap in use stayed flat (castwright/castwright#518). So on Linux with glibc the engine caps itself at 2 arenas at startup, checks the heap once a minute, and calls `malloc_trim` when it holds 32 MiB or more free. `stats.get` → `engine` shows the effect: `heap_free_mib` should stay flat. On the bench, an hour live on Twitch and YouTube held resident memory at 236–261 MiB with no `MALLOC_ARENA_MAX` set; the hour before the fix climbed from 439 to 747 MiB (castwright/castwright#530).
 
 - `CASTWRIGHT_MALLOC_ARENA_MAX=<n>` sets the cap; `0` leaves glibc's default. A `MALLOC_ARENA_MAX` (or `GLIBC_TUNABLES=glibc.malloc.arena_max=…`) you set yourself wins.
 - `CASTWRIGHT_MALLOC_TRIM_S=<seconds>` sets how often it checks; `0` turns trimming off.
