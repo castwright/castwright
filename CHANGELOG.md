@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.75](https://github.com/castwright/castwright/compare/v0.1.74...v0.1.75) (2026-12-16)
+
+
+### Features
+
+* **engine:** per-scene switch rules with transitions kept separate ([a074809](https://github.com/castwright/castwright/commit/a074809cdd98b4f3474090ffa98e803699807e4d))
+* **engine:** per-scene switch rules with transitions kept separate ([b038830](https://github.com/castwright/castwright/commit/b03883087e6475ff109ec99a96a9cfae0ea8e11d))
+
 ## [0.1.74](https://github.com/castwright/castwright/compare/v0.1.73...v0.1.74) (2026-12-16)
 
 
