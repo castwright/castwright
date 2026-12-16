@@ -221,6 +221,7 @@ and land on the hit list as test events, which never count.
 | `signed_in` | an engine token is stored |
 | `message` | why it's waiting, offline or off |
 | `events` | tips recorded since the engine started |
+| `repeats` | tips the relay sent again after a reconnect that were already on the hit list: acked, never shown or alerted twice |
 | `later` | tips that came in off air, waiting for the show |
 | `dropped` | tips that could never be recorded |
 | `restarts`, `retry_in_ms` | new sockets after a drop, and when the next try is |

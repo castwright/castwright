@@ -307,7 +307,7 @@ pub struct BusInfo {
     /// Master level, linear, and mute.
     pub volume: f64,
     pub mute: bool,
-    /// Peak of its mix over the last ~300 ms in dBFS; `null` when silent.
+    /// Peak of its mix over the last 300-600 ms in dBFS; `null` when silent.
     pub peak_db: Option<f64>,
 }
 
@@ -360,7 +360,7 @@ pub struct StripInfo {
     pub volume: f64,
     pub mute: bool,
     pub offset_ms: u32,
-    /// Peak over the last ~300 ms in dBFS; `null` when silent.
+    /// Peak over the last 300-600 ms in dBFS; `null` when silent.
     pub peak_db: Option<f64>,
     /// The buses beside Program it feeds, by bus id: `pre` or `post` fader. Program always
     /// gets it.

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.81](https://github.com/castwright/castwright/compare/v0.1.80...v0.1.81) (2026-12-16)
+
+
+### Bug Fixes
+
+* **engine:** count a relay redelivery as a repeat, not a new tip ([4e5f292](https://github.com/castwright/castwright/commit/4e5f29229a989b237b853a951a4e82a2f931de40))
+
+## [0.1.80](https://github.com/castwright/castwright/compare/v0.1.79...v0.1.80) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** follow liveStarting until the broadcast is live ([634c488](https://github.com/castwright/castwright/commit/634c48820aec79928ab23b09433cb301d43c2d06))
+* **youtube:** follow liveStarting until the broadcast is live ([9f92b7e](https://github.com/castwright/castwright/commit/9f92b7e2fb7722658acec7ff1dc2f64be9385e48))
+
 ## [0.1.79](https://github.com/castwright/castwright/compare/v0.1.78...v0.1.79) (2026-12-16)
 
 

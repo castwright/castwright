@@ -3029,8 +3029,10 @@ fn youtube_problems(yt: &[YouTubeLive]) -> Vec<castwright_core::preflight::Probl
 }
 
 /// Put broadcast `b` (entry `i` of `shared`) on air, for as long as go-live `mine` lasts.
-/// Progress shows on `/live` as it goes. True once it's on air.
+/// Progress shows on `/live` as it goes. `on_air` runs once it's on air, before the life
+/// cycle is followed from `liveStarting` to `live`.
 #[cfg(media)]
+#[allow(clippy::too_many_arguments)]
 fn youtube_on_air(
     api: &castwright_engine::youtube::Api,
     b: &castwright_engine::youtube::Broadcast,
@@ -3039,7 +3041,8 @@ fn youtube_on_air(
     generation: &std::sync::atomic::AtomicU64,
     mine: u64,
     kick: &std::sync::atomic::AtomicBool,
-) -> bool {
+    on_air: &dyn Fn(),
+) {
     use castwright_engine::youtube::{OnAirEnd, Pace};
     let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
     let update = |f: &dyn Fn(&mut YouTubeLive)| {
@@ -3067,7 +3070,19 @@ fn youtube_on_air(
                     e.detail = None;
                 }
             });
-            true
+            on_air();
+            // `liveStarting` turns `live` a few seconds on: read it until it does (#587).
+            if p.life_cycle == "liveStarting" {
+                api.follow_to_live(&b.id, &Pace::default(), &current, &mut |lc| {
+                    update(&|e| {
+                        if e.state == "live"
+                            && let Some(on_air) = e.on_air.as_mut()
+                        {
+                            on_air.life_cycle = lc.to_string();
+                        }
+                    })
+                });
+            }
         }
         Err(OnAirEnd::Ended(err)) => {
             warn!(broadcast = %b.id, "youtube: {err}");
@@ -3078,11 +3093,9 @@ fn youtube_on_air(
                     e.detail = None;
                 }
             });
-            false
         }
         Err(OnAirEnd::Stopped(p)) => {
             warn!(broadcast = %b.id, "youtube: off air before the broadcast went live: {}", p.summary());
-            false
         }
     }
 }
@@ -3329,9 +3342,9 @@ impl LiveControl {
                     .unwrap_or_default();
                 std::thread::spawn(move || {
                     // Live: the chat reader reads the chat id once more (#555).
-                    if youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick) {
-                        recheck.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
+                    youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick, &|| {
+                        recheck.store(true, std::sync::atomic::Ordering::SeqCst)
+                    });
                 });
             }
         });
@@ -3380,7 +3393,16 @@ impl LiveControl {
                     });
                     std::thread::spawn(move || match session {
                         Ok(s) => {
-                            youtube_on_air(&s.api(), &b, i, &shared, &generation, mine, &kick);
+                            youtube_on_air(
+                                &s.api(),
+                                &b,
+                                i,
+                                &shared,
+                                &generation,
+                                mine,
+                                &kick,
+                                &|| {},
+                            );
                         }
                         Err(err) => {
                             warn!(broadcast = %b.id, "youtube: {err}");

@@ -1079,6 +1079,51 @@ impl Api {
     }
 }
 
+impl Api {
+    /// After [`Api::bring_on_air`] returns at `liveStarting`, keep reading the life cycle (1
+    /// unit each, on `pace.poll`) until YouTube says `live` or anything else, so `/live`
+    /// doesn't keep the starting status for the whole stream (#587). `seen` hears each new
+    /// life cycle. Gives up after `pace.fast_for`, or once `keep_going` says the output's off
+    /// air. Returns the last life cycle read.
+    pub fn follow_to_live(
+        &self,
+        id: &str,
+        pace: &Pace,
+        keep_going: &dyn Fn() -> bool,
+        seen: &mut dyn FnMut(&str),
+    ) -> Option<String> {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut last: Option<String> = None;
+        while keep_going() && start.elapsed() < pace.fast_for {
+            let due = Instant::now() + pace.poll;
+            while Instant::now() < due {
+                if !keep_going() {
+                    return last;
+                }
+                std::thread::sleep(pace.tick.min(due.saturating_duration_since(Instant::now())));
+            }
+            match self.life_cycle(id) {
+                Ok(lc) => {
+                    if last.as_deref() != Some(lc.as_str()) {
+                        tracing::info!(broadcast = %id, to = %lc, "youtube broadcast life cycle");
+                        seen(&lc);
+                    }
+                    let done = lc != "liveStarting";
+                    last = Some(lc);
+                    if done {
+                        return last;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(broadcast = %id, "youtube: couldn't read the broadcast's status: {e}")
+                }
+            }
+        }
+        last
+    }
+}
+
 /// What a `liveBroadcasts.transition` costs.
 const TRANSITION_COST: u64 = 50;
 
