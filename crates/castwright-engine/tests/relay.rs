@@ -306,9 +306,11 @@ async fn events_held_while_the_engine_is_down_are_delivered_once_when_it_connect
     .await;
     assert_eq!(post_kofi(raddr, fixture("subscription")).await, 200);
     until("the new one", || async { hit_list(eaddr).await.len() == 3 }).await;
-    // Each socket counts an event after storing it: wait for the counts too. Delivery is
-    // at least once: a socket swap can resend an event that wasn't acked yet, and the store
-    // keeps a repeat as the same event, so the counts can pass 3. The hit list is the check.
+    // Each socket counts an event after storing it: wait for the counts too. Delivery is at
+    // least once: the two clients keep replacing each other at the relay, and an ack sent on
+    // a socket that was just replaced is never read, so the relay sends that event again. The
+    // store keeps the repeat as the event it has, and the client counts it under `repeats`:
+    // `events` is each tip once, whichever socket brought it.
     until("the counts", || {
         let n = first.status().events + second.status().events;
         async move { n >= 3 }
@@ -328,7 +330,42 @@ async fn events_held_while_the_engine_is_down_are_delivered_once_when_it_connect
     let shop = &events[1];
     assert_eq!(shop["kind"], "donation");
     assert_eq!(shop["amount"]["currency"], "GBP");
-    assert!(first.status().events + second.status().events >= 3);
+    assert_eq!(first.status().events + second.status().events, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_the_relay_sends_again_is_acked_as_a_repeat_not_a_new_tip() {
+    // The relay resends an event whose ack it didn't read. Two relays holding the same tip
+    // make that happen on cue: the second sends what the first already delivered.
+    let (r1, r2, ed) = (
+        TempDir::new("repeat-relay-1"),
+        TempDir::new("repeat-relay-2"),
+        TempDir::new("repeat-engine"),
+    );
+    let (relay1, raddr1) = relay(&r1.0).await;
+    let (relay2, raddr2) = relay(&r2.0).await;
+    assert_eq!(post_kofi(raddr1, fixture("donation")).await, 200);
+    assert_eq!(post_kofi(raddr2, fixture("donation")).await, 200);
+    let (api, _store, eaddr) = engine_api(&ed.0, true).await;
+
+    let first = client(&api, raddr1, ENGINE_TOKEN);
+    until("the first ack", || {
+        let n = relay1.held();
+        async move { n == 0 }
+    })
+    .await;
+    let s = first.status();
+    assert_eq!((s.events, s.repeats), (1, 0));
+
+    let again = client(&api, raddr2, ENGINE_TOKEN);
+    until("the repeat's ack", || {
+        let n = relay2.held();
+        async move { n == 0 }
+    })
+    .await;
+    let s = again.status();
+    assert_eq!((s.events, s.repeats, s.dropped), (0, 1, 0));
+    assert_eq!(hit_list(eaddr).await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

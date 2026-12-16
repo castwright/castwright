@@ -11,7 +11,10 @@
 //! - **Delivery:** the relay sends each held event; the engine records it and acks it. An
 //!   event the store won't take yet (off air) isn't acked: it is tried again every
 //!   [`Config::retry_later`], and the relay keeps it for 24 h. One that can never be recorded
-//!   is acked and counted as dropped. A redelivery is de-duped by the source's id.
+//!   is acked and counted as dropped. A redelivery is de-duped by the source's id: the store
+//!   keeps it as the event it already has, with no second alert, and it's counted under
+//!   `repeats`, not `events`. The relay resends an event whose ack it never read (the socket
+//!   dropped or was replaced first), so a repeat is normal after a reconnect.
 //! - **Ko-fi:** donations, commissions and shop orders become `platform: external, kind:
 //!   donation`; subscriptions become `member`. A private one shows as "Anonymous", with no
 //!   message (the relay already dropped both).
@@ -278,6 +281,8 @@ pub struct Status {
     pub message: Option<String>,
     /// Events recorded (repeats not included).
     pub events: u64,
+    /// Redeliveries of an event the store already had: acked, not recorded again.
+    pub repeats: u64,
     /// Events the store won't take yet (off air), held for another try.
     pub later: u64,
     /// Events that could never be recorded, acked and dropped.
@@ -304,8 +309,10 @@ pub fn off_json(why: &str) -> Value {
 /// What became of one event handed to the sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
-    /// Recorded, or a repeat of one that was: ack it.
+    /// Recorded: ack it.
     Kept,
+    /// A repeat of one already recorded: ack it, but it's not a new event.
+    Repeat,
     /// The stream is off air: try again later, don't ack.
     OffAir,
     /// Not now (the disk failed): try again later, don't ack.
@@ -314,11 +321,12 @@ pub enum Delivery {
     Dropped(String),
 }
 
-/// How the API's answer to `record_stream_event` settles a relayed event: recorded or a
-/// repeat is kept; not live (`409`) or a disk error (`5xx`) is for later; anything else (an
-/// event the store refuses) is dropped.
+/// How the API's answer to `record_stream_event` settles a relayed event: recorded is kept,
+/// `{"duplicate": true}` is a repeat; not live (`409`) or a disk error (`5xx`) is for later;
+/// anything else (an event the store refuses) is dropped.
 pub fn delivery(r: Result<Value, castwright_api::ApiError>) -> Delivery {
     match r {
+        Ok(v) if v["duplicate"] == true => Delivery::Repeat,
         Ok(_) => Delivery::Kept,
         Err(e) if e.code.as_u16() == 409 => Delivery::OffAir,
         Err(e) if e.code.is_server_error() => Delivery::Later(e.message),
@@ -644,6 +652,11 @@ fn deliver(ctx: &Ctx, e: StreamEvent, alert: bool) -> Outcome {
     match (ctx.sink)(e, alert) {
         Delivery::Kept => {
             ctx.set(|s| s.events += 1);
+            Outcome::Settled
+        }
+        Delivery::Repeat => {
+            debug!("relayed event was a repeat");
+            ctx.set(|s| s.repeats += 1);
             Outcome::Settled
         }
         Delivery::Dropped(why) => {
@@ -1103,6 +1116,7 @@ mod tests {
             Delivery::Dropped(_)
         ));
         assert_eq!(delivery(Ok(json!({}))), Delivery::Kept);
+        assert_eq!(delivery(Ok(json!({"duplicate": true}))), Delivery::Repeat);
     }
 
     #[test]
