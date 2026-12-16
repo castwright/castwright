@@ -17,8 +17,8 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart. The log says when each one went down and how long it was out, and preflight warns when a live mic sends pure digital silence — a wireless transmitter that's off, say.
-- **A mixer with buses.** Program plus named buses, each its own mix of the same strips with pre- or post-fader sends, and a bus can play out a device of its own. Music ducks under the mic and comes back when you stop talking. A mic strip can take a noise gate and RNNoise noise suppression (the `.deb` carries the RNNoise plugin, since Ubuntu doesn't package it). All of it changes live, on air.
-- **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts.
+- **A mixer with buses.** Program plus named buses, each its own mix of the same strips with pre- or post-fader sends, and a bus can play out a device of its own. Music ducks under the mic and comes back when you stop talking. A mic strip can take a noise gate and RNNoise noise suppression (the `.deb` carries the RNNoise plugin, since Ubuntu doesn't package it). All of it changes live, on air. See [docs/audio.md](docs/audio.md).
+- **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts. See [docs/sources.md](docs/sources.md#camera-controls).
 - **Auto scene switching.** Opt-in: the engine watches a camera for the scope arm swinging in or parking, follows window focus, and cuts scenes to match. No outside service, no screenshot round trip. Set-up is under [Ubuntu](#ubuntu).
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
 - **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, [an alert box](docs/alerts.md), a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. A poll runs on Twitch and YouTube at once, and viewers vote in the poll their app already shows, with one combined result on stream. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
@@ -26,7 +26,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, call a plugin's action, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
 - **Imports from OBS.** `castwright-engine import-obs` (or the API) turns an OBS scene collection into a Castwright config, and the import notes tell you what didn't carry over.
-- **Plugins, out of process.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The engine supervises them, restarts them, and serves their pages as `plugin://` browser sources and docks; the booth's plugin manager shows what each one asks for before anything's granted. The contract is the [v1 spec](docs/plugin-api.md). The first ones are [duplexchat](https://github.com/castwright/duplexchat) (Twitch and YouTube chat, with replies) and [announcer](https://github.com/castwright/announcer) (one go-live post to Discord, Bluesky, Threads, Facebook, Instagram, Twitch and YouTube). Chat comes from duplexchat, not the engine — so want Kick, TikTok or Instagram chat? That's a [duplexchat platform request](https://github.com/castwright/duplexchat/issues?q=label%3Aplatform), not a Castwright one.
+- **Plugins, out of process.** A plugin is its own program, in any language, talking to the engine over the API with its own scoped token. Nothing loads into the engine, so a plugin that falls over can't take the stream with it. The engine supervises them, restarts them, and serves their pages as `plugin://` browser sources and docks; the booth's plugin manager shows what each one asks for before anything's granted. The contract is the [v1 spec](docs/plugin-api.md). The first ones are [duplexchat](https://github.com/castwright/duplexchat) (Twitch and YouTube chat, with replies) and [announcer](https://github.com/castwright/announcer) (one go-live post to Discord, Bluesky, Threads, Facebook, Instagram, Twitch and YouTube). The chat stream comes from duplexchat, not the engine — while live the engine hands plugins YouTube's chat as it arrives (`chat:feed:youtube`), but what's shown is duplexchat's. So want Kick, TikTok or Instagram chat? That's a [duplexchat platform request](https://github.com/castwright/duplexchat/issues?q=label%3Aplatform), not a Castwright one.
 
 <p align="center">
   <img src="docs/screenshots/overlay-alert-gift.png" alt="Alert box: Gifty gifted 20 subs" width="420">
@@ -46,7 +46,7 @@ We ran OBS and Castwright head to head on the bench, with the same scenes, the s
 
 | Path | What it is |
 |---|---|
-| [`crates/castwright-engine`](crates/castwright-engine) | The engine binary — the supervisor that keeps units running, platform readers (Twitch, YouTube, StreamElements, Streamlabs, the relay) and the CLI (`control-url`, `import-obs`, `set-stream-key`, `auto-switch`, the `*-login` commands) |
+| [`crates/castwright-engine`](crates/castwright-engine) | The engine binary — the supervisor that keeps units running, platform readers (Twitch, YouTube, StreamElements, Streamlabs, the relay) and the CLI (`control-url`, `overlay-token`, `import-obs`, `set-stream-key`, `auto-switch`, the `*-login` and `*-status` commands) |
 | [`crates/castwright-core`](crates/castwright-core) | The core model — scenes, sources, outputs, stream events, goals, themes and the config. No media, no network |
 | [`crates/castwright-media`](crates/castwright-media) | GStreamer pipelines for sources, the mixer and outputs, each wrapped as a supervised unit |
 | [`crates/castwright-compositor`](crates/castwright-compositor) | The wgpu program compositor — every layer of the program in one render pass |
@@ -65,7 +65,9 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 ## Docs
 
 - [Plugin API, v1](docs/plugin-api.md) — the contract between the engine, plugins and the clients that manage them
-- [Sources](docs/sources.md) — RTSP cameras: the address, the login, and setting the camera up
+- [Sources](docs/sources.md) — RTSP cameras, camera controls (USB, PIXY, Mevo), and the browser source's GPU paint and reload
+- [Audio](docs/audio.md) — mix buses, ducking, and the mic's noise gate and noise suppression
+- [The alert box](docs/alerts.md) — which events alert, templates, and the page's options
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off
 - [Signing in to YouTube](docs/youtube-sign-in.md)
 - [StreamElements tips](docs/streamelements.md)
@@ -82,7 +84,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 | Layer | Choice |
 |---|---|
 | Language | Rust |
-| Media | GStreamer (`gstreamer-rs`) — capture, hardware encode/decode, SRT, RTMP |
+| Media | GStreamer (`gstreamer-rs`) — capture, hardware encode/decode, SRT, RTSP, RTMP |
 | Compositor | wgpu + WGSL — Vulkan on Linux, Metal on macOS |
 | Control API | tokio + axum over WebSocket |
 | Booth | Qt (PySide6), in [castwright/booth](https://github.com/castwright/booth) |
