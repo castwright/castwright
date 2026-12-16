@@ -514,17 +514,21 @@ mod tests {
         assert_eq!(r["result"]["poll"]["state"], "open", "{r}");
         api.poll_update(&update(Side::Twitch, &[3, 1], false));
         api.poll_update(&update(Side::Youtube, &[0, 2], false));
-        for _ in 0..300 {
-            if api.state.polls.lock().unwrap().open().is_none()
-                && fake.closed.lock().unwrap().len() == 2
+        // Wait for YouTube's final tally too, not just the closes: the fake records a close
+        // as it's called, and the tally it hands back is applied once both closes return.
+        let mut got = json!({});
+        for _ in 0..500 {
+            got = rpc(&api, &admin, "polls.get", json!({})).await;
+            if got["result"]["poll"]["state"] == "ended"
+                && got["result"]["poll"]["counts"] == json!([5, 8])
             {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let got = rpc(&api, &admin, "polls.get", json!({})).await;
         let poll = &got["result"]["poll"];
         assert_eq!(poll["state"], "ended", "{got}");
+        assert_eq!(fake.closed.lock().unwrap().len(), 2);
         // YouTube's final [2, 7] with Twitch's [3, 1]: 5 to 8. Then Twitch's own end event.
         api.poll_update(&update(Side::Twitch, &[6, 2], true));
         let got = rpc(&api, &admin, "polls.get", json!({})).await;
