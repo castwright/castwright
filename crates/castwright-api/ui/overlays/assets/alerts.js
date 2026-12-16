@@ -8,8 +8,25 @@
   const C = window.Castwright;
   const text = C.option("text", false, "flag");
   const sound = C.option("sound", true, "flag");
+  // Where the box sits in the page: center, top, bottom, left, right, or a corner
+  // (bottom-right, …). `margin`: px from the page's edges. `look=plain`: white outlined text
+  // with no card behind it, for a page laid over the camera. `size`: the text in px.
   const position = C.option("position", "center", "text");
-  document.body.classList.add(`cw-pos-${position}`);
+  for (const part of String(position).split("-")) {
+    if (["top", "bottom", "left", "right"].includes(part)) {
+      document.body.classList.add(`cw-pos-${part}`);
+    }
+  }
+  const margin = C.option("margin", null, "int");
+  if (margin !== null && margin >= 0) {
+    document.body.style.setProperty("--cw-alert-margin", `${margin}px`);
+  }
+  const look = C.option("look", "card", "text");
+  if (look === "plain") document.body.classList.add("cw-look-plain");
+  const size = C.option("size", null, "int");
+  if (size !== null && size >= 8 && size <= 200) {
+    document.body.style.setProperty("--cw-alert-size", `${size}px`);
+  }
 
   const box = document.querySelector(".cw-alert");
   const kindEl = box.querySelector(".cw-alert-kind");
@@ -23,6 +40,7 @@
     member: "New member", member_milestone: "Member milestone",
     member_gift: "Gifted memberships", raid: "Raid", redemption: "Redemption",
     hype_train: "Hype train", charity: "Charity", donation: "Tip",
+    purchase: "Purchase",
   };
 
   let shown = 0;

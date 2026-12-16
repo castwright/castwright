@@ -29,6 +29,10 @@ overlay token, name the method: `castwright-engine streamelements-login oauth2` 
 ## What's kept, and what isn't
 
 - **Tips** (`event` of type `tip`) become donations.
+- **Merch and store purchases** (`merch`, `purchase`) become `purchase` events: an alert and a
+  hit-list line, but not a tip, so they add to no tip total or goal. The message is the
+  buyer's, else what they bought (`Hoodie, Sticker ×3`). A purchase with no price (a
+  membership comes as `-1`) still makes an alert.
 - **The emulate button** in StreamElements sends `event:test`. A test tip is kept with
   `test: true`: it plays the alert box but never reaches totals, goals or the leaderboard.
   A test tip carries no currency, so it takes `[streamelements] currency` (default `USD`).
@@ -45,7 +49,7 @@ overlay token, name the method: `castwright-engine streamelements-login oauth2` 
 | `signed_in` | a token is stored |
 | `message` | why it's waiting or offline |
 | `channel` | the StreamElements channel id, once authenticated |
-| `tips`, `tests`, `ignored` | tips kept, test tips, and relayed events ignored, since the engine started |
+| `tips`, `purchases`, `tests`, `ignored` | tips and purchases kept, tests, and relayed events ignored, since the engine started |
 | `restarts`, `retry_in_ms` | new sockets after a drop, and when the next try is |
 
 A dropped socket is replaced after a backoff (1 s, doubling to a minute). Tips sent while it's

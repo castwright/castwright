@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.69](https://github.com/castwright/castwright/compare/v0.1.68...v0.1.69) (2026-12-16)
+
+
+### Features
+
+* **overlays:** plain look, corner positions and size for the alert box ([09e8044](https://github.com/castwright/castwright/commit/09e80448c53eecd898eb46838282842fe6426398))
+* **overlays:** plain look, corner positions and size for the alert box ([bcade83](https://github.com/castwright/castwright/commit/bcade838c4d957494a85905b6203ce269fdd635d))
+
+
+### Bug Fixes
+
+* **overlays:** plain look scales its label and message with size ([e58602f](https://github.com/castwright/castwright/commit/e58602fdc0c744125160b0f7745bfc193839280c))
+
 ## [0.1.68](https://github.com/castwright/castwright/compare/v0.1.67...v0.1.68) (2026-12-16)
 
 

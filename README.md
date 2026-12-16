@@ -12,7 +12,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 
 ## What it's for
 
-- **Crash isolation.** Sources — browser pages, cameras and capture cards, screen and window capture, SRT network cameras — run as isolated child processes. One dies, the program doesn't.
+- **Crash isolation.** Sources — browser pages, cameras and capture cards, screen and window capture, SRT and RTSP network cameras — run as isolated child processes. One dies, the program doesn't.
 - **Native multistream.** Encode once per canvas → fan out to Twitch, YouTube (or any RTMP(S) platform) and a local recording. Each destination gets its own buffer and reconnect, so one flaky platform never takes down the others.
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
@@ -21,7 +21,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts.
 - **Auto scene switching.** Opt-in: the engine watches a camera for the scope arm swinging in or parking, follows window focus, and cuts scenes to match. No outside service, no screenshot round trip. Set-up is under [Ubuntu](#ubuntu).
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
-- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, an alert box, a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. A poll runs on Twitch and YouTube at once, and viewers vote in the poll their app already shows, with one combined result on stream. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
+- **Stream events and overlays, built in.** Twitch and YouTube follows, subs, gifts, bits, Super Chats and memberships — plus tips from [StreamElements](docs/streamelements.md), [Streamlabs](docs/streamlabs.md), [Ko-fi and Buy Me a Coffee](docs/relay.md), and new [Patreon](docs/relay.md) pledges — feed a hit list, stream totals, goals, [an alert box](docs/alerts.md), a gifter leaderboard, a ticker, a counter strip and end-of-stream credits. A poll runs on Twitch and YouTube at once, and viewers vote in the poll their app already shows, with one combined result on stream. The engine serves these as overlay pages, themed with the same tokens as the booth. No third-party overlay service needed for the basics.
 - **Themes you can share.** A theme is data — design tokens and a little CSS, never script — and the engine checks every one before it serves it. A `.cwtheme` package brings its own fonts and images along. See [themes/README.md](themes/README.md).
 - **A Stream Deck plugin.** Go live, cut scenes, mute the mic, throw up the BRB slate, tick off the hit list, call a plugin's action, and see at a glance whether anything's down. It lives in [`streamdeck/`](streamdeck/) and ships as its own `streamdeck-v*` release.
 - **Scoped API tokens.** Every route and method needs a scope, so a Stream Deck or an overlay box gets only what it uses — not the keys to the whole show.
@@ -148,11 +148,21 @@ Twitch and YouTube sign-ins live in the system keyring, under the service `castw
 - `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements, Streamlabs and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
 - `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube, StreamElements, Streamlabs and the Ko-fi relay ([docs/relay.md](docs/relay.md)) out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
 - `CASTWRIGHT_COMPOSITOR_VA=off` keeps the compositor off VA-API. It reads the program back to system memory instead of rendering into VA frames. Without it, the compositor uses VA frames only when the encoders are VA too. With software encoders (`x264enc`, `x265enc`) it always reads back. Use it on a machine where VA is suspect (castwright/castwright#186). It doesn't change `CASTWRIGHT_VA_JPEG` or `CASTWRIGHT_VA_DMABUF`.
-- `CASTWRIGHT_SOURCE_VA=off` keeps the sources off VA-API. SRT cameras decode on the CPU (`avdec_h265`, `avdec_h264`), and window captures convert with `videoconvert`, so no source host opens a VA context. The encoders and the compositor still use VA. Use it on a machine where VA is suspect (castwright/castwright#186).
+- `CASTWRIGHT_SOURCE_VA=off` keeps the sources off VA-API. SRT and RTSP cameras decode on the CPU (`avdec_h265`, `avdec_h264`), and window captures convert with `videoconvert`, so no source host opens a VA context. The encoders and the compositor still use VA. Use it on a machine where VA is suspect (castwright/castwright#186).
 
 ```bash
 CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off castwright-engine
 ```
+
+### Memory on Linux
+
+glibc's malloc keeps freed memory in per-thread arenas and doesn't hand it back. Live, that showed up as resident memory climbing ~5 MiB a minute while the heap in use stayed flat (castwright/castwright#518). So on Linux with glibc the engine caps itself at 2 arenas at startup, checks the heap once a minute, and calls `malloc_trim` when it holds 32 MiB or more free. `stats.get` → `engine` shows the effect: `heap_free_mib` should stay flat.
+
+- `CASTWRIGHT_MALLOC_ARENA_MAX=<n>` sets the cap; `0` leaves glibc's default. A `MALLOC_ARENA_MAX` (or `GLIBC_TUNABLES=glibc.malloc.arena_max=…`) you set yourself wins.
+- `CASTWRIGHT_MALLOC_TRIM_S=<seconds>` sets how often it checks; `0` turns trimming off.
+- `CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB=<MiB>` sets the threshold; `0` trims every check. A trim holds the allocator's locks for a few milliseconds, which is why it doesn't run every time.
+
+macOS and Windows use their own allocators, and neither setting does anything there.
 
 ## License
 

@@ -9,13 +9,17 @@ body.cw-alerts-page {
 }
 body.cw-pos-top { align-items: flex-start; }
 body.cw-pos-bottom { align-items: flex-end; }
+body.cw-pos-left { justify-content: flex-start; }
+body.cw-pos-right { justify-content: flex-end; }
+body.cw-pos-left .cw-alert { text-align: left; }
+body.cw-pos-right .cw-alert { text-align: right; }
 
 .cw-alert {
   --cw-alert-accent: var(--cw-overlay-accent);
   box-sizing: border-box;
   min-width: 14em;
   max-width: min(32em, 94vw);
-  margin: 0.6em;
+  margin: var(--cw-alert-margin, 0.6em);
   padding: 0.7em 1em 0.6em;
   border-radius: 0.6em;
   border-top: 0.25em solid var(--cw-alert-accent);
@@ -40,7 +44,7 @@ body.cw-pos-bottom { align-items: flex-end; }
 
 .cw-alert-text {
   margin-top: 0.15em !important;
-  font-size: 1.35em;
+  font-size: var(--cw-alert-size, 1.35em);
   font-weight: 700;
   overflow-wrap: anywhere;
 }
@@ -64,6 +68,31 @@ body.cw-pos-bottom { align-items: flex-end; }
   background: var(--cw-alert-accent);
   transform-origin: left;
 }
+
+/* look=plain: white text with a thin dark outline and a soft shadow, and nothing behind it,
+   so it reads on a blue mat, a dark microscope image or a white page alike. The name is part
+   of the text, so it stays solid white: no colour, fade or pulse of its own. */
+body.cw-look-plain .cw-alert {
+  min-width: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+}
+body.cw-look-plain .cw-alert-kind,
+body.cw-look-plain .cw-alert-text,
+body.cw-look-plain .cw-alert-message {
+  color: #fff;
+  filter: none;
+  opacity: 1;
+  text-shadow:
+    -1px -1px 0 #111, 1px -1px 0 #111, -1px 1px 0 #111, 1px 1px 0 #111,
+    0 0 4px rgba(0, 0, 0, 1), 0 2px 3px rgba(0, 0, 0, 0.9);
+}
+body.cw-look-plain .cw-alert-text { font-size: var(--cw-alert-size, 36px); }
+body.cw-look-plain .cw-alert-kind { font-size: calc(var(--cw-alert-size, 36px) * 0.5); }
+body.cw-look-plain .cw-alert-message { font-size: calc(var(--cw-alert-size, 36px) * 0.6); }
+body.cw-look-plain .cw-alert-time { display: none; }
 
 @keyframes cw-alert-in {
   from { opacity: 0; transform: translateY(0.6em) scale(0.92); }
