@@ -16,7 +16,7 @@ To revoke access, remove Castwright at [myaccount.google.com/permissions](https:
 
 ## The event relay
 
-If you run `castwright-relay`, it receives Ko-fi and Buy Me a Coffee webhooks and queues them until your engine picks them up. It runs on a server you control and gets nothing from Google.
+If you run `castwright-relay`, it receives Ko-fi, Buy Me a Coffee and Patreon webhooks and queues them until your engine picks them up. It runs on a server you control and gets nothing from Google.
 
 ## Questions
 

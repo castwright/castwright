@@ -203,14 +203,13 @@ Every WebSocket method and HTTP route needs one scope. A token carries a set of 
 and a call outside the set gets 403. **The tables below are normative.** The code's copy
 is `crates/castwright-api/src/scopes.rs` (#233), and a test there fails for any route or
 method without an entry. A new method or route adds its row in both places, in the same
-PR. Rows for methods that aren't built yet (`plugin.*`, `plugins.*`) go into the code with
-the issue that builds them (#235, #236).
+PR.
 
 ### The scopes
 
 | Scope | Allows |
 |---|---|
-| `state:read` | Reading the engine's state: status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview and scene stills. |
+| `state:read` | Reading the engine's state: status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching and camera controls. |
 | `data:read` | Reading and watching on-air data keys, and the token's own `plugin.<id>.*`. Only `admin` reads off-air keys. |
 | `data:write:own` | Writing keys under `plugin.<id>.*`. From #238, also the count keys of the slots it provides (section 10). Nothing else. |
 | `chat:publish` | Publishing to the chat stream, for platforms where it's the chat provider. |
@@ -222,11 +221,11 @@ the issue that builds them (#235, #236).
 | `actions:invoke` | Calling any running plugin's actions. |
 | `sources:provide`, `docks:provide` | Offering browser sources and desk docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
-| `scenes:edit` | Reading and editing the scene config. |
+| `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
 | `record:control` | Starting and stopping recording. |
 | `stream-info:write` | Setting the title, category and tags. |
-| `audio:write` | Volume, mute, sync offset, bus sends and ducking settings. |
+| `audio:write` | Volume, mute, sync offset, bus sends, ducking settings and mic filters. |
 | `audio:duck` | Turning a strip's ducking on and off, and nothing else: a deck key. |
 | `themes:write` | Checking, installing and switching themes. |
 | `admin` | Everything, including what no other scope reaches. Never grantable to a plugin, or to any token but the API token. |
@@ -268,7 +267,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 |---|---|
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
-| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still` |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /sources/{id}/controls` |
 | `data:read` | `GET /data`, `GET /data/{key}` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
@@ -276,14 +275,14 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /polls`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
-| `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo` |
+| `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
 | `record:control` | `POST /record` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}` |
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
-| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers` |
+| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, `POST /auto-switch/calibrate`, `POST /auto-switch/forget` |
 
 obs-websocket is separate. It keeps its own password and stays on loopback by default.
 
@@ -293,12 +292,12 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.meters` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.meters`, `source.controls` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
 | `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
-| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`), `goals`, `goals.test`, `poll`, `credits`, `themes.active` |
+| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `stream.error`), `goals`, `goals.test`, `poll`, `credits`, `themes.active` |
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
 | `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.item`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
 
