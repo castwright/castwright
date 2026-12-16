@@ -450,17 +450,18 @@ fn a_new_sign_in_reaches_the_reader_without_a_restart() {
     reader.stop();
 }
 
-/// A subscription item as `subscriptions.list` gives it.
-fn subscriber(id: &str, name: &str, at: &str) -> Value {
+/// A subscription item as `subscriptions.list` gives it; the channel is `UC` + `channel`.
+fn subscriber(id: &str, channel: &str, name: &str, at: &str) -> Value {
     json!({"id": id, "snippet": {"publishedAt": at},
-           "subscriberSnippet": {"title": name, "channelId": format!("UC{id}")}})
+           "subscriberSnippet": {"title": name, "channelId": format!("UC{channel}")}})
 }
 
 /// #546: the first read only notes who's there (apart from anyone who subscribed after the
-/// reader started); each later newcomer is one `youtube` `sub` event, oldest first, and a
-/// reader with nowhere to send them never asks.
+/// reader started); each later newcomer is one `youtube` `follow` event, oldest first; a
+/// channel that unsubscribes and subscribes again (a new subscription id) makes no second
+/// alert; and a reader with nowhere to send them never asks.
 #[test]
-fn new_subscribers_become_sub_events_once() {
+fn new_subscribers_become_follow_events_once() {
     use castwright_core::stream_events::{Kind, Platform, StreamEvent};
 
     // Without a sink: no subscriptions reads at all.
@@ -475,9 +476,9 @@ fn new_subscribers_become_sub_events_once() {
     let future = "2099-01-01T00:00:00Z";
     let world: Shared = Arc::new(Mutex::new(World {
         subscribers: vec![
-            subscriber("late", "Joined Just Now", future),
-            subscriber("old2", "Old Fan", "2020-01-02T00:00:00Z"),
-            subscriber("old1", "Older Fan", "2020-01-01T00:00:00Z"),
+            subscriber("late", "late", "Joined Just Now", future),
+            subscriber("old2", "old2", "Old Fan", "2020-01-02T00:00:00Z"),
+            subscriber("old1", "old1", "Older Fan", "2020-01-01T00:00:00Z"),
         ],
         ..World::default()
     }));
@@ -512,8 +513,11 @@ fn new_subscribers_become_sub_events_once() {
     {
         let mut w = world.lock().unwrap();
         let mut list = vec![
-            subscriber("n2", "Second", "2026-12-15T20:00:05Z"),
-            subscriber("n1", "First", "2026-12-15T20:00:00Z"),
+            // Toggled the button: a new subscription id, the same channels.
+            subscriber("old1-again", "old1", "Older Fan", "2026-12-15T20:00:09Z"),
+            subscriber("n1-again", "n1", "First", "2026-12-15T20:00:08Z"),
+            subscriber("n2", "n2", "Second", "2026-12-15T20:00:05Z"),
+            subscriber("n1", "n1", "First", "2026-12-15T20:00:00Z"),
         ];
         list.append(&mut w.subscribers);
         w.subscribers = list;
@@ -528,7 +532,7 @@ fn new_subscribers_become_sub_events_once() {
         "once each, in order"
     );
     for e in got.iter() {
-        assert_eq!((e.platform, e.kind), (Platform::Youtube, Kind::Sub));
+        assert_eq!((e.platform, e.kind), (Platform::Youtube, Kind::Follow));
         assert!(!e.test);
         e.validate().unwrap();
     }

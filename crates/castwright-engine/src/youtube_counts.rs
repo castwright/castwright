@@ -11,8 +11,10 @@
 //! - **New subscribers (#546):** `subscriptions.list?myRecentSubscribers=true` every 60 s,
 //!   while live, when the engine gives the reader somewhere to send them. The first read only
 //!   notes who's there, except anyone who subscribed after the reader started; after that each
-//!   new subscription is a `youtube` `sub` event, for the alert box and the hit list. YouTube
-//!   lists only public subscriptions, so a viewer who keeps theirs private never shows.
+//!   new subscriber is a `youtube` `follow` event — free, like a Twitch follow, so it fills no
+//!   paid-sub goal — which the alert box words as "subscribed". A channel shows once per
+//!   go-live, so toggling the button doesn't put a name on stream every minute. YouTube lists
+//!   only public subscriptions, so a viewer who keeps theirs private never shows.
 //! - **Total:** [`keep_viewers_total`] sets `viewers.total` to the sum of the platform counts
 //!   that aren't `null`; with none, it's `null` too. A missing part is left out, not counted 0.
 //!
@@ -107,6 +109,8 @@ struct Shared {
     sign_ins: Option<SignIns>,
     /// Where new subscribers go (the engine's stream events); `None` reads none.
     new_subs: Option<Sink>,
+    /// Who's been seen, kept across a restart of the reader's loop.
+    seen_subs: Mutex<NewSubs>,
 }
 
 impl Shared {
@@ -196,6 +200,11 @@ impl Reader {
             data,
             sign_ins,
             new_subs,
+            seen_subs: Mutex::new(NewSubs {
+                seen: None,
+                channels: HashSet::new(),
+                since: i64::try_from(unix_now()).unwrap_or(i64::MAX),
+            }),
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -277,31 +286,38 @@ enum Got {
 struct NewSubs {
     /// Subscription ids already seen; `None` until the first read.
     seen: Option<HashSet<String>>,
+    /// Channels already counted: a resubscribe is a new subscription id, but not a new alert.
+    channels: HashSet<String>,
     /// When the reader started: someone who subscribed after this is new even on the first
     /// read.
     since: i64,
 }
 
 impl NewSubs {
-    /// The subscribers in `list` not seen before. The first read only notes who's there,
-    /// apart from anyone who subscribed after the reader started.
+    /// The subscribers in `list` not seen before, oldest first. The first read only notes
+    /// who's there, apart from anyone who subscribed after the reader started.
     fn fresh(&mut self, list: Vec<Subscriber>) -> Vec<Subscriber> {
         let first = self.seen.is_none();
         let seen = self.seen.get_or_insert_with(HashSet::new);
         let since = self.since;
-        let mut out: Vec<Subscriber> = list
-            .into_iter()
-            .filter(|s| seen.insert(s.id.clone()))
-            .filter(|s| {
-                !first
-                    || s.at
-                        .as_deref()
-                        .and_then(parse_rfc3339)
-                        .is_some_and(|at| at >= since)
-            })
-            .collect();
-        // YouTube lists the newest first: alert in the order they came.
-        out.reverse();
+        let mut out = Vec::new();
+        // YouTube lists the newest first: go oldest first, so the alerts come in order.
+        for s in list.into_iter().rev() {
+            if !seen.insert(s.id.clone()) {
+                continue;
+            }
+            let new = !first
+                || s.at
+                    .as_deref()
+                    .and_then(parse_rfc3339)
+                    .is_some_and(|at| at >= since);
+            // Everyone there at the first read counts as seen too, so their resubscribe
+            // later on is no alert either.
+            let channel = s.channel.clone().unwrap_or_else(|| s.id.clone());
+            if self.channels.insert(channel) && new {
+                out.push(s);
+            }
+        }
         out
     }
 }
@@ -318,7 +334,7 @@ pub fn subscriber_event(s: &Subscriber, now: u64) -> StreamEvent {
             .filter(|a| parse_rfc3339(a).is_some())
             .unwrap_or_else(|| rfc3339(now)),
         platform: Platform::Youtube,
-        kind: Kind::Sub,
+        kind: Kind::Follow,
         user: User {
             id: s.channel.as_deref().map(|c| clip(c, MAX_NAME)),
             login: None,
@@ -357,12 +373,10 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
     let mut warned = false;
     let start = Instant::now();
     let (mut next_viewers, mut next_subs) = (Some(start), start);
-    // New subscribers only with somewhere to send them.
+    // New subscribers only with somewhere to send them. Their failures back off on their own,
+    // so a viewers read that works doesn't reset a failing new-subscribers read to 5 s.
     let mut next_new = shared.new_subs.as_ref().map(|_| start);
-    let mut new_subs = NewSubs {
-        seen: None,
-        since: i64::try_from(unix_now()).unwrap_or(i64::MAX),
-    };
+    let mut new_failures = 0u32;
     let mut sign_ins = shared.sign_ins.clone();
     let mut renew = false;
 
@@ -467,9 +481,9 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                 );
             }
             Ok(Got::NewSubs(list)) => {
-                failures = 0;
+                new_failures = 0;
                 next_new = Some(now + cfg.new_subs_every);
-                let fresh = new_subs.fresh(list);
+                let fresh = shared.seen_subs.lock().unwrap().fresh(list);
                 if let Some(sink) = &shared.new_subs {
                     let at = unix_now();
                     for s in &fresh {
@@ -515,13 +529,22 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                     OpenError::Other(e) => e,
                     _ => "YouTube counts: the read failed".into(),
                 };
-                failures += 1;
                 shared.error(e);
-                let again = now + backoff(failures);
                 match read {
-                    Read::Viewers => next_viewers = next_viewers.map(|_| again),
-                    Read::Subs => next_subs = again,
-                    Read::NewSubs => next_new = Some(again),
+                    Read::Viewers => {
+                        failures += 1;
+                        next_viewers = next_viewers.map(|_| now + backoff(failures));
+                    }
+                    Read::Subs => {
+                        failures += 1;
+                        next_subs = now + backoff(failures);
+                    }
+                    // Never sooner than its own cadence: a failing read costs no more quota
+                    // than a working one.
+                    Read::NewSubs => {
+                        new_failures += 1;
+                        next_new = Some(now + backoff(new_failures).max(cfg.new_subs_every));
+                    }
                 }
             }
         }

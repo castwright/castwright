@@ -57,7 +57,9 @@
     box.className = `cw-alert cw-${a.platform} cw-kind-${a.kind}`;
     if (a.test) box.classList.add("cw-test");
     if (a.replay) box.classList.add("cw-replay");
-    kindEl.textContent = KINDS[a.kind] || a.kind;
+    // YouTube calls a follow a subscribe.
+    kindEl.textContent = a.kind === "follow" && a.platform === "youtube"
+      ? "New subscriber" : KINDS[a.kind] || a.kind;
     textEl.textContent = a.text;
     const msg = text && a.message ? a.message : "";
     msgEl.textContent = msg;
