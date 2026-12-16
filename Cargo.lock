@@ -681,6 +681,7 @@ name = "castwright-relay"
 version = "0.1.27"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "hmac",
  "md-5",
  "serde",

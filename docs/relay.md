@@ -68,6 +68,26 @@ A new patron pops up like a sub: alert box, hit list, credits.
   doesn't carry the campaign, the pledge still shows with its tier but doesn't count toward
   the dollar total.
 
+## The treat menu (#442)
+
+Viewers can send Aaron food by buying a delivery-app e-gift card and mailing it to the treats
+inbox (#470). The relay serves the public page that says what's on the menu, which app's card
+to buy and where to send it. **No payment goes through the relay or this page.**
+
+- `GET /treats` is the page. `GET /treats/img/{id}` serves an item's picture.
+- The menu comes only from the engine, over its socket, which gets it from the booth's menu
+  editor (booth#93): `{"type":"menu","menu":{…}}`. The relay answers `{"type":"menu_saved"}`
+  or `{"type":"menu_refused","why":…}`, and keeps it in `menu.json` next to the queue.
+- A menu has a title, the inbox address, a gift card link per app (DoorDash, Uber Eats or
+  Grubhub, `https` only), and up to 60 items: app, restaurant, name, a rough price with
+  delivery, and an optional PNG, JPEG or WebP picture up to 512 KiB.
+- The page says up front that a treat that can't be ordered stays as credit and counts as a
+  tip. It never shows the delivery address, the account or a balance; the menu has no field
+  for them.
+- The page is locked down: a strict Content Security Policy (no scripts, no forms, no outside
+  pictures), `noindex`, and no referrer.
+- No menu yet, or an empty one, shows "No treats on the menu right now."
+
 ## The image
 
 CI publishes the relay as a container image for `linux/amd64` and `linux/arm64`:
@@ -125,6 +145,7 @@ Cloudflare Tunnel route points it at the relay's Service on port 8790.
 - `POST https://relay.example.com/hooks/patreon`: Patreon's webhooks. Add a webhook with
   this URL in Patreon's developer portal and pick `members:create`, `members:pledge:create`
   and `members:pledge:delete`.
+- `GET https://relay.example.com/treats`: the public treat menu. Link it from the stream.
 - `wss://relay.example.com/engine`: the engine's WebSocket. The engine connects out to it and
   authenticates with `Authorization: Bearer <engine token>`.
 
@@ -133,7 +154,7 @@ connection that has been idle for about 100 s, so the relay pings the engine eve
 keep it open.
 
 If Cloudflare Access protects the hostname, exempt `/hooks/kofi`, `/hooks/bmac`,
-`/hooks/patreon` and `/engine`. Ko-fi, BMAC and Patreon can't sign in, and the engine authenticates with its own token. The relay refuses anything without
+`/hooks/patreon`, `/treats` and `/engine`. Viewers, Ko-fi, BMAC and Patreon can't sign in, and the engine authenticates with its own token. The relay refuses anything without
 the right token.
 
 ## Point the engine at it
