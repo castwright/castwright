@@ -6,8 +6,9 @@
 //! is left alone. And the go-live order (#523): a new broadcast is bound before the push
 //! starts, so YouTube's auto-start fires. Nothing here talks to googleapis.com.
 
+mod common;
+
 use std::collections::VecDeque;
-use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -234,50 +235,19 @@ fn fake(world: Shared) -> String {
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
-            // Read the whole body too. Closing a socket with unread bytes in it makes Windows
-            // send a reset, which the client sees as error 10054 or a cut-short answer.
-            let end = req
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map_or(req.len(), |i| i + 4);
-            let head = String::from_utf8_lossy(&req[..end]).to_string();
-            let length: usize = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())?
-                })
-                .unwrap_or(0);
-            while req.len() < end + length {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
+            let (head, _) = common::read_request(&mut c);
             let mut first = head.lines().next().unwrap_or_default().split(' ');
             let method = first.next().unwrap_or_default().to_string();
             let target = first.next().unwrap_or_default().to_string();
             let (status, body) = answer(&world, &method, &target);
             let out = body.to_string();
-            let _ = write!(
-                c,
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                out.len()
+            common::respond(
+                &mut c,
+                &format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                ),
             );
-            // Close our side cleanly so the client reads the whole answer before the socket goes.
-            let _ = c.flush();
-            let _ = c.shutdown(std::net::Shutdown::Write);
-            let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
-            let _ = c.read(&mut buf);
         }
     });
     base

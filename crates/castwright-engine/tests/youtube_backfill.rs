@@ -6,7 +6,8 @@
 //! a test event never reaches the totals. A second reader (the engine restarted) adds nothing.
 //! Nothing here talks to googleapis.com.
 
-use std::io::{Read, Write};
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -69,15 +70,7 @@ fn fake_youtube(backlog: Vec<Value>, backfill: Vec<Value>, calls: Arc<AtomicUsiz
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                match c.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req.extend_from_slice(&buf[..n]),
-                }
-            }
-            let head = String::from_utf8_lossy(&req).to_string();
+            let (head, _) = common::read_request(&mut c);
             let path = head.split(' ').nth(1).unwrap_or_default().to_string();
             let body = if path.starts_with("/liveBroadcasts") {
                 json!({"items": [{"id": "B1", "snippet": {"liveChatId": "CHAT"}}]})
@@ -90,10 +83,12 @@ fn fake_youtube(backlog: Vec<Value>, backfill: Vec<Value>, calls: Arc<AtomicUsiz
                 json!({"items": [], "nextPageToken": "P1"})
             };
             let body = body.to_string();
-            let _ = write!(
-                c,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+            common::respond(
+                &mut c,
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
             );
         }
     });
