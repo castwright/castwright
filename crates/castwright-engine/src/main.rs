@@ -756,7 +756,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             current: current.clone(),
             program: program_control.clone(),
             since: Mutex::default(),
-            running: Mutex::default(),
+            running: Arc::default(),
             youtube: Arc::default(),
             youtube_pending: youtube_pending.clone(),
             platforms: platforms.clone(),
@@ -2547,7 +2547,7 @@ struct LiveControl {
     program: Option<Arc<castwright_media::compositor::ProgramControl>>,
     since: Mutex<Option<std::time::SystemTime>>,
     /// The outputs running for going live and for recording, and the encoders they share.
-    running: Mutex<Running>,
+    running: Arc<Mutex<Running>>,
     /// The YouTube broadcasts this go-live uses, one per destination with `[output.youtube]`.
     youtube: Arc<Mutex<Vec<YouTubeLive>>>,
     /// A stream info change made before the broadcast existed: applied to the first
@@ -2578,6 +2578,9 @@ struct Running {
     encoders: std::collections::BTreeMap<castwright_core::model::Id, SharedEncoder>,
     live: Option<Started>,
     record: Option<Recording>,
+    /// `[output.youtube]` pushes set up by going live but not started yet: each waits for its
+    /// broadcast to be bound first, so YouTube's auto-start fires (#523).
+    held: std::collections::BTreeMap<String, Box<dyn castwright_core::unit::Unit>>,
 }
 
 #[cfg(media)]
@@ -2801,10 +2804,33 @@ fn youtube_on_air(
 
 #[cfg(media)]
 impl LiveControl {
+    /// The push for YouTube output `id` that going live set up and held (#523), started when
+    /// released, if go-live `mine` is still on and nothing started it yet.
+    fn held_push(&self, id: &str, mine: u64) -> castwright_engine::youtube::HeldPush {
+        let (running, supervisor, generation) = (
+            self.running.clone(),
+            self.supervisor.clone(),
+            self.generation.clone(),
+        );
+        let id = id.to_string();
+        castwright_engine::youtube::HeldPush::new(move || {
+            let mut run = running.lock().unwrap();
+            if generation.load(std::sync::atomic::Ordering::SeqCst) != mine || run.live.is_none() {
+                return; // off air already
+            }
+            if let Some(unit) = run.held.remove(&id) {
+                info!(output = %id, "youtube: starting the push");
+                supervisor.lock().unwrap().add(id, unit, Instant::now());
+            }
+        })
+    }
+
     /// Going live: for each `[output.youtube]` destination, a broadcast bound to its key, put
-    /// on air once the video arrives. Runs beside the go-live, never in front of it: the other
-    /// outputs start at once, and a slow or failing YouTube can't hold them up. Progress and
-    /// failures show on `/live` and in the log.
+    /// on air once the video arrives. The other outputs are already pushing; a YouTube output's
+    /// push waits here until its broadcast is bound, so auto-start sees the stream go active
+    /// with the broadcast in place (#523). If finding or binding fails, the push starts anyway,
+    /// and a slow YouTube API holds it up for [`castwright_engine::youtube::BIND_WAIT`] at
+    /// most. Progress and failures show on `/live` and in the log.
     fn start_youtube(&self) {
         use castwright_core::model::OutputKind;
         // The running profile's destinations only.
@@ -2820,8 +2846,24 @@ impl LiveControl {
                 _ => None,
             })
             .collect();
+        let mine = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        // Every push going live held, released by its bind below or when the wait runs out.
+        let held: Vec<String> = self.running.lock().unwrap().held.keys().cloned().collect();
+        let pushes: std::collections::BTreeMap<String, castwright_engine::youtube::HeldPush> = held
+            .iter()
+            .map(|id| (id.clone(), self.held_push(id, mine)))
+            .collect();
+        for (id, push) in &pushes {
+            let id = id.clone();
+            push.release_after(castwright_engine::youtube::BIND_WAIT, move || {
+                warn!(output = %id, "youtube: no bound broadcast after {}s, pushing anyway", castwright_engine::youtube::BIND_WAIT.as_secs());
+            });
+        }
         if wanted.is_empty() {
             *self.youtube.lock().unwrap() = Vec::new();
+            pushes.values().for_each(|p| {
+                p.release();
+            });
             return;
         }
         *self.youtube.lock().unwrap() = wanted
@@ -2849,7 +2891,6 @@ impl LiveControl {
         let (data, counts) = (self.data.clone(), self.youtube_counts.clone());
         // A desk sign-in while live reaches the chat and counts readers (#272).
         let sign_ins = self.platforms.youtube_sign_ins();
-        let mine = generation.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             use castwright_engine::youtube::{Api, Template};
             let current = || generation.load(std::sync::atomic::Ordering::SeqCst) == mine;
@@ -2885,6 +2926,13 @@ impl LiveControl {
                     Ok(api) => api.prepare(&key, &template),
                     Err(e) => Err(e.clone()),
                 });
+                // Bound (or failed to be): the video can go out now (#523).
+                if let Some(push) = pushes.get(id)
+                    && push.release()
+                    && r.is_err()
+                {
+                    warn!(output = %id, "youtube: no broadcast bound, pushing anyway");
+                }
                 let b = match r {
                     Ok(b) => {
                         info!(output = %id, broadcast = %b.id, source = b.source, "youtube broadcast");
@@ -3094,6 +3142,7 @@ impl LiveControl {
             .map(|o| o.encoder.clone())
             .collect();
         let mut planned: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
+        let mut held_pushes: Vec<(String, Box<dyn castwright_core::unit::Unit>)> = Vec::new();
         // Encoders to start now, and every encoder this use holds.
         let mut new_encoders: Vec<(castwright_core::model::Id, StreamEncoderUnit)> = Vec::new();
         let mut held: Vec<castwright_core::model::Id> = Vec::new();
@@ -3134,10 +3183,13 @@ impl LiveControl {
                         .map_err(|e| format!("output `{}`: {e}", o.id))?;
                     let (hub, _) = tap(&o.encoder, &mut held)?;
                     let location = format!("{}/{}", url.trim_end_matches('/'), key);
-                    planned.push((
-                        o.id.as_str().into(),
-                        Box::new(DestinationUnit::new(location, hub)),
-                    ));
+                    let unit = Box::new(DestinationUnit::new(location, hub));
+                    if o.youtube.is_some() {
+                        // Started by `start_youtube` once the broadcast is bound (#523).
+                        held_pushes.push((o.id.as_str().into(), unit));
+                    } else {
+                        planned.push((o.id.as_str().into(), unit));
+                    }
                 }
                 (OutputKind::Recording { dir }, Use::Record) if streamed.contains(&o.encoder) => {
                     let (_, t) = tap(&o.encoder, &mut held)?;
@@ -3173,9 +3225,13 @@ impl LiveControl {
                 e.users += 1;
             }
         }
-        let units: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
+        let mut units: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
         for (id, unit) in planned {
             sup.add(id, unit, now);
+        }
+        for (id, unit) in held_pushes {
+            units.push(id.clone());
+            run.held.insert(id, unit);
         }
         Ok(Started {
             units,
@@ -3187,6 +3243,7 @@ impl LiveControl {
     fn stop_use(&self, run: &mut Running, started: Started) {
         let mut sup = self.supervisor.lock().unwrap();
         for id in &started.units {
+            run.held.remove(id);
             sup.remove(id);
         }
         for id in started.encoders {
@@ -3255,17 +3312,20 @@ impl castwright_api::Live for LiveControl {
         let mut since = self.since.lock().unwrap();
         match (live, since.is_some()) {
             (true, false) => {
-                let mut run = self.running.lock().unwrap();
-                let started = self.start_use(&mut run, Use::Live)?;
-                info!(outputs = ?started.units, "live");
-                run.live = Some(started);
-                // Going live records too, unless a recording is already running.
-                if run.record.is_none()
-                    && let Err(e) = self.start_recording(&mut run, true)
-                    && e != "no recording output is set up"
                 {
-                    warn!("recording didn't start: {e}");
+                    let mut run = self.running.lock().unwrap();
+                    let started = self.start_use(&mut run, Use::Live)?;
+                    info!(outputs = ?started.units, held = ?run.held.keys().collect::<Vec<_>>(), "live");
+                    run.live = Some(started);
+                    // Going live records too, unless a recording is already running.
+                    if run.record.is_none()
+                        && let Err(e) = self.start_recording(&mut run, true)
+                        && e != "no recording output is set up"
+                    {
+                        warn!("recording didn't start: {e}");
+                    }
                 }
+                // Starts the YouTube outputs' pushes once their broadcasts are bound (#523).
                 *since = Some(std::time::SystemTime::now());
                 self.start_youtube();
             }
