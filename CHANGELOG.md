@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.72](https://github.com/castwright/castwright/compare/v0.1.71...v0.1.72) (2026-12-16)
+
+
+### Features
+
+* **engine:** keep the treat menu and send it to the relay ([#442](https://github.com/castwright/castwright/issues/442)) ([ff9f4f4](https://github.com/castwright/castwright/commit/ff9f4f47fa73e72cdd0f0d649b73f08f77036be6))
+* **relay:** public treat menu page, set by the engine over its socket ([#442](https://github.com/castwright/castwright/issues/442)) ([6460dbe](https://github.com/castwright/castwright/commit/6460dbe5d9f6e8ffb00a19c22b5414f060562f6a))
+
 ## [0.1.71](https://github.com/castwright/castwright/compare/v0.1.70...v0.1.71) (2026-12-16)
 
 
