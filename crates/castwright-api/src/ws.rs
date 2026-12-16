@@ -290,6 +290,8 @@ impl AppState {
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
             "credits.get" => self.credits_get(),
             "credits.roll" => self.credits_roll(params(p)?),
+            "treats.menu.get" => self.treats_menu_get(),
+            "treats.menu.set" => self.treats_menu_set(params(p)?),
             "tokens.list" => self.tokens_list(),
             "tokens.revoke" => {
                 let IdParams { id } = params(p)?;

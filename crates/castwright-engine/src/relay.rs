@@ -25,6 +25,10 @@
 //!   US dollar pledge in the dollar total. `members:pledge:delete` comes in as a `refund` note,
 //!   "Pledge cancelled", never counted. A pledge that comes in off air is held like a tip and
 //!   recorded on go-live, but quietly: hit list, totals and credits, never the alert box.
+//! - **Treat menu** (#442): the booth's menu ([`castwright_api::treats`]) goes to the relay
+//!   on every new socket and after every change, as `{"type":"menu","menu":{…}}`. The relay's
+//!   answer (`menu_saved`, or `menu_refused` with why) shows in the status as `menu` and
+//!   `menu_error`.
 //! - **Drops:** a new socket after a backoff (1 s, doubling to a minute). A refused token
 //!   waits for a new one.
 //!
@@ -282,6 +286,12 @@ pub struct Status {
     pub restarts: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_in_ms: Option<u64>,
+    /// The treat menu at the relay: `sent`, `saved` or `refused`; left out with no menu.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub menu: &'static str,
+    /// Why the relay refused the menu.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_error: Option<String>,
 }
 
 /// `status` when the client isn't running.
@@ -351,6 +361,8 @@ pub struct Config {
     pub quiet: Duration,
     /// How often an event the store wouldn't take yet is tried again.
     pub retry_later: Duration,
+    /// The treat menu to keep the relay's `/treats` page in step with (#442).
+    pub menu: Option<tokio::sync::watch::Receiver<Option<Value>>>,
 }
 
 impl Default for Config {
@@ -364,6 +376,7 @@ impl Default for Config {
             handshake_timeout: Duration::from_secs(15),
             quiet: Duration::from_secs(90),
             retry_later: Duration::from_secs(30),
+            menu: None,
         }
     }
 }
@@ -583,6 +596,9 @@ struct Frame {
     received_at: u64,
     #[serde(default)]
     data: Value,
+    /// Why the relay refused the menu (`menu_refused`).
+    #[serde(default)]
+    why: String,
 }
 
 type Ws =
@@ -594,6 +610,23 @@ async fn ack(ws: &mut Ws, seq: u64) -> Result<(), End> {
     ))
     .await
     .map_err(|e| End::Dropped(format!("relay socket: {e}")))
+}
+
+/// Sends the treat menu, if there is one.
+async fn send_menu(ctx: &Ctx, ws: &mut Ws, menu: Option<Value>) -> Result<(), End> {
+    let Some(menu) = menu else {
+        return Ok(());
+    };
+    ws.send(Message::Text(
+        json!({"type": "menu", "menu": menu}).to_string().into(),
+    ))
+    .await
+    .map_err(|e| End::Dropped(format!("relay socket: {e}")))?;
+    ctx.set(|s| {
+        s.menu = "sent";
+        s.menu_error = None;
+    });
+    Ok(())
 }
 
 /// What became of one handed to the sink.
@@ -660,6 +693,12 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
         s.retry_in_ms = None;
     });
 
+    let mut menu = ctx.cfg.menu.clone();
+    if let Some(rx) = menu.as_mut() {
+        let m = rx.borrow_and_update().clone();
+        send_menu(ctx, &mut ws, m).await?;
+    }
+
     // Events the store wouldn't take yet, by seq, and whether each may still alert.
     let mut later: Vec<(u64, StreamEvent, bool)> = Vec::new();
     let mut retry = tokio::time::interval(ctx.cfg.retry_later);
@@ -684,6 +723,22 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
                 ctx.set(|s| s.later = later.len() as u64);
                 continue;
             }
+            changed = async {
+                match menu.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match (changed, menu.as_mut()) {
+                    (Ok(()), Some(rx)) => {
+                        let m = rx.borrow_and_update().clone();
+                        send_menu(ctx, &mut ws, m).await?;
+                    }
+                    // The menu's keeper is gone: nothing more will change.
+                    _ => menu = None,
+                }
+                continue;
+            }
         };
         let msg = match msg {
             Err(_) => return Err(drop("the relay went quiet".into())),
@@ -697,6 +752,25 @@ async fn run_session(ctx: &Ctx, url: &str, token: &str) -> Result<Never, End> {
                 let Ok(f) = serde_json::from_str::<Frame>(&t) else {
                     continue;
                 };
+                match f.ty.as_str() {
+                    "menu_saved" => {
+                        info!("relay saved the treat menu");
+                        ctx.set(|s| {
+                            s.menu = "saved";
+                            s.menu_error = None;
+                        });
+                        continue;
+                    }
+                    "menu_refused" => {
+                        warn!("relay refused the treat menu: {}", clip(&f.why, 200));
+                        ctx.set(|s| {
+                            s.menu = "refused";
+                            s.menu_error = Some(clip(&f.why, 200).to_string());
+                        });
+                        continue;
+                    }
+                    _ => {}
+                }
                 if f.ty != "event" || f.seq == 0 {
                     continue;
                 }

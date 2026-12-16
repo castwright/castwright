@@ -22,7 +22,7 @@
 //! | `audio:write` | `audio.set` |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, the treat menu, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -168,6 +168,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/polls/end", ADMIN),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
+    ("GET", "/treats/menu", ADMIN),
+    ("POST", "/treats/menu", ADMIN),
     ("GET", "/import/obs/collections", ADMIN),
     ("POST", "/import/obs/preview", ADMIN),
     ("POST", "/import/obs/apply", ADMIN),
@@ -252,6 +254,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.end", ADMIN),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
+    ("treats.menu.get", ADMIN),
+    ("treats.menu.set", ADMIN),
     ("import.obs.collections", ADMIN),
     ("import.obs.preview", ADMIN),
     ("import.obs.apply", ADMIN),
@@ -353,6 +357,7 @@ mod tests {
             include_str!("goals.rs"),
             include_str!("polls.rs"),
             include_str!("credits.rs"),
+            include_str!("treats.rs"),
             include_str!("import_obs.rs"),
             include_str!("scene_still.rs"),
             include_str!("tokens.rs"),
@@ -561,6 +566,7 @@ mod tests {
             include_str!("lib.rs"),
             include_str!("alerts.rs"),
             include_str!("credits.rs"),
+            include_str!("treats.rs"),
             include_str!("goals.rs"),
             include_str!("import_obs.rs"),
             include_str!("overlay_token.rs"),
@@ -600,6 +606,7 @@ mod tests {
         "providers",
         "scene.item",
         "tokens",
+        "treats.menu",
     ];
 
     #[test]

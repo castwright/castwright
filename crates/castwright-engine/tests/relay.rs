@@ -777,3 +777,107 @@ async fn a_pledge_made_off_air_lands_on_the_hit_list_at_go_live_without_an_alert
     );
     assert_eq!(c.status().events, 2);
 }
+
+/// `POST /treats/menu` on the engine's API, as the booth's menu editor does.
+async fn set_treat_menu(addr: SocketAddr, menu: Value) -> u16 {
+    tokio::task::spawn_blocking(move || {
+        ureq::post(&format!("http://{addr}/treats/menu"))
+            .header("Authorization", &format!("Bearer {API_TOKEN}"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_json(json!({ "menu": menu }))
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await
+    .unwrap()
+}
+
+/// The relay's public treat page.
+async fn treat_page(addr: SocketAddr) -> String {
+    tokio::task::spawn_blocking(move || {
+        ureq::get(&format!("http://{addr}/treats"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_booths_treat_menu_reaches_the_relays_page() {
+    let (rd, ed) = (TempDir::new("treat-relay"), TempDir::new("treat-engine"));
+    let (_relay, raddr) = relay(&rd.0).await;
+    let menu = castwright_api::treats::TreatMenu::in_memory();
+    let mut store = Store::open(&ed.0).unwrap();
+    store.open_session(1).unwrap();
+    let api = Api::new(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            token: Some(API_TOKEN.into()),
+            stream_events: Some(Arc::new(Mutex::new(store))),
+            ..Controls::default()
+        },
+    )
+    .with_treat_menu(menu.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eaddr = listener.local_addr().unwrap();
+    let app = api.router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let c = RelayClient::new();
+    c.spawn(
+        Config {
+            url: Some(format!("ws://{raddr}/engine")),
+            backoff: Duration::from_millis(50),
+            backoff_max: Duration::from_millis(200),
+            wait_ready: Duration::from_millis(100),
+            quiet: Duration::from_secs(5),
+            menu: Some(menu.subscribe()),
+            ..Config::default()
+        },
+        Arc::new(|| Ok(Some(ENGINE_TOKEN.to_string()))),
+        Arc::new(|_, _| delivery(Ok(Value::Null))),
+    );
+    until("the relay socket", || {
+        let s = c.status();
+        async move { s.state == "live" }
+    })
+    .await;
+    assert!(treat_page(raddr).await.contains("No treats"));
+    assert!(c.status().menu.is_empty(), "no menu yet, nothing sent");
+
+    let good = json!({
+        "title": "Treats for IamMrCupp",
+        "inbox": "treats@example.com",
+        "apps": [{"app": "doordash", "gift_card_url": "https://example.com/gift"}],
+        "items": [{"id": "iced-latte", "app": "doordash", "restaurant": "Corner Coffee",
+                   "name": "Iced latte", "price_cents": 900}]
+    });
+    assert_eq!(set_treat_menu(eaddr, good).await, 200);
+    until("the menu saved at the relay", || {
+        let s = c.status();
+        async move { s.menu == "saved" }
+    })
+    .await;
+    let page = treat_page(raddr).await;
+    assert!(page.contains("Iced latte") && page.contains("treats@example.com"));
+
+    // The engine takes the outline; the relay refuses the rest and keeps the old page.
+    let mut bad = json!({"title": "Treats", "inbox": "not-an-address", "apps": [], "items": []});
+    assert_eq!(set_treat_menu(eaddr, bad.clone()).await, 200);
+    until("the relay's refusal", || {
+        let s = c.status();
+        async move { s.menu == "refused" }
+    })
+    .await;
+    assert!(c.status().menu_error.unwrap().contains("email"));
+    assert!(treat_page(raddr).await.contains("Iced latte"));
+    // Not even the outline: refused by the engine, nothing sent.
+    bad["items"] = json!("nope");
+    assert_eq!(set_treat_menu(eaddr, bad).await, 400);
+}
