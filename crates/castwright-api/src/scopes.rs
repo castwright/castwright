@@ -9,6 +9,7 @@
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
+//! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, polls, credits; overlay pages and the active theme's stylesheet |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
@@ -48,6 +49,7 @@ pub(crate) const DATA_WRITE_OWN: &str = "data:write:own";
 pub(crate) const EVENTS_READ: &str = "events:read";
 pub(crate) const CHAT_PUBLISH: &str = "chat:publish";
 pub(crate) const CHAT_READ: &str = "chat:read";
+pub(crate) const CHAT_FEED_YOUTUBE: &str = "chat:feed:youtube";
 const SCENES_SWITCH: &str = "scenes:switch";
 const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
@@ -66,6 +68,7 @@ pub const SCOPES: &[&str] = &[
     DATA_WRITE_OWN,
     CHAT_PUBLISH,
     CHAT_READ,
+    CHAT_FEED_YOUTUBE,
     EVENTS_READ,
     ACTIONS_PROVIDE,
     ACTIONS_INVOKE,
@@ -297,6 +300,10 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
+        "chat.youtube.message"
+        | "chat.youtube.delete"
+        | "chat.youtube.delete-user"
+        | "chat.youtube.feed" => Some(CHAT_FEED_YOUTUBE),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
         "data.changed" => Some(DATA_READ),
         _ => None,

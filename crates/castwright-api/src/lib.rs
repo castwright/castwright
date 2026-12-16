@@ -1576,6 +1576,19 @@ impl Api {
         self.state.poll_update(u);
     }
 
+    /// The engine's YouTube chat feed (#529), to `chat:feed:youtube` connections: chat
+    /// messages and removals as the live chat reader gets them, and the reader's state. Names
+    /// other than the four `chat.youtube.*` events are dropped.
+    pub fn youtube_chat_feed(&self, event: &str, data: serde_json::Value) {
+        match event {
+            "chat.youtube.message" => self.state.emit("chat.youtube.message", data),
+            "chat.youtube.delete" => self.state.emit("chat.youtube.delete", data),
+            "chat.youtube.delete-user" => self.state.emit("chat.youtube.delete-user", data),
+            "chat.youtube.feed" => self.state.emit("chat.youtube.feed", data),
+            _ => {}
+        }
+    }
+
     /// The scene on program, if there's a program.
     pub fn program_scene(&self) -> Option<String> {
         self.state.program.as_ref().map(|p| p.current())

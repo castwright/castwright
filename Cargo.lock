@@ -585,6 +585,7 @@ version = "0.1.64"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "boon",
  "castwright-api",
  "castwright-core",
  "castwright-media",

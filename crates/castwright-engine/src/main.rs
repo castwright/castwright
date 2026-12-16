@@ -2664,6 +2664,7 @@ fn start_youtube_chat(
     // Bans and deleted messages (#256) take events off the overlays, like Twitch's (#259).
     let remover = api.clone();
     let poller = api.clone();
+    let feeder = api.clone();
     let options = Options {
         sign_ins: Some(sign_ins),
         removals: Some(Arc::new(
@@ -2680,6 +2681,12 @@ fn start_youtube_chat(
         polls: Some(Arc::new(move |u: castwright_core::polls::PollUpdate| {
             poller.poll_update(&u)
         })),
+        // Chat as it arrives, to plugins granted `chat:feed:youtube` (#529).
+        feed: Some(Arc::new(
+            move |event: &'static str, data: serde_json::Value| {
+                feeder.youtube_chat_feed(event, data)
+            },
+        )),
     };
     let reader = Reader::spawn_with(
         broadcast.to_string(),

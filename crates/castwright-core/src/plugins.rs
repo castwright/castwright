@@ -47,6 +47,7 @@ pub const SCOPES: &[&str] = &[
     "data:write:own",
     "chat:publish",
     "chat:read",
+    "chat:feed:youtube",
     "events:publish:twitch",
     "events:publish:youtube",
     "events:publish:external",

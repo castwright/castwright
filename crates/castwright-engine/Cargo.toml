@@ -47,6 +47,8 @@ keyring = { version = "3", default-features = false, features = ["async-secret-s
 [dev-dependencies]
 # The relay in-process, for the engine ↔ relay test (#243).
 castwright-relay = { path = "../castwright-relay" }
+# The YouTube chat feed (#529) against the plugin API's schemas.
+boon = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # statvfs, for the free space preflight checks; process groups and signals for plugins.
