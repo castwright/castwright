@@ -8,10 +8,15 @@
 //! - **Subscribers:** `channels.list?part=statistics&mine=true` every 5 min. YouTube rounds the
 //!   count to 3 significant figures, so `subs.youtube` is `{value, rounded: true}` and an
 //!   overlay can say "1.2K". A hidden count is `null`.
+//! - **New subscribers (#546):** `subscriptions.list?myRecentSubscribers=true` every 60 s,
+//!   while live, when the engine gives the reader somewhere to send them. The first read only
+//!   notes who's there, except anyone who subscribed after the reader started; after that each
+//!   new subscription is a `youtube` `sub` event, for the alert box and the hit list. YouTube
+//!   lists only public subscriptions, so a viewer who keeps theirs private never shows.
 //! - **Total:** [`keep_viewers_total`] sets `viewers.total` to the sum of the platform counts
 //!   that aren't `null`; with none, it's `null` too. A missing part is left out, not counted 0.
 //!
-//! Each read is 1 unit, so about 72 an hour. Every one goes through [`crate::youtube::Api`],
+//! Each read is 1 unit, so about 72 an hour, or 132 with new subscribers. Every one goes through [`crate::youtube::Api`],
 //! which counts it in the day's [`Ledger`] (#219). At the ledger's 90 % cut the reader stops
 //! asking (viewers go `null`, since the last number can't be vouched for) and looks again each
 //! minute, so the day turning over picks it back up. A `quotaExceeded` from YouTube pauses it
@@ -24,12 +29,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use std::collections::HashSet;
+
 use castwright_core::data::DataStore;
-use castwright_core::stream_events::keys;
+use castwright_core::stream_events::{
+    Kind, MAX_NAME, MAX_PLATFORM_ID, Platform, StreamEvent, User, keys, parse_rfc3339, rfc3339,
+};
 use serde_json::{Value, json};
 
-use crate::youtube::LiveViewers;
-use crate::youtube_chat::{Connect, Ledger, Nap, OpenError, SignIns, nap, signed_in, sleep};
+use crate::youtube::{LiveViewers, Subscriber};
+use crate::youtube_chat::{Connect, Ledger, Nap, OpenError, SignIns, Sink, nap, signed_in, sleep};
 
 /// Who the data channel says set the YouTube counts.
 pub const BY: &str = "youtube";
@@ -46,6 +55,8 @@ pub struct Config {
     pub viewers_every: Duration,
     /// How often to read the subscriber count.
     pub subs_every: Duration,
+    /// How often to look for new subscribers (only with somewhere to send them).
+    pub new_subs_every: Duration,
     /// How often to look again while the quota is cut.
     pub quota_wait: Duration,
     /// After a failed read or sign-in: the first wait, doubling up to `retry_max`.
@@ -58,6 +69,7 @@ impl Default for Config {
         Self {
             viewers_every: Duration::from_secs(60),
             subs_every: Duration::from_secs(300),
+            new_subs_every: Duration::from_secs(60),
             quota_wait: Duration::from_secs(60),
             retry: Duration::from_secs(5),
             retry_max: Duration::from_secs(60),
@@ -80,6 +92,8 @@ pub struct Status {
     pub reads: u64,
     /// Reads that failed.
     pub errors: u64,
+    /// New subscribers sent on as events.
+    pub new_subs: u64,
     pub restarts: u32,
 }
 
@@ -91,6 +105,8 @@ struct Shared {
     data: Arc<DataStore>,
     /// Bumps on each new YouTube sign-in (#272): sign in again and read everything at once.
     sign_ins: Option<SignIns>,
+    /// Where new subscribers go (the engine's stream events); `None` reads none.
+    new_subs: Option<Sink>,
 }
 
 impl Shared {
@@ -156,6 +172,20 @@ impl Reader {
         cfg: Config,
         sign_ins: Option<SignIns>,
     ) -> Self {
+        Self::spawn_with(broadcast, connect, ledger, data, cfg, sign_ins, None)
+    }
+
+    /// [`Self::spawn_with_sign_ins`], sending each new subscriber to `new_subs` as a `sub`
+    /// event (#546).
+    pub fn spawn_with(
+        broadcast: String,
+        connect: Connect,
+        ledger: Arc<Ledger>,
+        data: Arc<DataStore>,
+        cfg: Config,
+        sign_ins: Option<SignIns>,
+        new_subs: Option<Sink>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
                 state: "connecting",
@@ -165,6 +195,7 @@ impl Reader {
             writes: Mutex::new(()),
             data,
             sign_ins,
+            new_subs,
         });
         let (s, l) = (shared.clone(), ledger.clone());
         std::thread::Builder::new()
@@ -232,12 +263,88 @@ fn supervise(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, 
 enum Read {
     Viewers,
     Subs,
+    NewSubs,
 }
 
 /// What a read found.
 enum Got {
     Viewers(LiveViewers),
     Subs(Option<u64>),
+    NewSubs(Vec<Subscriber>),
+}
+
+/// Who's been seen subscribed, so each new one is sent once.
+struct NewSubs {
+    /// Subscription ids already seen; `None` until the first read.
+    seen: Option<HashSet<String>>,
+    /// When the reader started: someone who subscribed after this is new even on the first
+    /// read.
+    since: i64,
+}
+
+impl NewSubs {
+    /// The subscribers in `list` not seen before. The first read only notes who's there,
+    /// apart from anyone who subscribed after the reader started.
+    fn fresh(&mut self, list: Vec<Subscriber>) -> Vec<Subscriber> {
+        let first = self.seen.is_none();
+        let seen = self.seen.get_or_insert_with(HashSet::new);
+        let since = self.since;
+        let mut out: Vec<Subscriber> = list
+            .into_iter()
+            .filter(|s| seen.insert(s.id.clone()))
+            .filter(|s| {
+                !first
+                    || s.at
+                        .as_deref()
+                        .and_then(parse_rfc3339)
+                        .is_some_and(|at| at >= since)
+            })
+            .collect();
+        // YouTube lists the newest first: alert in the order they came.
+        out.reverse();
+        out
+    }
+}
+
+/// A new subscriber as a stream event.
+pub fn subscriber_event(s: &Subscriber, now: u64) -> StreamEvent {
+    let clip = |s: &str, max: usize| s.chars().take(max).collect::<String>();
+    StreamEvent {
+        id: 0,
+        platform_id: Some(clip(&format!("yt-sub:{}", s.id), MAX_PLATFORM_ID)),
+        at: s
+            .at
+            .clone()
+            .filter(|a| parse_rfc3339(a).is_some())
+            .unwrap_or_else(|| rfc3339(now)),
+        platform: Platform::Youtube,
+        kind: Kind::Sub,
+        user: User {
+            id: s.channel.as_deref().map(|c| clip(c, MAX_NAME)),
+            login: None,
+            display: clip(&s.name, MAX_NAME),
+            anonymous: false,
+        },
+        amount: None,
+        usd_cents: None,
+        message: None,
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        test: false,
+        ack: false,
+        hidden: false,
+        message_removed: false,
+        refund: false,
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared: &Shared) {
@@ -250,6 +357,12 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
     let mut warned = false;
     let start = Instant::now();
     let (mut next_viewers, mut next_subs) = (Some(start), start);
+    // New subscribers only with somewhere to send them.
+    let mut next_new = shared.new_subs.as_ref().map(|_| start);
+    let mut new_subs = NewSubs {
+        seen: None,
+        since: i64::try_from(unix_now()).unwrap_or(i64::MAX),
+    };
     let mut sign_ins = shared.sign_ins.clone();
     let mut renew = false;
 
@@ -265,6 +378,7 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
             let now = Instant::now();
             next_viewers = next_viewers.map(|_| now);
             next_subs = now;
+            next_new = next_new.map(|_| now);
         }
         // Sign in (again).
         let a = match &api {
@@ -289,11 +403,16 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
             Some(Read::Viewers)
         } else if next_subs <= now {
             Some(Read::Subs)
+        } else if next_new.is_some_and(|t| t <= now) {
+            Some(Read::NewSubs)
         } else {
             None
         };
         let Some(read) = due else {
-            let until = next_viewers.map_or(next_subs, |v| v.min(next_subs));
+            let until = [next_viewers, next_new]
+                .into_iter()
+                .flatten()
+                .fold(next_subs, Instant::min);
             match nap(until.saturating_duration_since(now), stop, &mut sign_ins) {
                 Nap::Stopped => return,
                 Nap::SignedIn => renew = true,
@@ -320,6 +439,7 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
         let result = match read {
             Read::Viewers => a.live_viewers(broadcast).map(Got::Viewers),
             Read::Subs => a.subscribers().map(Got::Subs),
+            Read::NewSubs => a.recent_subscribers().map(Got::NewSubs),
         };
         let now = Instant::now();
         match result {
@@ -345,6 +465,27 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                     keys::SUBS_YOUTUBE,
                     subs.map_or(Value::Null, |n| json!({ "value": n, "rounded": true })),
                 );
+            }
+            Ok(Got::NewSubs(list)) => {
+                failures = 0;
+                next_new = Some(now + cfg.new_subs_every);
+                let fresh = new_subs.fresh(list);
+                if let Some(sink) = &shared.new_subs {
+                    let at = unix_now();
+                    for s in &fresh {
+                        if shared.stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match sink(subscriber_event(s, at)) {
+                            Ok(true) => shared.set(|st| st.new_subs += 1),
+                            Ok(false) => {}
+                            Err(e) => tracing::debug!("new YouTube subscriber not kept: {e}"),
+                        }
+                    }
+                }
+                if !fresh.is_empty() {
+                    tracing::debug!(n = fresh.len(), "new YouTube subscribers");
+                }
             }
             Err(OpenError::Unauthorized) => {
                 // Sign in again before the next read.
@@ -380,6 +521,7 @@ fn run(broadcast: &str, connect: &Connect, ledger: &Ledger, cfg: &Config, shared
                 match read {
                     Read::Viewers => next_viewers = next_viewers.map(|_| again),
                     Read::Subs => next_subs = again,
+                    Read::NewSubs => next_new = Some(again),
                 }
             }
         }

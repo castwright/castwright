@@ -32,6 +32,8 @@ enum Video {
 struct World {
     video: Video,
     subs: u64,
+    /// `subscriptions.list?myRecentSubscribers=true`'s items, newest first.
+    subscribers: Vec<Value>,
     /// Answer every request with this status instead: 401, or 403 `quotaExceeded`.
     fail: Option<u16>,
     /// Every request's path and query.
@@ -43,6 +45,7 @@ impl Default for World {
         Self {
             video: Video::Live(123),
             subs: 1230,
+            subscribers: Vec::new(),
             fail: None,
             seen: Vec::new(),
         }
@@ -114,6 +117,11 @@ fn fake(world: Shared) -> String {
                                     "viewCount": "99999"}}]}),
                             )
                         }
+                        "/youtube/v3/subscriptions" => {
+                            assert!(target.contains("myRecentSubscribers=true"), "{target}");
+                            assert!(target.contains("subscriberSnippet"), "{target}");
+                            (200, json!({"items": w.subscribers}))
+                        }
                         _ => (
                             404,
                             json!({"error": {"code": 404, "message": "no such path"}}),
@@ -138,6 +146,7 @@ fn quick() -> Config {
     Config {
         viewers_every: Duration::from_millis(200),
         subs_every: Duration::from_secs(60),
+        new_subs_every: Duration::from_millis(200),
         quota_wait: Duration::from_millis(200),
         retry: Duration::from_millis(100),
         retry_max: Duration::from_secs(1),
@@ -390,6 +399,7 @@ fn a_new_sign_in_reaches_the_reader_without_a_restart() {
         Config {
             viewers_every: Duration::from_secs(600),
             subs_every: Duration::from_secs(600),
+            new_subs_every: Duration::from_secs(600),
             quota_wait: Duration::from_secs(600),
             retry: Duration::from_secs(600),
             retry_max: Duration::from_secs(600),
@@ -438,4 +448,92 @@ fn a_new_sign_in_reaches_the_reader_without_a_restart() {
         "read both again"
     );
     reader.stop();
+}
+
+/// A subscription item as `subscriptions.list` gives it.
+fn subscriber(id: &str, name: &str, at: &str) -> Value {
+    json!({"id": id, "snippet": {"publishedAt": at},
+           "subscriberSnippet": {"title": name, "channelId": format!("UC{id}")}})
+}
+
+/// #546: the first read only notes who's there (apart from anyone who subscribed after the
+/// reader started); each later newcomer is one `youtube` `sub` event, oldest first, and a
+/// reader with nowhere to send them never asks.
+#[test]
+fn new_subscribers_become_sub_events_once() {
+    use castwright_core::stream_events::{Kind, Platform, StreamEvent};
+
+    // Without a sink: no subscriptions reads at all.
+    let plain = rig(World::default(), 10_000, 0);
+    plain.wait_for("the counts", |s| {
+        s.viewers == Some(123) && s.subs == Some(1230)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(plain.reads("subscriptions"), 0);
+    drop(plain);
+
+    let future = "2099-01-01T00:00:00Z";
+    let world: Shared = Arc::new(Mutex::new(World {
+        subscribers: vec![
+            subscriber("late", "Joined Just Now", future),
+            subscriber("old2", "Old Fan", "2020-01-02T00:00:00Z"),
+            subscriber("old1", "Older Fan", "2020-01-01T00:00:00Z"),
+        ],
+        ..World::default()
+    }));
+    let base = fake(world.clone());
+    let data = Arc::new(DataStore::default());
+    let ledger = Ledger::open(None, 10_000);
+    let l = ledger.clone();
+    let connect: Connect = Arc::new(move || Ok(Api::at(&base, "fake-token", Some(l.clone()))));
+    let got: Arc<Mutex<Vec<StreamEvent>>> = Arc::default();
+    let g = got.clone();
+    let reader = Reader::spawn_with(
+        BROADCAST.into(),
+        connect,
+        ledger,
+        data,
+        quick(),
+        None,
+        Some(Arc::new(move |e: StreamEvent| {
+            g.lock().unwrap().push(e);
+            Ok(true)
+        })),
+    );
+    let wait = |n: usize| {
+        let t = Instant::now();
+        while got.lock().unwrap().len() < n {
+            assert!(t.elapsed() < WAIT, "{:#?}", reader.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(1);
+    // Two new ones arrive, newest first.
+    {
+        let mut w = world.lock().unwrap();
+        let mut list = vec![
+            subscriber("n2", "Second", "2026-12-15T20:00:05Z"),
+            subscriber("n1", "First", "2026-12-15T20:00:00Z"),
+        ];
+        list.append(&mut w.subscribers);
+        w.subscribers = list;
+    }
+    wait(3);
+    std::thread::sleep(Duration::from_millis(600));
+    let got = got.lock().unwrap();
+    let names: Vec<&str> = got.iter().map(|e| e.user.display.as_str()).collect();
+    assert_eq!(
+        names,
+        ["Joined Just Now", "First", "Second"],
+        "once each, in order"
+    );
+    for e in got.iter() {
+        assert_eq!((e.platform, e.kind), (Platform::Youtube, Kind::Sub));
+        assert!(!e.test);
+        e.validate().unwrap();
+    }
+    assert_eq!(got[1].platform_id.as_deref(), Some("yt-sub:n1"));
+    assert_eq!(got[1].user.id.as_deref(), Some("UCn1"));
+    assert_eq!(got[1].at, "2026-12-15T20:00:00Z");
+    assert_eq!(reader.status().new_subs, 3);
 }
