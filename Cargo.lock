@@ -598,6 +598,7 @@ dependencies = [
  "gstreamer-video",
  "image",
  "keyring",
+ "libc",
  "rpassword",
  "rustix",
  "serde",
