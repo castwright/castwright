@@ -3,6 +3,10 @@
 ## [0.1.70](https://github.com/castwright/castwright/compare/v0.1.69...v0.1.70) (2026-12-16)
 
 
+### Features
+
+* **events:** purchase kind for StreamElements merch and store purchases ([b16fdad](https://github.com/castwright/castwright/commit/b16fdade3ff3d44e26bc3e3446448084994dccfa))
+
 ### Bug Fixes
 
 * **engine:** cap glibc arenas and trim the heap so freed memory goes back to the OS ([10fffef](https://github.com/castwright/castwright/commit/10fffef56a678d60c07e5e5ec796f0956d39b1a3))
@@ -12,7 +16,6 @@
 
 ### Features
 
-* **overlays:** plain look, corner positions and size for the alert box ([09e8044](https://github.com/castwright/castwright/commit/09e80448c53eecd898eb46838282842fe6426398))
 * **overlays:** plain look, corner positions and size for the alert box ([bcade83](https://github.com/castwright/castwright/commit/bcade838c4d957494a85905b6203ce269fdd635d))
 
 
