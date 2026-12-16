@@ -90,8 +90,9 @@ POST /accounts/youtube/cancel         (WS accounts.cancel {"platform": "youtube"
 ```
 
 `signed_in` is `null` until the engine has looked. `sign_in` holds the waiting code while a
-sign-in is open. If you're live, the chat and counts readers switch to the new sign-in
-without a restart.
+sign-in is open. No restart needed: off air, the next go-live and stream info use the new
+sign-in. A sign-in changed while you're live waits for the next go-live — the stream keeps the
+channel it went live on (see [One channel per go-live](youtube-output.md#one-channel-per-go-live)).
 
 With no limited-input client set up, `accounts.sign-in` for YouTube answers 400 and says
 what to set up. A client of the wrong type is also a 400, naming the type it needs.

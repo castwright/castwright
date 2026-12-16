@@ -5,6 +5,10 @@ The engine reads tips from Streamlabs and records them as stream events: `platfo
 an overlay opts in, like every other viewer message. Tips count toward goals and session totals
 like any other donation.
 
+**Tips are recorded only while you're live.** Off air the engine takes only test events, so a
+real tip that comes in then is dropped — Streamlabs doesn't send it again. (Ko-fi, Buy Me a Coffee
+and Patreon are different: the [relay](relay.md) holds those until the show starts.)
+
 The engine connects out to the Streamlabs Socket API (`sockets.streamlabs.com`), so no public
 URL, port forward or relay is needed.
 
@@ -49,7 +53,7 @@ store the new one with `streamlabs-login` again.
 | `state` | `waiting` (no token, or Streamlabs refused it), `connecting`, `live`, `offline` (dropped, retrying), or `off` |
 | `signed_in` | a token is stored |
 | `message` | why it's waiting or offline |
-| `tips`, `tests`, `ignored` | donations kept, test donations, and events ignored, since the engine started |
+| `tips`, `tests`, `ignored` | donations received (off-air ones included, though they aren't recorded), test donations, and events ignored, since the engine started |
 | `restarts`, `retry_in_ms` | new sockets after a drop, and when the next try is |
 
 A dropped socket is replaced after a backoff (1 s, doubling to a minute). Tips sent while it's

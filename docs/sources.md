@@ -1,7 +1,8 @@
 # Sources
 
 Most source kinds explain themselves in the config. This page covers the ones that need
-something set up outside Castwright too.
+something set up outside Castwright too, plus camera controls and the browser source's two
+opt-ins.
 
 ## RTSP cameras
 
@@ -126,3 +127,73 @@ These cameras phone home by default. A camera on the stream has no reason to:
 - **Change the admin password**, and point the camera's clock at a local NTP server, or none.
 - **Block it at the router** if you can: a firewall rule, or a VLAN with no route out. The
   engine only needs to reach it on port 554.
+
+## Camera controls
+
+A USB camera's exposure, white balance, focus, pan, tilt, zoom and whatever else it lists are
+set by the engine itself, through the kernel — no `v4l2-ctl` needed. They live on the source
+and go back on every time it starts, so a replug or a power blip doesn't lose them:
+
+```toml
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "v4l2"
+device = "/dev/v4l/by-id/usb-…-video-index0"
+
+[source.controls]
+white_balance_automatic = 0
+white_balance_temperature = 4800
+```
+
+The names are the ones `v4l2-ctl --list-ctrls` prints, so values saved under it carry over.
+`CASTWRIGHT_V4L2_CTL=1` goes back to shelling out to `v4l2-ctl`, and so does any non-Linux
+build.
+
+- **Changing only controls doesn't restart the camera.** They're set on the running device.
+- **Modes go first.** `auto_exposure` is set before `exposure_time_absolute`, and a value its
+  mode leaves inactive comes back as skipped, with why, instead of being forced.
+- **Over the API:** `GET /sources/{id}/controls` lists the controls, their values now and
+  what's saved (`state:read`). `POST /sources/{id}/controls` `{"values": {…}, "save": true}`
+  sets them (`scenes:edit`); `"save": false` is for a slider mid-drag. A bad value is a 400
+  and sets nothing. Every client hears `source.controls` after a POST.
+
+**The EMEET PIXY** adds its smart controls to the same list: AI mode (standard, tracking,
+privacy), gesture control, privacy when no one's there, microphone mode, and the flip and
+upside-down settings. They go over the camera's HID interface (`/dev/hidrawN`), which is
+root-only by default. Without a udev rule giving the engine's user access, the PIXY shows its
+standard controls only and the log says once why.
+
+**A Mevo** opts in with one line on its SRT source:
+
+```toml
+[[source]]
+id = "mevo"
+name = "Mevo"
+kind = "srt"
+uri = "srt://192.168.1.50:4201"
+camera = "mevo"     # controls at the uri's host, port 38000
+```
+
+That gives exposure compensation, white balance and tint, zoom and pan (the camera's own crop,
+cut from the sensor rather than scaled up in the compositor), and battery, Wi-Fi and streaming
+status. While the Mevo app holds the camera, Castwright shows status only and refuses changes
+with a 409, rather than knocking the app off. `mevo-ctl` (`cargo run -p castwright-mevo --bin
+mevo-ctl`) is the Mevo's `v4l2-ctl`: `status` (from the camera's mDNS announcement), `list
+<host>`, `set <host> zoom=150`.
+
+## Browser sources
+
+Two keys on `kind = "browser"`, both off by default:
+
+- **`paint = "gpu"`** paints the page on the GPU, in a second browser helper of its own, and
+  hands each frame over as a DMA-BUF that the engine copies on the GPU. It pays off for a page that
+  animates all the time — a 1080p starting-soon loop — and costs more than it saves on a
+  mostly idle overlay, so it's per source. Linux only, and the engine needs the desktop's
+  `DISPLAY` (Xwayland is fine). Without one, or if the picture check that runs before the page
+  shows fails, the source paints on the CPU and the log says why. `CASTWRIGHT_BROWSER_GPU=0`
+  puts every source back on the CPU.
+- **`reload_when_active = true`** reloads the page each time a scene showing it goes on
+  program, so a page that starts something when it loads — a countdown — starts it again.
+  It's OBS's "Refresh browser when scene becomes active", and `import-obs` carries that
+  setting over. A page that stays on program across a switch isn't reloaded.

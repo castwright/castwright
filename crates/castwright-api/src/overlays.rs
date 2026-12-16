@@ -400,7 +400,7 @@ pub const PAGES: &[Page] = &[
         title: "Poll",
         description: "One poll on Twitch and YouTube at once (#443): the question, the combined \
                       bars and the time left while it's open, then the result for a few \
-                      seconds. Start it from the desk (polls.start).",
+                      seconds. Start it from the booth (polls.start).",
         options: &[
             PageOption {
                 name: "split",

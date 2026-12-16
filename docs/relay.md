@@ -4,6 +4,11 @@ Ko-fi, Buy Me a Coffee and Patreon only talk webhooks: they post each tip or ple
 never listens on the internet, so a small relay sits in between. The site posts to the relay,
 the relay holds the tip on disk, and the engine connects out to the relay and picks it up.
 
+**Tips are recorded only while you're live, but none are lost to being off air.** The engine
+doesn't ack a tip it can't record yet; it asks again every 30 seconds, and the relay keeps it on
+disk for up to 24 hours. So a tip from overnight lands on the hit list when the show starts, if
+that's within a day. Older than that, the relay drops it.
+
 Tips become stream events like StreamElements tips do: `platform: external`, with the name,
 amount, currency and message. The message stays off air unless an overlay opts in, like every
 other viewer message.
