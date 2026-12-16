@@ -2928,6 +2928,7 @@ impl LiveControl {
                         .as_ref()
                         .and_then(|k| k.privacy.clone())
                         .or(yt.privacy.clone()),
+                    latency: yt.latency(),
                 };
                 let r = LiveControl::stream_key(key_ref).and_then(|key| match &api {
                     Ok(api) => api.prepare(&key, &template),
