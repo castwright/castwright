@@ -24,7 +24,7 @@
   const look = C.option("look", "card", "text");
   if (look === "plain") document.body.classList.add("cw-look-plain");
   const size = C.option("size", null, "int");
-  if (size !== null && size >= 8 && size <= 200) {
+  if (size !== null && size >= 8 && size <= 200) { // 0: the look's own size
     document.body.style.setProperty("--cw-alert-size", `${size}px`);
   }
 
