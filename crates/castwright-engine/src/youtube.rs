@@ -296,6 +296,9 @@ impl Api {
                 let mut req = agent
                     .get(&format!("{}/liveChat/messages/stream", self.stream_base))
                     .header("Authorization", auth)
+                    // Uncompressed: a compressor in front of a stream may hold each message
+                    // until it has enough to flush, which turns the push into batches (#539).
+                    .header("Accept-Encoding", "identity")
                     .query("liveChatId", chat)
                     .query("part", "snippet")
                     .query("part", "authorDetails");
@@ -1153,7 +1156,8 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// For `streamList`: the server holds each open for about 10 s, pushing messages as they come.
+/// For `streamList`: the server holds each open for about 10 s (a 30 s deadline at most),
+/// pushing messages as they come. The body is read as it arrives, never to its end first.
 fn stream_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))

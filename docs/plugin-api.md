@@ -751,8 +751,8 @@ provider's business: it's a browser source the person chose to put in a scene.
 While it's live, the engine holds YouTube's `liveChatMessages.streamList` open for Super
 Chats, memberships, removals and polls (#219), and YouTube pushes every chat message down it.
 A plugin granted `chat:feed:youtube` hears those messages as they arrive, so a chat provider
-can show YouTube chat without polling for it (#529). This costs no extra quota: the stream is
-open anyway.
+can show YouTube chat without polling for it (#529). The feed costs nothing on top of the
+stream, which is open anyway.
 
 **It isn't the chat stream.** Nothing here reaches `chat.message` by itself. A provider that
 uses the feed publishes what it shows with `chat.publish`, as it does for chat it reads
@@ -795,12 +795,14 @@ itself. There's no `.get` for it, and no history past what YouTube sends on the 
 { "event": "chat.youtube.delete-user", "data": { "platform": "youtube", "user": { "id": "UCq3V1Xf0dZ1oD4mJ8m8m8mQ" } } }
 ```
 
-**When the feed is healthy.** The engine reopens the stream on a cadence: about every 20 s,
-stretched toward 60 s as the day's quota runs down. YouTube closes each open after about
-10 s, and chat sent in between arrives at the next open. The engine's
-`CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S=10` reopens as soon as YouTube closes, for chat within a
-second or two of YouTube's own lag, at about twice the quota: the quota ledger still spreads
-what's left of the day over the stream. After each open it says so:
+**When the feed is healthy.** Each message is handed on as YouTube pushes it. YouTube
+closes each open after about 10 s, and the engine reopens as soon as it does, while the
+day's quota affords it (#539): the quota ledger spreads what's left of the day over a 6-hour
+stream, so on a fresh day that's an open about every 12 s, stretched toward 60 s as the
+quota runs down. Chat sent while no open is held arrives with the next one. Each open costs
+5 units, so a fresh day runs about 1,500 units an hour live. The engine's
+`CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets a floor between opens to spend less, at the cost of
+latency. After each open the engine says so:
 
 ```json
 { "event": "chat.youtube.feed", "data": { "state": "reading", "video": "dQw4w9WgXcQ", "expect_s": 80 } }

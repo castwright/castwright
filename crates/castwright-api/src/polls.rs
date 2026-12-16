@@ -28,8 +28,9 @@
 //! polls and no chat plugin reads Twitch chat for votes), `off` and `failed`.
 //! A Twitch part in `mode: "chat"` is counting `1`–`4` from the chat a plugin relays
 //! (`chat.twitch`): the channel can't run native polls (they need Affiliate or Partner).
-//! YouTube's counts move each time the live chat reader reopens (20–60 s), and not while
-//! it's paused for quota; its final tally comes when the poll closes.
+//! YouTube's counts move each time the live chat reader hears from YouTube (every ~10 s,
+//! slower as the day's quota runs down), and not while it's paused for quota; its final
+//! tally comes when the poll closes.
 //!
 //! The overlay token may read polls (`GET /polls`, `polls.get`, the `poll` event) but not
 //! start or end them.

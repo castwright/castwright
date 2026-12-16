@@ -9,10 +9,13 @@
 //! events for plugins granted `chat:feed:youtube`, so a provider can show YouTube chat as
 //! it arrives instead of polling for it.
 //!
-//! The reader holds `liveChatMessages.streamList` open. YouTube closes each open after about
-//! 10 s and bills 5 units per open, however busy the chat (measured in R19, #213), so the
-//! reader reopens on a cadence with the last page token: 20 s by default, stretched toward
-//! 60 s as the day's quota runs down. Never `liveChatMessages.list`: polling it burns the day.
+//! The reader holds `liveChatMessages.streamList` open and reads each message as it's pushed.
+//! YouTube closes each open after about 10 s and bills 5 units per open, however busy the
+//! chat (measured in R19, #213), so the reader reopens with the last page token as soon as
+//! YouTube closes, while the day's quota affords it (#539): the ledger spreads what's left
+//! over the planned stream, stretching the cadence toward 60 s as it runs down. Chat sent
+//! while no open is held waits for the next one. Never `liveChatMessages.list`: polling it
+//! burns the day.
 //!
 //! The [`Ledger`] counts every YouTube call, the broadcast ones too, per Pacific day (when
 //! YouTube resets the quota). At 70 % it warns; at 90 % the reader stops reopening, so going
@@ -745,7 +748,8 @@ pub type Connect = Arc<dyn Fn() -> Result<crate::youtube::Api, String> + Send + 
 /// How often to reopen.
 #[derive(Debug, Clone)]
 pub struct Cadence {
-    /// The shortest gap between opens (default 20 s; never under 10 s outside tests).
+    /// The shortest time from one open to the next (default none: reopen as soon as YouTube
+    /// closes, paced only by the quota ledger; #539).
     pub min: Duration,
     /// The longest (60 s).
     pub max: Duration,
@@ -758,7 +762,7 @@ pub struct Cadence {
 impl Default for Cadence {
     fn default() -> Self {
         Self {
-            min: Duration::from_secs(20),
+            min: Duration::ZERO,
             max: Duration::from_secs(60),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_secs(5),
@@ -767,11 +771,12 @@ impl Default for Cadence {
 }
 
 impl Cadence {
-    /// The default cadence with its shortest gap set to `min` (at least 10 s).
+    /// The default cadence with a floor of `min` between opens, to spend less quota at the
+    /// cost of latency.
     pub fn with_min(min: Duration) -> Self {
         let d = Self::default();
         Self {
-            min: min.clamp(Duration::from_secs(10), d.max),
+            min: min.min(d.max),
             ..d
         }
     }
@@ -1348,6 +1353,10 @@ mod tests {
         let six_h = Duration::from_secs(6 * 3600);
         let l = Ledger::open(None, DAILY_QUOTA);
         assert_eq!(l.gap(six_h, min, max), min, "a fresh day affords 20 s");
+        // With no floor (the default, #539): 1,800 opens over 6 h, one every 12 s.
+        let d = Cadence::default();
+        assert_eq!(d.min, Duration::ZERO);
+        assert_eq!(l.gap(six_h, d.min, d.max), Duration::from_secs(12));
         l.charge(6_000);
         // 3,000 units left under the cut = 600 opens over 6 h = 36 s.
         assert_eq!(l.gap(six_h, min, max), Duration::from_secs(36));
@@ -1357,7 +1366,11 @@ mod tests {
         assert!(l.events_allowed(), "8,800 + 5 is still under 9,000");
         l.charge(196);
         assert!(!l.events_allowed(), "8,996 + 5 crosses the 90 % cut");
-        assert_eq!(Cadence::with_min(Duration::from_secs(1)).min.as_secs(), 10);
+        assert_eq!(Cadence::with_min(Duration::from_secs(1)).min.as_secs(), 1);
+        assert_eq!(
+            Cadence::with_min(Duration::from_secs(600)).min,
+            Cadence::default().max
+        );
     }
 
     #[test]
@@ -1859,6 +1872,40 @@ mod tests {
             ledger.used() > OPEN_COST * opens,
             "5 per open, and the lookup"
         );
+    }
+
+    #[test]
+    fn by_default_it_reopens_as_soon_as_youtube_closes() {
+        let opened = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let o = opened.clone();
+        let (base, _) = fake(Box::new(move |path, _| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            o.lock().unwrap().push(Instant::now());
+            let resp = json!({"items": [], "nextPageToken": "P"}).to_string();
+            (200, vec!["[".into(), resp, "]".into()])
+        }));
+        // A day with quota to spare: the ledger doesn't hold it back (#539).
+        let ledger = Ledger::open(None, 100_000_000);
+        let (sink, _) = store();
+        let r = Reader::spawn(
+            "B1".into(),
+            connect_to(&base, &ledger),
+            ledger,
+            sink,
+            Cadence::default(),
+        );
+        wait_for("three opens", || opened.lock().unwrap().len() >= 3);
+        r.stop();
+        let at = opened.lock().unwrap();
+        for w in at.windows(2) {
+            assert!(
+                w[1] - w[0] < Duration::from_secs(2),
+                "reopened {:?} after the last open, not at once",
+                w[1] - w[0]
+            );
+        }
     }
 
     /// A `superChatEvents.list` item (#257).

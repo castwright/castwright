@@ -2643,8 +2643,8 @@ struct YouTubeLive {
 
 /// Start reading YouTube live chat events for `broadcast` (#219), replacing any reader from an
 /// earlier go-live. It runs on its own thread: a failure there costs the events, not the
-/// stream. `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets the shortest reopen gap (20 s; 10 s at
-/// the least).
+/// stream. It reopens as soon as YouTube closes each open, paced by the quota ledger;
+/// `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets a floor between opens, to save quota (#539).
 #[cfg(media)]
 fn start_youtube_chat(
     broadcast: &str,
