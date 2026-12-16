@@ -106,7 +106,12 @@ fn log_malloc_tuning() {
     // 0 = not trimming.
     let trim_s = t.trim_every.map_or(0, |d| d.as_secs());
     match (t.arena_max, t.arena_note) {
-        (Some(n), _) if *capped => info!(arena_max = n, trim_s, "malloc: arenas capped"),
+        (Some(n), _) if *capped => info!(
+            arena_max = n,
+            trim_s,
+            trim_above_mib = t.trim_above_mib,
+            "malloc: arenas capped"
+        ),
         (Some(n), _) => warn!(
             arena_max = n,
             ?trim_s,

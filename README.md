@@ -155,10 +155,11 @@ CASTWRIGHT_PLATFORMS=off CASTWRIGHT_BIND=127.0.0.1:4466 CASTWRIGHT_OBS_BIND=off 
 
 ### Memory on Linux
 
-glibc's malloc keeps freed memory in per-thread arenas and doesn't hand it back. Live, that showed up as resident memory climbing ~5 MiB a minute while the heap in use stayed flat (castwright/castwright#518). So on Linux with glibc the engine caps itself at 2 arenas at startup and calls `malloc_trim` once a minute. `stats.get` → `engine` shows the effect: `heap_free_mib` should stay flat.
+glibc's malloc keeps freed memory in per-thread arenas and doesn't hand it back. Live, that showed up as resident memory climbing ~5 MiB a minute while the heap in use stayed flat (castwright/castwright#518). So on Linux with glibc the engine caps itself at 2 arenas at startup, checks the heap once a minute, and calls `malloc_trim` when it holds 32 MiB or more free. `stats.get` → `engine` shows the effect: `heap_free_mib` should stay flat.
 
 - `CASTWRIGHT_MALLOC_ARENA_MAX=<n>` sets the cap; `0` leaves glibc's default. A `MALLOC_ARENA_MAX` (or `GLIBC_TUNABLES=glibc.malloc.arena_max=…`) you set yourself wins.
-- `CASTWRIGHT_MALLOC_TRIM_S=<seconds>` sets how often it trims; `0` turns trimming off.
+- `CASTWRIGHT_MALLOC_TRIM_S=<seconds>` sets how often it checks; `0` turns trimming off.
+- `CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB=<MiB>` sets the threshold; `0` trims every check. A trim holds the allocator's locks for a few milliseconds, which is why it doesn't run every time.
 
 macOS and Windows use their own allocators, and neither setting does anything there.
 

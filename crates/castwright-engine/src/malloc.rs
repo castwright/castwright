@@ -6,10 +6,13 @@
 //! settings stop that, both on Linux with glibc only:
 //! - **an arena cap** (`mallopt(M_ARENA_MAX)`), set before any thread starts — the same as
 //!   `MALLOC_ARENA_MAX`, built in;
-//! - **a periodic `malloc_trim(0)`**, which hands free pages back to the OS.
+//! - **a `malloc_trim(0)`** when the heap holds more than a threshold free, checked on a
+//!   timer. It hands free pages back to the OS, but holds each arena's lock while it does:
+//!   1–22 ms on the bench (#530), so it only runs when there's something worth handing back.
 //!
-//! `CASTWRIGHT_MALLOC_ARENA_MAX` and `CASTWRIGHT_MALLOC_TRIM_S` override the defaults; `0`
-//! turns either off. A `MALLOC_ARENA_MAX` (or a `glibc.malloc.arena_max` tunable) already in
+//! `CASTWRIGHT_MALLOC_ARENA_MAX`, `CASTWRIGHT_MALLOC_TRIM_S` and
+//! `CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB` override the defaults. `0` turns the cap or the trim
+//! off, or (for the threshold) trims every round. A `MALLOC_ARENA_MAX` (or a `glibc.malloc.arena_max` tunable) already in
 //! the environment wins over the cap, since glibc read it first. Elsewhere this does nothing:
 //! macOS and Windows haven't shown the growth.
 
@@ -24,14 +27,20 @@ use std::time::Duration;
 pub const DEFAULT_ARENA_MAX: u32 = 2;
 /// How often to trim unless `CASTWRIGHT_MALLOC_TRIM_S` says otherwise.
 pub const DEFAULT_TRIM_EVERY: Duration = Duration::from_secs(60);
+/// Trim only when the heap holds at least this much free, unless
+/// `CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB` says otherwise. With 2 arenas the bench sat at ~25–29 MiB
+/// free live, so this leaves a steady engine alone and catches growth within a round or two.
+pub const DEFAULT_TRIM_ABOVE_MIB: u64 = 32;
 
 /// What to do about the allocator, from the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tuning {
     /// The arena cap to set, or `None` to leave glibc's (8 × cores, or the user's own).
     pub arena_max: Option<u32>,
-    /// How often to trim, or `None` for never.
+    /// How often to check whether to trim, or `None` for never.
     pub trim_every: Option<Duration>,
+    /// Trim only with at least this many MiB free; 0 trims every round.
+    pub trim_above_mib: u64,
     /// Why the cap was left alone, for the log.
     pub arena_note: Option<&'static str>,
 }
@@ -65,6 +74,8 @@ impl Tuning {
         Tuning {
             arena_max,
             trim_every,
+            trim_above_mib: num("CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB")
+                .unwrap_or(DEFAULT_TRIM_ABOVE_MIB),
             arena_note,
         }
     }
@@ -113,6 +124,26 @@ pub fn trim() -> bool {
     false
 }
 
+/// What the heap holds free right now (glibc's `fordblks`, as `heap_free_mib` reports it).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn heap_free_bytes() -> Option<usize> {
+    // SAFETY: mallinfo2 takes nothing and only reads the allocator's counters.
+    Some(unsafe { libc::mallinfo2() }.fordblks)
+}
+
+/// Not known off glibc.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn heap_free_bytes() -> Option<usize> {
+    None
+}
+
+/// Whether a round should trim: with `free` at or above `above` bytes, or when the free
+/// amount isn't known.
+pub fn should_trim(free: Option<usize>, above: usize) -> bool {
+    free.is_none_or(|f| f >= above)
+}
+
 /// Whether this build can cap arenas and trim: Linux with glibc.
 pub const SUPPORTED: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
@@ -121,44 +152,60 @@ pub fn start_trimmer(t: &Tuning) -> Option<Trimmer> {
     if !SUPPORTED {
         return None;
     }
-    Trimmer::start(t.trim_every?).ok()
+    let above = usize::try_from(t.trim_above_mib << 20).unwrap_or(usize::MAX);
+    Trimmer::start(t.trim_every?, above).ok()
 }
 
-/// A background thread that calls [`trim`] every interval until stopped or dropped.
+/// A background thread that checks the heap every interval and calls [`trim`] when it holds
+/// enough free, until stopped or dropped.
 pub struct Trimmer {
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     rounds: Arc<AtomicU64>,
+    trims: Arc<AtomicU64>,
 }
 
 impl Trimmer {
-    /// Starts trimming every `every`.
-    pub fn start(every: Duration) -> std::io::Result<Self> {
+    /// Starts checking every `every`, trimming when at least `above` bytes are free.
+    pub fn start(every: Duration, above: usize) -> std::io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         let rounds = Arc::new(AtomicU64::new(0));
-        let count = rounds.clone();
+        let trims = Arc::new(AtomicU64::new(0));
+        let (count, trimmed) = (rounds.clone(), trims.clone());
         let thread = std::thread::Builder::new()
             .name("malloc-trim".into())
             .spawn(move || {
                 // Ends on a stop or when the Trimmer is dropped (the sender goes away).
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let free = heap_free_bytes();
+                    if !should_trim(free, above) {
+                        continue;
+                    }
                     let started = std::time::Instant::now();
                     let released = trim();
                     let us = started.elapsed().as_micros() as u64;
-                    tracing::debug!(released, us, "malloc_trim");
-                    count.fetch_add(1, Ordering::Relaxed);
+                    let free_mib = free.map(|f| f >> 20);
+                    tracing::debug!(?free_mib, released, us, "malloc_trim");
+                    trimmed.fetch_add(1, Ordering::Relaxed);
                 }
             })?;
         Ok(Trimmer {
             stop: Some(stop),
             thread: Some(thread),
             rounds,
+            trims,
         })
     }
 
-    /// How many times it has trimmed.
+    /// How many times it has checked the heap.
     pub fn rounds(&self) -> u64 {
         self.rounds.load(Ordering::Relaxed)
+    }
+
+    /// How many of those rounds trimmed.
+    pub fn trims(&self) -> u64 {
+        self.trims.load(Ordering::Relaxed)
     }
 
     /// Stops the thread and waits for it.
@@ -199,6 +246,7 @@ mod tests {
         let t = tuning(&[]);
         assert_eq!(t.arena_max, Some(2));
         assert_eq!(t.trim_every, Some(Duration::from_secs(60)));
+        assert_eq!(t.trim_above_mib, 32);
         assert_eq!(t.arena_note, None);
     }
 
@@ -207,9 +255,11 @@ mod tests {
         let t = tuning(&[
             ("CASTWRIGHT_MALLOC_ARENA_MAX", "4"),
             ("CASTWRIGHT_MALLOC_TRIM_S", "30"),
+            ("CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB", "0"),
         ]);
         assert_eq!(t.arena_max, Some(4));
         assert_eq!(t.trim_every, Some(Duration::from_secs(30)));
+        assert_eq!(t.trim_above_mib, 0);
 
         let off = tuning(&[
             ("CASTWRIGHT_MALLOC_ARENA_MAX", "0"),
@@ -225,7 +275,9 @@ mod tests {
         let t = tuning(&[
             ("CASTWRIGHT_MALLOC_ARENA_MAX", "two"),
             ("CASTWRIGHT_MALLOC_TRIM_S", "-5"),
+            ("CASTWRIGHT_MALLOC_TRIM_ABOVE_MIB", "lots"),
         ]);
+        assert_eq!(t.trim_above_mib, DEFAULT_TRIM_ABOVE_MIB);
         assert_eq!(t.arena_max, Some(DEFAULT_ARENA_MAX));
         assert_eq!(t.trim_every, Some(DEFAULT_TRIM_EVERY));
     }
@@ -251,10 +303,20 @@ mod tests {
     }
 
     #[test]
+    fn trims_only_above_the_threshold() {
+        assert!(!should_trim(Some(10 << 20), 32 << 20));
+        assert!(should_trim(Some(32 << 20), 32 << 20));
+        assert!(should_trim(Some(400 << 20), 32 << 20));
+        // Threshold 0: every round. Unknown free (off glibc): trim, which does nothing there.
+        assert!(should_trim(Some(0), 0));
+        assert!(should_trim(None, 32 << 20));
+    }
+
+    #[test]
     fn trimmer_starts_trims_and_stops() {
-        let t = Trimmer::start(Duration::from_millis(5)).unwrap();
+        let t = Trimmer::start(Duration::from_millis(5), 0).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while t.rounds() < 3 {
+        while t.trims() < 3 {
             assert!(Instant::now() < deadline, "trimmer never ran");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -271,16 +333,32 @@ mod tests {
 
     #[test]
     fn dropping_the_trimmer_stops_it() {
-        let t = Trimmer::start(Duration::from_secs(3600)).unwrap();
+        let t = Trimmer::start(Duration::from_secs(3600), 0).unwrap();
         let started = Instant::now();
         drop(t);
         // The thread wakes on the drop, not at the end of the hour.
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[test]
+    fn trimmer_skips_rounds_below_the_threshold() {
+        // Nothing holds anywhere near usize::MAX free, so on glibc no round trims.
+        let t = Trimmer::start(Duration::from_millis(5), usize::MAX).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while t.rounds() < 3 {
+            assert!(Instant::now() < deadline, "trimmer never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if SUPPORTED {
+            assert_eq!(t.trims(), 0);
+        }
+        t.stop();
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
-    fn glibc_takes_the_cap() {
+    fn glibc_takes_the_cap_and_reports_free() {
         assert!(set_arena_max(DEFAULT_ARENA_MAX));
+        assert!(heap_free_bytes().is_some());
     }
 }
