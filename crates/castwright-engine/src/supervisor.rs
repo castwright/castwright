@@ -41,10 +41,15 @@ pub enum UnitState {
 }
 
 /// Restart policy: 1 s, 2 s, 4 s, 8 s … capped, reset after a unit stays live long enough.
+/// A patient unit ([`Supervisor::add_patient`]) that keeps failing the same way keeps
+/// doubling past `max`, up to `same_failure_max` (castwright#500).
 #[derive(Debug, Clone)]
 pub struct Backoff {
     pub initial: Duration,
     pub max: Duration,
+    /// The cap for a patient unit that fails with the same reason again and again — a mic
+    /// receiver with its transmitter off. A different reason drops back to `max`.
+    pub same_failure_max: Duration,
     /// A unit that stays live this long gets its backoff reset.
     pub stable_after: Duration,
     /// A unit that's been stalled this long gets restarted.
@@ -60,6 +65,7 @@ impl Default for Backoff {
         Self {
             initial: Duration::from_secs(1),
             max: Duration::from_secs(8),
+            same_failure_max: Duration::from_secs(120),
             stable_after: Duration::from_secs(30),
             restart_stalled_after: Duration::from_secs(5),
             give_up: None,
@@ -103,6 +109,10 @@ struct Slot {
     restarts_at_down: u32,
     /// Down and back transitions not yet collected by [`Supervisor::take_transitions`].
     transitions: Vec<Transition>,
+    /// Backs off up to [`Backoff::same_failure_max`] when it keeps failing the same way.
+    patient: bool,
+    /// Why it last failed, to tell a repeat from a new failure. Cleared once it's stable.
+    last_failure: Option<String>,
 }
 
 /// A unit going down or coming back (castwright/castwright#436). The supervisor logs each one;
@@ -268,7 +278,18 @@ impl Supervisor {
 
     /// Add a unit and start it now. A unit that fails to start goes straight into backoff.
     pub fn add(&mut self, id: impl Into<String>, unit: Box<dyn Unit>, now: Instant) {
-        let id: String = id.into();
+        self.add_unit(id.into(), unit, false, now);
+    }
+
+    /// [`Supervisor::add`], for a unit that may stay down a long time for the same reason —
+    /// an audio input whose device is gone. Its first retries are as quick as any unit's;
+    /// past [`Backoff::max`], a repeat of the same failure keeps doubling the wait up to
+    /// [`Backoff::same_failure_max`] (castwright#500).
+    pub fn add_patient(&mut self, id: impl Into<String>, unit: Box<dyn Unit>, now: Instant) {
+        self.add_unit(id.into(), unit, true, now);
+    }
+
+    fn add_unit(&mut self, id: String, unit: Box<dyn Unit>, patient: bool, now: Instant) {
         let mut slot = Slot {
             id: id.clone(),
             unit: Some(unit),
@@ -281,6 +302,8 @@ impl Supervisor {
             downs: Default::default(),
             restarts_at_down: 0,
             transitions: Vec::new(),
+            patient,
+            last_failure: None,
         };
         begin(
             &mut slot,
@@ -337,6 +360,7 @@ impl Supervisor {
         }
         slot.downs.clear();
         slot.backoff = self.policy.initial;
+        slot.last_failure = None;
         slot.restarts += 1;
         let policy = self.policy.clone();
         begin(slot, &policy, now, Op::Start { restarting: true }, None);
@@ -408,6 +432,7 @@ impl Supervisor {
                             let since = *live_since.get_or_insert(now);
                             if now.duration_since(since) >= policy.stable_after {
                                 slot.backoff = policy.initial;
+                                slot.last_failure = None;
                             }
                         }
                         UnitHealth::Stalled => {
@@ -558,11 +583,30 @@ fn wait(slot: &mut Slot, policy: &Backoff, now: Instant, reason: String) {
             return;
         }
     }
+    // A patient unit failing the same way again may wait longer than `max`; anything else
+    // (or a new reason) stays within it.
+    let repeat = slot.patient && slot.last_failure.as_deref() == Some(reason.as_str());
+    let cap = if repeat {
+        policy.same_failure_max.max(policy.max)
+    } else {
+        policy.max
+    };
+    slot.backoff = slot.backoff.min(cap);
+    if repeat && slot.backoff > policy.max {
+        tracing::info!(
+            unit = %slot.id,
+            retry_in_ms = slot.backoff.as_millis() as u64,
+            "{} still down the same way; next try in {}",
+            slot.id,
+            human(slot.backoff)
+        );
+    }
     slot.phase = Phase::Waiting {
         until: now + slot.backoff,
-        reason,
+        reason: reason.clone(),
     };
-    slot.backoff = (slot.backoff * 2).min(policy.max);
+    slot.backoff = (slot.backoff * 2).min(cap);
+    slot.last_failure = Some(reason);
 }
 
 #[cfg(test)]
@@ -577,6 +621,8 @@ mod tests {
     struct FakeState {
         health: Option<UnitHealth>,
         fail_start: bool,
+        /// What a failed start says; "can't open device" when unset.
+        fail_reason: Option<String>,
         starts: u32,
         stops: u32,
         /// How long start and stop block.
@@ -588,6 +634,11 @@ mod tests {
         }
         fn fail_start(&self, yes: bool) {
             self.0.lock().unwrap().fail_start = yes;
+        }
+        fn fail_with(&self, reason: &str) {
+            let mut s = self.0.lock().unwrap();
+            s.fail_start = true;
+            s.fail_reason = Some(reason.into());
         }
         fn starts(&self) -> u32 {
             self.0.lock().unwrap().starts
@@ -609,7 +660,10 @@ mod tests {
             let mut s = self.0.lock().unwrap();
             s.starts += 1;
             if s.fail_start {
-                Err("can't open device".into())
+                Err(s
+                    .fail_reason
+                    .clone()
+                    .unwrap_or_else(|| "can't open device".into()))
             } else {
                 Ok(())
             }
@@ -718,6 +772,108 @@ mod tests {
             sup.tick(now);
         }
         assert_eq!(waits, vec![1000, 2000, 4000, 8000, 8000, 8000]);
+    }
+
+    /// Wait out each retry `n` times, noting how long the unit was told to wait.
+    fn waits(sup: &mut Supervisor, id: &str, now: &mut Instant, n: usize) -> Vec<u64> {
+        let mut out = vec![];
+        for _ in 0..n {
+            if let UnitState::Offline { retry_in_ms, .. } = state(sup, id, *now) {
+                out.push(retry_in_ms / 1000);
+                *now += Duration::from_millis(retry_in_ms);
+            }
+            sup.tick(*now);
+        }
+        out
+    }
+
+    #[test]
+    fn a_patient_unit_failing_the_same_way_backs_off_to_two_minutes() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.fail_with("the DJI receiver is plugged in but has no audio input");
+        sup.add_patient("mic", Box::new(u.clone()), t0);
+        let mut now = t0;
+        // Quick at first, like any unit, then longer while it keeps failing the same way.
+        assert_eq!(
+            waits(&mut sup, "mic", &mut now, 10),
+            vec![1, 2, 4, 8, 16, 32, 64, 120, 120, 120]
+        );
+        // Still reported as down and retrying, with why.
+        match state(&sup, "mic", now) {
+            UnitState::Offline {
+                reason,
+                retry_in_ms,
+            } => {
+                assert!(reason.contains("no audio input"), "{reason}");
+                assert_eq!(retry_in_ms, 120_000);
+            }
+            s => panic!("not offline: {s:?}"),
+        }
+        // Two hours like this is a handful of tries, not ~960 (castwright#500).
+        let mut tries = 10;
+        let end = t0 + secs(2 * 3600);
+        while now < end {
+            tries += 1;
+            waits(&mut sup, "mic", &mut now, 1);
+        }
+        assert!(tries < 75, "{tries} tries in two hours");
+    }
+
+    #[test]
+    fn a_patient_unit_comes_back_within_two_minutes_and_starts_over() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.fail_with("lost its transmitter");
+        sup.add_patient("mic", Box::new(u.clone()), t0);
+        let mut now = t0;
+        waits(&mut sup, "mic", &mut now, 9);
+        // The transmitter's back: the next try, at most 2 min away, gets it.
+        u.fail_start(false);
+        let back = now;
+        waits(&mut sup, "mic", &mut now, 1);
+        assert!(now - back <= secs(120));
+        u.set(UnitHealth::Live { fps: None });
+        sup.tick(now);
+        assert!(matches!(state(&sup, "mic", now), UnitState::Live { .. }));
+        // Stable for 30 s: the next failure is quick again.
+        now += secs(30);
+        sup.tick(now);
+        u.set(UnitHealth::Failed("lost its transmitter".into()));
+        sup.tick(now);
+        assert_eq!(waits(&mut sup, "mic", &mut now, 1), vec![1]);
+    }
+
+    #[test]
+    fn a_patient_unit_failing_different_ways_stays_within_max() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.fail_with("error 0");
+        sup.add_patient("mic", Box::new(u.clone()), t0);
+        let mut now = t0;
+        let mut seen = vec![];
+        for i in 1..9 {
+            u.fail_with(&format!("error {}", i % 2));
+            seen.extend(waits(&mut sup, "mic", &mut now, 1));
+        }
+        assert!(seen.iter().all(|w| *w <= 8), "{seen:?}");
+    }
+
+    #[test]
+    fn a_unit_that_isnt_patient_stays_within_max_failing_the_same_way() {
+        let t0 = Instant::now();
+        let mut sup = Supervisor::new(Backoff::default());
+        let u = Fake::default();
+        u.fail_with("connection refused");
+        sup.add("twitch", Box::new(u.clone()), t0);
+        let mut now = t0;
+        assert_eq!(
+            waits(&mut sup, "twitch", &mut now, 8),
+            vec![1, 2, 4, 8, 8, 8, 8, 8]
+        );
     }
 
     #[test]
