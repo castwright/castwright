@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.77](https://github.com/castwright/castwright/compare/v0.1.76...v0.1.77) (2026-12-16)
+
+
+### Bug Fixes
+
+* **engine:** set-stream-key says its secret can be an RTSP camera's credentials_ref too ([cb27b10](https://github.com/castwright/castwright/commit/cb27b1025a2651018c60dd73a153a7d38bce898d))
+
 ## [0.1.76](https://github.com/castwright/castwright/compare/v0.1.75...v0.1.76) (2026-12-16)
 
 
