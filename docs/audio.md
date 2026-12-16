@@ -79,4 +79,7 @@ mic = [
 
 **The mic never goes silent because of a filter.** One that can't be built is left out,
 logged, and named in the strip's `filters_dropped`, and the rest of the chain runs. RNNoise
-comes from gst-plugins-rs, which Ubuntu doesn't package, so the engine `.deb` carries it.
+comes from gst-plugins-rs, which Ubuntu doesn't package, so the engine `.deb` carries it
+(`libgstrsaudiofx.so`, in `/usr/lib/castwright/gstreamer-1.0`). An engine built from source
+doesn't have it: install gst-plugins-rs's `audiofx` plugin yourself, or `noise-suppression`
+shows up in `filters_dropped` as not installed.
