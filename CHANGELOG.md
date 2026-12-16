@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.66](https://github.com/castwright/castwright/compare/v0.1.65...v0.1.66) (2026-12-16)
+
+
+### Features
+
+* **youtube:** set a created broadcast's latency, ultra-low by default ([5a154ea](https://github.com/castwright/castwright/commit/5a154eac80768c5ba78d7641f1423e06cae577f1))
+* **youtube:** set a created broadcast's latency, ultra-low by default ([bdf8788](https://github.com/castwright/castwright/commit/bdf8788afba49d0162700d9fc0ba3b263847914b))
+
 ## [0.1.65](https://github.com/castwright/castwright/compare/v0.1.64...v0.1.65) (2026-12-16)
 
 
