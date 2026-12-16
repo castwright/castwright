@@ -85,6 +85,7 @@ fn expired(e: &str) -> bool {
     e.contains("401")
         || e.contains("nvalid OAuth token")
         || e.contains("Invalid Credentials")
+        || e.contains("invalid authentication credentials")
         || e.contains("authError")
 }
 

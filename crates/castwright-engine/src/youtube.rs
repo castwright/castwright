@@ -134,7 +134,8 @@ pub struct Template {
 
 pub struct Api {
     agent: ureq::Agent,
-    token: String,
+    /// The access token, renewed before it lapses and after a refusal (#528).
+    auth: Auth,
     /// What the token was granted, from the refresh's answer (empty when it didn't say).
     scopes: Vec<String>,
     /// Where the Data API answers; tests point it at a local server.
@@ -154,11 +155,18 @@ impl Api {
     /// Sign in with `creds` against `endpoints`.
     pub fn connect_with(endpoints: &Endpoints, creds: &Credentials) -> Result<Self, String> {
         let agent = agent();
-        let (token, scopes) = refresh(&agent, &endpoints.token, creds)?;
+        let fresh = refresh(&agent, &endpoints.token, creds)?;
+        let renew_at = Some(fresh.renew_at());
         Ok(Self {
             agent,
-            token,
-            scopes,
+            auth: Auth {
+                renew: Some((endpoints.token.clone(), creds.clone())),
+                now: std::sync::Mutex::new(Token {
+                    access: fresh.access,
+                    renew_at,
+                }),
+            },
+            scopes: fresh.scopes,
             base: endpoints.api.clone(),
             stream_base: endpoints.stream.clone(),
             ledger: crate::youtube_chat::shared_ledger(),
@@ -171,7 +179,7 @@ impl Api {
     }
 
     /// An API at `base` (both hosts) with an access token already in hand, counting into
-    /// `ledger`. For tests against a local stand-in.
+    /// `ledger`. It never renews the token. For tests against a local stand-in.
     pub fn at(
         base: &str,
         token: &str,
@@ -179,7 +187,13 @@ impl Api {
     ) -> Self {
         Self {
             agent: agent(),
-            token: token.into(),
+            auth: Auth {
+                renew: None,
+                now: std::sync::Mutex::new(Token {
+                    access: token.into(),
+                    renew_at: None,
+                }),
+            },
             scopes: Vec::new(),
             base: base.into(),
             stream_base: base.into(),
@@ -191,6 +205,62 @@ impl Api {
     fn charge(&self, method: &str, path: &str) {
         if let Some(l) = &self.ledger {
             l.charge(crate::youtube_chat::cost(method, path));
+        }
+    }
+
+    /// The access token to send now, renewed first when it's near its end. Callers wait while
+    /// one of them renews, so a lapse costs one refresh however many threads share the `Api`.
+    fn access(&self) -> String {
+        let mut t = self.auth.now.lock().unwrap_or_else(|e| e.into_inner());
+        if t.renew_at.is_some_and(|at| std::time::Instant::now() >= at) {
+            self.renew(&mut t, "near its end");
+        }
+        t.access.clone()
+    }
+
+    /// Get a new access token into `t`. A failed renewal keeps the old token (it may still
+    /// have a few minutes) and tries again on a call after [`RENEW_RETRY`].
+    fn renew(&self, t: &mut Token, why: &str) -> bool {
+        let Some((url, creds)) = &self.auth.renew else {
+            return false;
+        };
+        // Signing in again isn't a Data API call: nothing is charged.
+        match refresh(&self.agent, url, creds) {
+            Ok(fresh) => {
+                t.renew_at = Some(fresh.renew_at());
+                t.access = fresh.access;
+                tracing::debug!(why, "youtube: access token renewed");
+                true
+            }
+            Err(e) => {
+                t.renew_at = Some(std::time::Instant::now() + RENEW_RETRY);
+                tracing::warn!("youtube: couldn't renew the access token: {e}");
+                false
+            }
+        }
+    }
+
+    /// `call` with the access token; if YouTube refuses it (401), renew the token once and
+    /// call once more. A token another caller already replaced isn't renewed again.
+    fn send(
+        &self,
+        call: impl Fn(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let used = self.access();
+        let resp = call(&format!("Bearer {used}"))?;
+        if resp.status().as_u16() != 401 {
+            return Ok(resp);
+        }
+        let retry = {
+            let mut t = self.auth.now.lock().unwrap_or_else(|e| e.into_inner());
+            (t.access != used || self.renew(&mut t, "refused")).then(|| t.access.clone())
+        };
+        match retry {
+            Some(access) => {
+                drop(resp);
+                call(&format!("Bearer {access}"))
+            }
+            None => Ok(resp),
         }
     }
 
@@ -217,17 +287,20 @@ impl Api {
         use crate::youtube_chat::{OpenError, Splitter};
         use std::io::Read;
         self.charge("GET", "liveChat/messages/stream");
-        let mut req = stream_agent()
-            .get(&format!("{}/liveChat/messages/stream", self.stream_base))
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .query("liveChatId", chat)
-            .query("part", "snippet")
-            .query("part", "authorDetails");
-        if let Some(p) = page {
-            req = req.query("pageToken", p);
-        }
-        let mut resp = req
-            .call()
+        let agent = stream_agent();
+        let mut resp = self
+            .send(|auth| {
+                let mut req = agent
+                    .get(&format!("{}/liveChat/messages/stream", self.stream_base))
+                    .header("Authorization", auth)
+                    .query("liveChatId", chat)
+                    .query("part", "snippet")
+                    .query("part", "authorDetails");
+                if let Some(p) = page {
+                    req = req.query("pageToken", p);
+                }
+                req.call()
+            })
             .map_err(|e| OpenError::Other(format!("YouTube live chat: {e}")))?;
         let status = resp.status().as_u16();
         let mut reader = resp.body_mut().as_reader();
@@ -349,15 +422,17 @@ impl Api {
     ) -> Result<Value, crate::youtube_chat::OpenError> {
         use crate::youtube_chat::OpenError;
         self.charge("GET", path);
-        let mut req = self
-            .agent
-            .get(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        let mut resp = req
-            .call()
+        let mut resp = self
+            .send(|auth| {
+                let mut req = self
+                    .agent
+                    .get(&format!("{}/{path}", self.base))
+                    .header("Authorization", auth);
+                for (k, v) in query {
+                    req = req.query(*k, *v);
+                }
+                req.call()
+            })
             .map_err(|e| OpenError::Other(format!("YouTube {path}: {e}")))?;
         let status = resp.status().as_u16();
         let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
@@ -374,14 +449,17 @@ impl Api {
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         self.charge("GET", path);
-        let mut req = self
-            .agent
-            .get(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        read(req.call(), path)
+        let r = self.send(|auth| {
+            let mut req = self
+                .agent
+                .get(&format!("{}/{path}", self.base))
+                .header("Authorization", auth);
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            req.call()
+        });
+        read(r, path)
     }
 
     fn post(
@@ -391,30 +469,35 @@ impl Api {
         body: Option<Value>,
     ) -> Result<Value, String> {
         self.charge("POST", path);
-        let mut req = self
-            .agent
-            .post(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        let r = match body {
-            Some(b) => req.send_json(b),
-            None => req.header("Content-Length", "0").send_empty(),
-        };
+        let r = self.send(|auth| {
+            let mut req = self
+                .agent
+                .post(&format!("{}/{path}", self.base))
+                .header("Authorization", auth);
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            match &body {
+                Some(b) => req.send_json(b),
+                None => req.header("Content-Length", "0").send_empty(),
+            }
+        });
         read(r, path)
     }
 
     fn put(&self, path: &str, query: &[(&str, &str)], body: Value) -> Result<Value, String> {
         self.charge("PUT", path);
-        let mut req = self
-            .agent
-            .put(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (k, v) in query {
-            req = req.query(*k, *v);
-        }
-        read(req.send_json(body), path)
+        let r = self.send(|auth| {
+            let mut req = self
+                .agent
+                .put(&format!("{}/{path}", self.base))
+                .header("Authorization", auth);
+            for (k, v) in query {
+                req = req.query(*k, *v);
+            }
+            req.send_json(&body)
+        });
+        read(r, path)
     }
 
     /// Turn a broadcast's auto-stop off, so only a real end completes it: with it on, YouTube
@@ -687,15 +770,16 @@ impl Api {
     pub fn transition(&self, id: &str, to: &str) -> Result<(), Refusal> {
         let path = "liveBroadcasts/transition";
         self.charge("POST", path);
-        let r = self
-            .agent
-            .post(&format!("{}/{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .query("broadcastStatus", to)
-            .query("id", id)
-            .query("part", "status")
-            .header("Content-Length", "0")
-            .send_empty();
+        let r = self.send(|auth| {
+            self.agent
+                .post(&format!("{}/{path}", self.base))
+                .header("Authorization", auth)
+                .query("broadcastStatus", to)
+                .query("id", id)
+                .query("part", "status")
+                .header("Content-Length", "0")
+                .send_empty()
+        });
         let mut resp = r.map_err(|e| Refusal {
             reason: "network".into(),
             message: format!("YouTube {path}: {e}"),
@@ -1102,12 +1186,39 @@ fn api_error(body: &Value, status: u16) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
-/// A fresh access token for `c`, and the scopes Google says it carries.
-fn refresh(
-    agent: &ureq::Agent,
-    token_url: &str,
-    c: &Credentials,
-) -> Result<(String, Vec<String>), String> {
+/// How long an access token lasts when Google doesn't say (it always has: ~3599 s).
+const TOKEN_LIFE: Duration = Duration::from_secs(3600);
+/// After a failed renewal, how long the old token is used before trying again.
+const RENEW_RETRY: Duration = Duration::from_secs(30);
+
+/// How to sign in again, and the token in hand (#528).
+struct Auth {
+    /// The token endpoint and the sign-in; `None` for a token that's never renewed.
+    renew: Option<(String, Credentials)>,
+    now: std::sync::Mutex<Token>,
+}
+
+struct Token {
+    access: String,
+    /// When to get a new one: 80% into its life, so a slow renewal still beats the lapse.
+    renew_at: Option<std::time::Instant>,
+}
+
+/// A refresh's answer.
+struct Fresh {
+    access: String,
+    scopes: Vec<String>,
+    life: Duration,
+}
+
+impl Fresh {
+    fn renew_at(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.life.mul_f64(0.8)
+    }
+}
+
+/// A fresh access token for `c`, how long it lasts and the scopes Google says it carries.
+fn refresh(agent: &ureq::Agent, token_url: &str, c: &Credentials) -> Result<Fresh, String> {
     let r = agent.post(token_url).send_form([
         ("client_id", c.client_id.as_str()),
         ("client_secret", c.client_secret.as_str()),
@@ -1126,7 +1237,14 @@ fn refresh(
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    Ok((token, scopes))
+    let life = body["expires_in"]
+        .as_u64()
+        .map_or(TOKEN_LIFE, Duration::from_secs);
+    Ok(Fresh {
+        access: token,
+        scopes,
+        life,
+    })
 }
 
 /// Whether a YouTube sign-in is stored (reads the keyring).
