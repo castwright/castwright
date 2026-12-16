@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.81](https://github.com/castwright/castwright/compare/v0.1.80...v0.1.81) (2026-12-16)
+
+
+### Bug Fixes
+
+* **engine:** count a relay redelivery as a repeat, not a new tip ([4e5f292](https://github.com/castwright/castwright/commit/4e5f29229a989b237b853a951a4e82a2f931de40))
+
 ## [0.1.80](https://github.com/castwright/castwright/compare/v0.1.79...v0.1.80) (2026-12-16)
 
 
