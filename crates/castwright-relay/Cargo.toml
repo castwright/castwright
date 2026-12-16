@@ -1,6 +1,6 @@
 [package]
 name = "castwright-relay"
-description = "A small public webhook relay: Ko-fi, Buy Me a Coffee and Patreon in, the engine connects out for them."
+description = "A small public webhook relay: Ko-fi, Buy Me a Coffee and Patreon in, the engine connects out for them; also serves the treat menu."
 # Versioned on its own by release-please (component castwright-relay, tags castwright-relay-vX.Y.Z).
 version = "0.1.27"
 edition.workspace = true
@@ -17,6 +17,7 @@ axum = { workspace = true, features = ["ws", "form"] }
 tokio = { workspace = true, features = ["sync", "time", "signal", "net", "rt-multi-thread", "macros"] }
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
 hmac = "0.12"
 md-5 = "0.10"
 sha2 = "0.10"
