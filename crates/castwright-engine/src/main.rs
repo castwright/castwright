@@ -1213,8 +1213,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(router) = obs_websocket(&api).await {
         tokio::spawn(router);
     }
-    if let Some(cfg) = config.auto_switch.clone() {
-        start_auto_switch(cfg, &api);
+    if config.auto_switch.is_some() || castwright_core::switch_rules::any_rules(&config) {
+        start_auto_switch(&config, &api);
     }
     // Mevos' status over mDNS, then every camera's controls (#439, #444).
     castwright_engine::camera_controls::start_mevo();
@@ -1768,71 +1768,87 @@ async fn follow_program(
     }
 }
 
-/// Auto switching (#415): the arm watcher on a thread of its own, and on Linux the KWin focus
-/// script's D-Bus calls.
+/// Auto switching (#415, #569): switch rules on a clock of their own (`after`,
+/// `source-lost`), the arm watcher on a thread when there's an `[auto_switch]` detector, and
+/// on Linux the KWin focus script's D-Bus calls.
 #[cfg(media)]
-fn start_auto_switch(
-    cfg: castwright_core::auto_switch::AutoSwitchConfig,
-    api: &castwright_api::Api,
-) {
+fn start_auto_switch(config: &castwright_core::Config, api: &castwright_api::Api) {
     use castwright_engine::auto_switch::{Refs, Switcher};
+    let detector = config.auto_switch.clone();
     let Some(dir) = Refs::default_dir() else {
         warn!("auto switch: no state folder for its references; off");
         return;
     };
     let stage = Arc::new(EngineStage {
-        source: cfg.source.to_string(),
+        source: detector.as_ref().map(|d| d.source.to_string()),
         api: api.clone(),
+        started_with: Arc::new(config.clone()),
     });
-    let interval = Duration::from_millis(u64::from(cfg.interval_ms));
-    let switcher = Arc::new(Switcher::new(cfg, Refs::new(dir.clone()), stage));
+    let switcher = Arc::new(Switcher::new(detector, Refs::new(dir.clone()), stage));
     api.set_auto_switch(switcher.clone());
-    let c = switcher.config();
-    info!(
-        source = %c.source, scope = %c.scope_scene, overhead = %c.overhead_scene,
-        refs = %dir.display(), "auto switch: watching the arm"
-    );
-    if !switcher.calibrated() {
+    if let Some(d) = switcher.detector() {
         info!(
-            "auto switch: not calibrated yet (need `in` and `parked` references that differ): `castwright-engine auto-switch calibrate in|parked`"
+            source = %d.source, refs = %dir.display(), "auto switch: watching the arm"
         );
+        if !switcher.calibrated() {
+            info!(
+                "auto switch: not calibrated yet (need `in` and `parked` references that differ): `castwright-engine auto-switch calibrate in|parked`"
+            );
+        }
+        let interval = Duration::from_millis(u64::from(d.interval_ms));
+        let watcher = switcher.clone();
+        let spawned = std::thread::Builder::new()
+            .name("auto-switch".into())
+            .spawn(move || {
+                loop {
+                    watcher.tick();
+                    std::thread::sleep(interval);
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("auto switch: the arm watcher didn't start: {e}");
+        }
     }
-    let watcher = switcher.clone();
+    let clock = switcher.clone();
     let spawned = std::thread::Builder::new()
-        .name("auto-switch".into())
+        .name("switch-rules".into())
         .spawn(move || {
             loop {
-                watcher.tick();
-                std::thread::sleep(interval);
+                clock.poll(std::time::Instant::now());
+                std::thread::sleep(Duration::from_millis(500));
             }
         });
     if let Err(e) = spawned {
-        warn!("auto switch: the arm watcher didn't start: {e}");
+        warn!("auto switch: the rules clock didn't start: {e}");
     }
+    info!("auto switch: switch rules on");
     #[cfg(target_os = "linux")]
     tokio::spawn(focus_bus::serve(switcher));
 }
 
 #[cfg(not(media))]
-fn start_auto_switch(_: castwright_core::auto_switch::AutoSwitchConfig, _: &castwright_api::Api) {
-    warn!("auto switch: this build has no media plane to watch a source with; off");
+fn start_auto_switch(_: &castwright_core::Config, _: &castwright_api::Api) {
+    warn!("auto switch: this build has no media plane to switch scenes in; off");
 }
 
-/// What auto switching sees and switches: the watched source's frames, and program through
-/// the API, as `SetCurrentProgramScene` switches it.
+/// What auto switching sees and switches: the watched source's frames, program and unit
+/// states through the API, and the config as the editor has it.
 #[cfg(media)]
 struct EngineStage {
-    source: String,
+    source: Option<String>,
     api: castwright_api::Api,
+    /// The config the engine started with, for when there's no editable one.
+    started_with: Arc<castwright_core::Config>,
 }
 
 #[cfg(media)]
 impl castwright_engine::auto_switch::Stage for EngineStage {
     fn look(&self) -> Result<Vec<u8>, String> {
         use castwright_engine::auto_switch::LOOK;
+        let source = self.source.as_deref().ok_or("no arm detector")?;
         let src = media_context()
             .frames
-            .get(&self.source)
+            .get(source)
             .ok_or("the source isn't running")?;
         castwright_media::screenshot::rgb(&src, LOOK.0, LOOK.1)
     }
@@ -1841,8 +1857,25 @@ impl castwright_engine::auto_switch::Stage for EngineStage {
         self.api.program_scene()
     }
 
-    fn switch(&self, scene: &str) -> Result<(), String> {
-        self.api.switch_program(scene).map_err(|e| e.message)
+    fn switch(
+        &self,
+        scene: &str,
+        transition: castwright_core::switch_rules::TransitionSpec,
+    ) -> Result<(), String> {
+        self.api
+            .switch_program_with(scene, transition)
+            .map_err(|e| e.message)
+    }
+
+    fn config(&self) -> castwright_core::Config {
+        self.api
+            .config()
+            .unwrap_or_else(|| (*self.started_with).clone())
+    }
+
+    fn source_down(&self, source: &str) -> Option<bool> {
+        let state = self.api.unit_state(source)?;
+        Some(matches!(state.as_str(), "stalled" | "offline" | "failed"))
     }
 }
 
