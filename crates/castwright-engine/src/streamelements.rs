@@ -11,8 +11,10 @@
 //!   `<service>/streamelements`, stored with `castwright-engine streamelements-login`. It
 //!   follows `CASTWRIGHT_KEYRING_SERVICE`, and `CASTWRIGHT_PLATFORMS=off` leaves it unread.
 //! - **What's kept:** `event` messages of type `tip` become `platform: external, kind:
-//!   donation`. Everything else SE relays (its copies of Twitch follows, subs, cheers, raids…)
-//!   is ignored: EventSub (#217) is the source for those, so nothing counts twice.
+//!   donation`, and `merch` and `purchase` become `kind: purchase` (#546) — not a tip, so they
+//!   reach the alert box and the hit list but no tip total. Everything else SE relays (its
+//!   copies of Twitch follows, subs, cheers, raids…) is ignored: EventSub (#217) is the source
+//!   for those, so nothing counts twice.
 //! - **Test events:** SE's "emulate" button sends `event:test`. A test tip is kept with
 //!   `test: true`, so it drives the alert box and never reaches the totals.
 //! - **Drops:** a new socket after a backoff (1 s, doubling to a minute). A refused token waits
@@ -168,7 +170,7 @@ pub(crate) fn currency(v: &Value) -> Option<String> {
 /// What became of one SE message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Seen {
-    /// A tip, or a test tip (`test: true`).
+    /// A tip or a purchase, or a test one (`test: true`).
     Tip(Box<StreamEvent>),
     /// Something SE relays that Castwright reads elsewhere, or doesn't map: its type.
     Ignored(String),
@@ -180,7 +182,7 @@ pub enum Seen {
 /// SE sends two shapes. A live `event` is the activity: `{type, provider, createdAt, _id,
 /// data: {username, amount, currency, message, tipId}}`. A test from the emulate button is
 /// often the overlay's: `{listener: "tip-latest", event: {name, amount, message}}`. Both are
-/// read; only tips are kept.
+/// read; only tips and purchases are kept.
 pub fn to_event(name: &str, p: &Value, fallback_currency: &str, now: &str) -> Seen {
     let test = name == "event:test";
     let (kind, fields, id, at) = if let Some(ty) = p["type"].as_str() {
@@ -189,18 +191,23 @@ pub fn to_event(name: &str, p: &Value, fallback_currency: &str, now: &str) -> Se
         let e = &p["event"];
         let ty = match (listener, e["type"].as_str()) {
             ("tip-latest", _) | (_, Some("tip")) => "tip".to_string(),
+            ("merch-latest", _) | (_, Some("merch")) => "merch".to_string(),
+            ("purchase-latest", _) | (_, Some("purchase")) => "purchase".to_string(),
             (l, _) => l.to_string(),
         };
         (ty, e, &e["_id"], &e["createdAt"])
     } else {
         return Seen::Ignored("unknown".into());
     };
-    if kind != "tip" {
+    let purchase = matches!(kind.as_str(), "merch" | "purchase");
+    if kind != "tip" && !purchase {
         return Seen::Ignored(clip(&kind, 40));
     }
-    let Some(micros) = micros(&fields["amount"]) else {
+    // A purchase may come without a price (a membership is sent as -1): it's still an alert.
+    let micros = micros(&fields["amount"]);
+    if micros.is_none() && !purchase {
         return Seen::Ignored("tip without an amount".into());
-    };
+    }
     let currency = currency(&fields["currency"])
         .or_else(|| currency(&json!(fallback_currency)))
         .unwrap_or_else(|| "USD".into());
@@ -214,22 +221,31 @@ pub fn to_event(name: &str, p: &Value, fallback_currency: &str, now: &str) -> Se
     let at = text(at)
         .filter(|a| castwright_core::stream_events::parse_rfc3339(a).is_some())
         .unwrap_or_else(|| now.to_string());
-    let usd_cents = (currency == "USD").then_some(micros / 10_000);
+    // Only tips add to the money totals.
+    let usd_cents = micros
+        .filter(|_| !purchase && currency == "USD")
+        .map(|m| m / 10_000);
+    // A purchase's message is the buyer's, else what was bought.
+    let message = text(&fields["message"]).or_else(|| purchase.then(|| items(fields)).flatten());
     Seen::Tip(Box::new(StreamEvent {
         id: 0,
         platform_id,
         at,
         platform: Platform::External,
-        kind: Kind::Donation,
+        kind: if purchase {
+            Kind::Purchase
+        } else {
+            Kind::Donation
+        },
         user: User {
             id: None,
             login: None,
             anonymous: display.is_none(),
             display: display.unwrap_or_default(),
         },
-        amount: Some(Amount::Money { micros, currency }),
+        amount: micros.map(|micros| Amount::Money { micros, currency }),
         usd_cents,
-        message: text(&fields["message"]).map(|s| clip(&s, MAX_MESSAGE)),
+        message: message.map(|s| clip(&s, MAX_MESSAGE)),
         gifter_total: None,
         gifted: false,
         gift_platform_id: None,
@@ -240,6 +256,22 @@ pub fn to_event(name: &str, p: &Value, fallback_currency: &str, now: &str) -> Se
         message_removed: false,
         refund: false,
     }))
+}
+
+/// What a purchase bought, said plainly: `Hoodie, Sticker pack ×3`.
+fn items(fields: &Value) -> Option<String> {
+    let names: Vec<String> = fields["items"]
+        .as_array()?
+        .iter()
+        .filter_map(|i| {
+            let name = text(&i["name"])?;
+            Some(match i["quantity"].as_u64() {
+                Some(q) if q > 1 => format!("{name} ×{q}"),
+                _ => name,
+            })
+        })
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 // ---------- status ----------
@@ -259,6 +291,8 @@ pub struct Status {
     pub channel: Option<String>,
     /// Tips kept (test tips not included).
     pub tips: u64,
+    /// Merch and store purchases kept (tests not included).
+    pub purchases: u64,
     /// Test tips from SE's emulate button.
     pub tests: u64,
     /// Events SE relayed that Castwright reads elsewhere (Twitch follows, subs, cheers…).
@@ -616,10 +650,12 @@ fn handle(ctx: &Ctx, name: &str, v: &Value) {
     );
     match to_event(name, v, &ctx.cfg.test_currency, &now) {
         Seen::Tip(e) => {
-            debug!(test = e.test, "StreamElements tip");
+            debug!(test = e.test, kind = ?e.kind, "StreamElements event kept");
             ctx.set(|s| {
                 if e.test {
                     s.tests += 1;
+                } else if e.kind == Kind::Purchase {
+                    s.purchases += 1;
                 } else {
                     s.tips += 1;
                 }
@@ -749,6 +785,39 @@ mod tests {
             to_event("event:test", &follow, "USD", NOW),
             Seen::Ignored("follower-latest".into())
         );
+    }
+
+    #[test]
+    fn merch_and_purchases_are_purchases_not_tips() {
+        let merch = tip(json!({"type": "merch", "provider": "twitch", "_id": "m1",
+            "data": {"amount": 35, "currency": "USD", "username": "Buyer",
+                     "items": [{"name": "Hoodie", "quantity": 1}, {"name": "Sticker", "quantity": 3}]}}));
+        assert_eq!(merch.kind, Kind::Purchase);
+        assert_eq!(merch.platform, Platform::External);
+        assert_eq!(merch.usd_cents, None, "a purchase adds to no tip total");
+        assert_eq!(merch.message.as_deref(), Some("Hoodie, Sticker ×3"));
+        assert_eq!(
+            merch.amount,
+            Some(Amount::Money {
+                micros: 35_000_000,
+                currency: "USD".into()
+            })
+        );
+        merch.validate().unwrap();
+
+        // A membership purchase comes as -1: no amount, still an alert.
+        let member = tip(json!({"type": "purchase", "provider": "youtube",
+            "data": {"amount": -1, "username": "Fan", "message": "love the streams"}}));
+        assert_eq!((member.kind, member.amount.clone()), (Kind::Purchase, None));
+        assert_eq!(member.message.as_deref(), Some("love the streams"));
+        member.validate().unwrap();
+
+        let test = json!({"listener": "merch-latest", "event": {"name": "Emulated", "amount": 20}});
+        let Seen::Tip(e) = to_event("event:test", &test, "USD", NOW) else {
+            panic!()
+        };
+        assert!(e.test);
+        assert_eq!(e.kind, Kind::Purchase);
     }
 
     #[test]

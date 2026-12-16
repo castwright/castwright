@@ -353,12 +353,13 @@ fn every_kind() -> Vec<Kind> {
         HypeTrain,
         Charity,
         Donation,
+        Purchase,
     ];
     for k in all {
         match k {
             Follow | Sub | Resub | Gift | Cheer | SuperChat | SuperSticker | Member
-            | MemberMilestone | MemberGift | Raid | Redemption | HypeTrain | Charity | Donation => {
-            }
+            | MemberMilestone | MemberGift | Raid | Redemption | HypeTrain | Charity | Donation
+            | Purchase => {}
         }
     }
     all.to_vec()

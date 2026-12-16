@@ -23,6 +23,7 @@
     member: "New member", member_milestone: "Member milestone",
     member_gift: "Gifted memberships", raid: "Raid", redemption: "Redemption",
     hype_train: "Hype train", charity: "Charity", donation: "Tip",
+    purchase: "Purchase",
   };
 
   let shown = 0;

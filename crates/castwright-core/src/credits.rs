@@ -82,7 +82,7 @@ impl Group {
             Kind::SuperChat | Kind::SuperSticker => Group::SuperChats,
             Kind::Donation | Kind::Charity => Group::Tips,
             Kind::Raid => Group::Raids,
-            Kind::Follow | Kind::Redemption | Kind::HypeTrain => return None,
+            Kind::Follow | Kind::Redemption | Kind::HypeTrain | Kind::Purchase => return None,
         })
     }
 }

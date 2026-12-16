@@ -126,6 +126,9 @@ pub enum Kind {
     HypeTrain,
     Charity,
     Donation,
+    /// Someone bought something: merch or a store item, from StreamElements (#546). Not a tip,
+    /// so it adds to no tip total or goal.
+    Purchase,
 }
 
 impl Kind {
@@ -335,7 +338,10 @@ impl StreamEvent {
         let fits = match (&self.amount, self.kind) {
             (None, _) => true,
             (Some(Amount::Bits { .. }), Cheer) => true,
-            (Some(Amount::Money { .. }), SuperChat | SuperSticker | Donation | Charity) => true,
+            (
+                Some(Amount::Money { .. }),
+                SuperChat | SuperSticker | Donation | Charity | Purchase,
+            ) => true,
             (
                 Some(Amount::Subs { count, .. }),
                 Sub | Resub | Gift | Member | MemberMilestone | MemberGift,
