@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.70](https://github.com/castwright/castwright/compare/v0.1.69...v0.1.70) (2026-12-16)
+
+
+### Bug Fixes
+
+* **engine:** cap glibc arenas and trim the heap so freed memory goes back to the OS ([10fffef](https://github.com/castwright/castwright/commit/10fffef56a678d60c07e5e5ec796f0956d39b1a3))
+
 ## [0.1.69](https://github.com/castwright/castwright/compare/v0.1.68...v0.1.69) (2026-12-16)
 
 
