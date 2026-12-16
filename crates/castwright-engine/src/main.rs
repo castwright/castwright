@@ -103,15 +103,19 @@ fn log_malloc_tuning() {
     let Some((t, capped)) = malloc::capped() else {
         return;
     };
-    let trim_s = t.trim_every.map(|d| d.as_secs());
+    // 0 = not trimming.
+    let trim_s = t.trim_every.map_or(0, |d| d.as_secs());
     match (t.arena_max, t.arena_note) {
-        (Some(n), _) if *capped => info!(arena_max = n, ?trim_s, "malloc: arenas capped"),
+        (Some(n), _) if *capped => info!(arena_max = n, trim_s, "malloc: arenas capped"),
         (Some(n), _) => warn!(
             arena_max = n,
             ?trim_s,
             "malloc: glibc refused the arena cap"
         ),
-        (None, note) => info!(arena_max = ?note, ?trim_s, "malloc: arena cap left alone"),
+        (None, note) => info!(
+            arena_max = note.unwrap_or("unset"),
+            trim_s, "malloc: arena cap left alone"
+        ),
     }
 }
 
