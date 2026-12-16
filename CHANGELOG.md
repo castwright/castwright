@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.68](https://github.com/castwright/castwright/compare/v0.1.67...v0.1.68) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** read streamList uncompressed and reopen it as soon as YouTube closes ([5710fd8](https://github.com/castwright/castwright/commit/5710fd836cc7d52e297228e2add222b6bfac9a0f))
+
 ## [0.1.67](https://github.com/castwright/castwright/compare/v0.1.66...v0.1.67) (2026-12-16)
 
 
