@@ -3351,14 +3351,23 @@ impl LiveControl {
                     OutputKind::Rtmp {
                         url,
                         stream_key_ref,
+                        bandwidth_test,
                     },
                     Use::Live,
                 ) => {
                     let key = Self::stream_key(stream_key_ref)
                         .map_err(|e| format!("output `{}`: {e}", o.id))?;
                     let (hub, _) = tap(&o.encoder, &mut held)?;
-                    let location = format!("{}/{}", url.trim_end_matches('/'), key);
-                    let unit = Box::new(DestinationUnit::new(location, hub));
+                    let location =
+                        castwright_core::model::rtmp_location(url, &key, *bandwidth_test);
+                    let unit: Box<dyn castwright_core::unit::Unit> =
+                        Box::new(DestinationUnit::new(location, hub));
+                    let unit = if *bandwidth_test {
+                        warn!(output = %o.id, "{} is a bandwidth test: it streams to ingest but won't go on air", o.name);
+                        Box::new(BandwidthTest(unit))
+                    } else {
+                        unit
+                    };
                     if o.youtube.is_some() {
                         // Started by `start_youtube` once the broadcast is bound (#523).
                         held_pushes.push((o.id.as_str().into(), unit));
@@ -3474,6 +3483,32 @@ impl LiveControl {
             .filter(|(_, p)| p.extension().is_some_and(|x| x == "mkv"))
             .max()
             .map(|(_, p)| p)
+    }
+}
+
+/// A destination in Twitch's bandwidth-test mode (castwright#499): labelled
+/// `"mode": "bandwidth-test"` in `/status`, so nobody mistakes it for being on air.
+#[cfg(media)]
+struct BandwidthTest(Box<dyn castwright_core::unit::Unit>);
+
+#[cfg(media)]
+impl castwright_core::unit::Unit for BandwidthTest {
+    fn start(&mut self) -> Result<(), String> {
+        self.0.start()
+    }
+    fn stop(&mut self) {
+        self.0.stop()
+    }
+    fn health(&mut self) -> castwright_core::unit::UnitHealth {
+        self.0.health()
+    }
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        self.0.metrics()
+    }
+    fn labels(&self) -> Vec<(&'static str, String)> {
+        let mut l = self.0.labels();
+        l.push(("mode", "bandwidth-test".into()));
+        l
     }
 }
 
@@ -3626,11 +3661,28 @@ impl castwright_api::Live for LiveControl {
     }
 
     fn details(&self) -> serde_json::Value {
+        // Destinations in Twitch's bandwidth-test mode: they stream but never go on air (#499).
+        let tests: Vec<String> = self
+            .current
+            .read()
+            .unwrap()
+            .outputs
+            .iter()
+            .filter(|o| o.enabled && o.kind.bandwidth_test())
+            .map(|o| o.id.to_string())
+            .collect();
         let yt = self.youtube.lock().unwrap();
         if yt.is_empty() {
-            return serde_json::Value::Null;
+            return if tests.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!({ "bandwidth_test": tests })
+            };
         }
         let mut d = serde_json::json!({ "youtube": *yt });
+        if !tests.is_empty() {
+            d["bandwidth_test"] = serde_json::json!(tests);
+        }
         if let Some(r) = &*self.youtube_chat.lock().unwrap() {
             d["youtube_events"] = r.status();
         }

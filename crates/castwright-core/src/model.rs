@@ -1134,6 +1134,10 @@ impl From<RawOutput> for Output {
             &r.kind,
             &["id", "name", "encoder", "enabled", "youtube", "profiles"],
         );
+        // An unset `bandwidth_test` isn't written back, so it isn't among the kind's keys.
+        if matches!(r.kind, OutputKind::Rtmp { .. }) {
+            extra.remove("bandwidth_test");
+        }
         Self {
             id: r.id,
             name: r.name,
@@ -1152,9 +1156,42 @@ impl From<RawOutput> for Output {
 pub enum OutputKind {
     /// RTMP(S) to a platform. The stream key is a reference into the system keyring, never
     /// the key itself.
-    Rtmp { url: String, stream_key_ref: String },
+    Rtmp {
+        url: String,
+        stream_key_ref: String,
+        /// Twitch's bandwidth test (castwright/castwright#499): connect with
+        /// `?bandwidthtest=true` after the key, so Twitch takes the whole push through ingest
+        /// but never puts the channel on air — no follower notifications, no go-live post.
+        /// For soaks and ingest checks. Twitch only; another platform would refuse the key.
+        #[serde(default, skip_serializing_if = "is_false")]
+        bandwidth_test: bool,
+    },
     /// A local recording.
     Recording { dir: PathBuf },
+}
+
+impl OutputKind {
+    /// Whether this is an RTMP destination in Twitch's bandwidth-test mode.
+    pub fn bandwidth_test(&self) -> bool {
+        matches!(
+            self,
+            Self::Rtmp {
+                bandwidth_test: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Where an RTMP destination pushes: `{url}/{key}`, with Twitch's `?bandwidthtest=true` after
+/// the key in bandwidth-test mode. The result holds the stream key: never log or show it.
+pub fn rtmp_location(url: &str, key: &str, bandwidth_test: bool) -> String {
+    let mut location = format!("{}/{}", url.trim_end_matches('/'), key);
+    if bandwidth_test {
+        location.push(if key.contains('?') { '&' } else { '?' });
+        location.push_str("bandwidthtest=true");
+    }
+    location
 }
 
 #[cfg(test)]
@@ -1165,6 +1202,47 @@ mod tests {
         toml::from_str(&format!(
             "id = \"intro\"\nname = \"Intro\"\nkind = \"browser\"\nurl = \"file:///intro.html\"\nwidth = 1920\nheight = 1080\n{extra}"
         ))
+    }
+
+    fn rtmp_output(extra: &str) -> Output {
+        toml::from_str(&format!(
+            "id = \"twitch\"\nname = \"Twitch\"\nencoder = \"x\"\nkind = \"rtmp\"\nurl = \"rtmp://live.twitch.tv/app/\"\nstream_key_ref = \"keyring:castwright/twitch\"\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_rtmp_location_is_the_url_and_key_with_the_bandwidth_test_after_the_key() {
+        let url = "rtmp://live.twitch.tv/app/";
+        assert_eq!(
+            rtmp_location(url, "live_fake_KEY", false),
+            "rtmp://live.twitch.tv/app/live_fake_KEY"
+        );
+        assert_eq!(
+            rtmp_location(url, "live_fake_KEY", true),
+            "rtmp://live.twitch.tv/app/live_fake_KEY?bandwidthtest=true"
+        );
+        // A key that already carries a query gets the test added to it.
+        assert_eq!(
+            rtmp_location(url, "live_fake_KEY?x=1", true),
+            "rtmp://live.twitch.tv/app/live_fake_KEY?x=1&bandwidthtest=true"
+        );
+    }
+
+    #[test]
+    fn the_bandwidth_test_is_off_unless_an_rtmp_output_asks_and_isnt_written_back_off() {
+        let o = rtmp_output("");
+        assert!(!o.kind.bandwidth_test());
+        assert!(o.extra.is_empty());
+        assert!(!toml::to_string(&o).unwrap().contains("bandwidth_test"));
+        let o = rtmp_output("bandwidth_test = false");
+        assert!(!o.kind.bandwidth_test());
+        assert!(o.extra.is_empty(), "the kind's key, not an unknown one");
+        let o = rtmp_output("bandwidth_test = true");
+        assert!(o.kind.bandwidth_test());
+        assert!(o.extra.is_empty());
+        let back: Output = toml::from_str(&toml::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
     }
 
     fn paint(s: &Source) -> BrowserPaint {
