@@ -242,7 +242,27 @@ fn fake(world: Shared) -> String {
                     Ok(n) => req.extend_from_slice(&buf[..n]),
                 }
             }
-            let head = String::from_utf8_lossy(&req).to_string();
+            // Read the whole body too. Closing a socket with unread bytes in it makes Windows
+            // send a reset, which the client sees as error 10054 or a cut-short answer.
+            let end = req
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(req.len(), |i| i + 4);
+            let head = String::from_utf8_lossy(&req[..end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            while req.len() < end + length {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
             let mut first = head.lines().next().unwrap_or_default().split(' ');
             let method = first.next().unwrap_or_default().to_string();
             let target = first.next().unwrap_or_default().to_string();
@@ -253,6 +273,11 @@ fn fake(world: Shared) -> String {
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
                 out.len()
             );
+            // Close our side cleanly so the client reads the whole answer before the socket goes.
+            let _ = c.flush();
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = c.read(&mut buf);
         }
     });
     base
