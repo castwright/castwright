@@ -805,7 +805,7 @@ mod tests {
         );
         merch.validate().unwrap();
 
-        // A membership purchase comes as -1: no amount, still an alert.
+        // A shop membership (Fourthwall's, through SE) comes as -1: no amount, still an alert.
         let member = tip(json!({"type": "purchase", "provider": "youtube",
             "data": {"amount": -1, "username": "Fan", "message": "love the streams"}}));
         assert_eq!((member.kind, member.amount.clone()), (Kind::Purchase, None));
