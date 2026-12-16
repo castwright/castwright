@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.71](https://github.com/castwright/castwright/compare/v0.1.70...v0.1.71) (2026-12-16)
+
+
+### Features
+
+* **engine:** YouTube new subscribers as follow events for the alert box ([d60451e](https://github.com/castwright/castwright/commit/d60451e7a989c0d1bcbcd806139933d770ff7124))
+* **engine:** YouTube new subscribers as follow events for the alert box ([aad51a7](https://github.com/castwright/castwright/commit/aad51a7930c30d4b43b68e2c086aa119002983af))
+
 ## [0.1.70](https://github.com/castwright/castwright/compare/v0.1.69...v0.1.70) (2026-12-16)
 
 
