@@ -5,8 +5,9 @@ The engine reads tips and merch purchases from StreamElements and records them a
 message stays off air unless an overlay opts in, like every other viewer message. Tips count
 toward goals and session totals like any other donation.
 
-**Tips are recorded only while you're live.** Off air the engine takes only test events, so a
-real tip that comes in then is dropped — StreamElements doesn't send it again. (Ko-fi, Buy Me a Coffee
+**Tips and purchases are recorded only while you're live.** Off air the engine takes only test
+events, so a real tip or purchase that comes in then is dropped — StreamElements doesn't send
+it again. (Ko-fi, Buy Me a Coffee
 and Patreon are different: the [relay](relay.md) holds those until the show starts.)
 
 The engine connects out to StreamElements' Socket API (`realtime.streamelements.com`), so no
