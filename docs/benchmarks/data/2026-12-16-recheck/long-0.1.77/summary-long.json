@@ -1,0 +1,90 @@
+{
+ "castwright-v77": {
+  "hours": 0.17,
+  "cycles": 2,
+  "samples": 595,
+  "measured_to_s": 595,
+  "stop_at_s": 600,
+  "dest2": {
+   "outputs": [
+    "A/B loopback",
+    "A/B loopback 2"
+   ],
+   "active_at_start": true,
+   "active_checks": "2/2"
+  },
+  "dests": {
+   "1": {
+    "frames": 17857,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.0,
+    "connections": 1
+   },
+   "2": {
+    "frames": 17857,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.0,
+    "connections": 1
+   }
+  },
+  "app_cpu_core_pct": 131.0,
+  "sys_cpu_pct": 44.2,
+  "memory": {
+   "pss_mib": {
+    "start": 990.5,
+    "end": 1020.0,
+    "per_hour": 448.3
+   },
+   "vram_mib": {
+    "start": 366.8,
+    "end": 366.8,
+    "per_hour": 0.0
+   },
+   "gtt_mib": {
+    "start": 104.9,
+    "end": 109.7,
+    "per_hour": 64.1
+   }
+  },
+  "windows": [
+   {
+    "from_s": 0,
+    "to_s": 595,
+    "app_cpu_core_pct": 131.0,
+    "sys_cpu_pct": 44.2,
+    "pss_mib": 1005.1,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   }
+  ],
+  "worst_window": {
+   "from_s": 0,
+   "to_s": 595,
+   "app_cpu_core_pct": 131.0,
+   "sys_cpu_pct": 44.2,
+   "pss_mib": 1005.1,
+   "lost_1": 0,
+   "cam_rep_1": 0.0,
+   "lost_2": 0,
+   "cam_rep_2": 0.0
+  },
+  "faults": [],
+  "faults_skipped": [],
+  "render_skipped": 0,
+  "output_skipped": 0
+ }
+}
