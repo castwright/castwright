@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.80](https://github.com/castwright/castwright/compare/v0.1.79...v0.1.80) (2026-12-16)
+
+
+### Bug Fixes
+
+* **youtube:** follow liveStarting until the broadcast is live ([634c488](https://github.com/castwright/castwright/commit/634c48820aec79928ab23b09433cb301d43c2d06))
+* **youtube:** follow liveStarting until the broadcast is live ([9f92b7e](https://github.com/castwright/castwright/commit/9f92b7e2fb7722658acec7ff1dc2f64be9385e48))
+
 ## [0.1.79](https://github.com/castwright/castwright/compare/v0.1.78...v0.1.79) (2026-12-16)
 
 
