@@ -3,7 +3,8 @@
 //! arrives late, refused transitions and their reasons, a monitor stream, a manual retry, the
 //! quota and going off air first. Then finding the broadcast for a key (#517): a scheduled one
 //! bound to the key's stream is reused and its own stream is read; one bound to another key
-//! is left alone. And the go-live order (#523): a new broadcast is bound before the push
+//! is left alone. The latency setting reaches only a broadcast Castwright makes (#536). And the
+//! go-live order (#523): a new broadcast is bound before the push
 //! starts, so YouTube's auto-start fires. Nothing here talks to googleapis.com.
 
 mod common;
@@ -13,7 +14,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use castwright_engine::youtube::{Api, Broadcast, HeldPush, OnAirEnd, Pace, Progress};
+use castwright_core::model::YouTubeLatency;
+use castwright_engine::youtube::{Api, Broadcast, HeldPush, OnAirEnd, Pace, Progress, Template};
 use castwright_engine::youtube_chat::Ledger;
 use serde_json::{Value, json};
 
@@ -46,6 +48,8 @@ struct World {
     binds: Vec<(String, String)>,
     /// Broadcasts inserted.
     inserted: u32,
+    /// The body of each insert.
+    insert_bodies: Vec<Value>,
     /// Broadcasts updated (auto-stop turned off).
     updated: Vec<String>,
     /// Every stream id whose status was read.
@@ -83,6 +87,7 @@ impl Default for World {
             listed: Vec::new(),
             binds: Vec::new(),
             inserted: 0,
+            insert_bodies: Vec::new(),
             updated: Vec::new(),
             stream_reads: Vec::new(),
             auto_start: false,
@@ -93,7 +98,7 @@ impl Default for World {
 
 type Shared = Arc<Mutex<World>>;
 
-fn answer(world: &Shared, method: &str, target: &str) -> (u16, Value) {
+fn answer(world: &Shared, method: &str, target: &str, body: &str) -> (u16, Value) {
     let path = target.split('?').next().unwrap_or_default();
     let q = |k: &str| {
         target
@@ -131,6 +136,8 @@ fn answer(world: &Shared, method: &str, target: &str) -> (u16, Value) {
         ),
         ("POST", "/youtube/v3/liveBroadcasts") => {
             w.inserted += 1;
+            w.insert_bodies
+                .push(serde_json::from_str(body).expect("an insert sends JSON"));
             (
                 200,
                 json!({"id": BROADCAST, "status": {"lifeCycleStatus": "created"}}),
@@ -235,11 +242,11 @@ fn fake(world: Shared) -> String {
     std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut c) = conn else { continue };
-            let (head, _) = common::read_request(&mut c);
+            let (head, sent) = common::read_request(&mut c);
             let mut first = head.lines().next().unwrap_or_default().split(' ');
             let method = first.next().unwrap_or_default().to_string();
             let target = first.next().unwrap_or_default().to_string();
-            let (status, body) = answer(&world, &method, &target);
+            let (status, body) = answer(&world, &method, &target, &sent);
             let out = body.to_string();
             common::respond(
                 &mut c,
@@ -555,6 +562,46 @@ fn a_broadcast_bound_to_another_key_is_left_alone_and_a_new_one_is_bound() {
         .expect("on air");
     assert!(p.receiving);
     assert!(w.lock().unwrap().stream_reads.iter().all(|s| s == STREAM));
+}
+
+#[test]
+fn a_made_broadcast_gets_the_latency_and_a_scheduled_one_keeps_its_own() {
+    for (latency, sent) in [
+        (YouTubeLatency::default(), "ultraLow"),
+        (YouTubeLatency::Low, "low"),
+        (YouTubeLatency::Normal, "normal"),
+    ] {
+        let w = world(World::default());
+        let api = Api::at(&fake(w.clone()), "fake-token", None);
+        let t = Template {
+            latency,
+            ..Default::default()
+        };
+        let b = api.prepare(KEY, &t).expect("prepared");
+        assert_eq!(b.source, "created");
+        let w = w.lock().unwrap();
+        let d = &w.insert_bodies[0]["contentDetails"];
+        assert_eq!(d["latencyPreference"], sent);
+        assert_eq!(d["enableDvr"], true, "{sent}");
+    }
+
+    // Scheduled in Studio with its own latency: reused as it is, nothing updated.
+    let w = world(World {
+        listed: vec![listed(BROADCAST, STREAM, "ready", "2026-12-14T23:00:00Z")],
+        ..Default::default()
+    });
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let t = Template {
+        latency: YouTubeLatency::UltraLow,
+        ..Default::default()
+    };
+    let b = api.prepare(KEY, &t).expect("prepared");
+    assert_eq!(b.source, "scheduled");
+    let w = w.lock().unwrap();
+    assert!(
+        w.insert_bodies.is_empty() && w.updated.is_empty(),
+        "left alone"
+    );
 }
 
 #[test]

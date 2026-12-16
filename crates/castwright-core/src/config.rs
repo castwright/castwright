@@ -165,6 +165,11 @@ pub enum Problem {
         output: Id,
         encoder: Id,
     },
+    /// `[output.youtube] latency` isn't one of the names.
+    YouTubeLatency {
+        output: Id,
+        latency: String,
+    },
     BadColor {
         source: Id,
         color: String,
@@ -288,6 +293,13 @@ impl fmt::Display for Problem {
             Problem::UnknownEncoder { output, encoder } => {
                 write!(f, "output `{output}` uses unknown encoder `{encoder}`")
             }
+            Problem::YouTubeLatency { output, latency } => write!(
+                f,
+                "output `{output}` has YouTube latency `{latency}`; use {}",
+                crate::model::YouTubeLatency::NAMES
+                    .map(|n| format!("`{n}`"))
+                    .join(", ")
+            ),
             Problem::UnknownProgramScene { scene } => {
                 write!(f, "`program_scene` names unknown scene `{scene}`")
             }
@@ -842,6 +854,14 @@ impl Config {
                 problems.push(Problem::UnknownEncoder {
                     output: o.id.clone(),
                     encoder: o.encoder.clone(),
+                });
+            }
+            if let Some(latency) = o.youtube.as_ref().and_then(|y| y.latency.as_ref())
+                && crate::model::YouTubeLatency::parse(latency).is_none()
+            {
+                problems.push(Problem::YouTubeLatency {
+                    output: o.id.clone(),
+                    latency: latency.clone(),
                 });
             }
         }

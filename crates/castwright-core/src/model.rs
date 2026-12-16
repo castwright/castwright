@@ -954,7 +954,7 @@ pub struct Output {
 /// `[output.youtube]` on an RTMP destination: before going live, Castwright makes sure a
 /// YouTube broadcast is bound to the destination's stream key — the next scheduled one, or a
 /// new one from these settings — and puts it on air. YouTube shows nothing for a key with no
-/// broadcast waiting.
+/// broadcast waiting. See `docs/youtube-output.md`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct YouTubeBroadcast {
     /// Title for a broadcast Castwright creates. Default: the latest broadcast's title.
@@ -966,6 +966,57 @@ pub struct YouTubeBroadcast {
     /// `public`, `unlisted` or `private`. Default: the latest broadcast's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy: Option<String>,
+    /// How far behind live viewers watch a broadcast Castwright creates: `normal`, `low` or
+    /// `ultra-low` (castwright/castwright#536). Default `ultra-low`. A scheduled or reused
+    /// broadcast keeps the latency it was made with. Read it through [`Self::latency`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<String>,
+}
+
+impl YouTubeBroadcast {
+    /// The latency for a broadcast Castwright creates: the default when unset (or not one of
+    /// the names, which validation reports).
+    pub fn latency(&self) -> YouTubeLatency {
+        self.latency
+            .as_deref()
+            .and_then(YouTubeLatency::parse)
+            .unwrap_or_default()
+    }
+}
+
+/// YouTube's `latencyPreference` for a broadcast. Ultra-low plays ~2–5 s behind live but
+/// tops out at 1080p and has no captions; low is ~5–10 s with no 4K; normal is 15–30 s and
+/// supports everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum YouTubeLatency {
+    Normal,
+    Low,
+    #[default]
+    UltraLow,
+}
+
+impl YouTubeLatency {
+    /// The names `[output.youtube] latency` takes.
+    pub const NAMES: [&'static str; 3] = ["normal", "low", "ultra-low"];
+
+    /// From the config's name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "normal" => Some(Self::Normal),
+            "low" => Some(Self::Low),
+            "ultra-low" => Some(Self::UltraLow),
+            _ => None,
+        }
+    }
+
+    /// YouTube's name for it, as `contentDetails.latencyPreference` takes it.
+    pub fn api_value(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Low => "low",
+            Self::UltraLow => "ultraLow",
+        }
+    }
 }
 
 #[derive(Deserialize)]

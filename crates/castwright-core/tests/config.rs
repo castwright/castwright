@@ -337,6 +337,72 @@ name = "A"
     );
 }
 
+const YT_OUTPUT: &str = r##"schema_version = 1
+[[encoder]]
+id = "e"
+codec = "h264"
+width = 1920
+height = 1080
+fps = 30
+bitrate_kbps = 6000
+[[output]]
+id = "yt"
+name = "YouTube"
+encoder = "e"
+kind = "rtmp"
+url = "rtmps://a.rtmps.youtube.com/live2"
+stream_key_ref = "keyring:castwright/youtube"
+[output.youtube]
+"##;
+
+#[test]
+fn youtube_latency_defaults_to_ultra_low_and_takes_the_three_names() {
+    use castwright_core::model::YouTubeLatency;
+    let latency = |line: &str| {
+        let c = Config::from_toml(&format!("{YT_OUTPUT}{line}\n")).unwrap();
+        let yt = c.outputs[0].youtube.clone().expect("[output.youtube]");
+        (yt.latency(), yt.latency.clone())
+    };
+    assert_eq!(latency(""), (YouTubeLatency::UltraLow, None));
+    assert_eq!(latency(r#"latency = "normal""#).0, YouTubeLatency::Normal);
+    assert_eq!(latency(r#"latency = "low""#).0, YouTubeLatency::Low);
+    let (l, raw) = latency(r#"latency = "ultra-low""#);
+    assert_eq!(l, YouTubeLatency::UltraLow);
+    assert_eq!(l.api_value(), "ultraLow");
+
+    // It round-trips, and an unset one stays unset.
+    let c = Config::from_toml(&format!("{YT_OUTPUT}latency = \"low\"\n")).unwrap();
+    let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(
+        again.outputs[0]
+            .youtube
+            .as_ref()
+            .unwrap()
+            .latency
+            .as_deref(),
+        Some("low")
+    );
+    assert_eq!(raw.as_deref(), Some("ultra-low"));
+    let plain = Config::from_toml(YT_OUTPUT).unwrap().to_toml().unwrap();
+    assert!(!plain.contains("latency"), "{plain}");
+}
+
+#[test]
+fn a_bad_youtube_latency_is_a_problem() {
+    let text = format!("{YT_OUTPUT}latency = \"ultraLow\"\n");
+    assert_eq!(
+        problems(&text),
+        [Problem::YouTubeLatency {
+            output: id("yt"),
+            latency: "ultraLow".into()
+        }]
+    );
+    assert_eq!(
+        Config::from_toml(&text).unwrap_err().to_string(),
+        "config has 1 problem(s):\n  - output `yt` has YouTube latency `ultraLow`; use `normal`, `low`, `ultra-low`"
+    );
+}
+
 #[test]
 fn problems_read_as_plain_english() {
     let err = Config::from_toml("schema_version = 1\n[[scene]]\nid = \"a\"\nname = \"A\"\n  [[scene.items]]\n  source = \"ghost\"\n")

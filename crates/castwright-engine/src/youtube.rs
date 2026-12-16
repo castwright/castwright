@@ -130,6 +130,9 @@ pub struct Template {
     pub title: Option<String>,
     pub description: Option<String>,
     pub privacy: Option<String>,
+    /// How far behind live it plays (#536). Only a created broadcast gets it: one that was
+    /// scheduled or made in Studio keeps its own.
+    pub latency: castwright_core::model::YouTubeLatency,
 }
 
 pub struct Api {
@@ -1617,7 +1620,9 @@ impl HeldPush {
 }
 
 /// The insert body for a new broadcast. Auto-start puts it on air as soon as video arrives;
-/// auto-stop is off, so only a real end (not a QA stop) completes it.
+/// auto-stop is off, so only a real end (not a QA stop) completes it. The latency is the
+/// template's. DVR stays on at every latency: YouTube's docs don't restrict it, only
+/// captions, >1080p and a broadcast delay, none of which this sets.
 fn new_broadcast(t: &Template, latest: Option<&Value>, start: String) -> Value {
     let from_latest = |path: [&str; 2]| {
         latest
@@ -1646,7 +1651,7 @@ fn new_broadcast(t: &Template, latest: Option<&Value>, start: String) -> Value {
             "enableAutoStart": true,
             "enableAutoStop": false,
             "enableDvr": true,
-            "latencyPreference": "normal",
+            "latencyPreference": t.latency.api_value(),
             "monitorStream": { "enableMonitorStream": false }
         }
     })
@@ -2207,9 +2212,8 @@ mod tests {
         let latest = json!({"snippet": {"title": "Work from THE BENCH", "description": "repairs"},
                             "status": {"privacyStatus": "unlisted"}});
         let t = Template {
-            title: None,
-            description: None,
             privacy: Some("public".into()),
+            ..Template::default()
         };
         let body = new_broadcast(&t, Some(&latest), "2026-12-03T05:00:00Z".into());
         assert_eq!(body["snippet"]["title"], "Work from THE BENCH");
@@ -2229,6 +2233,31 @@ mod tests {
             ),
             (Some("Live"), Some("public"))
         );
+    }
+
+    #[test]
+    fn a_new_broadcast_asks_for_the_templates_latency_and_keeps_dvr() {
+        use castwright_core::model::YouTubeLatency as L;
+        let fresh = new_broadcast(&Template::default(), None, "x".into());
+        assert_eq!(fresh["contentDetails"]["latencyPreference"], "ultraLow");
+        for (latency, sent) in [
+            (L::Normal, "normal"),
+            (L::Low, "low"),
+            (L::UltraLow, "ultraLow"),
+        ] {
+            let t = Template {
+                latency,
+                ..Template::default()
+            };
+            let d = &new_broadcast(&t, None, "x".into())["contentDetails"];
+            assert_eq!(d["latencyPreference"], sent);
+            assert_eq!(d["enableDvr"], true, "DVR stays on at {sent}");
+            assert!(
+                d.get("enableLowLatency").is_none(),
+                "ultraLow wants it absent"
+            );
+            assert!(d["monitorStream"].get("broadcastStreamDelayMs").is_none());
+        }
     }
 
     #[test]
