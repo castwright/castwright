@@ -20,6 +20,9 @@
 //!   ack, so one that was in flight when the socket dropped comes again on the next one; the
 //!   engine de-dups by the source's id. One engine at a time: a new connection replaces the
 //!   old, which is closed with code 4000.
+//! - **Treats** ([`treats`], #442): the engine also sends the treat menu over the same socket
+//!   as `{"type":"menu","menu":{…}}`; the relay answers `{"type":"menu_saved"}` or
+//!   `{"type":"menu_refused","why":…}` and serves it at `GET /treats`.
 //! - `GET /healthz` says `ok`.
 //!
 //! No token, payload or viewer message is ever logged.
@@ -27,6 +30,7 @@
 pub mod bmac;
 pub mod kofi;
 pub mod patreon;
+pub mod treats;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,7 +40,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Form, State};
+use axum::extract::{Form, Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -269,6 +273,8 @@ impl Queue {
 struct Shared {
     cfg: Config,
     queue: Mutex<Queue>,
+    /// The treat menu, as served.
+    treats: Mutex<treats::Served>,
     /// Woken when an event is added.
     added: Notify,
     /// Bumped for each engine connection; the older one sees it and closes.
@@ -288,10 +294,12 @@ impl Relay {
         if queue.prune(now()) {
             queue.save()?;
         }
+        let served = treats::Served::open(&cfg.data_dir)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 cfg,
                 queue: Mutex::new(queue),
+                treats: Mutex::new(served),
                 added: Notify::new(),
                 engine: watch::channel(0).0,
             }),
@@ -325,6 +333,8 @@ impl Relay {
             .route("/hooks/bmac", post(bmac_hook))
             .route("/hooks/patreon", post(patreon_hook))
             .route("/engine", get(engine_socket))
+            .route("/treats", get(treats_page))
+            .route("/treats/img/{id}", get(treat_image))
             .with_state(self.clone())
     }
 }
@@ -441,6 +451,46 @@ async fn patreon_hook(State(relay): State<Relay>, headers: HeaderMap, body: Byte
     }
 }
 
+/// Replaces the treat menu, as the engine's `menu` message does.
+pub fn set_menu(relay: &Relay, menu: Value) -> Result<(), String> {
+    let menu: treats::Menu = serde_json::from_value(menu)
+        .map_err(|_| "the menu isn't in the right shape".to_string())?;
+    relay.shared.treats.lock().unwrap().replace(menu)
+}
+
+const PAGE_CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+async fn treats_page(State(relay): State<Relay>) -> Response {
+    let page = relay.shared.treats.lock().unwrap().page.clone();
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        page,
+    )
+        .into_response()
+}
+
+async fn treat_image(State(relay): State<Relay>, UrlPath(id): UrlPath<String>) -> Response {
+    let found = relay.shared.treats.lock().unwrap().images.get(&id).cloned();
+    match found {
+        Some((mime, bytes)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
@@ -520,7 +570,25 @@ async fn serve_engine(relay: Relay, mut socket: WebSocket) {
             }
             m = socket.recv() => match m {
                 Some(Ok(Message::Text(t))) => {
-                    if let Ok(ack) = serde_json::from_str::<Ack>(&t)
+                    if t.len() <= treats::MAX_MENU_BYTES
+                        && let Ok(v) = serde_json::from_str::<Value>(&t)
+                        && v["type"] == "menu"
+                    {
+                        let reply = match set_menu(&relay, v["menu"].clone()) {
+                            Ok(()) => {
+                                info!("treat menu saved");
+                                json!({"type": "menu_saved"})
+                            }
+                            Err(why) => {
+                                info!("treat menu refused: {why}");
+                                json!({"type": "menu_refused", "why": why})
+                            }
+                        };
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                            info!("engine dropped");
+                            return;
+                        }
+                    } else if let Ok(ack) = serde_json::from_str::<Ack>(&t)
                         && ack.ty == "ack"
                     {
                         let r = s.queue.lock().unwrap().ack(ack.seq, now());
@@ -700,6 +768,49 @@ mod tests {
         assert!(
             !disk.contains("pat@example.com") && !disk.contains("Main St"),
             "{disk}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn the_treat_menu_is_set_by_the_engine_and_served_locked_down() {
+        let d = dir("treats");
+        let relay = Relay::open(Config::new(&d, "engine-token-engine-token")).unwrap();
+        let page = treats_page(State(relay.clone())).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let csp = page.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'none'") && csp.contains("form-action 'none'"));
+        let menu = json!({
+            "title": "Treats for IamMrCupp",
+            "inbox": "treats@example.com",
+            "apps": [{"app": "doordash", "gift_card_url": "https://example.com/gift"}],
+            "items": [{"id": "latte", "app": "doordash", "restaurant": "Corner Coffee",
+                       "name": "Latte", "price_cents": 900,
+                       "image": {"type": "image/png", "data": "iVBORw0KGgo="}}]
+        });
+        assert!(
+            set_menu(&relay, json!({"title": "x"})).is_err(),
+            "wrong shape"
+        );
+        set_menu(&relay, menu).unwrap();
+        let img = treat_image(State(relay.clone()), UrlPath("latte".into())).await;
+        assert_eq!(img.status(), StatusCode::OK);
+        assert_eq!(img.headers()[header::CONTENT_TYPE], "image/png");
+        let none = treat_image(State(relay.clone()), UrlPath("nope".into())).await;
+        assert_eq!(none.status(), StatusCode::NOT_FOUND);
+        // Kept across a restart, next to the queue.
+        drop(relay);
+        let again = Relay::open(Config::new(&d, "engine-token-engine-token")).unwrap();
+        assert!(
+            again
+                .shared
+                .treats
+                .lock()
+                .unwrap()
+                .page
+                .contains("Corner Coffee")
         );
         let _ = std::fs::remove_dir_all(&d);
     }
