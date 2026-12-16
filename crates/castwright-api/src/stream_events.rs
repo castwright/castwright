@@ -167,7 +167,7 @@ fn test_amount(kind: Kind) -> Option<Amount> {
     use Kind::*;
     Some(match kind {
         Cheer => Amount::Bits { bits: 100 },
-        SuperChat | SuperSticker | Donation | Charity => Amount::Money {
+        SuperChat | SuperSticker | Donation | Charity | Purchase => Amount::Money {
             micros: 5_000_000,
             currency: "USD".into(),
         },

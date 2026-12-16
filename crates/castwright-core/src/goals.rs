@@ -351,9 +351,12 @@ fn worth(spec: &GoalSpec, e: &StreamEvent, rates: &Rates) -> (u64, Option<String
         },
         // A raid, a follow, a redemption, or a sub with no amount: one each.
         Some(Amount::Viewers { .. }) | None => match e.kind {
-            Kind::Cheer | Kind::SuperChat | Kind::SuperSticker | Kind::Donation | Kind::Charity => {
-                (0, None)
-            }
+            Kind::Cheer
+            | Kind::SuperChat
+            | Kind::SuperSticker
+            | Kind::Donation
+            | Kind::Charity
+            | Kind::Purchase => (0, None),
             _ => (1, None),
         },
         Some(Amount::HypeTrain { .. }) => (0, None),

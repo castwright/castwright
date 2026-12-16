@@ -205,6 +205,7 @@ pub fn default_template(kind: Kind) -> &'static str {
         HypeTrain => "Hype train: level {level}",
         Charity => "{user} gave {money} to charity",
         Donation => "{user} tipped {money}",
+        Purchase => "{user} made a purchase",
     }
 }
 

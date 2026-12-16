@@ -22,7 +22,7 @@ volume = 0.8
 duration_ms = 7000
 ```
 
-The kinds: `follow`, `sub`, `resub`, `gift`, `cheer`, `raid`, `redemption`, `hype_train`, `charity` (Twitch), `super_chat`, `super_sticker`, `member`, `member_milestone`, `member_gift` (YouTube), and `donation` — tips from StreamElements, Streamlabs, Ko-fi and Buy Me a Coffee. Template placeholders: `{user}`, `{amount}`, `{count}`, `{bits}`, `{money}`, `{viewers}`, `{tier}`, `{level}`.
+The kinds: `follow`, `sub`, `resub`, `gift`, `cheer`, `raid`, `redemption`, `hype_train`, `charity` (Twitch), `super_chat`, `super_sticker`, `member`, `member_milestone`, `member_gift` (YouTube), `donation` — tips from StreamElements, Streamlabs, Ko-fi and Buy Me a Coffee — and `purchase`, merch and store purchases through StreamElements. Template placeholders: `{user}`, `{amount}`, `{count}`, `{bits}`, `{money}`, `{viewers}`, `{tier}`, `{level}`.
 
 ## Page options
 
