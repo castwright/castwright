@@ -68,6 +68,18 @@ pub enum Transition {
     Fade { duration_ms: u32 },
 }
 
+impl From<castwright_core::switch_rules::TransitionSpec> for Transition {
+    fn from(t: castwright_core::switch_rules::TransitionSpec) -> Self {
+        use castwright_core::switch_rules::{MAX_TRANSITION_MS, TransitionSpec};
+        match t {
+            TransitionSpec::Cut => Self::Cut,
+            TransitionSpec::Fade { ms } => Self::Fade {
+                duration_ms: ms.min(MAX_TRANSITION_MS),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchError {
     UnknownScene(String),
@@ -354,15 +366,14 @@ pub struct DuckChange {
 #[derive(Debug, Deserialize)]
 pub(crate) struct SwitchRequest {
     scene: String,
-    #[serde(default = "cut")]
-    transition: TransitionKind,
+    /// Absent: the target scene's transition, else the show's `[transition]`, else a cut
+    /// ([`castwright_core::switch_rules::transition_to`]).
+    #[serde(default)]
+    transition: Option<TransitionKind>,
     #[serde(default = "default_fade_ms")]
     duration_ms: u32,
 }
 
-fn cut() -> TransitionKind {
-    TransitionKind::Cut
-}
 fn default_fade_ms() -> u32 {
     300
 }
@@ -649,6 +660,18 @@ impl AppState {
         (self.status)()
     }
 
+    /// How a switch to `scene` looks when the request doesn't say: the scene's, the show's,
+    /// else a cut. Without an editable config, a cut.
+    fn default_transition(&self, scene: &str) -> Transition {
+        self.editor.as_ref().map_or(Transition::Cut, |e| {
+            Transition::from(castwright_core::switch_rules::transition_to(
+                &e.config(),
+                scene,
+                None,
+            ))
+        })
+    }
+
     fn get_program(&self) -> Reply {
         let p = self
             .program
@@ -663,10 +686,11 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no program running"))?;
         let transition = match req.transition {
-            TransitionKind::Cut => Transition::Cut,
-            TransitionKind::Fade => Transition::Fade {
+            Some(TransitionKind::Cut) => Transition::Cut,
+            Some(TransitionKind::Fade) => Transition::Fade {
                 duration_ms: req.duration_ms.min(10_000),
             },
+            None => self.default_transition(&req.scene),
         };
         p.switch(&req.scene, transition).map_err(|e| match e {
             SwitchError::UnknownScene(name) => ApiError::not_found(format!("no scene `{name}`")),
@@ -1604,16 +1628,49 @@ impl Api {
         self.state.program.as_ref().map(|p| p.current())
     }
 
-    /// Cuts program to `scene` the way `SetCurrentProgramScene` and `POST /program/scene`
-    /// do, announcing `program.scene`.
+    /// Switches program to `scene` the way `SetCurrentProgramScene` and `POST /program/scene`
+    /// do, with the scene's or the show's transition, announcing `program.scene`.
     pub fn switch_program(&self, scene: &str) -> Result<(), ApiError> {
         self.state
             .switch(SwitchRequest {
                 scene: scene.to_string(),
-                transition: TransitionKind::Cut,
+                transition: None,
                 duration_ms: 0,
             })
             .map(|_| ())
+    }
+
+    /// Switches program to `scene` with `transition`, announcing `program.scene`: what switch
+    /// rules use ([`castwright_core::switch_rules`]).
+    pub fn switch_program_with(
+        &self,
+        scene: &str,
+        transition: castwright_core::switch_rules::TransitionSpec,
+    ) -> Result<(), ApiError> {
+        use castwright_core::switch_rules::TransitionSpec;
+        let (kind, duration_ms) = match transition {
+            TransitionSpec::Cut => (TransitionKind::Cut, 0),
+            TransitionSpec::Fade { ms } => (TransitionKind::Fade, ms),
+        };
+        self.state
+            .switch(SwitchRequest {
+                scene: scene.to_string(),
+                transition: Some(kind),
+                duration_ms,
+            })
+            .map(|_| ())
+    }
+
+    /// The config as it stands, when this engine has an editable one.
+    pub fn config(&self) -> Option<castwright_core::Config> {
+        self.state.editor.as_ref().map(|e| e.config())
+    }
+
+    /// A unit's state in `/status` (`live`, `down`, …), if it's there.
+    pub fn unit_state(&self, id: &str) -> Option<String> {
+        (self.state.status)()["units"][id]["state"]
+            .as_str()
+            .map(str::to_string)
     }
 
     /// The native API: HTTP routes, `/ws` and the control page.
@@ -2219,6 +2276,100 @@ mod tests {
             Some(Transition::Cut),
             "cut by default"
         );
+    }
+
+    struct ReadOnlyEditor(castwright_core::Config);
+    impl Editor for ReadOnlyEditor {
+        fn state(&self) -> EditState {
+            EditState {
+                seq: 0,
+                can_undo: false,
+                can_redo: false,
+            }
+        }
+        fn config(&self) -> castwright_core::Config {
+            self.0.clone()
+        }
+        fn apply(
+            &self,
+            _: castwright_core::edit::Op,
+        ) -> Result<castwright_core::edit::Change, String> {
+            Err("read-only".into())
+        }
+        fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+            Err("read-only".into())
+        }
+        fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+            Err("read-only".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_without_a_transition_takes_the_scenes_then_the_shows() {
+        let config = castwright_core::Config::from_toml(
+            r#"schema_version = 1
+[transition]
+type = "fade"
+ms = 250
+[[scene]]
+id = "scope"
+name = "Scope"
+transition = { type = "cut" }
+[[scene]]
+id = "overhead"
+name = "Overhead"
+"#,
+        )
+        .unwrap();
+        let prog = Arc::new(FakeProgram {
+            current: Mutex::new("scope".into()),
+            ..Default::default()
+        });
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    program: Some(prog.clone()),
+                    editor: Some(Arc::new(ReadOnlyEditor(config.clone()))),
+                    ..Default::default()
+                },
+            )
+        };
+        let last = || *prog.last.lock().unwrap();
+        call(
+            app(),
+            post("/program/scene", serde_json::json!({"scene": "overhead"})),
+        )
+        .await;
+        assert_eq!(
+            last(),
+            Some(Transition::Fade { duration_ms: 250 }),
+            "the show's"
+        );
+        call(
+            app(),
+            post("/program/scene", serde_json::json!({"scene": "scope"})),
+        )
+        .await;
+        assert_eq!(last(), Some(Transition::Cut), "the scene's own");
+        call(
+            app(),
+            post(
+                "/program/scene",
+                serde_json::json!({"scene": "overhead", "transition": "cut"}),
+            ),
+        )
+        .await;
+        assert_eq!(last(), Some(Transition::Cut), "a transition asked for wins");
+        let (code, json) = call(
+            app(),
+            Request::get("/auto-switch/kinds")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json["kinds"][0]["when"], "arm-in");
     }
 
     #[tokio::test]
