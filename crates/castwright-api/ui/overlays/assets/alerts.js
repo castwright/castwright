@@ -24,8 +24,9 @@
   const look = C.option("look", "card", "text");
   if (look === "plain") document.body.classList.add("cw-look-plain");
   const size = C.option("size", null, "int");
-  if (size !== null && size >= 8 && size <= 200) { // 0: the look's own size
-    document.body.style.setProperty("--cw-alert-size", `${size}px`);
+  // 0: the look's own size. Anything smaller than 8 px is 8.
+  if (size !== null && size >= 1 && size <= 200) {
+    document.body.style.setProperty("--cw-alert-size", `${Math.max(size, 8)}px`);
   }
 
   const box = document.querySelector(".cw-alert");

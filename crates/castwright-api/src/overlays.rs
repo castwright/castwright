@@ -189,8 +189,8 @@ pub const PAGES: &[Page] = &[
                 kind: OptionKind::Int { min: 0, max: 200 },
                 default: "0",
                 label: "Text size",
-                help: "The alert's main line, in px. 0 uses the look's own size (30 card, 36 \
-                       plain).",
+                help: "The alert's main line, in px (8 at the least). 0 uses the look's own \
+                       size (30 card, 36 plain).",
             },
         ],
         html: include_str!("../ui/overlays/alerts.html"),
