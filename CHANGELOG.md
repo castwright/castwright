@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.85](https://github.com/castwright/castwright/compare/v0.1.84...v0.1.85) (2026-12-17)
+
+
+### Features
+
+* **engine:** save mixer changes to the show file so levels survive a restart ([2e1710a](https://github.com/castwright/castwright/commit/2e1710a21e3b4be3442c9af49b3c0b6e4b0a770a))
+* **engine:** save mixer changes to the show file so levels survive a restart ([dfbadbf](https://github.com/castwright/castwright/commit/dfbadbf5b7f5fc01f01bb523b69e37bf25ea82ed))
+
 ## [0.1.84](https://github.com/castwright/castwright/compare/v0.1.83...v0.1.84) (2026-12-17)
 
 
