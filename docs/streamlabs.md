@@ -46,7 +46,7 @@ store the new one with `streamlabs-login` again.
 
 ## Status
 
-`status.platforms.streamlabs` says how the socket is doing, for the desk's Accounts view:
+`status.platforms.streamlabs` says how the socket is doing, for the booth's Accounts view:
 
 | Field | Meaning |
 | --- | --- |

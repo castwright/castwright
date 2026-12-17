@@ -28,6 +28,15 @@ over — Program keeps rolling and the dead piece shows as offline until it come
 
     [:octicons-arrow-right-24: Getting started](getting-started.md)
 
+-   **Using the booth**
+
+    ---
+
+    Every panel, the scene editor, going live and ending, keyboard shortcuts, plugins, themes
+    and docks.
+
+    [:octicons-arrow-right-24: The booth](booth.md)
+
 -   **Sources and cameras**
 
     ---

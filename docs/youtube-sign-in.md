@@ -7,11 +7,11 @@ all read that entry.
 
 | How | Where it works | OAuth client type |
 | --- | --- | --- |
-| **Sign in** in the desk (`accounts.sign-in {platform: "youtube"}`) | any desk that can reach the engine | TVs and Limited Input devices |
+| **Sign in** in the booth (`accounts.sign-in {platform: "youtube"}`) | any booth that can reach the engine | TVs and Limited Input devices |
 | `castwright-engine youtube-login` | only on the engine's machine (it opens a loopback port) | Desktop app |
 
 Google won't run its device flow for a "Desktop app" client, and the loopback flow needs
-one. That's why the desk needs a second client. Both can live in the same Google Cloud
+one. That's why the booth needs a second client. Both can live in the same Google Cloud
 project.
 
 ## Create the limited-input client
@@ -22,7 +22,7 @@ enabled (the one your desktop client is in).
 1. Open [Google Cloud Console → APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials).
 2. **Create credentials → OAuth client ID**.
 3. **Application type:** *TVs and Limited Input devices*. Name it something like
-   `Castwright desk sign-in`.
+   `Castwright booth sign-in`.
 4. **Create**. Copy the client ID and client secret.
 5. On the **OAuth consent screen**, check that the scopes include
    `https://www.googleapis.com/auth/youtube` and
@@ -56,10 +56,10 @@ device_client_secret_ref = "keyring:castwright/youtube-device-secret"  # or "env
 The config wins over the keyring entry when both are set. Config changes need an engine
 restart.
 
-## Sign in from the desk
+## Sign in from the booth
 
-**Accounts → YouTube → Sign in.** The desk shows a code and `https://www.google.com/device`.
-Open that on any device, enter the code and approve. The desk gets an `accounts` event when
+**Accounts → YouTube → Sign in.** The booth shows a code and `https://www.google.com/device`.
+Open that on any device, enter the code and approve. The booth gets an `accounts` event when
 it's done.
 
 Over the API:
@@ -100,5 +100,5 @@ what to set up. A client of the wrong type is also a 400, naming the type it nee
 ## `castwright-engine youtube-login`
 
 Unchanged. It still takes a "Desktop app" client and runs the loopback flow on the engine's
-machine. If the stored sign-in came from the desk, `youtube-login` asks for the desktop
+machine. If the stored sign-in came from the booth, `youtube-login` asks for the desktop
 client again instead of reusing the limited-input one, which that flow can't use.
