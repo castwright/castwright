@@ -214,8 +214,29 @@ pub struct FlvHub {
     video_seq: AtomicU64,
     /// Video tags a destination's channel was too full to take (#406).
     video_full: AtomicU64,
-    /// Each destination's send backlog in ms, for an adaptive encoder (#608).
-    backlogs: Mutex<Vec<std::sync::Weak<AtomicU64>>>,
+    /// Each destination's link, for an adaptive encoder (#608).
+    links: Mutex<Vec<std::sync::Weak<LinkGauge>>>,
+}
+
+/// A destination's [`LinkLoad`], shared with its encoder through the hub.
+#[derive(Debug, Default)]
+pub struct LinkGauge {
+    backlog_ms: AtomicU64,
+    kbps: AtomicU64,
+}
+
+impl LinkGauge {
+    pub fn store(&self, l: LinkLoad) {
+        self.backlog_ms.store(l.backlog_ms, Ordering::Relaxed);
+        self.kbps.store(l.kbps, Ordering::Relaxed);
+    }
+
+    pub fn load(&self) -> LinkLoad {
+        LinkLoad {
+            backlog_ms: self.backlog_ms.load(Ordering::Relaxed),
+            kbps: self.kbps.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Whether an FLV buffer is a video tag (not the file header, an audio or a script tag).
@@ -273,24 +294,23 @@ impl FlvHub {
         self.caps.lock().unwrap().clone()
     }
 
-    /// Where a destination reports its send backlog (in ms) for [`Self::worst_backlog_ms`].
-    /// Dropping the gauge takes it off the hub.
-    pub fn backlog_gauge(&self) -> Arc<AtomicU64> {
-        let gauge = Arc::new(AtomicU64::new(0));
-        self.backlogs.lock().unwrap().push(Arc::downgrade(&gauge));
+    /// Where a destination reports its link for [`Self::links`]. Dropping the gauge takes it
+    /// off the hub.
+    pub fn link_gauge(&self) -> Arc<LinkGauge> {
+        let gauge = Arc::new(LinkGauge::default());
+        self.links.lock().unwrap().push(Arc::downgrade(&gauge));
         gauge
     }
 
-    /// The deepest send backlog among this stream's destinations, in ms.
-    pub fn worst_backlog_ms(&self) -> u64 {
-        let mut gauges = self.backlogs.lock().unwrap();
+    /// Every destination's link right now.
+    pub fn links(&self) -> Vec<LinkLoad> {
+        let mut gauges = self.links.lock().unwrap();
         gauges.retain(|g| g.strong_count() > 0);
         gauges
             .iter()
             .filter_map(|g| g.upgrade())
-            .map(|g| g.load(Ordering::Relaxed))
-            .max()
-            .unwrap_or(0)
+            .map(|g| g.load())
+            .collect()
     }
 }
 
@@ -304,6 +324,17 @@ fn spawn_feeder(
     backlog: Option<gst::Element>,
     name: &str,
 ) -> Result<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>), String> {
+    // The timestamp of the last tag to leave the backlog for the sink (u64::MAX: none yet).
+    let out = Arc::new(AtomicU64::new(u64::MAX));
+    if let Some(pad) = backlog.as_ref().and_then(|q| q.static_pad("src")) {
+        let out = out.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(t) = info.buffer().and_then(|b| b.dts_or_pts()) {
+                out.store(t.nseconds(), Ordering::Relaxed);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
     let rx = hub.subscribe();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
@@ -324,17 +355,23 @@ fn spawn_feeder(
                     src.set_caps(Some(&caps));
                     joined = true;
                 }
-                let queued = backlog
-                    .as_ref()
-                    .map_or(0, |q| q.property::<u64>("current-level-time"));
+                // How far behind what's going out this tag would sit; the queue's level until
+                // anything has gone out.
+                let sending = out.load(Ordering::Relaxed);
+                let behind = match buf.dts_or_pts() {
+                    Some(t) if sending != u64::MAX => t.nseconds().saturating_sub(sending),
+                    _ => backlog
+                        .as_ref()
+                        .map_or(0, |q| q.property::<u64>("current-level-time")),
+                };
                 let was_dropping = gate.dropping;
-                let header = buf.flags().contains(gst::BufferFlags::HEADER);
-                if !gate.admit(header, key, Duration::from_nanos(queued)) {
+                if !gate.admit(Tag::of(&buf), Duration::from_nanos(behind)) {
                     if !was_dropping {
                         runs += 1;
-                        eprintln!(
-                            "stream: the send backlog is full ({} ms); dropping to the next keyframe ({runs} so far)",
-                            queued / 1_000_000
+                        tracing::warn!(
+                            behind_ms = behind / 1_000_000,
+                            runs,
+                            "stream: the send backlog is full; dropping video to the next keyframe"
                         );
                     }
                     continue;
@@ -577,109 +614,179 @@ fn is_flv_keyframe(tag: &[u8]) -> bool {
 
 // ---- Stream encoder ------------------------------------------------------------------------
 
-/// How a stream encoder steps its bitrate while its destinations' backlogs build
-/// (castwright/castwright#608): down by a third at a time while any backlog is over
-/// `congested_ms`, and back up by a tenth of the target after `clean_for` with every backlog
-/// under a quarter of that. Down fast and up slowly, the way TCP itself backs off.
+/// How a stream encoder steps its bitrate while its destinations' links can't keep up
+/// (castwright/castwright#608). Down while a destination's backlog is over `congested_ms` and
+/// its link is taking less than the stream (a squeeze, not a blackout: during a blackout a
+/// lower bitrate doesn't help, the backlog drains at line rate once the link is back). Back up
+/// by `up_step` of the target after `clean_for` with every backlog clear. Never more than one
+/// change every `change_every`: each change can reconfigure the encoder (VA encoders restart
+/// their session), so a squeeze coalesces into one step to under what the link is taking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdaptiveBitrate {
     /// The floor.
     pub min_kbps: u32,
-    /// A backlog over this steps the bitrate down.
+    /// A backlog over this is congested.
     pub congested_ms: u64,
-    /// At most one step down this often, so a step takes effect before the next.
-    pub step_down_every: Duration,
+    /// At least this long between two changes.
+    pub change_every: Duration,
     /// Clear this long before each step back up.
     pub clean_for: Duration,
+    /// Each step up, as a share of the target.
+    pub up_step: f64,
 }
 
 impl AdaptiveBitrate {
-    /// What a step down keeps.
+    /// What a step down keeps, at most.
     const DOWN: f64 = 0.66;
+    /// A step down goes at most to this share of what the link is taking, leaving it room to
+    /// drain the backlog.
+    const UNDER_LINK: f64 = 0.8;
+    /// What a destination sends beside the video: 160 kbps of AAC, plus FLV and RTMP framing.
+    const AUDIO_AND_FRAMING_KBPS: u32 = 250;
+    /// The lowest floor: 10% of the target, and never under this.
+    const LOWEST_FLOOR_KBPS: u32 = 300;
 
     pub fn new(min_kbps: u32) -> Self {
         Self {
             min_kbps,
             congested_ms: CONGESTED_AT.as_millis() as u64,
-            step_down_every: Duration::from_secs(2),
-            clean_for: Duration::from_secs(30),
+            change_every: Duration::from_secs(10),
+            clean_for: Duration::from_secs(20),
+            up_step: 0.15,
         }
     }
 
     /// The floor when the config sets none: 40% of the target.
     pub fn default_min_kbps(bitrate_kbps: u32) -> u32 {
-        (bitrate_kbps.saturating_mul(2) / 5).max(1)
+        bitrate_kbps.saturating_mul(2) / 5
+    }
+
+    /// The floor actually used for `target`: at least 10% of it and 300 kbps, at most all of it.
+    fn floor(min_kbps: u32, target: u32) -> u32 {
+        min_kbps
+            .max(target / 10)
+            .max(Self::LOWEST_FLOOR_KBPS)
+            .min(target)
     }
 }
 
-/// The bitrate an [`AdaptiveBitrate`] encoder runs at, polled with its destinations' worst
-/// backlog.
+/// One destination's link, as the encoder sees it through the hub.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LinkLoad {
+    /// Queued plus stuck unacknowledged, in ms.
+    pub backlog_ms: u64,
+    /// What the link took over the last second, in kbps; 0 before it's measured.
+    pub kbps: u64,
+}
+
+/// The bitrate an [`AdaptiveBitrate`] encoder runs at, polled with its destinations' links.
 #[derive(Debug, Clone)]
 struct BitrateControl {
     cfg: AdaptiveBitrate,
     target: u32,
     current: u32,
-    last_step: Option<Instant>,
+    last_change: Option<Instant>,
     clean_since: Option<Instant>,
+    /// Since when a link has been congested and still moving, slower than the stream.
+    squeezed_since: Option<Instant>,
 }
+
+/// How long a link must stay squeezed before a step down: the second a blackout starts, a
+/// link still shows the last few bytes it took, and that isn't a squeeze.
+const SQUEEZED_FOR: Duration = Duration::from_secs(2);
 
 impl BitrateControl {
     fn new(cfg: AdaptiveBitrate, target: u32) -> Self {
         Self {
             cfg: AdaptiveBitrate {
-                min_kbps: cfg.min_kbps.min(target),
+                min_kbps: AdaptiveBitrate::floor(cfg.min_kbps, target),
                 ..cfg
             },
             target,
             current: target,
-            last_step: None,
+            last_change: None,
             clean_since: None,
+            squeezed_since: None,
         }
     }
 
-    /// The new bitrate, when it changes.
-    fn update(&mut self, backlog_ms: u64, now: Instant) -> Option<u32> {
+    /// The bitrate to change to, if any. Call [`Self::changed`] once it took.
+    fn update(&mut self, links: &[LinkLoad], now: Instant) -> Option<u32> {
         let cfg = self.cfg;
-        if backlog_ms > cfg.congested_ms {
-            self.clean_since = None;
-            let due = self
-                .last_step
-                .is_none_or(|t| now.duration_since(t) >= cfg.step_down_every);
-            if self.current > cfg.min_kbps && due {
-                let down = (f64::from(self.current) * AdaptiveBitrate::DOWN).round() as u32;
-                return Some(self.step(down.max(cfg.min_kbps), now));
+        let due = self
+            .last_change
+            .is_none_or(|t| now.duration_since(t) >= cfg.change_every);
+        let stream = u64::from(self.current + AdaptiveBitrate::AUDIO_AND_FRAMING_KBPS);
+        // Congested links still moving, slower than the stream: the slowest one.
+        let squeezed = links
+            .iter()
+            .filter(|l| l.backlog_ms > cfg.congested_ms && l.kbps > 0 && l.kbps < stream)
+            .map(|l| l.kbps)
+            .min();
+        let since = match squeezed {
+            Some(_) => *self.squeezed_since.get_or_insert(now),
+            None => {
+                self.squeezed_since = None;
+                now
             }
-            return None;
+        };
+        if links.iter().any(|l| l.backlog_ms > cfg.congested_ms) {
+            self.clean_since = None;
+            let link = squeezed?;
+            if !due || self.current <= cfg.min_kbps || now.duration_since(since) < SQUEEZED_FOR {
+                return None;
+            }
+            // One step to under what the link takes, rather than a third at a time.
+            let fits = (link as f64 * AdaptiveBitrate::UNDER_LINK) as u32;
+            let fits = fits.saturating_sub(AdaptiveBitrate::AUDIO_AND_FRAMING_KBPS);
+            let third = (f64::from(self.current) * AdaptiveBitrate::DOWN).round() as u32;
+            let down = fits.min(third).max(cfg.min_kbps);
+            return (down != self.current).then_some(down);
         }
-        if backlog_ms > cfg.congested_ms / 4 {
-            self.clean_since = None; // not congested, not clear either: hold
+        if links.iter().any(|l| l.backlog_ms > cfg.congested_ms / 4) {
+            self.clean_since = None; // draining: hold
             return None;
         }
         let clean = *self.clean_since.get_or_insert(now);
-        if self.current < self.target && now.duration_since(clean) >= cfg.clean_for {
-            self.clean_since = Some(now);
-            let up = self.current + (self.target / 10).max(1);
-            return Some(self.step(up.min(self.target), now));
+        if self.current < self.target && due && now.duration_since(clean) >= cfg.clean_for {
+            let step = ((f64::from(self.target) * cfg.up_step).round() as u32).max(1);
+            let up = (self.current + step).min(self.target);
+            return (up != self.current).then_some(up);
         }
         None
     }
 
-    fn step(&mut self, kbps: u32, now: Instant) -> u32 {
+    /// The encoder took `kbps`.
+    fn changed(&mut self, kbps: u32, now: Instant) {
         self.current = kbps;
-        self.last_step = Some(now);
-        kbps
+        self.last_change = Some(now);
+        self.clean_since = Some(now); // a step up waits another `clean_for`
     }
 }
 
-/// Set a running encoder's bitrate. x264enc, the VA, VideoToolbox and NVENC encoders all take
-/// `bitrate` (kbps) while playing, so the encode never restarts; an Intel Mac's peak limit
-/// follows it.
-fn set_bitrate(enc: &gst::Element, kbps: u32) {
-    enc.set_property_from_str("bitrate", &kbps.to_string());
-    if enc.find_property("data-rate-limits").is_some() {
-        let peak = kbps.saturating_mul(5) / 4;
-        enc.set_property_from_str("data-rate-limits", &format!("{peak},1"));
+/// Whether a running encoder can take a new bitrate: a writable `bitrate` in kbps as a
+/// `guint`, as x264enc, the VA, VideoToolbox and NVENC encoders all have.
+fn can_set_bitrate(enc: &gst::Element) -> bool {
+    enc.find_property("bitrate").is_some_and(|p| {
+        p.value_type() == u32::static_type() && p.flags().contains(gst::glib::ParamFlags::WRITABLE)
+    })
+}
+
+/// Set a running encoder's bitrate, without restarting the encode, and read it back: `true`
+/// if it took. An Intel Mac's VideoToolbox peak limit follows it.
+fn set_bitrate(enc: &gst::Element, kbps: u32) -> bool {
+    if !can_set_bitrate(enc) {
+        return false;
     }
+    enc.set_property("bitrate", kbps);
+    if enc.find_property("data-rate-limits").is_some_and(|p| {
+        p.value_type() == String::static_type()
+            && p.flags().contains(gst::glib::ParamFlags::WRITABLE)
+    }) {
+        let peak = kbps.saturating_mul(5) / 4;
+        enc.set_property("data-rate-limits", format!("{peak},1"));
+    }
+    enc.property::<u32>("bitrate") == kbps
 }
 
 pub struct StreamEncoderUnit {
@@ -697,6 +804,8 @@ pub struct StreamEncoderUnit {
     queued: u64,
     /// Steps the bitrate with the destinations' backlogs, when on.
     adaptive: Option<BitrateControl>,
+    /// What it encodes at now.
+    kbps: u32,
 }
 
 impl StreamEncoderUnit {
@@ -719,7 +828,14 @@ impl StreamEncoderUnit {
             lag: Arc::default(),
             queued: 0,
             adaptive: None,
+            kbps: 0,
         }
+        .at_target()
+    }
+
+    fn at_target(mut self) -> Self {
+        self.kbps = self.spec.bitrate_kbps;
+        self
     }
 
     /// Step the bitrate down while a destination's backlog builds, and back up once it's
@@ -731,9 +847,41 @@ impl StreamEncoderUnit {
 
     /// The bitrate it encodes at now.
     pub fn bitrate_kbps(&self) -> u32 {
-        self.adaptive
-            .as_ref()
-            .map_or(self.spec.bitrate_kbps, |a| a.current)
+        self.kbps
+    }
+
+    /// Change the running encode's bitrate without restarting it: `true` if the encoder took
+    /// it. Logged with the old and new rate and the element, to line up with what the stream
+    /// did. An encoder that won't take it turns adaptive bitrate off.
+    pub fn apply_bitrate(&mut self, kbps: u32, why: &str) -> bool {
+        let element = encoder_element(self.spec.codec, self.caps);
+        let Some(enc) = self.inner.as_ref().and_then(|i| i.element("cw-enc")) else {
+            return false;
+        };
+        let old = self.kbps;
+        if !set_bitrate(&enc, kbps) {
+            tracing::warn!(
+                element,
+                old,
+                new = kbps,
+                "the encoder didn't take a new bitrate; adaptive bitrate is off"
+            );
+            self.adaptive = None;
+            return false;
+        }
+        tracing::info!(
+            element,
+            old,
+            new = kbps,
+            target = self.spec.bitrate_kbps,
+            why,
+            "stream: encoder bitrate changed"
+        );
+        self.kbps = kbps;
+        if let Some(ctl) = self.adaptive.as_mut() {
+            ctl.changed(kbps, Instant::now());
+        }
+        true
     }
 
     /// The encoded video and audio before muxing, for [`RecordingUnit::from_stream`]. The same
@@ -825,6 +973,14 @@ impl Unit for StreamEncoderUnit {
             .element("cw-video")
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
             .ok_or("encoder has no program appsrc")?;
+        if self.adaptive.is_some() && !inner.element("cw-enc").is_some_and(|e| can_set_bitrate(&e))
+        {
+            tracing::warn!(
+                element = encoder_element(self.spec.codec, self.caps),
+                "the encoder has no bitrate to change while running; adaptive bitrate is off"
+            );
+            self.adaptive = None;
+        }
         self.lag.watch(&inner);
         self.feeder = Some(spawn_program_feeder(
             self.feed.clone(),
@@ -847,16 +1003,19 @@ impl Unit for StreamEncoderUnit {
 
     fn health(&mut self) -> UnitHealth {
         self.queued = EncodeLag::queued(self.inner.as_ref());
-        if let (Some(ctl), Some(inner)) = (self.adaptive.as_mut(), self.inner.as_ref()) {
-            let worst = self.hub.worst_backlog_ms();
-            if let Some(kbps) = ctl.update(worst, Instant::now())
-                && let Some(enc) = inner.element("cw-enc")
-            {
-                eprintln!(
-                    "stream: a destination's backlog is {worst} ms; encoding at {kbps} kbps (target {})",
-                    ctl.target
+        if let Some(ctl) = self.adaptive.as_mut()
+            && self.inner.is_some()
+        {
+            let links = self.hub.links();
+            if let Some(kbps) = ctl.update(&links, Instant::now()) {
+                let why = format!(
+                    "links (backlog ms, kbps): {:?}",
+                    links
+                        .iter()
+                        .map(|l| (l.backlog_ms, l.kbps))
+                        .collect::<Vec<_>>()
                 );
-                set_bitrate(&enc, kbps);
+                self.apply_bitrate(kbps, &why);
             }
         }
         self.inner
@@ -892,11 +1051,12 @@ impl Unit for StreamEncoderUnit {
 pub const BACKLOG_MAX: Duration = Duration::from_secs(10);
 /// A backlog this deep says the link is congested (and steps an adaptive encoder down).
 pub const CONGESTED_AT: Duration = Duration::from_secs(1);
-/// How long a connection may go without progress before it's dead and reconnects: nothing
-/// acknowledged (or, from a server that never acknowledges, nothing taken).
+/// How long a connection may go without progress before it's dead and reconnects: no ack for
+/// this long past when one was due (or, from a server that never acknowledges, nothing taken
+/// for this long).
 const NO_PROGRESS: Duration = Duration::from_secs(10);
-/// The most patience a slow link earns: twice its last gap between acknowledgements.
-const NO_PROGRESS_MAX: Duration = Duration::from_secs(30);
+/// The most patience any link gets: a dead one reconnects within this.
+const NO_PROGRESS_MAX: Duration = Duration::from_secs(15);
 /// How long a destination may take to send its first byte (a connect that hangs).
 const CONNECT_STALL: Duration = Duration::from_secs(5);
 /// Writes stuck this long while the backlog is still shallow: congested all the same (the
@@ -931,7 +1091,8 @@ struct Link {
     sent: Option<(u64, Instant)>,
     /// Bytes acknowledged, and when that last grew.
     acked: Option<(u64, Instant)>,
-    /// The last gap between two acknowledgements.
+    /// The usual gap between two acknowledgements: each new gap averaged in, so one long gap
+    /// (the ack that ends a blackout) fades once acks come regularly again.
     ack_gap: Duration,
     /// Bytes the last acknowledgement covered: how often this server acknowledges (ffmpeg
     /// every half window, others every window).
@@ -966,7 +1127,12 @@ impl Link {
         match self.acked {
             Some((a, _)) if acked <= a => {}
             Some((a, at)) => {
-                self.ack_gap = now.duration_since(at);
+                let gap = now.duration_since(at);
+                self.ack_gap = if self.ack_gap.is_zero() {
+                    gap
+                } else {
+                    (self.ack_gap + gap) / 2
+                };
                 self.ack_step = acked - a;
                 self.acked = Some((acked, now));
             }
@@ -986,9 +1152,10 @@ impl Link {
         }
         match self.acked {
             // A server that acknowledges: an ack overdue for too long is a dead connection.
-            // Under a squeeze acks come slower, so a link earns twice its last gap.
+            // Acks come a window at a time (4.4 s apart at 4500 kbps to Twitch), slower under
+            // a squeeze, so the wait counts from when the next one was due.
             Some((a, at)) if window > 0 && sent.saturating_sub(a) > window + ACK_SLACK => {
-                let patience = (self.ack_gap * 2).clamp(NO_PROGRESS, NO_PROGRESS_MAX);
+                let patience = (self.ack_gap + NO_PROGRESS).min(NO_PROGRESS_MAX);
                 if now.duration_since(at) >= patience {
                     return LinkState::Dead(format!(
                         "the server acknowledged nothing for {} s",
@@ -996,9 +1163,10 @@ impl Link {
                     ));
                 }
             }
-            // Not due an ack yet, or a server that never acknowledges: bytes taken count.
+            // Not due an ack yet, or a server that never acknowledges: bytes taken count, while
+            // there's something to take.
             _ => {
-                if now.duration_since(last_sent) >= NO_PROGRESS {
+                if !backlog.is_zero() && now.duration_since(last_sent) >= NO_PROGRESS {
                     return LinkState::Dead(format!(
                         "the server took nothing for {} s",
                         now.duration_since(last_sent).as_secs()
@@ -1006,7 +1174,8 @@ impl Link {
                 }
             }
         }
-        if backlog >= CONGESTED_AT || now.duration_since(last_sent) >= SEND_PAUSE {
+        let stuck = !backlog.is_zero() && now.duration_since(last_sent) >= SEND_PAUSE;
+        if backlog >= CONGESTED_AT || stuck {
             LinkState::Congested
         } else {
             LinkState::Flowing
@@ -1014,31 +1183,65 @@ impl Link {
     }
 }
 
-/// Keeps a destination's backlog under [`BACKLOG_MAX`] by dropping whole runs of tags: from
-/// the frame that would overflow it up to the next keyframe that fits. What's left of a GOP
-/// still decodes (only its tail is gone), and every frame dropped shows in `frames_dropped`.
-/// A leaky queue dropped single frames mid-GOP instead, smearing everything after them until
-/// the next keyframe.
+/// Once dropping, a keyframe starts sending again only this far behind what's going out, so
+/// the GOP it starts has room to fit.
+const BACKLOG_RESUME: Duration = Duration::from_secs(8);
+
+/// An FLV tag, as the gate sorts it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tag {
+    /// Stream headers: always sent.
+    Header,
+    /// Tiny next to video: always sent, so sound carries on through a dropped GOP.
+    Audio,
+    Video {
+        keyframe: bool,
+    },
+}
+
+impl Tag {
+    fn of(buf: &gst::BufferRef) -> Self {
+        if buf.flags().contains(gst::BufferFlags::HEADER) {
+            return Tag::Header;
+        }
+        match buf.map_readable() {
+            Ok(m) if m.first() == Some(&9) => Tag::Video {
+                keyframe: is_flv_keyframe(&m),
+            },
+            Ok(m) if m.first() == Some(&8) => Tag::Audio,
+            _ => Tag::Header, // the file header or a script tag
+        }
+    }
+}
+
+/// Keeps a destination's backlog under [`BACKLOG_MAX`] by dropping whole runs of video: from
+/// the frame that would overflow it up to the next keyframe that fits under
+/// [`BACKLOG_RESUME`]. What's left of a GOP still decodes (only its tail is gone), and every
+/// frame dropped shows in `frames_dropped`. A leaky queue dropped single frames mid-GOP
+/// instead, smearing everything after them until the next keyframe.
+///
+/// It judges each tag by how far behind what's going out it would sit (its timestamp minus the
+/// last one to leave the queue), not by the queue's level: after a dropped run the level
+/// would jump by the whole gap the moment a keyframe went in.
 #[derive(Debug, Default)]
 struct GopGate {
     dropping: bool,
 }
 
 impl GopGate {
-    /// Whether to send a tag on, with `backlog` queued in front of the sink.
-    fn admit(&mut self, header: bool, keyframe: bool, backlog: Duration) -> bool {
-        if header {
+    /// Whether to send a tag on that would sit `behind` what's going out now.
+    fn admit(&mut self, tag: Tag, behind: Duration) -> bool {
+        let Tag::Video { keyframe } = tag else {
             return true;
-        }
-        let full = backlog >= BACKLOG_MAX;
+        };
         if self.dropping {
-            if keyframe && !full {
+            if keyframe && behind < BACKLOG_RESUME {
                 self.dropping = false;
                 return true;
             }
             return false;
         }
-        if full {
+        if behind >= BACKLOG_MAX {
             self.dropping = true;
             return false;
         }
@@ -1056,9 +1259,11 @@ pub struct DestinationUnit {
     /// (out-bytes-total, when) at the start of the current rate window.
     window: Option<(u64, Instant)>,
     kbps: Option<f64>,
+    /// The last rate the link took anything at: what a backlog drains at.
+    drain_kbps: Option<f64>,
     backlog_ms: f64,
-    /// Where the encoder reads this destination's backlog, to step its bitrate.
-    gauge: Arc<AtomicU64>,
+    /// Where the encoder reads this destination's link, to step its bitrate.
+    gauge: Arc<LinkGauge>,
     /// Bytes the server took over earlier connections, and over this one so far.
     bytes_before: u64,
     bytes_now: u64,
@@ -1097,7 +1302,7 @@ impl DestinationUnit {
     pub fn new(location: impl Into<String>, hub: Arc<FlvHub>) -> Self {
         Self {
             location: location.into(),
-            gauge: hub.backlog_gauge(),
+            gauge: hub.link_gauge(),
             hub,
             inner: None,
             feeder: None,
@@ -1105,6 +1310,7 @@ impl DestinationUnit {
             congested: false,
             window: None,
             kbps: None,
+            drain_kbps: None,
             backlog_ms: 0.0,
             bytes_before: 0,
             bytes_now: 0,
@@ -1129,7 +1335,7 @@ impl DestinationUnit {
     /// queue's own cap sits past it and only leaks if the gate somehow doesn't.
     fn description() -> &'static str {
         "appsrc name=src is-live=true format=time do-timestamp=false max-bytes=0 max-buffers=0 \
-         ! queue name=backlog max-size-time=15000000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream \
+         ! queue name=backlog max-size-time=20000000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream \
          ! identity name=cw-tap silent=true ! rtmp2sink name=sink async-connect=true sync=false"
     }
 }
@@ -1191,6 +1397,7 @@ impl Unit for DestinationUnit {
         self.congested = false;
         self.window = None;
         self.kbps = None;
+        self.drain_kbps = None;
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         Ok(())
     }
@@ -1203,7 +1410,7 @@ impl Unit for DestinationUnit {
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
         }
-        self.gauge.store(0, Ordering::Relaxed);
+        self.gauge.store(LinkLoad::default());
         self.congested = false;
     }
 
@@ -1232,10 +1439,10 @@ impl Unit for DestinationUnit {
         let Some(inner) = &mut self.inner else {
             return UnitHealth::Failed("not running".into());
         };
-        let h = inner.health();
-        if !matches!(h, UnitHealth::Live { .. }) {
+        let tap = inner.health();
+        if !matches!(tap, UnitHealth::Live { .. } | UnitHealth::Stalled) {
             self.congested = false;
-            return h;
+            return tap;
         }
         let queued = inner
             .element("backlog")
@@ -1256,8 +1463,15 @@ impl Unit for DestinationUnit {
         self.measure(sent, now);
         // The backlog is what's queued here plus what's stuck unacknowledged in the kernel,
         // at the rate the link is taking it: how long it takes to drain (#608).
-        let hidden = match self.kbps {
-            Some(k) if k > 0.0 => {
+        // Averaged over the windows the link took anything in, so the trickle as a blackout
+        // starts doesn't make the backlog look like hours.
+        if let Some(k) = self.kbps.filter(|k| *k > 0.0)
+            && self.window.is_some_and(|(_, at)| at == now)
+        {
+            self.drain_kbps = Some(self.drain_kbps.map_or(k, |d| d * 0.8 + k * 0.2));
+        }
+        let hidden = match self.drain_kbps {
+            Some(k) => {
                 let excess = self.link.unacked_excess(sent) as f64;
                 Duration::from_secs_f64((excess * 8.0 / 1000.0 / k).min(3600.0))
             }
@@ -1265,15 +1479,28 @@ impl Unit for DestinationUnit {
         };
         let backlog = Duration::from_nanos(queued) + hidden;
         self.backlog_ms = backlog.as_secs_f64() * 1e3;
-        self.gauge
-            .store(backlog.as_millis() as u64, Ordering::Relaxed);
+        self.gauge.store(LinkLoad {
+            backlog_ms: backlog.as_millis() as u64,
+            kbps: self.kbps.map_or(0, |k| k.round() as u64),
+        });
         let state = self.link.judge(sent, acked, window, backlog, now);
         self.congested = state == LinkState::Congested;
-        match state {
-            LinkState::Connecting => UnitHealth::Starting,
-            LinkState::Flowing | LinkState::Congested => h,
-            LinkState::Dead(why) => UnitHealth::Failed(why),
-        }
+        verdict(tap, state, backlog)
+    }
+}
+
+/// A destination's health from its pipeline's (`tap`, frames reaching the sink) and its
+/// link's. A sink blocked on a slow link stops the tap long before the connection is dead —
+/// that's the backpressure that fills the backlog — so a stalled tap with something waiting
+/// to go is the link's to judge (#608). A stalled tap with nothing waiting is the stream
+/// stopping upstream: stalled, as before.
+fn verdict(tap: UnitHealth, link: LinkState, backlog: Duration) -> UnitHealth {
+    match (tap, link) {
+        (_, LinkState::Dead(why)) => UnitHealth::Failed(why),
+        (_, LinkState::Connecting) => UnitHealth::Starting,
+        (UnitHealth::Stalled, _) if backlog.is_zero() => UnitHealth::Stalled,
+        (UnitHealth::Live { fps }, _) => UnitHealth::Live { fps },
+        (_, LinkState::Flowing | LinkState::Congested) => UnitHealth::Live { fps: None },
     }
 }
 
@@ -1841,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blackout_is_congested_until_ten_seconds_without_an_ack() {
+    fn a_blackout_is_congested_until_ten_seconds_past_a_due_ack() {
         // Flowing with acks every ~4 s, then nothing moves at all.
         let mut l = Link::default();
         let t0 = Instant::now();
@@ -1851,7 +2078,7 @@ mod tests {
         }
         let (sent, acked) = (steps[8].0, steps[8].1);
         let last_ack = 8; // acked last grew at second 8
-        for s in 0..12u64 {
+        for s in 0..16u64 {
             steps.push((sent + 3 * MB, acked, s as f64)); // the kernel took 3 MB, then nothing
         }
         let states = judge_each_second(&mut l, t0, W, &steps);
@@ -1859,7 +2086,11 @@ mod tests {
             .iter()
             .position(|s| matches!(s, LinkState::Dead(_)))
             .expect("dead in the end");
-        assert_eq!(first_dead - last_ack, 10, "{states:?}");
+        assert_eq!(
+            first_dead - last_ack,
+            14,
+            "acks 4 s apart, plus 10: {states:?}"
+        );
         assert!(
             states[10..first_dead]
                 .iter()
@@ -1868,20 +2099,58 @@ mod tests {
         );
     }
 
+    /// Something waiting to go out.
+    const WAITING: Duration = Duration::from_millis(500);
+
     #[test]
-    fn a_slow_link_earns_patience_from_its_last_ack_gap() {
-        // Acks 9 s apart under a squeeze: the next may take up to 18 s.
+    fn a_slow_link_earns_patience_from_its_ack_gap_up_to_fifteen_seconds() {
+        // Acks 9 s apart under a squeeze: the next may take up to 15 s (not 18).
         let mut l = Link::default();
         let t0 = Instant::now();
         let at = |s| t0 + secs(s);
-        let b = Duration::ZERO;
-        l.judge(MB, W, W, b, at(0));
-        l.judge(2 * MB, 2 * W, W, b, at(9));
+        l.judge(MB, W, W, WAITING, at(0));
+        l.judge(2 * MB, 2 * W, W, WAITING, at(9));
         let behind = 2 * W + W + ACK_SLACK + 1;
-        assert_eq!(l.judge(behind, 2 * W, W, b, at(20)), LinkState::Flowing);
-        assert_eq!(l.judge(behind, 2 * W, W, b, at(26)), LinkState::Congested);
+        assert_eq!(
+            l.judge(behind, 2 * W, W, WAITING, at(20)),
+            LinkState::Flowing
+        );
+        assert_eq!(
+            l.judge(behind, 2 * W, W, WAITING, at(23)),
+            LinkState::Congested
+        );
         assert!(matches!(
-            l.judge(behind, 2 * W, W, b, at(27)),
+            l.judge(behind, 2 * W, W, WAITING, at(24)),
+            LinkState::Dead(_)
+        ));
+    }
+
+    #[test]
+    fn one_long_ack_gap_fades_once_acks_come_regularly_again() {
+        let mut l = Link::default();
+        let t0 = Instant::now();
+        let mut t = 0;
+        let mut acked = W;
+        l.judge(MB, acked, W, WAITING, t0);
+        // The ack that ends a 14 s blackout, then acks every 2 s.
+        t += 14;
+        acked += W;
+        l.judge(acked + MB, acked, W, WAITING, t0 + secs(t));
+        assert_eq!(l.ack_gap, secs(14));
+        for _ in 0..4 {
+            t += 2;
+            acked += W;
+            l.judge(acked + MB, acked, W, WAITING, t0 + secs(t));
+        }
+        assert!(l.ack_gap < Duration::from_secs(3), "{:?}", l.ack_gap);
+        // So a dead link is dead 10 s past its next due ack again, well inside 15.
+        let behind = acked + W + ACK_SLACK + 1;
+        assert!(!matches!(
+            l.judge(behind, acked, W, WAITING, t0 + secs(t + 9)),
+            LinkState::Dead(_)
+        ));
+        assert!(matches!(
+            l.judge(behind, acked, W, WAITING, t0 + secs(t + 13)),
             LinkState::Dead(_)
         ));
     }
@@ -1891,21 +2160,30 @@ mod tests {
         // Under a window outstanding: the server simply hasn't read a window yet.
         let mut l = Link::default();
         let t0 = Instant::now();
-        let b = Duration::ZERO;
-        assert_eq!(l.judge(MB, 100, W, b, t0), LinkState::Flowing);
+        assert_eq!(l.judge(MB, 100, W, WAITING, t0), LinkState::Flowing);
         assert_eq!(
-            l.judge(2 * MB, 100, W, b, t0 + secs(20)),
+            l.judge(2 * MB, 100, W, WAITING, t0 + secs(20)),
             LinkState::Flowing,
             "bytes still going out"
         );
         assert_eq!(
-            l.judge(2 * MB, 100, W, b, t0 + secs(23)),
+            l.judge(2 * MB, 100, W, WAITING, t0 + secs(23)),
             LinkState::Congested
         );
         assert!(matches!(
-            l.judge(2 * MB, 100, W, b, t0 + secs(30)),
+            l.judge(2 * MB, 100, W, WAITING, t0 + secs(30)),
             LinkState::Dead(w) if w.contains("took nothing")
         ));
+    }
+
+    #[test]
+    fn nothing_to_send_is_neither_congested_nor_dead() {
+        // The stream stopped upstream: the link has nothing to take.
+        let mut l = Link::default();
+        let t0 = Instant::now();
+        let b = Duration::ZERO;
+        assert_eq!(l.judge(MB, 100, W, b, t0), LinkState::Flowing);
+        assert_eq!(l.judge(MB, 100, W, b, t0 + secs(30)), LinkState::Flowing);
     }
 
     #[test]
@@ -1928,84 +2206,168 @@ mod tests {
     fn a_server_that_never_acks_is_judged_on_bytes_taken() {
         let mut l = Link::default();
         let t0 = Instant::now();
-        let b = Duration::ZERO;
-        assert_eq!(l.judge(9 * MB, 0, 0, b, t0), LinkState::Flowing);
+        assert_eq!(l.judge(9 * MB, 0, 0, WAITING, t0), LinkState::Flowing);
         assert_eq!(
             l.judge(9 * MB, 0, 0, Duration::from_secs(3), t0 + secs(1)),
             LinkState::Congested
         );
         assert!(matches!(
-            l.judge(9 * MB, 0, 0, b, t0 + secs(10)),
+            l.judge(9 * MB, 0, 0, WAITING, t0 + secs(10)),
             LinkState::Dead(_)
         ));
     }
 
     #[test]
-    fn a_full_backlog_drops_to_the_next_keyframe_that_fits() {
+    fn a_sink_blocked_on_a_live_link_is_live_not_stalled() {
+        // rtmp2sink blocks while the link is slow, so frames stop reaching the tap: the
+        // pipeline says stalled after 5 s. The link decides (#608 review).
+        let live = UnitHealth::Live { fps: Some(30.0) };
+        let w = Duration::from_secs(6);
+        assert_eq!(
+            verdict(UnitHealth::Stalled, LinkState::Congested, w),
+            UnitHealth::Live { fps: None }
+        );
+        assert_eq!(
+            verdict(UnitHealth::Stalled, LinkState::Flowing, w),
+            UnitHealth::Live { fps: None }
+        );
+        assert_eq!(verdict(live.clone(), LinkState::Congested, w), live);
+        assert!(matches!(
+            verdict(UnitHealth::Stalled, LinkState::Dead("x".into()), w),
+            UnitHealth::Failed(_)
+        ));
+        assert_eq!(
+            verdict(UnitHealth::Stalled, LinkState::Connecting, w),
+            UnitHealth::Starting
+        );
+        // Nothing waiting and no frames: the stream stopped upstream.
+        assert_eq!(
+            verdict(UnitHealth::Stalled, LinkState::Flowing, Duration::ZERO),
+            UnitHealth::Stalled
+        );
+    }
+
+    #[test]
+    fn a_full_backlog_drops_video_to_the_next_keyframe_that_fits() {
         let mut g = GopGate::default();
         let ok = Duration::from_secs(9);
         let full = BACKLOG_MAX;
-        // (header, keyframe, backlog) → sent?
+        let room = Duration::from_millis(7900);
+        let v = |keyframe| Tag::Video { keyframe };
+        // (tag, how far behind it would sit) → sent?
         let run = [
-            ((false, true, ok), true),
-            ((false, false, ok), true),
-            ((false, false, full), false), // overflow mid-GOP: the rest of it goes
-            ((false, false, ok), false),   // even once there's room again
-            ((true, false, full), true),   // stream headers always go
-            ((false, true, full), false),  // a keyframe that doesn't fit: that GOP too
-            ((false, false, ok), false),
-            ((false, true, ok), true), // the next keyframe that fits starts sending again
-            ((false, false, ok), true),
+            ((v(true), ok), true),
+            ((v(false), ok), true),
+            ((v(false), full), false), // overflow mid-GOP: the rest of it goes
+            ((v(false), ok), false),   // even once there's room again
+            ((Tag::Header, full), true), // stream headers always go
+            ((Tag::Audio, full), true), // and so does audio
+            ((v(true), full), false),  // a keyframe that doesn't fit: that GOP too
+            ((v(true), ok), false),    // nor one with less than a GOP of room
+            ((v(false), ok), false),
+            ((v(true), room), true), // the next keyframe with room starts sending again
+            ((v(false), ok), true),
         ];
-        for (i, ((h, k, b), want)) in run.into_iter().enumerate() {
-            assert_eq!(g.admit(h, k, b), want, "tag {i}");
+        for (i, ((t, b), want)) in run.into_iter().enumerate() {
+            assert_eq!(g.admit(t, b), want, "tag {i}");
         }
     }
 
+    fn link(backlog_ms: u64, kbps: u64) -> LinkLoad {
+        LinkLoad { backlog_ms, kbps }
+    }
+
     #[test]
-    fn the_bitrate_steps_down_to_its_floor_and_back_up_when_clear() {
+    fn the_bitrate_steps_under_a_squeezed_link_and_back_up_when_clear() {
         let cfg = AdaptiveBitrate::new(AdaptiveBitrate::default_min_kbps(4500));
         assert_eq!(cfg.min_kbps, 1800);
+        assert_eq!(cfg.change_every, secs(10));
         let mut c = BitrateControl::new(cfg, 4500);
         let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        assert_eq!(c.update(0, at(0)), None);
-        assert_eq!(c.update(1500, at(100)), Some(2970), "×0.66");
-        assert_eq!(c.update(2000, at(1000)), None, "a step needs time to land");
-        assert_eq!(c.update(2000, at(2100)), Some(1960));
-        assert_eq!(c.update(2500, at(4100)), Some(1800), "the floor");
-        assert_eq!(c.update(3000, at(6100)), None);
-        // Draining (between a quarter and all of the threshold): hold.
-        assert_eq!(c.update(600, at(8000)), None);
-        assert_eq!(c.update(600, at(60_000)), None);
-        // Clear for 30 s: up a tenth of the target at a time, each after another 30 s.
-        assert_eq!(c.update(100, at(61_000)), None);
-        assert_eq!(c.update(100, at(90_000)), None);
-        assert_eq!(c.update(100, at(91_000)), Some(2250));
-        assert_eq!(c.update(0, at(100_000)), None);
-        assert_eq!(c.update(0, at(121_000)), Some(2700));
-        // Congested again: straight back down, from where it got to.
-        assert_eq!(c.update(1200, at(121_500)), None, "not right after a step");
-        assert_eq!(
-            c.update(1200, at(123_000)),
-            Some(1800),
-            "2700 × 0.66, floored"
-        );
-        let mut steps = 0;
-        for s in 0..20 {
-            if c.update(0, t0 + secs(200 + s * 30)).is_some() {
-                steps += 1;
+        let at = |s: u64| t0 + secs(s);
+        let apply = |c: &mut BitrateControl, l: LinkLoad, t: u64| {
+            let r = c.update(&[link(0, 5000), l], at(t));
+            if let Some(k) = r {
+                c.changed(k, at(t));
             }
+            r
+        };
+        assert_eq!(apply(&mut c, link(0, 4700), 0), None);
+        // Squeezed to 3600 kbps: one step to under what the link takes, not a third at a time.
+        assert_eq!(
+            apply(&mut c, link(1500, 3600), 1),
+            None,
+            "squeezed for 2 s first"
+        );
+        assert_eq!(
+            apply(&mut c, link(1500, 3600), 3),
+            Some(2630),
+            "3600 × 0.8 - 250"
+        );
+        assert_eq!(
+            apply(&mut c, link(2500, 2400), 5),
+            None,
+            "one change per 10 s"
+        );
+        assert_eq!(apply(&mut c, link(2500, 2400), 13), Some(1800), "the floor");
+        assert_eq!(apply(&mut c, link(2500, 1000), 30), None, "nowhere lower");
+        // Draining (between a quarter and all of the threshold): hold.
+        assert_eq!(apply(&mut c, link(600, 4000), 40), None);
+        assert_eq!(apply(&mut c, link(600, 4000), 80), None);
+        // Clear for 20 s: up 15% of the target, each after another 20 s.
+        assert_eq!(apply(&mut c, link(100, 2000), 81), None);
+        assert_eq!(apply(&mut c, link(100, 2000), 100), None);
+        assert_eq!(apply(&mut c, link(100, 2000), 101), Some(2475));
+        assert_eq!(apply(&mut c, link(0, 2500), 110), None);
+        assert_eq!(apply(&mut c, link(0, 2500), 121), Some(3150));
+        let mut t = 121;
+        while c.current < 4500 {
+            t += 20;
+            apply(&mut c, link(0, 5000), t);
         }
         assert_eq!(c.current, 4500, "back to the target, and no further");
-        assert!(steps <= 7, "{steps}");
+        assert!(t - 101 <= 120, "floor to target in about 2 minutes: {t}");
+        assert_eq!(apply(&mut c, link(0, 5000), t + 60), None);
     }
 
     #[test]
-    fn a_floor_over_the_target_is_the_target() {
+    fn a_blackout_never_steps_the_bitrate_down() {
+        // Nothing moving: a lower bitrate wouldn't help, the backlog drains when it's back.
+        let mut c = BitrateControl::new(AdaptiveBitrate::new(1800), 4500);
+        let t0 = Instant::now();
+        for s in 0..30 {
+            assert_eq!(c.update(&[link(s * 300, 0)], t0 + secs(s)), None);
+        }
+        // As one starts: a second of the last few bytes the link took, then nothing.
+        let mut c = BitrateControl::new(AdaptiveBitrate::new(1800), 4500);
+        assert_eq!(c.update(&[link(1200, 300)], t0), None);
+        assert_eq!(c.update(&[link(1500, 300)], t0 + secs(1)), None);
+        assert_eq!(c.update(&[link(2500, 0)], t0 + secs(2)), None);
+        assert_eq!(c.update(&[link(3500, 0)], t0 + secs(3)), None);
+        // Draining at line rate after it: faster than the stream, no step either.
+        assert_eq!(c.update(&[link(8000, 20_000)], t0 + secs(31)), None);
+    }
+
+    #[test]
+    fn the_floor_is_at_least_a_tenth_of_the_target_and_300_kbps() {
+        let floor = |min, target| {
+            BitrateControl::new(AdaptiveBitrate::new(min), target)
+                .cfg
+                .min_kbps
+        };
+        assert_eq!(floor(0, 4500), 450);
+        assert_eq!(floor(100, 2000), 300);
+        assert_eq!(
+            floor(9000, 4500),
+            4500,
+            "a floor over the target is the target"
+        );
         let mut c = BitrateControl::new(AdaptiveBitrate::new(9000), 4500);
-        assert_eq!(c.update(5000, Instant::now()), None, "nowhere to go");
-        assert_eq!(c.current, 4500);
+        assert_eq!(
+            c.update(&[link(5000, 1000)], Instant::now()),
+            None,
+            "nowhere to go"
+        );
     }
 
     #[test]
@@ -2013,8 +2375,11 @@ mod tests {
         let mut enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 60), VA, &feeds())
             .with_adaptive_bitrate(AdaptiveBitrate::new(1000));
         assert_eq!(enc.bitrate_kbps(), 4500);
-        enc.adaptive.as_mut().unwrap().update(5000, Instant::now());
-        assert_eq!(enc.bitrate_kbps(), 2970);
+        assert!(
+            !enc.apply_bitrate(2970, "test"),
+            "not running: nothing to set"
+        );
+        enc.kbps = 2970; // as if it took
         let d = enc.description();
         assert!(d.contains("vah264enc bitrate=2970 "), "{d}");
         assert!(d.contains(" name=cw-enc ! h264parse"), "{d}");
@@ -2026,19 +2391,34 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_reports_its_destinations_worst_backlog() {
+    fn x264_takes_a_new_bitrate_while_playing_and_reads_it_back() {
+        gst::init().unwrap();
+        let Ok(enc) = gst::ElementFactory::make("x264enc").build() else {
+            return;
+        };
+        assert!(can_set_bitrate(&enc));
+        assert!(set_bitrate(&enc, 1234));
+        assert_eq!(enc.property::<u32>("bitrate"), 1234);
+        // An element without a writable guint `bitrate` is refused, never panics.
+        let other = gst::ElementFactory::make("identity").build().unwrap();
+        assert!(!can_set_bitrate(&other));
+        assert!(!set_bitrate(&other, 1234));
+    }
+
+    #[test]
+    fn the_hub_reports_each_destinations_link() {
         gst::init().unwrap();
         let hub = Arc::new(FlvHub::default());
-        assert_eq!(hub.worst_backlog_ms(), 0);
+        assert!(hub.links().is_empty());
         let a = DestinationUnit::new("rtmp://x/app/a", hub.clone());
         let b = DestinationUnit::new("rtmp://x/app/b", hub.clone());
-        a.gauge.store(300, Ordering::Relaxed);
-        b.gauge.store(2400, Ordering::Relaxed);
-        assert_eq!(hub.worst_backlog_ms(), 2400);
+        a.gauge.store(link(300, 4600));
+        b.gauge.store(link(2400, 2000));
+        assert_eq!(hub.links(), [link(300, 4600), link(2400, 2000)]);
         drop(b);
         assert_eq!(
-            hub.worst_backlog_ms(),
-            300,
+            hub.links(),
+            [link(300, 4600)],
             "a destination gone is off the hub"
         );
     }
@@ -2049,7 +2429,7 @@ mod tests {
         assert_eq!(BACKLOG_MAX, Duration::from_secs(10));
         // The queue's own cap sits past the gate's, so it never leaks single frames.
         assert!(
-            d.contains("queue name=backlog max-size-time=15000000000 "),
+            d.contains("queue name=backlog max-size-time=20000000000 "),
             "{d}"
         );
     }

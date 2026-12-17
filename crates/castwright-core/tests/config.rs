@@ -163,6 +163,22 @@ fn encoders_adapt_their_bitrate_unless_told_not_to() {
 }
 
 #[test]
+fn a_zero_bitrate_floor_is_refused() {
+    let text = BENCH.replacen(
+        "bitrate_kbps = 4500\n",
+        "bitrate_kbps = 4500\nmin_bitrate_kbps = 0\n",
+        1,
+    );
+    let p = problems(&text);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].to_string().contains("`min_bitrate_kbps` is 0"),
+        "{}",
+        p[0]
+    );
+}
+
+#[test]
 fn defaults_are_omitted_when_saving() {
     let text = Config::from_toml(BENCH).unwrap().to_toml().unwrap();
     assert!(!text.contains("visible = true"));
