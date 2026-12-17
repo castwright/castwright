@@ -266,6 +266,10 @@ Faders send a moment after you stop moving them, not every pixel, and a fader yo
 isn't pulled out from under you by updates. If the engine refuses a change, the strip simply
 stays as the engine has it.
 
+Levels and mutes are saved to the show file about a second after you stop, so they're still
+there after the engine restarts — on engine 0.1.85 and later. An older engine forgets them on
+restart. See [Changes stick](audio.md#changes-stick).
+
 With no audio sources, the panel says **No audio sources in this show.**
 
 !!! note "Buses, headphones, ducking and mic filters"
