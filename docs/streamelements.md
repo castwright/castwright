@@ -48,7 +48,7 @@ overlay token, name the method: `castwright-engine streamelements-login oauth2` 
 
 ## Status
 
-`status.platforms.streamelements` says how the socket is doing, for the desk's Accounts view:
+`status.platforms.streamelements` says how the socket is doing, for the booth's Accounts view:
 
 | Field | Meaning |
 | --- | --- |

@@ -71,6 +71,7 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Getting started: getting-started.md
+  - Using the booth: booth.md
   - Features:
       - Sources and cameras: sources.md
       - Audio: audio.md

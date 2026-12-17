@@ -3,7 +3,7 @@
 # Castwright plugin API, v1
 
 A plugin is a separate program that adds to Castwright: chat, stream events, browser
-sources, desk docks, and actions the desk and the Stream Deck can call. duplexchat is the
+sources, booth docks, and actions the booth and the Stream Deck can call. duplexchat is the
 first one. This document is the contract between the engine, plugins and the clients
 that manage them. The JSON Schemas in [`schemas/plugin/v1/`](../schemas/plugin/v1/) are
 the machine-readable half of it.
@@ -26,7 +26,7 @@ Words used here:
 
 - **Engine**: `castwright-engine`, the headless process with the API.
 - **Plugin**: a program that connects with a *plugin token* and says `plugin.hello`.
-- **Client**: anything else on the API with a token: the booth (desk), the tablet page,
+- **Client**: anything else on the API with a token: the booth, the tablet page,
   the Stream Deck, overlay pages.
 - **Provider**: whoever the engine takes chat, events or counts from for one platform.
   That's the engine itself, a plugin, or nobody.
@@ -52,7 +52,7 @@ Words used here:
 ## 1. Process model
 
 **Out of process only.** A plugin is its own program, in any language. It talks to the
-engine over the API the desk uses: JSON frames on the `/ws` WebSocket, plus HTTP for a few
+engine over the API the booth uses: JSON frames on the `/ws` WebSocket, plus HTTP for a few
 things. Nothing loads into the engine. In-process kinds (WGSL filters, WASM) may come
 later, with their own permission and licence decision. The manifest's `kind` field is
 reserved for them.
@@ -219,7 +219,7 @@ PR.
 | `events:read` | Reading stream events, totals, goals, polls and credits, the overlay pages, and the active theme's stylesheet. |
 | `actions:provide` | Offering actions and answering `plugin.action`. |
 | `actions:invoke` | Calling any running plugin's actions. |
-| `sources:provide`, `docks:provide` | Offering browser sources and desk docks in `plugin.hello`. |
+| `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
@@ -304,7 +304,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
 | `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.item`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
 
-A plugin connection doesn't get the `hello` snapshot the desk gets. After `plugin.hello` it
+A plugin connection doesn't get the `hello` snapshot the booth gets. After `plugin.hello` it
 reads what it needs with the `*.get` calls. **Viewers' message text** (a stream event's
 `message`) reaches a non-`admin` token only when it asks with `messages=1` on its
 connection or request. Chat is the exception: `chat:read` and `chat:feed:youtube` are a
@@ -312,7 +312,7 @@ request for chat text.
 
 ### Tokens
 
-- **The API token** the desk, tablet page and Stream Deck use today is the `admin` token.
+- **The API token** the booth, tablet page and Stream Deck use today is the `admin` token.
   Nothing about them changed.
 - **The overlay token** (#215) is a token with `events:read` and `data:read`.
 - **A plugin token** is bound to one plugin id and holds that plugin's grant; its `<id>` is
@@ -541,7 +541,7 @@ or chat text.
 
 An action is something a plugin can do when asked: duplexchat's **Send to chat**,
 **Clear chat** and **Reply target**. The manifest declares it, `plugin.hello` offers it,
-and the desk, the tablet page and the Stream Deck call it. The plugin needs no inbound
+and the booth, the tablet page and the Stream Deck call it. The plugin needs no inbound
 port for this. Calls arrive down its own WebSocket.
 
 A client with `actions:invoke` calls:
@@ -631,7 +631,7 @@ only running plugins and their actions, which is what a key's property inspector
 
 **The engine relays chat. It doesn't publish it.** No IRC, no InnerTube in the engine. A
 provider (duplexchat, by default) reads chat and publishes it. The engine keeps one stream
-that every client can read: the desk's chat panel, the tablet page, later overlays.
+that every client can read: the booth's chat panel, the tablet page, later overlays.
 Replying is the provider's own action (`chat.send`), so the engine never holds a sign-in
 that can write to chat. The one thing the engine hands over is YouTube chat it already
 receives for Super Chats and removals: [the YouTube chat feed](#the-youtube-chat-feed), for
