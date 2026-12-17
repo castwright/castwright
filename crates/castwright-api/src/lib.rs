@@ -377,6 +377,9 @@ pub struct StripInfo {
     pub filters_dropped: Vec<String>,
     /// In the headphones, on stream, or both (#480).
     pub monitor: castwright_core::audio::MonitorMode,
+    /// How much of its source's audio waits in the channel into the mixer, ms: the delay that
+    /// adds, at its least over the last second (#615). `null` until it's measured.
+    pub buffered_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -2572,6 +2575,7 @@ name = "Overhead"
             filters_off: Vec::new(),
             filters_dropped: Vec::new(),
             monitor: Default::default(),
+            buffered_ms: None,
         }])));
         let app = || {
             router_with(

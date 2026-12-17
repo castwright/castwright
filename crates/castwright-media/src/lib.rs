@@ -19,6 +19,7 @@ pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
 pub mod host;
+pub mod inter_audio;
 #[cfg(feature = "gst")]
 pub mod lut;
 #[cfg(feature = "gst")]

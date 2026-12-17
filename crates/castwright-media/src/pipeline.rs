@@ -145,6 +145,8 @@ impl Unit for PipelineUnit {
         if let Some(setup) = &self.setup {
             setup(&pipeline)?;
         }
+        // Inter audio channels keep a bounded delay (#615).
+        crate::inter_audio::watch(pipeline.upcast_ref());
         share_va_display(&pipeline);
         if let Err(e) = pipeline.set_state(gst::State::Playing) {
             // Half-started elements hold devices, sockets and threads. Dropped short of NULL,

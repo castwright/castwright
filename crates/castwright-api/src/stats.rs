@@ -15,7 +15,9 @@
 //!   "render": {"fps": 60.0, "frames_rendered": 3660, "frames_missed": 0,
 //!              "missed_percent": 0.0, "render_ms": 2.4},
 //!   "engine": {"cpu_percent": 41.5, "memory_mib": 412, "heap_in_use_mib": 60,
-//!              "heap_free_mib": 250, "fps": 60.0, "disk_free_mib": 81234}
+//!              "heap_free_mib": 250, "fps": 60.0, "disk_free_mib": 81234},
+//!   "audio": {"latency_ms": 75.0, "strip_buffered_ms": 10.0, "mix_latency_ms": 30.0,
+//!             "program_buffered_ms": 10.0}
 //! }
 //! ```
 //!
@@ -192,6 +194,15 @@ pub(crate) fn build(status: &Value, catalog: &Catalog, base: &Baseline) -> Value
             "fps": num(fps),
             "disk_free_mib": num(disk),
         },
+        // How late audio reaches the encoders (#615): from a source's audio arriving to the
+        // encoder taking it, for the slowest strip; what waits in the strips' channels (the
+        // most any holds) and in Program's; and how long the mix waits for its strips.
+        "audio": {
+            "latency_ms": num(metric("mixer", "audio_latency_ms")),
+            "strip_buffered_ms": num(metric("mixer", "strip_audio_ms")),
+            "mix_latency_ms": num(metric("mixer", "mix_latency_ms")),
+            "program_buffered_ms": num(metric("mixer", "program_audio_ms")),
+        },
     })
 }
 
@@ -315,6 +326,24 @@ mod tests {
         // A unit made again counts from zero rather than going negative.
         let s = build(&status(0.5), &catalog(), &base);
         assert_eq!(s["outputs"][0]["bytes"], 5e5);
+    }
+
+    #[test]
+    fn audio_latency_comes_from_the_mixer() {
+        let mut st = status(1.0);
+        let s = build(&st, &catalog(), &Baseline::default());
+        assert_eq!(
+            s["audio"]["latency_ms"],
+            Value::Null,
+            "no mixer, no reading"
+        );
+        st["units"]["mixer"] = json!({"state": "live", "audio_latency_ms": 75.0,
+            "strip_audio_ms": 10.0, "mix_latency_ms": 30.0, "program_audio_ms": 15.0});
+        let s = build(&st, &catalog(), &Baseline::default());
+        assert_eq!(s["audio"]["latency_ms"], 75.0);
+        assert_eq!(s["audio"]["strip_buffered_ms"], 10.0);
+        assert_eq!(s["audio"]["mix_latency_ms"], 30.0);
+        assert_eq!(s["audio"]["program_buffered_ms"], 15.0);
     }
 
     #[test]
