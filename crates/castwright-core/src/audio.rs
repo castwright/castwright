@@ -191,7 +191,7 @@ pub struct ProgramAudio {
     #[serde(default = "max_boost_db")]
     pub max_boost_db: f64,
     /// Below this momentary loudness, LUFS, the program counts as silence and the loudness
-    /// control holds its gain. -80 – -20.
+    /// control holds its gain. -80 – -20. (Its estimate is gated the R128 way besides.)
     #[serde(default = "gate_lufs")]
     pub gate_lufs: f64,
     /// The loudness control's time constant going up, seconds; it comes down four times as
@@ -253,7 +253,7 @@ fn max_boost_db() -> f64 {
     20.0
 }
 fn gate_lufs() -> f64 {
-    -50.0
+    -60.0
 }
 fn speed_s() -> f64 {
     20.0
@@ -417,7 +417,7 @@ impl AudioFilter {
                     P::number("threshold_db", comp_threshold_db(), -60.0, 0.0),
                     P::number("ratio", comp_ratio(), 1.0, 20.0),
                     P::number("attack_ms", comp_attack_ms() as f32, 1.0, 500.0),
-                    P::number("release_ms", comp_release_ms() as f32, 1.0, 5000.0),
+                    P::number("release_ms", comp_release_ms() as f32, 20.0, 5000.0),
                     P::number("makeup_db", 0.0, 0.0, 30.0),
                 ],
             },
@@ -455,11 +455,11 @@ impl AudioFilter {
             } => (!(-60.0..=0.0).contains(&threshold_db)
                 || !(1.0..=20.0).contains(&ratio)
                 || !(1..=500).contains(&attack_ms)
-                || !(1..=5000).contains(&release_ms)
+                || !(20..=5000).contains(&release_ms)
                 || !(0.0..=30.0).contains(&makeup_db))
             .then(|| {
                 "compressor threshold_db is -60–0, ratio 1–20, attack_ms 1–500, \
-                 release_ms 1–5000, makeup_db 0–30"
+                 release_ms 20–5000, makeup_db 0–30"
                     .into()
             }),
         }
@@ -719,7 +719,7 @@ sends = { music = "post", alerts = "pre" }
         let p = &a.program;
         assert_eq!(
             (p.target_lufs, p.max_boost_db, p.gate_lufs, p.ceiling_dbtp),
-            (-14.0, 20.0, -50.0, -1.0)
+            (-14.0, 20.0, -60.0, -1.0)
         );
         assert!(p.limiter_on(), "gain on: the limiter comes with it");
         assert!(!ProgramAudio::default().limiter_on(), "all off by default");

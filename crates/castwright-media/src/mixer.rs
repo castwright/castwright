@@ -1068,42 +1068,30 @@ fn probed_filter(f: &AudioFilter, dsp: ProbeDsp) -> Result<LiveFilter, String> {
     })
 }
 
-/// Run Program's master section on every buffer leaving `pad`. With nothing on it only
-/// meters: the buffer goes through untouched, not even copied.
+/// Run Program's master section on every buffer leaving `pad`, in place. It always runs, so
+/// Program's latency stays the same whatever is switched on; with nothing on, the audio comes
+/// out as it went in.
 fn program_pad(pad: &gst::Pad, dsp: &Arc<Mutex<ProgramDsp>>) {
     let dsp = dsp.clone();
+    let warned: Mutex<Option<Instant>> = Mutex::new(None);
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let Some(buf) = info.buffer_mut() else {
             return gst::PadProbeReturn::Ok;
         };
+        let Ok(mut map) = buf.make_mut().map_writable() else {
+            return gst::PadProbeReturn::Ok;
+        };
         let mut dsp = dsp.lock().unwrap();
-        if dsp.active() {
-            if let Ok(mut map) = buf.make_mut().map_writable() {
-                let (frames, _) = map.as_mut_slice().as_chunks_mut::<8>();
-                let mut stereo: Vec<[f32; 2]> = frames
-                    .iter()
-                    .map(|f| {
-                        let (s, _) = f.as_chunks::<4>();
-                        [f32::from_le_bytes(s[0]), f32::from_le_bytes(s[1])]
-                    })
-                    .collect();
-                dsp.process(&mut stereo);
-                for (f, s) in frames.iter_mut().zip(&stereo) {
-                    f[..4].copy_from_slice(&s[0].to_le_bytes());
-                    f[4..].copy_from_slice(&s[1].to_le_bytes());
-                }
-            }
-        } else if let Ok(map) = buf.map_readable() {
-            let stereo: Vec<[f32; 2]> = map
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|f| {
-                    let (s, _) = f.as_chunks::<4>();
-                    [f32::from_le_bytes(s[0]), f32::from_le_bytes(s[1])]
-                })
-                .collect();
-            dsp.meter(&stereo);
+        let bad = dsp.nonfinite;
+        dsp.process_bytes(map.as_mut_slice());
+        let mut warned = warned.lock().unwrap();
+        if dsp.nonfinite > bad && warned.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            tracing::warn!(
+                samples = dsp.nonfinite - bad,
+                total = dsp.nonfinite,
+                "NaN or infinite samples reached Program; sent as silence"
+            );
+            *warned = Some(Instant::now());
         }
         gst::PadProbeReturn::Ok
     });
@@ -1744,6 +1732,8 @@ impl Unit for MixerUnit {
             .element("master")
             .and_then(|m| m.static_pad("src"))
             .ok_or("the mixer has no master section")?;
+        // A fresh run: nothing of the last one left in the delay line or the meters.
+        self.control.program.lock().unwrap().reset();
         program_pad(&master, &self.control.program);
         let pipeline = mix
             .parent()
