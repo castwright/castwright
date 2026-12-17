@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.84](https://github.com/castwright/castwright/compare/v0.1.83...v0.1.84) (2026-12-17)
+
+
+### Bug Fixes
+
+* **docs:** render the site's icons ([8f3a7aa](https://github.com/castwright/castwright/commit/8f3a7aaa297c70adb5ff040f7a11760dfa7fd9ea))
+* **docs:** render the site's icons ([dad1e58](https://github.com/castwright/castwright/commit/dad1e5874b2c70d5287994e92e0716e51da69f23))
+
 ## [0.1.83](https://github.com/castwright/castwright/compare/v0.1.82...v0.1.83) (2026-12-17)
 
 
