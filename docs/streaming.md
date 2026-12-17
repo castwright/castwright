@@ -54,8 +54,10 @@ backlog would grow until it dropped frames. So a stream encoder steps its bitrat
 then back up once the link clears. It's on by default.
 
 - **It steps down only for a squeeze:** a backlog over a second, on a link that's still
-  moving but taking less than the stream, for 5 seconds running. One step goes straight to
-  80% of what the link is taking, leaving room to drain the backlog.
+  moving but taking less than the stream, for 5 seconds running.
+- **One step down, to whichever is lower:** 80% of what the link is taking, minus 250 kbps
+  for audio and RTMP framing, or two-thirds of the current rate. So a link taking 3600 kbps
+  gets 2630, and even a gentle squeeze cuts at least a third. Never under `min_bitrate_kbps`.
 - **A blackout never steps it down.** A link that takes nothing is a dropout, not a squeeze.
 - **It steps back up 15% of `bitrate_kbps` at a time,** after 20 seconds with no congestion,
   at most once every 10 seconds, until it's back at `bitrate_kbps`.
@@ -65,6 +67,10 @@ then back up once the link clears. It's on by default.
   and the first seconds of a go-live look just like a squeeze.
 - **`min_bitrate_kbps` is the floor.** Leave it out for 40% of `bitrate_kbps`. It's never
   under 10% of `bitrate_kbps` or 300 kbps, and 0 is refused.
+- **Two destinations share one uplink.** At the floor they still need about
+  2 × (`min_bitrate_kbps` + 250) kbps between them. Below that the floor can't fit, and the
+  stream drops frames rather than disconnecting — on the bench, two 1800 kbps floors on a
+  3000 kbps uplink did exactly that. Set the floor to what your worst uplink can carry.
 - **Every output on that encoder gets the lower rate.** The encode is shared, so a
   recording made from the stream's encoder records what went out. Give the recording its
   own encoder if it has to stay at full rate.
