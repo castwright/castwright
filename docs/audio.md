@@ -119,6 +119,20 @@ comes from gst-plugins-rs, which Ubuntu doesn't package, so the engine `.deb` ca
 doesn't have it: install gst-plugins-rs's `audiofx` plugin yourself, or `noise-suppression`
 shows up in `filters_dropped` as not installed.
 
+## Changes stick
+
+A fader moved in the booth or over the API goes back into the show file the engine loaded,
+about a second after the last change — and straight away when the engine stops (Ctrl-C or
+SIGTERM). Restart it and the levels are where you left them.
+
+- **Only the changed keys are written.** Comments, key order and everything else in the file
+  stay as they are, including a hand edit made while the engine ran.
+- **Where they land:** a strip's level, mute and sync offset are `volume`, `mute` and
+  `offset_ms` on its `[[source]]`; sends go in the `[[bus]]`'s `sends`; monitor modes,
+  ducking, filters and the monitor's device, level and mute go in `[audio]` as above.
+- The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
+  warning in the log, and the mixer carries on — the changes just won't survive a restart.
+
 ## When a mic won't open
 
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless

@@ -55,6 +55,8 @@ fn srt_source(port: u16) -> Source {
         },
         audio: AudioPolicy::Drop,
         volume: 1.0,
+        mute: false,
+        offset_ms: 0,
         profiles: Vec::new(),
         extra: Default::default(),
     }

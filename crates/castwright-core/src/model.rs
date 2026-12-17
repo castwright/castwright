@@ -86,6 +86,12 @@ pub struct Source {
     /// it while running.
     #[serde(default = "unit_volume", skip_serializing_if = "is_unit_volume")]
     pub volume: f64,
+    /// The mixer strip starts muted. Set from the mixer while running (#606).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+    /// The mixer strip's sync offset, ms: how late its audio plays to line up with video.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset_ms: u32,
     /// What every item showing this source shows while it's offline, unless the item has its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +109,9 @@ fn unit_volume() -> f64 {
 fn is_unit_volume(v: &f64) -> bool {
     (v - 1.0).abs() < 1e-9
 }
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
 
 /// Same shape as [`Source`]. serde hands *every* leftover key to both flattened fields, so
 /// `extra` also receives the kind's own keys; [`From`] strips them back out.
@@ -117,6 +126,10 @@ struct RawSource {
     #[serde(default = "unit_volume")]
     volume: f64,
     #[serde(default)]
+    mute: bool,
+    #[serde(default)]
+    offset_ms: u32,
+    #[serde(default)]
     fallback: Option<Fallback>,
     #[serde(default)]
     profiles: Vec<Id>,
@@ -130,7 +143,16 @@ impl From<RawSource> for Source {
         strip_keys_of(
             &mut extra,
             &r.kind,
-            &["id", "name", "audio", "volume", "fallback", "profiles"],
+            &[
+                "id",
+                "name",
+                "audio",
+                "volume",
+                "mute",
+                "offset_ms",
+                "fallback",
+                "profiles",
+            ],
         );
         // A default `paint` isn't written back, so it isn't among the kind's keys: still
         // the kind's, not an unknown one.
@@ -144,6 +166,8 @@ impl From<RawSource> for Source {
             kind: r.kind,
             audio: r.audio,
             volume: r.volume,
+            mute: r.mute,
+            offset_ms: r.offset_ms,
             fallback: r.fallback,
             profiles: r.profiles,
             extra,
