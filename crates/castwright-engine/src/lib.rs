@@ -11,6 +11,7 @@ pub mod dropouts;
 pub mod eventsub;
 pub mod malloc;
 pub mod missing_audio;
+pub mod mixer_save;
 pub mod obs_import;
 pub mod obs_password;
 pub mod plugin_supervisor;

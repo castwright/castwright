@@ -45,6 +45,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native", "windows-native"] }
 
 [dev-dependencies]
+# Paused time for the mixer save debounce tests (#606).
+tokio = { workspace = true, features = ["test-util"] }
 # The relay in-process, for the engine ↔ relay test (#243).
 castwright-relay = { path = "../castwright-relay" }
 # The YouTube chat feed (#529) against the plugin API's schemas.

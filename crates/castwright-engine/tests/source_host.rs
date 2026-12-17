@@ -23,6 +23,8 @@ fn source(kind: SourceKind) -> Source {
         kind,
         audio: AudioPolicy::Use,
         volume: 1.0,
+        mute: false,
+        offset_ms: 0,
         fallback: None,
         profiles: Vec::new(),
         extra: Default::default(),
