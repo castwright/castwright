@@ -17,6 +17,12 @@
 //! Anything else on program is left alone, so a scene picked by hand is never fought. A
 //! picture that hasn't changed for [`STALE`] looks counts as frozen: unsure until it moves.
 //!
+//! **The first reading.** After start, after the watched source drops out or freezes, and
+//! after the references change, the first settled position is applied once even though it
+//! isn't a change (#617): parked while scope is on program → overhead, in while overhead is
+//! on program → scope. Only between those two scenes, so a scene picked by hand still isn't
+//! fought. Otherwise whatever camera the engine started on would win until the arm moved.
+//!
 //! **Focus.** [`Focus`] turns window activations into at most one target per change of app:
 //! an app in `apps` → its scene, the HUD → whichever camera scene the arm says, anything else
 //! → nothing.
@@ -193,12 +199,24 @@ pub fn classify(white: f64, blue: f64, lim: Option<&Limits>) -> Option<Arm> {
     None
 }
 
+/// A position the [`Decider`] settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The first sure position since start or a [`Decider::restart`], the same as the last
+    /// one it was sure of (or there wasn't one).
+    First(Arm),
+    /// The arm moved.
+    Change(Arm),
+}
+
 /// Turns a stream of looks into at most one decision per real change of position.
 #[derive(Debug, Clone)]
 pub struct Decider {
     hold: u32,
     /// The last position it was sure of.
     pub position: Option<Arm>,
+    /// No position settled since start or the last restart.
+    fresh: bool,
     candidate: Option<Arm>,
     count: u32,
 }
@@ -208,15 +226,40 @@ impl Decider {
         Self {
             hold: hold.max(1),
             position: None,
+            fresh: true,
             candidate: None,
             count: 0,
         }
     }
 
+    /// Whether no position has settled since start or the last restart.
+    pub fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// The next settled position is reported even if it's the last one: after the watched
+    /// picture dropped out or froze, nobody knows what the arm did meanwhile.
+    pub fn restart(&mut self) {
+        self.fresh = true;
+        self.candidate = None;
+        self.count = 0;
+    }
+
     /// The new position on a confirmed change, else `None`. The first sure position sets
     /// the baseline; it isn't a change.
     pub fn feed(&mut self, seen: Option<Arm>) -> Option<Arm> {
-        let Some(seen) = seen.filter(|s| Some(*s) != self.position) else {
+        match self.settle(seen) {
+            Some(Settled::Change(arm)) => Some(arm),
+            _ => None,
+        }
+    }
+
+    /// Like [`Decider::feed`], but also reports the first settled position: `hold` agreeing
+    /// looks after start or a restart, whatever the position was before. A first position
+    /// that differs from the last known one is a change.
+    pub fn settle(&mut self, seen: Option<Arm>) -> Option<Settled> {
+        let known = if self.fresh { None } else { self.position };
+        let Some(seen) = seen.filter(|s| Some(*s) != known) else {
             self.candidate = None;
             self.count = 0;
             return None;
@@ -227,14 +270,18 @@ impl Decider {
             self.candidate = Some(seen);
             self.count = 1;
         }
-        if self.count >= self.hold {
-            let first = self.position.is_none();
-            self.position = Some(seen);
-            self.candidate = None;
-            self.count = 0;
-            return (!first).then_some(seen);
+        if self.count < self.hold {
+            return None;
         }
-        None
+        let before = self.position.replace(seen);
+        let fresh = std::mem::replace(&mut self.fresh, false);
+        self.candidate = None;
+        self.count = 0;
+        Some(match before {
+            Some(b) if b != seen => Settled::Change(seen),
+            _ if fresh => Settled::First(seen),
+            _ => Settled::Change(seen),
+        })
     }
 }
 
@@ -393,6 +440,19 @@ struct Watch {
     limits: Option<Limits>,
     last: Option<Vec<u8>>,
     same: u32,
+    /// Why the decider is fresh, for the log: "after start" and the like.
+    after: String,
+}
+
+impl Watch {
+    /// Starts the decider over (see [`Decider::restart`]) unless it's fresh already, so the
+    /// reason given is the first one.
+    fn refresh(&mut self, after: impl Into<String>) {
+        if !self.decider.fresh() {
+            self.decider.restart();
+            self.after = after.into();
+        }
+    }
 }
 
 /// The current visit to a scene, for `after` and `source-lost`.
@@ -437,6 +497,7 @@ impl Switcher {
                 limits,
                 last: None,
                 same: 0,
+                after: "after start".into(),
             }),
             visit: Mutex::new(Visit {
                 scene: None,
@@ -471,12 +532,20 @@ impl Switcher {
         }
     }
 
-    /// One look: measure, decide, and on a confirmed change fire the arm rules. Returns the
-    /// change.
+    /// One look: measure, decide, and on a confirmed change fire the arm rules; on the first
+    /// settled reading, put program on the matching camera. Returns the change.
     pub fn tick(&self) -> Option<Arm> {
         let d = self.detector.as_ref()?;
-        let rgb = self.stage.look().ok()?;
-        let change = {
+        let rgb = match self.stage.look() {
+            Ok(rgb) if self.stage.source_down(d.source.as_str()) != Some(true) => rgb,
+            _ => {
+                let mut w = self.watch.lock().unwrap();
+                w.refresh(format!("after `{}` dropped out", d.source));
+                w.decider.settle(None);
+                return None;
+            }
+        };
+        let (settled, after) = {
             let mut w = self.watch.lock().unwrap();
             let small = reduce(&rgb, LOOK.0, LOOK.1);
             w.same = if w.last.as_ref() == Some(&small) {
@@ -490,6 +559,7 @@ impl Switcher {
                     "auto switch: the picture from `{}` has not changed for {STALE} looks; holding off until it moves",
                     d.source
                 );
+                w.refresh(format!("after the picture from `{}` froze", d.source));
             }
             let seen = if w.same >= STALE {
                 None
@@ -497,11 +567,19 @@ impl Switcher {
                 let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, d.mat);
                 classify(white, blue, w.limits.as_ref())
             };
-            let change = w.decider.feed(seen);
+            let settled = w.decider.settle(seen);
             if let Some(p) = w.decider.position {
                 w.arm = Some(p);
             }
-            change
+            (settled, w.after.clone())
+        };
+        let change = match settled {
+            Some(Settled::Change(arm)) => Some(arm),
+            Some(Settled::First(arm)) => {
+                self.first(d, arm, &after);
+                None
+            }
+            None => None,
         };
         if let Some(arm) = change {
             let want = match arm {
@@ -517,6 +595,39 @@ impl Switcher {
             }
         }
         change
+    }
+
+    /// The first settled reading: if program is on one of the two camera scenes and the arm
+    /// says the other, switch once. Any other scene on program is left alone.
+    fn first(&self, d: &AutoSwitchConfig, arm: Arm, after: &str) -> Option<String> {
+        let (scope, overhead) = (d.scope_scene.as_ref()?, d.overhead_scene.as_ref()?);
+        let _one = self.switching.lock().unwrap();
+        let scene = self.stage.scene()?;
+        let to = match arm {
+            Arm::Parked if scene == scope.as_str() => overhead,
+            Arm::In if scene == overhead.as_str() => scope,
+            _ => {
+                info!(
+                    "auto switch: first reading {after}: arm {}, `{scene}` stays",
+                    arm.as_str()
+                );
+                return None;
+            }
+        };
+        let config = self.stage.config();
+        let transition = transition_to(&config, to.as_str(), None);
+        let why = format!("auto switch: first reading {after}: arm {}", arm.as_str());
+        match self.stage.switch(to.as_str(), transition) {
+            Ok(()) => {
+                info!("{why}, {scene} → {to}");
+                self.visit.lock().unwrap().scene = None;
+                Some(to.to_string())
+            }
+            Err(e) => {
+                info!("{why}, {scene} → {to} FAILED: {e}");
+                None
+            }
+        }
     }
 
     /// A window got focus. On a change of app, fires the first `focus` rule naming it;
@@ -633,8 +744,8 @@ impl Switcher {
             .ok_or_else(|| "there's no arm detector: add [auto_switch] with its source".into())
     }
 
-    /// Reads the references again after they changed, and starts the decider over so it
-    /// takes a fresh baseline instead of acting on old news.
+    /// Reads the references again after they changed, and starts the decider over: its
+    /// first settled reading with the new references is applied like one after start.
     fn reload(&self, d: &AutoSwitchConfig) -> Option<Limits> {
         let marks = self.refs.marks(d.mat);
         let lim = limits(&marks);
@@ -642,6 +753,7 @@ impl Switcher {
         w.marks = marks;
         w.limits = lim;
         w.decider = Decider::new(d.hold);
+        w.after = "after the references changed".into();
         lim
     }
 
@@ -1051,8 +1163,9 @@ burnwright = "chip"
         let st = s.calibrate("in").unwrap();
         assert_eq!(st["calibrated"], true, "{st}");
         assert_eq!(st["references"]["in"].as_array().unwrap().len(), 1);
-        // The arm parked: the baseline.
+        // The arm parked with overhead on program: the first reading agrees, nothing to do.
         assert_eq!(show(&fake, &s, 0.0, 3), [None, None, None]);
+        assert!(fake.switches().is_empty());
         // Swung in: after three looks, overhead → scope.
         assert_eq!(show(&fake, &s, 0.5, 3), [None, None, Some(Arm::In)]);
         assert_eq!(fake.switches(), ["scope"]);
@@ -1066,6 +1179,114 @@ burnwright = "chip"
         let st = s.forget("in").unwrap();
         assert_eq!(st["removed"], 1);
         assert!(!s.calibrated());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_decider_reports_the_first_reading_after_a_restart() {
+        let mut d = Decider::new(2);
+        use Arm::*;
+        assert_eq!(d.settle(Some(Parked)), None);
+        assert_eq!(d.settle(Some(Parked)), Some(Settled::First(Parked)));
+        assert_eq!(d.settle(Some(Parked)), None, "staying put");
+        // Restarted: the same position again is a first reading…
+        d.restart();
+        assert_eq!(d.settle(Some(Parked)), None);
+        assert_eq!(d.settle(Some(Parked)), Some(Settled::First(Parked)));
+        // …and a different one is a change.
+        d.restart();
+        assert_eq!(d.settle(Some(In)), None);
+        assert_eq!(d.settle(Some(In)), Some(Settled::Change(In)));
+    }
+
+    /// A calibrated rig with `scene` on program and `hold` 3.
+    fn calibrated(name: &str, scene: &str) -> (PathBuf, Arc<Fake>, Switcher) {
+        let dir = tempdir(name);
+        let fake = Fake::new(bench(), scene);
+        let s = Switcher::new(Some(cfg()), Refs::new(dir.clone()), fake.clone());
+        *fake.look.lock().unwrap() = Some(look(0.0, 0));
+        s.calibrate("parked").unwrap();
+        *fake.look.lock().unwrap() = Some(look(0.5, 0));
+        s.calibrate("in").unwrap();
+        (dir, fake, s)
+    }
+
+    #[test]
+    fn first_reading_on_scope_with_the_arm_parked_goes_overhead_once() {
+        let (dir, fake, s) = calibrated("first-scope", "scope");
+        assert_eq!(show(&fake, &s, 0.0, 2), [None, None]);
+        assert!(fake.switches().is_empty(), "not settled yet");
+        show(&fake, &s, 0.0, 1);
+        assert_eq!(fake.switches(), ["overhead"]);
+        // Still parked: once only, even if scope is picked by hand again.
+        *fake.scene.lock().unwrap() = "scope".into();
+        show(&fake, &s, 0.0, 10);
+        assert_eq!(fake.switches(), ["overhead"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_reading_on_overhead_with_the_arm_in_goes_to_scope() {
+        let (dir, fake, s) = calibrated("first-in", "overhead");
+        show(&fake, &s, 0.5, 3);
+        assert_eq!(fake.switches(), ["scope"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_reading_on_overhead_with_the_arm_parked_does_nothing() {
+        let (dir, fake, s) = calibrated("first-overhead", "overhead");
+        show(&fake, &s, 0.0, 10);
+        assert!(fake.switches().is_empty());
+        assert_eq!(s.camera(), Some(Id::new("overhead")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_reading_leaves_a_non_camera_scene_alone() {
+        for white in [0.0, 0.5] {
+            let (dir, fake, s) = calibrated("first-other", "logic");
+            show(&fake, &s, white, 10);
+            assert!(fake.switches().is_empty(), "arm at {white}");
+            assert_eq!(&*fake.scene.lock().unwrap(), "logic");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn first_reading_after_a_frozen_picture_switches_once() {
+        let (dir, fake, s) = calibrated("first-frozen", "overhead");
+        show(&fake, &s, 0.0, 3);
+        assert!(fake.switches().is_empty());
+        // The picture freezes; meanwhile scope is picked by hand.
+        *fake.look.lock().unwrap() = Some(look(0.0, 0));
+        for _ in 0..(STALE + 5) {
+            assert_eq!(s.tick(), None);
+        }
+        assert_eq!(s.status().unwrap()["frozen"], true);
+        *fake.scene.lock().unwrap() = "scope".into();
+        // It moves again, still parked: no change of position, but the first reading since
+        // the hold disagrees with program. (The first look of `show` is the frozen picture.)
+        show(&fake, &s, 0.0, 4);
+        assert_eq!(fake.switches(), ["overhead"]);
+        *fake.scene.lock().unwrap() = "scope".into();
+        show(&fake, &s, 0.0, 10);
+        assert_eq!(fake.switches(), ["overhead"], "once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_reading_after_a_drop_out_switches_once() {
+        let (dir, fake, s) = calibrated("first-drop", "overhead");
+        show(&fake, &s, 0.0, 3);
+        // The source goes down; scope is picked by hand meanwhile.
+        fake.down.lock().unwrap().push("mevo".into());
+        assert_eq!(show(&fake, &s, 0.0, 5), [None; 5]);
+        assert!(fake.switches().is_empty(), "nothing while it's down");
+        *fake.scene.lock().unwrap() = "scope".into();
+        fake.down.lock().unwrap().clear();
+        show(&fake, &s, 0.0, 3);
+        assert_eq!(fake.switches(), ["overhead"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
