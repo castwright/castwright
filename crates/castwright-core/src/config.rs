@@ -140,6 +140,8 @@ pub enum Problem {
     Audio(String),
     /// Something wrong with a transition or a switch rule, said in full.
     Switch(String),
+    /// Something wrong with an encoder's bitrate settings, said in full.
+    Bitrate(String),
     ZeroSize {
         what: String,
     },
@@ -253,7 +255,8 @@ impl fmt::Display for Problem {
             Problem::Alerts(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
-            | Problem::Switch(why) => f.write_str(why),
+            | Problem::Switch(why)
+            | Problem::Bitrate(why) => f.write_str(why),
             Problem::ZeroSize { what } => write!(f, "{what} has a zero width, height or fps"),
             Problem::ItemTarget { scene, index } => {
                 write!(
@@ -798,6 +801,18 @@ impl Config {
                 problems.push(Problem::ZeroSize {
                     what: format!("encoder `{}`", e.id),
                 });
+            }
+            if e.bitrate_kbps == 0 {
+                problems.push(Problem::Bitrate(format!(
+                    "encoder `{}`: `bitrate_kbps` is 0",
+                    e.id
+                )));
+            }
+            if e.min_bitrate_kbps == Some(0) {
+                problems.push(Problem::Bitrate(format!(
+                    "encoder `{}`: `min_bitrate_kbps` is 0; leave it out for 40% of `bitrate_kbps`",
+                    e.id
+                )));
             }
         }
 
