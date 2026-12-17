@@ -268,10 +268,16 @@ stays as the engine has it.
 
 With no audio sources, the panel says **No audio sources in this show.**
 
-!!! note "Buses, headphones, ducking and mic filters"
-    The booth's mixer has volume and mute only. Buses, the headphone monitor, ducking and mic
-    filters are set in the config or over the API — see [Audio](audio.md). The scene editor's
-    filters are picture filters, not audio ones.
+!!! note "Buses, headphones, ducking, mic filters and loudness"
+    The booth's mixer has volume and mute only. Buses, the headphone monitor, ducking, mic
+    filters and Program's loudness are set in the config or over the API — see
+    [Audio](audio.md). The scene editor's filters are picture filters, not audio ones.
+
+!!! tip "A quiet stream: master gain first"
+    If viewers say the stream is quiet, raise Program's master gain before switching on the
+    loudness control — on the bench that's about +20 dB (`gain_db = 20` in
+    `[audio.program]`). The loudness control is for drift, not for a mix 30 dB down. See
+    [Program loudness](audio.md#program-loudness).
 
 ### Hit list
 

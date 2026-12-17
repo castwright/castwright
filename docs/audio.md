@@ -108,7 +108,7 @@ mic = [
 |---|---|---|
 | `noise-gate` | `open_db` (-40), `close_db` (-48), `attack_ms` (5), `hold_ms` (250), `release_ms` (150) | Opens above `open_db`, closes once below `close_db` for `hold_ms`, and fades rather than cuts. |
 | `noise-suppression` | `voice_threshold` (0, range 0–1) | RNNoise: steady noise — fans, a fume extractor — out of a voice. Above 0 it also mutes what isn't voice. |
-| `compressor` | `threshold_db` (-20, -60–0), `ratio` (4, 1–20), `attack_ms` (10, 1–500), `release_ms` (150, 1–5000), `makeup_db` (0, 0–30) | Evens a voice out: above the threshold the level rises only 1/`ratio` as fast. `makeup_db` adds back what it took, so a quiet mic sits up in the mix. |
+| `compressor` | `threshold_db` (-20, -60–0), `ratio` (4, 1–20), `attack_ms` (10, 1–500), `release_ms` (150, 20–5000), `makeup_db` (0, 0–30) | Evens a voice out: above the threshold the level rises only 1/`ratio` as fast. `makeup_db` adds back what it took, so a quiet mic sits up in the mix. |
 
 Put the compressor after the gate: compressing room noise just lifts it.
 
@@ -131,7 +131,8 @@ Program has a master section between the mix and the encoders:
 strips → mix → master gain → loudness control → true-peak limiter → encoders
 ```
 
-All of it is off by default — the mix goes out as it is. Turn it on in `[audio.program]`:
+All of it is off by default — the mix goes out as it is, about 5 ms later (see the limiter,
+below). Turn it on in `[audio.program]`:
 
 ```toml
 [audio.program]
@@ -139,7 +140,7 @@ gain_db = 12         # master gain, -30 – +30
 loudness = true      # ride the gain toward target_lufs
 target_lufs = -14    # -30 – -5
 max_boost_db = 20    # the most the loudness control adds, 0–30
-gate_lufs = -50      # quieter than this counts as silence, -80 – -20
+gate_lufs = -60      # quieter than this, it holds; -80 – -20
 speed_s = 20         # how slowly it moves, 1–120
 # limiter = true     # unset: on whenever gain or loudness is
 ceiling_dbtp = -1    # -12 – 0
@@ -153,19 +154,22 @@ Those are the defaults, except `gain_db` and `loudness`, which default to 0 and 
 - **Master gain** is plain gain, in dB, and ramps across one buffer when it changes, so it
   doesn't click.
 - **The loudness control** measures Program after the master gain the way EBU R128 / ITU-R
-  BS.1770 does (K-weighted, 100 ms blocks) and moves a gain toward the target. It looks at the
-  last 3 s of audio that wasn't silence, moves with a 20 s time constant going up and a quarter
-  of that coming down, and adds at most `max_boost_db` (it takes off at most 20 dB). Below
-  `gate_lufs` momentary it holds where it is, so a pause between songs never gets pumped up.
+  BS.1770 does (K-weighted, 100 ms blocks) and moves a gain toward the target. It steers by the
+  last 10 s, gated the R128 way — blocks under -70 LUFS are silence, and blocks more than
+  10 LU under the rest are pauses — so the gaps between sentences don't pull it up. It moves
+  with a 20 s time constant going up and a quarter of that coming down, and adds at most
+  `max_boost_db` (it takes off at most 20 dB). While the momentary loudness is under
+  `gate_lufs` it holds where it is, so a long pause or room tone never gets pumped up.
 - **The limiter** sits last and holds the *true* peak — including the peaks between samples
   that a decoder rebuilds — at `ceiling_dbtp`, so no gain here ever clips. It looks 5 ms
-  ahead, so the gain is already down when a peak arrives, and lets go over about 150 ms. It
-  adds 5 ms of delay to Program's audio while it runs. Switching it on or off on air makes one
-  5 ms skip, so set it before going live.
+  ahead, so the gain is already down when a peak arrives, and lets go over about 150 ms.
+- **5 ms, always.** The master section delays Program's audio by 5 ms whether anything is on
+  or not, so switching the limiter, gain or loudness on air never skips or clicks — an off
+  limiter just lets go at its release rate.
 - **Set the gain first.** The loudness control is for drift — a louder song, a guest who
-  talks quietly — not for a program 30 dB down. If Program sits below `gate_lufs`, the control
-  treats it as silence and holds; raise `gain_db` until the meter reads in the -20s, then turn
-  `loudness` on.
+  talks quietly — not for a program 30 dB down. Raise `gain_db` until the meter reads in the
+  -20s (on the bench, where Program sat around -50 to -58 LUFS, that's about +20 dB), then
+  turn `loudness` on.
 - **A loud music bed** pulls the whole program down, mic included. Duck the music under the
   mic and put a compressor on the mic, so the mic carries the loudness.
 
@@ -175,9 +179,8 @@ Over the API, `audio.get` / `GET /audio` returns `program`: the settings above, 
 control adds right now), `gain_applied_db` (that plus `gain_db`) and `limiter_db` (how far the
 limiter has it down right now). Loudness and peak readings are `null` in silence.
 `audio.program.set` / `POST /program/audio` takes any of the settings (`limiter: null` puts the
-limiter back on automatic) and needs the `audio:write` scope. Changes made there are live
-only for now — unlike the faders, they aren't saved back to the show file yet, so a restart
-goes back to the file's `[audio.program]`.
+limiter back on automatic) and needs the `audio:write` scope. Changes made there are saved to
+`[audio.program]` like the faders (below).
 
 To check a recording: `ffmpeg -i recording.mkv -af ebur128=peak=true -f null -` prints the
 integrated loudness and true peak at the end.
@@ -192,7 +195,8 @@ SIGTERM). Restart it and the levels are where you left them.
   stay as they are, including a hand edit made while the engine ran.
 - **Where they land:** a strip's level, mute and sync offset are `volume`, `mute` and
   `offset_ms` on its `[[source]]`; sends go in the `[[bus]]`'s `sends`; monitor modes,
-  ducking, filters and the monitor's device, level and mute go in `[audio]` as above.
+  ducking, filters, the monitor's device, level and mute, and Program's master section go in
+  `[audio]` as above.
 - The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
   warning in the log, and the mixer carries on — the changes just won't survive a restart.
 
