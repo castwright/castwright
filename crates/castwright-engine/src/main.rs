@@ -2581,10 +2581,11 @@ fn mixer_unit(
             &self,
             c: castwright_api::ProgramChange,
         ) -> Result<castwright_api::ProgramInfo, String> {
-            // Live only, like the faders: the show file keeps its own `[audio.program]` until
-            // mixer changes are written back to it.
             let next = c.apply(self.0.program().settings);
-            Ok(program_info(self.0.set_program(next)))
+            let status = self.0.set_program(next);
+            // Saved to `[audio.program]`, like the faders (#606).
+            self.keep(vec![Patch::Program(status.settings.clone())]);
+            Ok(program_info(status))
         }
         fn set_monitor_mode(
             &self,
