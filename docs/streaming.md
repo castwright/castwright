@@ -1,0 +1,85 @@
+# Encoders and a shaky uplink
+
+An `[[encoder]]` turns the program into video once, and every output that names it gets a copy:
+Twitch, YouTube and a recording can all share one encode. This page covers the encoder's
+settings and what happens when the upload can't keep up.
+
+## The encoder
+
+```toml
+[[encoder]]
+id = "stream"
+codec = "h264"
+width = 1920
+height = 1080
+fps = 60
+bitrate_kbps = 6000
+# adaptive_bitrate = true       # the default
+# min_bitrate_kbps = 2400       # the default: 40% of bitrate_kbps
+```
+
+- **Size and frame rate are yours to pick.** The encoder scales the canvas to its own
+  `width` and `height`, so a 1080p canvas can go out at 720p.
+- **An encode never runs faster than the canvas.** A 60 fps encode of a 30 fps canvas runs at
+  30, since the extra frames would only be repeats. For 60 fps out, set `[canvas] fps = 60`.
+- **On an Intel Mac, preflight warns** when the encoders your enabled outputs use add up to
+  more than the machine keeps up with: about 1080p60 through VideoToolbox, or 720p30 in
+  software. It's a warning, not a refusal — a short show may still hold. There's no such
+  check on Linux.
+- **`bitrate_kbps`** is the rate it aims for. 0 is refused.
+
+## Riding out a dropout
+
+Wi-Fi drops out for a few seconds. That used to cost hundreds of frames and a reconnect into
+the same bad link. Now each destination queues up to **10 seconds** of stream:
+
+- **A dropout shorter than that costs delay, not frames.** The stream falls behind live by
+  the length of the dropout, then catches up as the backlog drains.
+- **Past 10 seconds it drops video, never audio.** Whole stretches up to the next keyframe
+  go, so what's sent always decodes.
+- **It reconnects only when the link is dead:** no acknowledgement from the server for 10 s
+  past when one was due (15 s at most), a socket error, or a connect that sends nothing for
+  5 s.
+- **Each destination rides it out on its own.** Twitch struggling doesn't hold up YouTube.
+
+While a destination's backlog is over a second, it stays `live` but reads **congested**: in
+the engine's web UI, as `"congested": true` on the output in `GET /stats`, and as
+`"link": "congested"` on its unit in `GET /status`. Preflight, Stream Deck and the
+obs-websocket API all still treat it as up.
+
+## Adaptive bitrate
+
+A dropout passes. A link that's just slower than the stream — a squeeze — doesn't, and the
+backlog would grow until it dropped frames. So a stream encoder steps its bitrate down to fit,
+then back up once the link clears. It's on by default.
+
+- **It steps down only for a squeeze:** a backlog over a second, on a link that's still
+  moving but taking less than the stream, for 5 seconds running. One step goes straight to
+  80% of what the link is taking, leaving room to drain the backlog.
+- **A blackout never steps it down.** A link that takes nothing is a dropout, not a squeeze.
+- **It steps back up 15% of `bitrate_kbps` at a time,** after 20 seconds with no congestion,
+  at most once every 10 seconds, until it's back at `bitrate_kbps`.
+- **A step up that's undone within a minute doubles the wait** before the next one, up to
+  160 seconds. A link that can't take the higher rate stops being asked every 20 seconds.
+- **A new connection gets 15 seconds to warm up** before its rate counts. TCP starts slow,
+  and the first seconds of a go-live look just like a squeeze.
+- **`min_bitrate_kbps` is the floor.** Leave it out for 40% of `bitrate_kbps`. It's never
+  under 10% of `bitrate_kbps` or 300 kbps, and 0 is refused.
+- **Every output on that encoder gets the lower rate.** The encode is shared, so a
+  recording made from the stream's encoder records what went out. Give the recording its
+  own encoder if it has to stay at full rate.
+
+Each change is logged with the old and new rate. `GET /stats` shows the rate an encoder is
+running at as `bitrate_kbps` on the encoder, below the configured one while it's stepped down.
+
+To turn it off and hold the rate no matter what:
+
+```toml
+[[encoder]]
+id = "stream"
+# ...
+adaptive_bitrate = false
+```
+
+An encoder that won't take a rate change mid-stream turns adaptive off for itself and says so
+in the log.
