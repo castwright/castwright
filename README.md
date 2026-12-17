@@ -64,6 +64,8 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 
 ## Docs
 
+The friendly way in is the docs site, **[castwright.github.io/castwright](https://castwright.github.io/castwright/)**: getting started, then every page below with search. The same pages live in [`docs/`](docs/).
+
 - [Plugin API, v1](docs/plugin-api.md) — the contract between the engine, plugins and the clients that manage them
 - [Sources](docs/sources.md) — RTSP cameras, camera controls (USB, PIXY, Mevo), and the browser source's GPU paint and reload
 - [Audio](docs/audio.md) — mix buses, headphone monitoring, ducking, and the mic's noise gate and noise suppression

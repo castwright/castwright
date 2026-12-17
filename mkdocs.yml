@@ -1,0 +1,89 @@
+# The docs site: docs/*.md, built by .github/workflows/docs.yml and published to GitHub Pages.
+# Preview locally: pip install -r docs/requirements.txt && mkdocs serve
+site_name: Castwright
+site_description: A live streaming and production app that keeps the stream up.
+site_url: https://castwright.github.io/castwright/
+repo_url: https://github.com/castwright/castwright
+repo_name: castwright/castwright
+edit_uri: edit/main/docs/
+docs_dir: docs
+strict: true
+
+theme:
+  name: material
+  logo: assets/icon.svg
+  favicon: assets/icon.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: black
+      accent: deep orange
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: deep orange
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - content.tabs.link
+    - toc.follow
+
+# Links that leave docs/ (the schemas, scripts, crates) and the raw benchmark data point at
+# the file on GitHub instead of a page that isn't on the site.
+hooks:
+  - site-hooks/repo_links.py
+
+exclude_docs: |
+  benchmarks/data/
+  LICENSE-plugin-api
+  requirements.txt
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.keys
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Features:
+      - Sources and cameras: sources.md
+      - Audio: audio.md
+      - Switch rules and transitions: auto-switch.md
+      - Alerts: alerts.md
+      - Polls: polls.md
+  - Platforms:
+      - YouTube output: youtube-output.md
+      - YouTube sign-in: youtube-sign-in.md
+      - Tips relay (Ko-fi, BMAC, Patreon): relay.md
+      - StreamElements: streamelements.md
+      - Streamlabs: streamlabs.md
+  - Developers:
+      - Plugin API: plugin-api.md
+  - Benchmarks:
+      - OBS vs Castwright: benchmarks/obs-vs-castwright.md

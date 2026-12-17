@@ -24,6 +24,15 @@ Forgot? `git rebase --signoff main` fixes a whole branch.
 
 Keep commits to a single line. Context goes in the PR description.
 
+## Docs
+
+The docs site is `docs/` built with MkDocs Material (`mkdocs.yml`), published to GitHub Pages from `main`. A change that alters what a user does or sees updates its page in the same PR. A new page goes in the `nav:` of `mkdocs.yml`, or the strict build fails. Preview it:
+
+```bash
+pip install -r docs/requirements.txt
+mkdocs serve
+```
+
 ## Branches and PRs
 
 - Branch names: `<type>/<short-slug>` — `feat/srt-input`, `fix/mixer-drift`, `spike/r12-mevo-hevc-srt`.

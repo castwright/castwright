@@ -31,3 +31,6 @@ dist/
 *.ts.capture
 /recordings/
 __pycache__/
+
+# mkdocs build output
+/site/
