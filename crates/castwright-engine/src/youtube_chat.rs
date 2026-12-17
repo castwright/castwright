@@ -820,6 +820,8 @@ pub struct Status {
 }
 
 struct Shared {
+    /// The broadcast whose chat this is.
+    broadcast: String,
     status: Mutex<Status>,
     stop: AtomicBool,
     /// The last page token: kept across restarts so nothing is counted twice.
@@ -848,6 +850,19 @@ impl Shared {
     fn feed(&self, event: &'static str, data: Value) {
         if let Some(f) = &self.feed {
             f(event, data);
+        }
+    }
+
+    /// Once stopped, a reader whose chat had ended says `stopped` too, so the feed's last word
+    /// on the broadcast is that the engine let go of it. Once: the state becomes `stopped`.
+    fn stopped_after_end(&self) {
+        let mut st = self.status.lock().unwrap();
+        if st.state == "ended" {
+            st.state = "stopped";
+            self.feed(
+                FEED_STATE,
+                self.feed_state("stopped", &self.broadcast, None),
+            );
         }
     }
 }
@@ -962,6 +977,7 @@ impl Reader {
         options: Options,
     ) -> Self {
         let shared = Arc::new(Shared {
+            broadcast: broadcast.clone(),
             status: Mutex::new(Status {
                 state: "connecting",
                 ..Default::default()
@@ -988,6 +1004,7 @@ impl Reader {
 
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.stopped_after_end();
     }
 
     /// The live chat's id, once the reader has found it: where a poll goes (#443). `None`
@@ -1046,7 +1063,12 @@ fn supervise(
             Ok(Exit::Stopped) => return set("stopped", None),
             Ok(Exit::Ended) => {
                 tracing::info!("youtube live chat ended");
-                return set("ended", None);
+                set("ended", None);
+                // Stopped while it ended: stop() may have looked before `ended` was set.
+                if shared.stop.load(Ordering::SeqCst) {
+                    shared.stopped_after_end();
+                }
+                return;
             }
             Err(_) => {
                 tracing::warn!("youtube live chat reader crashed; restarting");
@@ -2744,6 +2766,31 @@ mod tests {
             fake_state.lock().unwrap().opens.len(),
             opens,
             "no opens after the end"
+        );
+    }
+
+    /// duplexchat#206: an ended reader that's then stopped (off air) says `stopped` once, so
+    /// replies stop following a finished broadcast.
+    #[test]
+    fn an_ended_reader_says_stopped_once_when_its_stopped() {
+        let (base, _) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            not_found()
+        }));
+        let (r, heard) = heard_reader(&base, quick());
+        wait_for("the end", || r.status()["state"] == "ended");
+        r.stop();
+        r.stop();
+        drop(r);
+        let heard = heard.lock().unwrap();
+        let states: Vec<&str> = heard.iter().map(|d| d["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["ended", "stopped"]);
+        assert_eq!(
+            *heard.last().unwrap(),
+            json!({"state": "stopped", "video": "B1", "expect_s": 0})
         );
     }
 
