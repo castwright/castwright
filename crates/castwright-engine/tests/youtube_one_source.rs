@@ -500,6 +500,7 @@ fn quick() -> Cadence {
         max: Duration::from_millis(200),
         planned: Duration::from_secs(3600),
         retry: Duration::from_millis(50),
+        ..Cadence::default()
     }
 }
 
