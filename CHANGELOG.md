@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.83](https://github.com/castwright/castwright/compare/v0.1.82...v0.1.83) (2026-12-17)
+
+
+### Features
+
+* **media:** monitor bus — headphones, per-strip monitor mode ([13a754f](https://github.com/castwright/castwright/commit/13a754fda802cce50e6b62dae135132d920c62fc))
+
 ## [0.1.82](https://github.com/castwright/castwright/compare/v0.1.81...v0.1.82) (2026-12-16)
 
 
