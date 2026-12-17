@@ -458,6 +458,8 @@ impl Importer<'_> {
             kind,
             audio,
             volume,
+            mute: false,
+            offset_ms: 0,
             profiles: Vec::new(),
             extra: toml::Table::new(),
         });

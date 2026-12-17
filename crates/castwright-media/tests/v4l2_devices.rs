@@ -37,6 +37,8 @@ fn v4l2(device: String, format: Option<V4l2Format>, size: Option<(u32, u32, u32)
         },
         audio: AudioPolicy::Use,
         volume: 1.0,
+        mute: false,
+        offset_ms: 0,
         profiles: Vec::new(),
         extra: Default::default(),
     }

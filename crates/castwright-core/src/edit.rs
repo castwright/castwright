@@ -406,6 +406,17 @@ impl Document {
         &self.config
     }
 
+    /// Where it's saved; `None` for an engine started without a config file.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Change the config in place, outside the edit history and without saving: for a
+    /// change saved to the file another way, like the mixer's (#606).
+    pub fn patch(&mut self, f: impl FnOnce(&mut Config)) {
+        f(&mut self.config);
+    }
+
     /// The config the engine runs: relative file paths resolved against the file's folder.
     pub fn resolved(&self) -> Config {
         self.resolve(self.config.clone())
@@ -519,11 +530,6 @@ impl Document {
 /// Write `config` to `path` atomically, keeping the file it replaces as `<path>.bak`. The
 /// file's comments and layout survive wherever the config didn't change ([`crate::keep_layout`]).
 pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
-    use std::io::Write;
-    let io = |p: &Path| {
-        let path = p.display().to_string();
-        move |source| ConfigError::Io { path, source }
-    };
     let fresh = config.to_toml()?;
     // Merge into the file as it stands, keeping its comments and layout, as long as the
     // result reads back as exactly this config.
@@ -535,6 +541,17 @@ pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
             })
         })
         .unwrap_or(fresh);
+    write_atomic(path, &text)
+}
+
+/// Write `text` to `path` atomically, keeping the file it replaces as `<path>.bak`: a crash
+/// mid-write never leaves a half-written file.
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), ConfigError> {
+    use std::io::Write;
+    let io = |p: &Path| {
+        let path = p.display().to_string();
+        move |source| ConfigError::Io { path, source }
+    };
     let tmp = sibling(path, "tmp");
     let mut f = std::fs::File::create(&tmp).map_err(io(&tmp))?;
     f.write_all(text.as_bytes()).map_err(io(&tmp))?;

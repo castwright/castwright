@@ -692,6 +692,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(doc);
     #[cfg(media)]
     let current: Current = Arc::new(std::sync::RwLock::new(Arc::new(config.clone())));
+    // Mixer changes go back into the show file (#606), shared with the editor so its saves
+    // keep them.
+    #[cfg(media)]
+    let doc = Arc::new(Mutex::new(doc));
+    #[cfg(media)]
+    let mixer_saver = doc.lock().unwrap().path().map(|p| {
+        castwright_engine::mixer_save::MixerSaver::spawn(
+            p.to_path_buf(),
+            castwright_engine::mixer_save::DEBOUNCE,
+        )
+    });
     #[cfg(media)]
     let mut program_control: Option<Arc<castwright_media::compositor::ProgramControl>> = None;
 
@@ -743,6 +754,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 current.clone(),
                 supervisor.clone(),
                 monitor_device.clone(),
+                mixer_saver.clone().map(|saver| Persist {
+                    saver,
+                    doc: doc.clone(),
+                    current: current.clone(),
+                }),
             );
             sup.add("mixer", unit, now);
             sync_bus_outputs(&mut sup, &Config::new(), &config, now);
@@ -844,7 +860,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
     #[cfg(media)]
     let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
-        doc: Mutex::new(doc),
+        doc,
         current,
         control: program_control,
         supervisor: supervisor.clone(),
@@ -1273,6 +1289,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|e| e.into_inner())
             .stop_all()
     });
+    // A mixer change still waiting on its debounce goes into the show file now.
+    #[cfg(media)]
+    if let Some(saver) = &mixer_saver {
+        saver.flush().await;
+    }
     supervisor.lock().unwrap().stop_all();
     Ok(())
 }
@@ -2161,7 +2182,7 @@ impl castwright_api::SceneItems for Items {
 /// the running engine before the document keeps it.
 #[cfg(media)]
 struct Editor {
-    doc: Mutex<castwright_core::edit::Document>,
+    doc: Arc<Mutex<castwright_core::edit::Document>>,
     current: Current,
     control: Option<Arc<castwright_media::compositor::ProgramControl>>,
     supervisor: Arc<Mutex<Supervisor>>,
@@ -2460,11 +2481,13 @@ fn mixer_unit(
     current: Current,
     supervisor: Arc<Mutex<Supervisor>>,
     monitor_device: MonitorDevice,
+    persist: Option<Persist>,
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
     Arc<castwright_media::mixer::MixerControl>,
 ) {
+    use castwright_core::mixer_patch::Patch;
     use castwright_media::mixer::{MixerControl, MixerUnit};
 
     /// The API's view of the mixer, with the running config for the buses' names and devices.
@@ -2473,7 +2496,22 @@ fn mixer_unit(
         Current,
         Arc<Mutex<Supervisor>>,
         MonitorDevice,
+        Option<Persist>,
     );
+    impl Mixer {
+        /// Keep runtime changes: in the show file, and in the engine's copies of it.
+        fn keep(&self, patches: Vec<Patch>) {
+            if let Some(p) = &self.4 {
+                p.record(patches);
+            }
+        }
+        fn strip(&self, source: &str) -> Result<castwright_api::StripInfo, String> {
+            castwright_api::Audio::strips(self)
+                .into_iter()
+                .find(|s| s.source == source)
+                .ok_or_else(|| format!("no audio strip `{source}`"))
+        }
+    }
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
             self.0.status().into_iter().map(info).collect()
@@ -2484,10 +2522,14 @@ fn mixer_unit(
             enabled: Option<bool>,
         ) -> Result<castwright_api::StripInfo, String> {
             self.0.toggle_ducking(source, enabled)?;
-            self.strips()
-                .into_iter()
-                .find(|s| s.source == source)
-                .ok_or_else(|| format!("no audio strip `{source}`"))
+            let s = self.strip(source)?;
+            if let Some(d) = &s.ducking {
+                self.keep(vec![Patch::DuckingEnabled {
+                    source: source.into(),
+                    enabled: d.enabled,
+                }]);
+            }
+            Ok(s)
         }
         fn monitor(&self) -> Option<castwright_api::MonitorInfo> {
             use castwright_media::mixer::MONITOR_BUS;
@@ -2514,11 +2556,23 @@ fn mixer_unit(
                 return Err("an empty device; send null to play nowhere".into());
             }
             self.0.set_bus(MONITOR_BUS, c.volume, c.mute)?;
-            if let Some(device) = c.device {
+            if let Some(device) = c.device.clone() {
                 let mut sup = self.2.lock().unwrap();
                 set_monitor_output(&mut sup, &self.3, device, Instant::now());
             }
-            self.monitor().ok_or_else(|| "no monitor bus".into())
+            let m = self.monitor().ok_or("no monitor bus")?;
+            let mut keep = Vec::new();
+            if c.device.is_some() {
+                keep.push(Patch::MonitorDevice(m.device.clone()));
+            }
+            if c.volume.is_some() {
+                keep.push(Patch::MonitorVolume(m.volume));
+            }
+            if c.mute.is_some() {
+                keep.push(Patch::MonitorMute(m.mute));
+            }
+            self.keep(keep);
+            Ok(m)
         }
         fn program(&self) -> Option<castwright_api::ProgramInfo> {
             Some(program_info(self.0.program()))
@@ -2538,10 +2592,12 @@ fn mixer_unit(
             mode: castwright_core::audio::MonitorMode,
         ) -> Result<castwright_api::StripInfo, String> {
             self.0.set_monitor_mode(source, mode)?;
-            self.strips()
-                .into_iter()
-                .find(|s| s.source == source)
-                .ok_or_else(|| format!("no audio strip `{source}`"))
+            let s = self.strip(source)?;
+            self.keep(vec![Patch::MonitorMode {
+                source: source.into(),
+                mode: s.monitor,
+            }]);
+            Ok(s)
         }
         fn buses(&self) -> Vec<castwright_api::BusInfo> {
             let config = self.1.read().unwrap().clone();
@@ -2576,20 +2632,71 @@ fn mixer_unit(
             if let Some(bus) = sends.keys().find(|b| !buses.iter().any(|x| &x.id == *b)) {
                 return Err(format!("no bus `{bus}`"));
             }
+            let (ducking, filters, filters_off) = (
+                c.ducking.is_some(),
+                c.filters.is_some(),
+                c.filters_off.is_some(),
+            );
             if let Some(d) = c.ducking {
                 self.0.set_ducking(source, d)?;
             }
-            if c.filters.is_some() || c.filters_off.is_some() {
+            if filters || filters_off {
                 self.0.set_filters(source, c.filters, c.filters_off)?;
             }
             self.0.set(source, c.volume, c.mute, c.offset_ms)?;
+            let sent: Vec<_> = sends.keys().cloned().collect();
             for (bus, point) in sends {
                 self.0.set_send(source, &bus, point)?;
             }
-            self.strips()
-                .into_iter()
-                .find(|s| s.source == source)
-                .ok_or_else(|| format!("no audio strip `{source}`"))
+            // What the mixer made of it (volume clamped, say) is what's kept.
+            let s = self.strip(source)?;
+            let id = || source.to_string();
+            let mut keep = Vec::new();
+            if c.volume.is_some() {
+                keep.push(Patch::Volume {
+                    source: id(),
+                    volume: s.volume,
+                });
+            }
+            if c.mute.is_some() {
+                keep.push(Patch::Mute {
+                    source: id(),
+                    mute: s.mute,
+                });
+            }
+            if c.offset_ms.is_some() {
+                keep.push(Patch::OffsetMs {
+                    source: id(),
+                    offset_ms: s.offset_ms,
+                });
+            }
+            for bus in sent {
+                keep.push(Patch::Send {
+                    point: s.sends.get(&bus).copied(),
+                    bus,
+                    source: id(),
+                });
+            }
+            if ducking {
+                keep.push(Patch::Ducking {
+                    source: id(),
+                    ducking: s.ducking.clone(),
+                });
+            }
+            if filters {
+                keep.push(Patch::Filters {
+                    source: id(),
+                    filters: s.filters.clone(),
+                });
+            }
+            if filters_off {
+                keep.push(Patch::FiltersOff {
+                    source: id(),
+                    filters: s.filters_off.clone(),
+                });
+            }
+            self.keep(keep);
+            Ok(s)
         }
         fn devices(&self) -> Vec<castwright_api::AudioDevice> {
             use castwright_media::audio_devices::DeviceKind;
@@ -2664,7 +2771,13 @@ fn mixer_unit(
     );
     (
         Box::new(MixerUnit::new(control.clone())),
-        Arc::new(Mixer(control.clone(), current, supervisor, monitor_device)),
+        Arc::new(Mixer(
+            control.clone(),
+            current,
+            supervisor,
+            monitor_device,
+            persist,
+        )),
         control,
     )
 }
@@ -2700,6 +2813,37 @@ fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
             mute: monitor.mute,
         }))
         .collect()
+}
+
+/// Where the mixer's runtime changes are kept (#606): the show file, through the saver, and
+/// the editor's document and the running config, so an edit or a profile switch later
+/// neither saves the old values back nor sees a changed source to restart.
+#[cfg(media)]
+#[derive(Clone)]
+struct Persist {
+    saver: castwright_engine::mixer_save::MixerSaver,
+    doc: Arc<Mutex<castwright_core::edit::Document>>,
+    current: Current,
+}
+
+#[cfg(media)]
+impl Persist {
+    fn record(&self, patches: Vec<castwright_core::mixer_patch::Patch>) {
+        use castwright_core::mixer_patch::apply;
+        if patches.is_empty() {
+            return;
+        }
+        // The editor's order: the document, then the running config.
+        let mut doc = self.doc.lock().unwrap();
+        doc.patch(|c| apply(c, &patches));
+        let mut current = self.current.write().unwrap();
+        let mut running = (**current).clone();
+        apply(&mut running, &patches);
+        *current = Arc::new(running);
+        drop(current);
+        drop(doc);
+        self.saver.record(patches);
+    }
 }
 
 /// The device the monitor bus plays to right now: the config's, or one set over the API since.
@@ -2789,6 +2933,8 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
         .map(|s| {
             let mut strip =
                 castwright_media::mixer::Strip::new(s.id.as_str()).with_volume(s.volume);
+            strip.mute = s.mute;
+            strip.offset_ms = s.offset_ms;
             for b in &config.buses {
                 if let Some(point) = b.sends.get(&s.id) {
                     strip = strip.with_send(b.id.as_str(), *point);

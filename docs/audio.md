@@ -176,10 +176,25 @@ control adds right now), `gain_applied_db` (that plus `gain_db`) and `limiter_db
 limiter has it down right now). Loudness and peak readings are `null` in silence.
 `audio.program.set` / `POST /program/audio` takes any of the settings (`limiter: null` puts the
 limiter back on automatic) and needs the `audio:write` scope. Changes made there are live
-only, like the faders: the show file keeps its own `[audio.program]`.
+only for now — unlike the faders, they aren't saved back to the show file yet, so a restart
+goes back to the file's `[audio.program]`.
 
 To check a recording: `ffmpeg -i recording.mkv -af ebur128=peak=true -f null -` prints the
 integrated loudness and true peak at the end.
+
+## Changes stick
+
+A fader moved in the booth or over the API goes back into the show file the engine loaded,
+about a second after the last change — and straight away when the engine stops (Ctrl-C or
+SIGTERM). Restart it and the levels are where you left them.
+
+- **Only the changed keys are written.** Comments, key order and everything else in the file
+  stay as they are, including a hand edit made while the engine ran.
+- **Where they land:** a strip's level, mute and sync offset are `volume`, `mute` and
+  `offset_ms` on its `[[source]]`; sends go in the `[[bus]]`'s `sends`; monitor modes,
+  ducking, filters and the monitor's device, level and mute go in `[audio]` as above.
+- The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
+  warning in the log, and the mixer carries on — the changes just won't survive a restart.
 
 ## When a mic won't open
 
