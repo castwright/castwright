@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.86](https://github.com/castwright/castwright/compare/v0.1.85...v0.1.86) (2026-12-17)
+
+
+### Features
+
+* **media:** ride out short uplink hiccups with a deeper backlog and adaptive bitrate ([05ece1c](https://github.com/castwright/castwright/commit/05ece1ccf08fec06a1c3f6a019d5191c04fa1b2c))
+
+
+### Bug Fixes
+
+* **media:** judge a squeeze on the link's rate over seconds, not one window ([b27b16a](https://github.com/castwright/castwright/commit/b27b16a05d71c350f973af278b63322a7a4a1813))
+* **media:** keep rtmp2sink's own timeout past the link's reconnect limit ([6568011](https://github.com/castwright/castwright/commit/6568011afff6fd3dc4e9c66305ce300406c137b9))
+* **media:** let a new connection warm up before its rate steps the bitrate ([69864ae](https://github.com/castwright/castwright/commit/69864ae38e0d277858544c0c48093bacd367a7d7))
+* **media:** let the link judge a blocked sink and make live bitrate changes safe ([82597c7](https://github.com/castwright/castwright/commit/82597c70861b2d35aa2ca2571a5405786dfeecc2))
+* **media:** step the bitrate back up through a jittery backlog ([031c510](https://github.com/castwright/castwright/commit/031c510678f40bc5313950fae8f00f6387c35f6a))
+
 ## [0.1.85](https://github.com/castwright/castwright/compare/v0.1.84...v0.1.85) (2026-12-17)
 
 
