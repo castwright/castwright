@@ -1,0 +1,3 @@
+# The docs site's build (mkdocs.yml). Bump together.
+mkdocs==1.6.1
+mkdocs-material==9.8.2
