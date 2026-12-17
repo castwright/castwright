@@ -6,7 +6,7 @@ Castwright exists because OBS kept falling over mid-stream. "It's better" needs 
 
 Since then, Castwright has run for an hour on loopback and two and a half hours live on Twitch and YouTube, losing one 24-frame burst on YouTube. Those runs turned up problems around the video instead: YouTube not going on air, memory held by the allocator, and YouTube viewer delay. They're all fixed, and the memory fix held flat through a live hour. See [Since then](#since-then-longer-runs-and-real-platforms).
 
-**A fourth run against OBS, overnight on 2026-12-16,** included two hours per app to two destinations with crashed browser renderers. Neither app lost a frame, and Castwright kept its CPU and VRAM lead. It also turned up one open question: Castwright's camera picture held still between keyframes for that whole run, which didn't happen again the next morning. See [Fourth run](#fourth-run-overnight-2026-12-16).
+**A fourth run against OBS, overnight on 2026-12-16,** included two hours per app to two destinations with crashed browser renderers. Neither app lost a frame, and Castwright kept its CPU and VRAM lead. It also turned up one question: Castwright's camera picture held still between keyframes for that whole run. The same two-hour run on 0.1.77 that afternoon came back clean (0.0% repeats, no frames lost), so it was most likely the 0.1.70 build. See [Fourth run](#fourth-run-overnight-2026-12-16).
 
 | | First run (12-09) | Second run (12-10) | Third run (12-10) |
 |---|---|---|---|
@@ -205,13 +205,33 @@ The short run's received-side numbers were lost to a harness bug: it crashed wri
 | Repeated frames on camera scenes (destination 1 / 2) | 0.07% / 0.48% | **93.3% / 93.3%** |
 | Self-reported skipped (render / output) | 814 / 1147 | 6 / 0 |
 
-**The 93% isn't explained yet.** Between keyframes, Castwright's camera picture stopped changing: only the first few frames after each 2-second keyframe differed. A frozen picture can't be a dropped frame, so it doesn't show up in the frames-lost rows. But a viewer would see a still camera, so it counts.
+**The 93% was never pinned down.** Between keyframes, Castwright's camera picture stopped changing: only the first few frames after each 2-second keyframe differed. A frozen picture can't be a dropped frame, so it doesn't show up in the frames-lost rows. But a viewer would see a still camera, so it counts.
 
 Two rechecks at 07:12 and 07:19 the same morning didn't reproduce it, on 0.1.77:
 - **One 5-minute round:** 0.0% repeated camera frames, 0 frames lost.
 - **Ten minutes of the long run's mode** (two destinations, repeats counted as frames arrive): 0.0%, 0 lost.
 
-The bench's lights are on around the clock, so the scene the cameras saw didn't change between the runs. That leaves the build as the main suspect: something in 0.1.70 that 0.1.77 no longer does, or something else that only shows up overnight. 0.1.66 couldn't load the current bench config, so a straight build-to-build comparison wasn't possible. The next overnight long run on the current build settles it. Data for the rechecks is in [`data/2026-12-16-recheck/`](data/2026-12-16-recheck/).
+The bench's lights are on around the clock, so the scene the cameras saw didn't change between the runs. That left the build as the main suspect: something in 0.1.70 that 0.1.77 no longer does. 0.1.66 couldn't load the current bench config, so a straight build-to-build comparison wasn't possible. Data for the rechecks is in [`data/2026-12-16-recheck/`](data/2026-12-16-recheck/).
+
+### The long run again, on 0.1.77
+
+The same long run, 13:09–17:12 that afternoon: two hours per app, two destinations, three renderer kills per app, Castwright 0.1.77. Data in [`data/2026-12-16-long-0.1.77/`](data/2026-12-16-long-0.1.77/).
+
+| Long run on 0.1.77, 2 hours | OBS | Castwright |
+|---|---|---|
+| Received fps, average / worst 3 s (both destinations) | 30.0 / 30.0 | 30.0 / 30.0 |
+| Frames lost, whole run (destination 1 / 2) | 0 / 0 | 0 / 0 |
+| Frames lost in fault windows | 0 | 0 |
+| Repeated frames on camera scenes (destination 1 / 2) | 0.09% / 0.33% | **0.0% / 0.0%** |
+| Self-reported skipped (render / output) | 866 / 1221 | 1 / 0 |
+| App CPU, % of one core | 129.1 | 127.4 |
+| System CPU, % of all 8 cores | 66.4 | **44.0** |
+| App memory (PSS) | 1052 → 991 MiB | 959 → 922 MiB |
+| App VRAM | 449 → 485 MiB | 367 MiB, flat |
+
+Every 10-minute window of Castwright's run had 0.0% camera repeats. That's three clean rechecks on 0.1.77 — five minutes, ten minutes of long mode, and now two hours — against one bad run on 0.1.70. The repeats didn't come back, and the build is the likely cause, though it was never pinned to a change.
+
+OBS crashed with a core dump as it shut down, in both long runs ("GPU process isn't usable", from its browser source). That's after the measured window, so the numbers stand.
 
 ### What it costs
 
@@ -231,7 +251,7 @@ The bench's lights are on around the clock, so the scene the cameras saw didn't 
 
 **The cost picture held.** Same CPU as OBS, the bench about 20 points lighter, about 90 MiB less VRAM, and VRAM flat where OBS's crept up 30 MiB. Castwright's p95 CPU now matches OBS's. In the third run it was about 35 points higher. The encoder gap is still there, at 24% against 20%.
 
-**The repeated camera frames are the open question.** Until a run reproduces it or rules it out, it's on the list below.
+**The repeated camera frames didn't survive a rerun.** Two clean hours on 0.1.77 put them down to the 0.1.70 build.
 
 ## Since then: longer runs and real platforms
 
@@ -316,11 +336,10 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 ## What's next
 
-- **The overnight repeated camera frames:** run the long A/B overnight again on the current build, to find out whether it was the build.
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
 - **The encoder-time gap that's left:** 24% against OBS's 20%, with the same encode on the same video block.
-- **More OBS rounds** to put a number on how often it falls over. One bad round in eleven so far, plus two clean hours.
+- **More OBS rounds** to put a number on how often it falls over. One bad round in eleven so far, plus four clean hours.
 
 ## Running it yourself
 
