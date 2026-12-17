@@ -1308,6 +1308,9 @@ pub struct DestinationUnit {
     drain_kbps: Option<f64>,
     /// (out-bytes-total, when) over the last [`LINK_RATE_OVER`], for the encoder.
     recent: std::collections::VecDeque<(u64, Instant)>,
+    /// When this connection first sent anything: its rate means nothing to the encoder for
+    /// [`LINK_WARMUP`] after.
+    first_sent: Option<Instant>,
     backlog_ms: f64,
     /// Where the encoder reads this destination's link, to step its bitrate.
     gauge: Arc<LinkGauge>,
@@ -1346,6 +1349,10 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// What the encoder judges a link's rate over. A slow link takes bytes in bursts a second or
 /// two apart, so one second reads as nothing, then as more than the stream.
 const LINK_RATE_OVER: Duration = Duration::from_secs(4);
+/// How long after a connection first sends before the encoder reads its rate. A new
+/// connection's TCP ramps up from a slow start while the first keyframes queue, and that looks
+/// just like a squeeze: the bench stepped to its floor 10 s into a go-live (2026-12-17).
+const LINK_WARMUP: Duration = Duration::from_secs(15);
 
 impl DestinationUnit {
     /// `location` is the full RTMP(S) URL including the stream key. It never appears in logs.
@@ -1362,6 +1369,7 @@ impl DestinationUnit {
             kbps: None,
             drain_kbps: None,
             recent: Default::default(),
+            first_sent: None,
             backlog_ms: 0.0,
             bytes_before: 0,
             bytes_now: 0,
@@ -1372,6 +1380,9 @@ impl DestinationUnit {
     /// The link's rate over the last [`LINK_RATE_OVER`], in kbps; 0 until it's been measured
     /// that long.
     fn link_rate(&mut self, sent: u64, now: Instant) -> u64 {
+        if sent > 0 {
+            self.first_sent.get_or_insert(now);
+        }
         self.recent.push_back((sent, now));
         while self
             .recent
@@ -1379,6 +1390,12 @@ impl DestinationUnit {
             .is_some_and(|(_, t)| now.duration_since(*t) >= LINK_RATE_OVER)
         {
             self.recent.pop_front();
+        }
+        if self
+            .first_sent
+            .is_none_or(|t| now.duration_since(t) < LINK_WARMUP)
+        {
+            return 0; // warming up: not a rate to judge by, like a blackout
         }
         match self.recent.front() {
             Some(&(bytes, at)) if now.duration_since(at) >= LINK_RATE_OVER => {
@@ -1474,6 +1491,7 @@ impl Unit for DestinationUnit {
         self.kbps = None;
         self.drain_kbps = None;
         self.recent.clear();
+        self.first_sent = None;
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         Ok(())
     }
@@ -2023,15 +2041,37 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         // 250 kB every 2 s: 1000 kbps, though a single second reads 0 or 2000.
         let mut rates = Vec::new();
-        for i in 0..40u64 {
+        for i in 0..100u64 {
             let sent = (i * 250 / 2000 + 1) * 250_000;
             rates.push(d.link_rate(sent, at(i * 250)));
         }
-        assert_eq!(rates[..16], [0; 16], "not measured for the first 4 s");
+        assert_eq!(
+            rates[..60],
+            [0; 60],
+            "nothing while the connection warms up"
+        );
         assert!(
-            rates[17..].iter().all(|r| (750..=1250).contains(r)),
+            rates[60..].iter().all(|r| (750..=1250).contains(r)),
             "{rates:?}"
         );
+    }
+
+    #[test]
+    fn a_new_connection_warms_up_before_its_rate_counts() {
+        // A go-live: TCP ramps from a slow start while the first keyframes queue. The encoder
+        // must see that as no rate (like a blackout: never a step down), not as a squeeze.
+        let mut d = DestinationUnit::new("rtmp://x/app/key", Arc::new(FlvHub::default()));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        for s in 0..=14 {
+            assert_eq!(d.link_rate(s * s * 20_000 + 1, at(s)), 0, "{s} s in");
+        }
+        assert!(d.link_rate(15 * 600_000, at(15)) > 0, "measured from 15 s");
+        // A reconnect warms up again.
+        d.first_sent = None;
+        d.recent.clear();
+        assert_eq!(d.link_rate(1, at(20)), 0);
+        assert_eq!(d.link_rate(5_000_000, at(30)), 0);
     }
 
     #[test]
