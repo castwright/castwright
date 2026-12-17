@@ -2254,6 +2254,11 @@ impl Editor {
         // Buses play to their devices on their own, so one coming or going never touches
         // the mix.
         sync_bus_outputs(&mut sup, &old, next, now);
+        // Program's master section changes in place, between two buffers.
+        if old.audio.program != next.audio.program {
+            self.mix.set_program(next.audio.program.clone());
+            info!("program master section changed");
+        }
         if old.audio.monitor.device != next.audio.monitor.device {
             set_monitor_output(
                 &mut sup,
@@ -2515,6 +2520,18 @@ fn mixer_unit(
             }
             self.monitor().ok_or_else(|| "no monitor bus".into())
         }
+        fn program(&self) -> Option<castwright_api::ProgramInfo> {
+            Some(program_info(self.0.program()))
+        }
+        fn set_program(
+            &self,
+            c: castwright_api::ProgramChange,
+        ) -> Result<castwright_api::ProgramInfo, String> {
+            // Live only, like the faders: the show file keeps its own `[audio.program]` until
+            // mixer changes are written back to it.
+            let next = c.apply(self.0.program().settings);
+            Ok(program_info(self.0.set_program(next)))
+        }
         fn set_monitor_mode(
             &self,
             source: &str,
@@ -2592,6 +2609,22 @@ fn mixer_unit(
                 .collect()
         }
     }
+    fn program_info(p: castwright_media::mixer::ProgramStatus) -> castwright_api::ProgramInfo {
+        let tenth = |v: f64| (v * 10.0).round() / 10.0;
+        let reading = |v: f64| (p.running && v.is_finite()).then(|| tenth(v));
+        let m = p.meter;
+        castwright_api::ProgramInfo {
+            limiter_on: p.settings.limiter_on(),
+            momentary_lufs: reading(m.momentary_lufs),
+            short_term_lufs: reading(m.short_term_lufs),
+            true_peak_db: reading(m.true_peak_db),
+            auto_gain_db: tenth(m.auto_gain_db),
+            gain_applied_db: tenth(p.settings.gain_db + m.auto_gain_db),
+            // + 0.0: a limiter at rest reads 0, not -0.
+            limiter_db: tenth(m.limiter_db) + 0.0,
+            settings: p.settings,
+        }
+    }
     fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {
         let monitor = s.strip.monitor_mode();
         castwright_api::StripInfo {
@@ -2624,7 +2657,11 @@ fn mixer_unit(
         buses = config.buses.len(),
         "audio mixer"
     );
-    let control = Arc::new(MixerControl::new(strips).with_buses(bus_specs(config)));
+    let control = Arc::new(
+        MixerControl::new(strips)
+            .with_buses(bus_specs(config))
+            .with_program(config.audio.program.clone()),
+    );
     (
         Box::new(MixerUnit::new(control.clone())),
         Arc::new(Mixer(control.clone(), current, supervisor, monitor_device)),

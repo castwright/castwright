@@ -45,6 +45,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("live.youtube-retry", "live:control"),
     ("stream-info.set", "stream-info:write"),
     ("audio.set", "audio:write"),
+    ("audio.program.set", "audio:write"),
     ("audio.duck", "audio:duck"),
     ("audio.monitor.set", "audio:monitor"),
     ("audio.monitor.mode", "audio:monitor"),

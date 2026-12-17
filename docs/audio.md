@@ -1,4 +1,4 @@
-# Audio: buses, headphones, ducking and mic filters
+# Audio: buses, headphones, ducking, mic filters and program loudness
 
 Every source with audio gets a strip in the mixer. Program is the mix the encoders hear —
 every strip feeds it, after its fader. Everything on this page is optional, and all of it
@@ -100,6 +100,7 @@ sends and ducking triggers all hear the processed mic.
 mic = [
   { type = "noise-suppression" },
   { type = "noise-gate", open_db = -38, close_db = -45 },
+  { type = "compressor", threshold_db = -24, ratio = 4, makeup_db = 6 },
 ]
 ```
 
@@ -107,6 +108,9 @@ mic = [
 |---|---|---|
 | `noise-gate` | `open_db` (-40), `close_db` (-48), `attack_ms` (5), `hold_ms` (250), `release_ms` (150) | Opens above `open_db`, closes once below `close_db` for `hold_ms`, and fades rather than cuts. |
 | `noise-suppression` | `voice_threshold` (0, range 0–1) | RNNoise: steady noise — fans, a fume extractor — out of a voice. Above 0 it also mutes what isn't voice. |
+| `compressor` | `threshold_db` (-20, -60–0), `ratio` (4, 1–20), `attack_ms` (10, 1–500), `release_ms` (150, 1–5000), `makeup_db` (0, 0–30) | Evens a voice out: above the threshold the level rises only 1/`ratio` as fast. `makeup_db` adds back what it took, so a quiet mic sits up in the mix. |
+
+Put the compressor after the gate: compressing room noise just lifts it.
 
 `[audio.filters_off]` keeps switched-off filters with their settings, the same idea as video
 `filters_off`. `audio.filters` / `GET /audio/filters` lists the kinds with their ranges.
@@ -118,6 +122,64 @@ comes from gst-plugins-rs, which Ubuntu doesn't package, so the engine `.deb` ca
 (`libgstrsaudiofx.so`, in `/usr/lib/castwright/gstreamer-1.0`). An engine built from source
 doesn't have it: install gst-plugins-rs's `audiofx` plugin yourself, or `noise-suppression`
 shows up in `filters_dropped` as not installed.
+
+## Program loudness
+
+Program has a master section between the mix and the encoders:
+
+```text
+strips → mix → master gain → loudness control → true-peak limiter → encoders
+```
+
+All of it is off by default — the mix goes out as it is. Turn it on in `[audio.program]`:
+
+```toml
+[audio.program]
+gain_db = 12         # master gain, -30 – +30
+loudness = true      # ride the gain toward target_lufs
+target_lufs = -14    # -30 – -5
+max_boost_db = 20    # the most the loudness control adds, 0–30
+gate_lufs = -50      # quieter than this counts as silence, -80 – -20
+speed_s = 20         # how slowly it moves, 1–120
+# limiter = true     # unset: on whenever gain or loudness is
+ceiling_dbtp = -1    # -12 – 0
+```
+
+Those are the defaults, except `gain_db` and `loudness`, which default to 0 and off.
+
+- **Why -14 LUFS.** YouTube and Twitch both normalize toward about -14. YouTube only turns
+  loud content *down* — a quiet stream stays quiet — and Twitch plays it as sent. A program
+  that peaks at -40 dBFS plays back very quietly on both.
+- **Master gain** is plain gain, in dB, and ramps across one buffer when it changes, so it
+  doesn't click.
+- **The loudness control** measures Program after the master gain the way EBU R128 / ITU-R
+  BS.1770 does (K-weighted, 100 ms blocks) and moves a gain toward the target. It looks at the
+  last 3 s of audio that wasn't silence, moves with a 20 s time constant going up and a quarter
+  of that coming down, and adds at most `max_boost_db` (it takes off at most 20 dB). Below
+  `gate_lufs` momentary it holds where it is, so a pause between songs never gets pumped up.
+- **The limiter** sits last and holds the *true* peak — including the peaks between samples
+  that a decoder rebuilds — at `ceiling_dbtp`, so no gain here ever clips. It looks 5 ms
+  ahead, so the gain is already down when a peak arrives, and lets go over about 150 ms. It
+  adds 5 ms of delay to Program's audio while it runs. Switching it on or off on air makes one
+  5 ms skip, so set it before going live.
+- **Set the gain first.** The loudness control is for drift — a louder song, a guest who
+  talks quietly — not for a program 30 dB down. If Program sits below `gate_lufs`, the control
+  treats it as silence and holds; raise `gain_db` until the meter reads in the -20s, then turn
+  `loudness` on.
+- **A loud music bed** pulls the whole program down, mic included. Duck the music under the
+  mic and put a compressor on the mic, so the mic carries the loudness.
+
+Over the API, `audio.get` / `GET /audio` returns `program`: the settings above, `limiter_on`,
+`momentary_lufs` (the last 400 ms) and `short_term_lufs` (the last 3 s) of what goes out,
+`true_peak_db` (the loudest true peak of the last 3 s), `auto_gain_db` (what the loudness
+control adds right now), `gain_applied_db` (that plus `gain_db`) and `limiter_db` (how far the
+limiter has it down right now). Loudness and peak readings are `null` in silence.
+`audio.program.set` / `POST /program/audio` takes any of the settings (`limiter: null` puts the
+limiter back on automatic) and needs the `audio:write` scope. Changes made there are live
+only, like the faders: the show file keeps its own `[audio.program]`.
+
+To check a recording: `ffmpeg -i recording.mkv -af ebur128=peak=true -f null -` prints the
+integrated loudness and true peak at the end.
 
 ## When a mic won't open
 
