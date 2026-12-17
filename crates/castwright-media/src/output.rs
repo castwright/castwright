@@ -1376,10 +1376,14 @@ impl DestinationUnit {
 
     /// The backlog holds up to [`BACKLOG_MAX`], held there by the feeder's [`GopGate`]. The
     /// queue's own cap sits past it and only leaks if the gate somehow doesn't.
+    ///
+    /// `timeout=20`: rtmp2sink errors out a socket write that blocks past its timeout (5 s by
+    /// default), which a blackout over 5 s does. The [`Link`] decides when a connection is
+    /// dead (within [`NO_PROGRESS_MAX`]); the sink's own timeout only backs it up.
     fn description() -> &'static str {
         "appsrc name=src is-live=true format=time do-timestamp=false max-bytes=0 max-buffers=0 \
          ! queue name=backlog max-size-time=20000000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream \
-         ! identity name=cw-tap silent=true ! rtmp2sink name=sink async-connect=true sync=false"
+         ! identity name=cw-tap silent=true ! rtmp2sink name=sink async-connect=true sync=false timeout=20"
     }
 }
 
@@ -2491,6 +2495,21 @@ mod tests {
             hub.links(),
             [link(300, 4600)],
             "a destination gone is off the hub"
+        );
+    }
+
+    #[test]
+    fn the_sinks_own_timeout_never_beats_the_links_judgement() {
+        let d = DestinationUnit::description();
+        let timeout: u64 = d
+            .split("timeout=")
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .and_then(|t| t.parse().ok())
+            .expect("rtmp2sink's timeout is set");
+        assert!(
+            Duration::from_secs(timeout) > NO_PROGRESS_MAX,
+            "a {timeout} s sink timeout would error a blackout the link would ride out"
         );
     }
 

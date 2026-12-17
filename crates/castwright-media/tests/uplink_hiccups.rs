@@ -397,7 +397,7 @@ fn a_blackout_and_a_squeeze_lose_no_frames_and_never_reconnect() {
     let drain = run(enc, &mut dest, Duration::from_secs(5));
     eprintln!("blackout {blackout:?}\ndrain {drain:?}");
     // A squeeze well under the stream's rate, then clear.
-    px.set(Link::Squeeze(125_000)); // 1000 kbit/s
+    px.set(Link::Squeeze(75_000)); // 600 kbit/s, well under the stream's 1500 + audio
     let squeeze = run(enc, &mut dest, Duration::from_secs(15));
     px.set(Link::Open);
     let clear = run(enc, &mut dest, Duration::from_secs(12));
@@ -432,7 +432,7 @@ fn a_blackout_and_a_squeeze_lose_no_frames_and_never_reconnect() {
     );
     assert!(squeeze.congested, "{squeeze:?}");
     assert!(
-        squeeze.lowest_kbps < 1000.0,
+        squeeze.lowest_kbps < 600.0,
         "stepped under the squeeze: {squeeze:?}"
     );
     assert!(
