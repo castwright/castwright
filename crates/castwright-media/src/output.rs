@@ -618,7 +618,9 @@ fn is_flv_keyframe(tag: &[u8]) -> bool {
 /// (castwright/castwright#608). Down while a destination's backlog is over `congested_ms` and
 /// its link is taking less than the stream (a squeeze, not a blackout: during a blackout a
 /// lower bitrate doesn't help, the backlog drains at line rate once the link is back). Back up
-/// by `up_step` of the target after `clean_for` with every backlog clear. Never more than one
+/// by `up_step` of the target after `clean_for` with no link congested, if every backlog is
+/// under half the threshold right then. A step up the link can't take, stepped back down within
+/// [`UP_REVERSED_WITHIN`], doubles the wait before the next one. Never more than one
 /// change every `change_every`: each change can reconfigure the encoder (VA encoders restart
 /// their session), so a squeeze coalesces into one step to under what the link is taking.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -692,7 +694,17 @@ struct BitrateControl {
     /// stream. With the last time it was, and the rate it took then.
     squeezed_since: Option<Instant>,
     squeezed_last: Option<(Instant, u64)>,
+    /// When the last step up took.
+    last_up: Option<Instant>,
+    /// How long it must be clear before the next step up: `clean_for`, doubled each time a
+    /// step up is undone soon after.
+    up_wait: Duration,
 }
+
+/// A step down this soon after a step up undoes it: the link couldn't take the higher rate.
+const UP_REVERSED_WITHIN: Duration = Duration::from_secs(60);
+/// The longest wait before a step up, however often they've been undone.
+const UP_WAIT_MAX: Duration = Duration::from_secs(160);
 
 /// How long a link must stay squeezed before a step down. As a blackout starts a link still
 /// shows the last bytes it took for a second or two, and that isn't a squeeze.
@@ -714,6 +726,8 @@ impl BitrateControl {
             clean_since: None,
             squeezed_since: None,
             squeezed_last: None,
+            last_up: None,
+            up_wait: cfg.clean_for,
         }
     }
 
@@ -760,12 +774,15 @@ impl BitrateControl {
             let down = fits.min(third).max(cfg.min_kbps);
             return (down != self.current).then_some(down);
         }
-        if links.iter().any(|l| l.backlog_ms > cfg.congested_ms / 4) {
-            self.clean_since = None; // draining: hold
-            return None;
-        }
+        // Clear: no link congested. A backlog under the threshold comes and goes with the
+        // link's acks, and more so at a lower bitrate (the same bytes in flight are more ms of
+        // it), so it doesn't restart the clock (the bench sat at the floor for 46 minutes when
+        // it did, 2026-12-17). It only holds a step up while it's over half the threshold.
         let clean = *self.clean_since.get_or_insert(now);
-        if self.current < self.target && due && now.duration_since(clean) >= cfg.clean_for {
+        if links.iter().any(|l| l.backlog_ms > cfg.congested_ms / 2) {
+            return None; // draining: hold
+        }
+        if self.current < self.target && due && now.duration_since(clean) >= self.up_wait {
             let step = ((f64::from(self.target) * cfg.up_step).round() as u32).max(1);
             let up = (self.current + step).min(self.target);
             return (up != self.current).then_some(up);
@@ -775,6 +792,17 @@ impl BitrateControl {
 
     /// The encoder took `kbps`.
     fn changed(&mut self, kbps: u32, now: Instant) {
+        if kbps > self.current {
+            self.last_up = Some(now);
+        } else if self
+            .last_up
+            .is_some_and(|t| now.duration_since(t) < UP_REVERSED_WITHIN)
+        {
+            self.up_wait = (self.up_wait * 2).min(UP_WAIT_MAX);
+        }
+        if kbps >= self.target {
+            self.up_wait = self.cfg.clean_for; // back at the target: start over
+        }
         self.current = kbps;
         self.last_change = Some(now);
         self.clean_since = Some(now); // a step up waits another `clean_for`
@@ -2381,11 +2409,12 @@ mod tests {
         );
         assert_eq!(apply(&mut c, link(2500, 2400), 16), Some(1800), "the floor");
         assert_eq!(apply(&mut c, link(2500, 1000), 30), None, "nowhere lower");
-        // Draining (between a quarter and all of the threshold): hold.
-        assert_eq!(apply(&mut c, link(600, 4000), 40), None);
-        assert_eq!(apply(&mut c, link(600, 4000), 80), None);
-        // Clear for 20 s: up 15% of the target, each after another 20 s.
-        assert_eq!(apply(&mut c, link(100, 2000), 81), None);
+        // Congested again: the clock restarts.
+        assert_eq!(apply(&mut c, link(1200, 4000), 80), None);
+        // Draining (between half and all of the threshold): hold, but the clock runs.
+        assert_eq!(apply(&mut c, link(600, 4000), 81), None);
+        assert_eq!(apply(&mut c, link(600, 4000), 90), None);
+        // Clear for 20 s and under half right now: up 15% of the target, each after another 20 s.
         assert_eq!(apply(&mut c, link(100, 2000), 100), None);
         assert_eq!(apply(&mut c, link(100, 2000), 101), Some(2475));
         assert_eq!(apply(&mut c, link(0, 2500), 110), None);
@@ -2398,6 +2427,53 @@ mod tests {
         assert_eq!(c.current, 4500, "back to the target, and no further");
         assert!(t - 101 <= 120, "floor to target in about 2 minutes: {t}");
         assert_eq!(apply(&mut c, link(0, 5000), t + 60), None);
+    }
+
+    #[test]
+    fn a_jittery_backlog_under_the_threshold_still_steps_back_up() {
+        // The bench at 1800 kbps on 2026-12-17: YouTube's backlog bounced between 0 and ~600 ms
+        // with its acks, and the old rule (all of them under 250 ms for 20 s) never stepped up.
+        let mut c = BitrateControl::new(AdaptiveBitrate::new(1800), 4500);
+        let t0 = Instant::now();
+        c.changed(1800, t0);
+        let mut ups = 0;
+        for s in 1..=120u64 {
+            let yt = if s % 3 == 0 { 600 } else { 40 };
+            if let Some(k) = c.update(&[link(0, 2000), link(yt, 2000)], t0 + secs(s)) {
+                assert!(k > c.current);
+                c.changed(k, t0 + secs(s));
+                ups += 1;
+            }
+        }
+        assert!(
+            ups >= 4,
+            "steps back up through the jitter: {ups}, at {}",
+            c.current
+        );
+    }
+
+    #[test]
+    fn a_step_up_the_link_cant_take_doubles_the_wait() {
+        let mut c = BitrateControl::new(AdaptiveBitrate::new(1800), 4500);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + secs(s);
+        c.changed(1800, at(0));
+        assert_eq!(c.update(&[link(0, 2000)], at(1)), None);
+        assert_eq!(c.update(&[link(0, 2000)], at(21)), Some(2475));
+        c.changed(2475, at(21));
+        // Squeezed straight away: back down, and the next step up waits 40 s.
+        for s in 22..=27 {
+            c.update(&[link(1500, 2000)], at(s));
+        }
+        assert_eq!(c.update(&[link(1500, 2000)], at(31)), Some(1800));
+        c.changed(1800, at(31));
+        assert_eq!(c.update(&[link(0, 2000)], at(32)), None);
+        assert_eq!(
+            c.update(&[link(0, 2000)], at(60)),
+            None,
+            "20 s isn't enough now"
+        );
+        assert_eq!(c.update(&[link(0, 2000)], at(72)), Some(2475));
     }
 
     #[test]
