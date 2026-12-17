@@ -17,7 +17,7 @@ It started as "OBS crashed mid-set again" and turned into an actual project. A s
 - **Headless engine, UI as a client.** Everything the desktop app does goes through the public API, so scripts, a tablet browser and a Stream Deck get the same power.
 - **obs-websocket compatible.** Existing Stream Deck, Touch Portal and Streamer.bot setups keep working.
 - **Hot-plug safe.** Interfaces, cameras and network feeds drop and come back without a restart. The log says when each one went down and how long it was out, and preflight warns when a live mic sends pure digital silence — a wireless transmitter that's off, say. A mic that keeps failing the same way backs off to one try every 2 minutes ([docs/audio.md](docs/audio.md#when-a-mic-wont-open)).
-- **A mixer with buses.** Program plus named buses, each its own mix of the same strips with pre- or post-fader sends, and a bus can play out a device of its own. Music ducks under the mic and comes back when you stop talking. A mic strip can take a noise gate and RNNoise noise suppression (the `.deb` carries the RNNoise plugin, since Ubuntu doesn't package it). All of it changes live, on air. See [docs/audio.md](docs/audio.md).
+- **A mixer with buses.** Program plus named buses, each its own mix of the same strips with pre- or post-fader sends, and a bus can play out a device of its own. Headphones get a built-in monitor bus with OBS's three monitor modes per strip. Music ducks under the mic and comes back when you stop talking. A mic strip can take a noise gate and RNNoise noise suppression (the `.deb` carries the RNNoise plugin, since Ubuntu doesn't package it). All of it changes live, on air. See [docs/audio.md](docs/audio.md).
 - **Camera controls in the engine.** A USB camera's exposure, white balance, focus and the rest come straight from the kernel, with no `v4l2-ctl` needed. The EMEET PIXY's tracking, gesture and privacy modes come over its HID interface, and a Mevo's exposure, white balance, zoom and pan over its own control channel. USB camera settings are saved on the source and set again every time it starts. See [docs/sources.md](docs/sources.md#camera-controls).
 - **Scene switch rules and transitions.** A scene can switch away by itself: after so many seconds, when a camera drops, when an app gets focus, or when the scope arm swings in or parks (a camera watching the bench). How a switch looks — a cut or a fade — is set per scene or for the whole show, and switches by hand use it too. See [docs/auto-switch.md](docs/auto-switch.md).
 - **Light on the GPU.** Built to fit a 4 GB integrated GPU — measured, not guessed.
@@ -66,7 +66,7 @@ The booth — the desktop app you run the show from — is its own repo: [castwr
 
 - [Plugin API, v1](docs/plugin-api.md) — the contract between the engine, plugins and the clients that manage them
 - [Sources](docs/sources.md) — RTSP cameras, camera controls (USB, PIXY, Mevo), and the browser source's GPU paint and reload
-- [Audio](docs/audio.md) — mix buses, ducking, and the mic's noise gate and noise suppression
+- [Audio](docs/audio.md) — mix buses, headphone monitoring, ducking, and the mic's noise gate and noise suppression
 - [Polls](docs/polls.md) — one poll on Twitch and YouTube, the overlay, and why a platform might sit one out
 - [Switch rules and transitions](docs/auto-switch.md) — per-scene rules, cuts and fades, the arm detector and window focus
 - [The alert box](docs/alerts.md) — which events alert, the page options, and moving from StreamElements alerts

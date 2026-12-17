@@ -1,4 +1,4 @@
-# Audio: buses, ducking and mic filters
+# Audio: buses, headphones, ducking and mic filters
 
 Every source with audio gets a strip in the mixer. Program is the mix the encoders hear —
 every strip feeds it, after its fader. Everything on this page is optional, and all of it
@@ -28,7 +28,42 @@ sends = { music = "post", mic = "pre" }
 - `program` is built in; no bus can take that id. Buses follow rig profiles like sources do.
 
 Over the API, `audio.get` / `GET /audio` lists the buses (with `peak_db`) and each strip's
-`sends`. `audio.set` / `POST /audio/{source}` takes `sends: {bus: "pre" | "post" | null}`.
+`sends`. `peak_db` here and on strips is the loudest sample over the last 300–600 ms
+(the current window and the one before), so a steady tone doesn't flicker to silence. `audio.set` / `POST /audio/{source}` takes `sends: {bus: "pre" | "post" | null}`.
+
+## Headphones (the monitor)
+
+`monitor` is a built-in bus for headphones, the same idea as OBS's audio monitoring. Each
+strip has a monitor mode:
+
+| Mode | Headphones | Stream |
+|---|---|---|
+| `off` (default) | no | yes |
+| `monitor-only` | yes | no |
+| `monitor-and-output` | yes | yes |
+
+```toml
+[audio.monitor]
+device = "alsa_output.usb-Apple_EarPods-00.analog-stereo"
+volume = 0.8     # master level, linear, 0–4
+mute = false
+modes = { music = "monitor-and-output", alerts = "monitor-and-output" }
+```
+
+- **Leave the mic `off`.** Hearing yourself late is worse than not hearing yourself at all.
+- **A mode is a post-fader send to `monitor`,** so the strip's fader, mute and ducking all
+  carry into the headphones. `monitor-only` also takes the strip out of Program.
+- **`device`** works like a bus's: a PipeWire node name on Linux, a CoreAudio unique ID on
+  macOS. Without one the monitor mixes and meters but plays nowhere.
+- **The headphones run as their own unit, `bus:monitor`.** Unplug them and that unit retries
+  with backoff while Program carries on. On Linux it never falls back to the room speakers.
+  Changing the device restarts only that unit.
+- No `[[bus]]` can take the id `monitor`.
+
+Over the API: `audio.monitor.set` / `POST /monitor` `{device?, volume?, mute?}`
+(`device: null` plays nowhere), and `audio.monitor.mode` / `POST /audio/{source}/monitor`
+`{mode}`. Both need the `audio:monitor` scope. `audio.get` / `GET /audio` returns `monitor`
+with its device, level, mute and `peak_db`, and each strip's `monitor` mode.
 
 ## Ducking
 
