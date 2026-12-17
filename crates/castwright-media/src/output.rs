@@ -933,9 +933,23 @@ struct Link {
     acked: Option<(u64, Instant)>,
     /// The last gap between two acknowledgements.
     ack_gap: Duration,
+    /// Bytes the last acknowledgement covered: how often this server acknowledges (ffmpeg
+    /// every half window, others every window).
+    ack_step: u64,
 }
 
 impl Link {
+    /// Bytes written but not yet acknowledged, past what the server acknowledges at a time:
+    /// sitting in the kernel's send buffer or in flight, behind a slow link. Linux grows that
+    /// buffer to megabytes, so a squeeze can hide there for seconds before the backlog queue
+    /// sees it. 0 until the server has acknowledged something.
+    fn unacked_excess(&self, sent: u64) -> u64 {
+        match self.acked {
+            Some((a, _)) => sent.saturating_sub(a).saturating_sub(self.ack_step),
+            None => 0,
+        }
+    }
+
     fn judge(
         &mut self,
         sent: u64,
@@ -951,11 +965,15 @@ impl Link {
         }
         match self.acked {
             Some((a, _)) if acked <= a => {}
-            Some((_, at)) => {
+            Some((a, at)) => {
                 self.ack_gap = now.duration_since(at);
+                self.ack_step = acked - a;
                 self.acked = Some((acked, now));
             }
-            None if acked > 0 => self.acked = Some((acked, now)),
+            None if acked > 0 => {
+                self.ack_step = acked;
+                self.acked = Some((acked, now));
+            }
             None => {}
         }
         let last_sent = self.sent.map_or(since, |(_, t)| t);
@@ -1219,12 +1237,10 @@ impl Unit for DestinationUnit {
             self.congested = false;
             return h;
         }
-        let backlog = inner
+        let queued = inner
             .element("backlog")
             .map(|q| q.property::<u64>("current-level-time"))
             .unwrap_or(0);
-        self.backlog_ms = backlog as f64 / 1e6;
-        self.gauge.store(backlog / 1_000_000, Ordering::Relaxed);
         let stats = inner
             .element("sink")
             .and_then(|s| s.property::<Option<gst::Structure>>("stats"));
@@ -1238,9 +1254,20 @@ impl Unit for DestinationUnit {
         self.bytes_now = self.bytes_now.max(sent);
         let now = Instant::now();
         self.measure(sent, now);
-        let state = self
-            .link
-            .judge(sent, acked, window, Duration::from_nanos(backlog), now);
+        // The backlog is what's queued here plus what's stuck unacknowledged in the kernel,
+        // at the rate the link is taking it: how long it takes to drain (#608).
+        let hidden = match self.kbps {
+            Some(k) if k > 0.0 => {
+                let excess = self.link.unacked_excess(sent) as f64;
+                Duration::from_secs_f64((excess * 8.0 / 1000.0 / k).min(3600.0))
+            }
+            _ => Duration::ZERO,
+        };
+        let backlog = Duration::from_nanos(queued) + hidden;
+        self.backlog_ms = backlog.as_secs_f64() * 1e3;
+        self.gauge
+            .store(backlog.as_millis() as u64, Ordering::Relaxed);
+        let state = self.link.judge(sent, acked, window, backlog, now);
         self.congested = state == LinkState::Congested;
         match state {
             LinkState::Connecting => UnitHealth::Starting,
@@ -1879,6 +1906,22 @@ mod tests {
             l.judge(2 * MB, 100, W, b, t0 + secs(30)),
             LinkState::Dead(w) if w.contains("took nothing")
         ));
+    }
+
+    #[test]
+    fn bytes_stuck_unacknowledged_past_an_ack_step_count_as_backlog() {
+        let mut l = Link::default();
+        let t0 = Instant::now();
+        let b = Duration::ZERO;
+        assert_eq!(l.unacked_excess(9 * MB), 0, "nothing acknowledged yet");
+        l.judge(MB, 1_250_000, W, b, t0);
+        l.judge(2 * MB, 2_500_000, W, b, t0 + secs(1));
+        assert_eq!(l.unacked_excess(3 * MB), 0, "within one ack step: normal");
+        assert_eq!(
+            l.unacked_excess(5 * MB),
+            1_250_000,
+            "past it: stuck in the kernel"
+        );
     }
 
     #[test]
