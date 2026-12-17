@@ -20,6 +20,7 @@
 //! | `record:control` | `POST /record` |
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set` |
+//! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
 //! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, the treat menu, imports, profiles, shared memory, auto-switch calibration |
@@ -57,6 +58,7 @@ const RECORD: &str = "record:control";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const AUDIO_DUCK: &str = "audio:duck";
+const AUDIO_MONITOR: &str = "audio:monitor";
 const THEMES_WRITE: &str = "themes:write";
 const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
@@ -81,6 +83,7 @@ pub const SCOPES: &[&str] = &[
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
     AUDIO_DUCK,
+    AUDIO_MONITOR,
     THEMES_WRITE,
     ADMIN,
 ];
@@ -112,6 +115,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/audio/filters", STATE_READ),
     ("POST", "/audio/{source}", AUDIO_WRITE),
     ("POST", "/audio/{source}/ducking", AUDIO_DUCK),
+    ("POST", "/audio/{source}/monitor", AUDIO_MONITOR),
+    ("POST", "/monitor", AUDIO_MONITOR),
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
@@ -233,6 +238,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("audio.filters", STATE_READ),
     ("audio.set", AUDIO_WRITE),
     ("audio.duck", AUDIO_DUCK),
+    ("audio.monitor.set", AUDIO_MONITOR),
+    ("audio.monitor.mode", AUDIO_MONITOR),
     ("themes.list", STATE_READ),
     ("themes.get", STATE_READ),
     ("themes.check", THEMES_WRITE),
@@ -300,8 +307,10 @@ pub(crate) fn method(name: &str) -> Option<&'static str> {
 pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
-        | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip" | "status"
-        | "stats" | "audio.meters" | "source.controls" => Some(STATE_READ),
+        | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
+        | "audio.monitor" | "status" | "stats" | "audio.meters" | "source.controls" => {
+            Some(STATE_READ)
+        }
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),

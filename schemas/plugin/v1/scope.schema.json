@@ -26,6 +26,7 @@
     "stream-info:write",
     "audio:write",
     "audio:duck",
+    "audio:monitor",
     "themes:write"
   ]
 }

@@ -153,6 +153,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
             filters: Vec::new(),
             filters_off: Vec::new(),
             filters_dropped: Vec::new(),
+            monitor: Default::default(),
         })))),
         screenshots: Some(Arc::new(Sizes)),
         scene_items: None,

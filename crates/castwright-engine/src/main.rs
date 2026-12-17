@@ -721,6 +721,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut program_frames: Option<castwright_media::frames::Mailbox> = None;
     #[cfg(media)]
     let mix_control: Arc<castwright_media::mixer::MixerControl>;
+    #[cfg(media)]
+    let monitor_device = MonitorDevice::default();
     #[allow(unused_mut)] // only the Linux build has a compositor to show and hide items in
     let mut scene_items: Option<Arc<dyn castwright_api::SceneItems>> = None;
     {
@@ -736,9 +738,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(media)]
         let mix = {
-            let (unit, api, mix) = mixer_unit(&config, current.clone());
+            let (unit, api, mix) = mixer_unit(
+                &config,
+                current.clone(),
+                supervisor.clone(),
+                monitor_device.clone(),
+            );
             sup.add("mixer", unit, now);
             sync_bus_outputs(&mut sup, &Config::new(), &config, now);
+            set_monitor_output(
+                &mut sup,
+                &monitor_device,
+                config.audio.monitor.device.clone(),
+                now,
+            );
             audio = Some(api);
             mix_control = mix.clone();
             mix
@@ -837,6 +850,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         supervisor: supervisor.clone(),
         live: live_control,
         mix: mix_control,
+        monitor_device,
         platforms: platforms.clone(),
     }));
     #[cfg(not(media))]
@@ -2155,6 +2169,8 @@ struct Editor {
     live: Option<Arc<LiveControl>>,
     /// The mixer's strips follow the profile's audio sources.
     mix: Arc<castwright_media::mixer::MixerControl>,
+    /// The device the monitor plays to now, the config's or the API's.
+    monitor_device: MonitorDevice,
     /// Which YouTube destination stream info shows follows the profile too.
     platforms: Arc<castwright_engine::stream_info::Platforms>,
 }
@@ -2238,6 +2254,14 @@ impl Editor {
         // Buses play to their devices on their own, so one coming or going never touches
         // the mix.
         sync_bus_outputs(&mut sup, &old, next, now);
+        if old.audio.monitor.device != next.audio.monitor.device {
+            set_monitor_output(
+                &mut sup,
+                &self.monitor_device,
+                next.audio.monitor.device.clone(),
+                now,
+            );
+        }
         if switching {
             // Strips and buses that stay keep their volume, mute, offset and sends.
             sup.remove("mixer");
@@ -2429,6 +2453,8 @@ fn source_unit(
 fn mixer_unit(
     config: &Config,
     current: Current,
+    supervisor: Arc<Mutex<Supervisor>>,
+    monitor_device: MonitorDevice,
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
@@ -2437,7 +2463,12 @@ fn mixer_unit(
     use castwright_media::mixer::{MixerControl, MixerUnit};
 
     /// The API's view of the mixer, with the running config for the buses' names and devices.
-    struct Mixer(Arc<MixerControl>, Current);
+    struct Mixer(
+        Arc<MixerControl>,
+        Current,
+        Arc<Mutex<Supervisor>>,
+        MonitorDevice,
+    );
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
             self.0.status().into_iter().map(info).collect()
@@ -2453,16 +2484,61 @@ fn mixer_unit(
                 .find(|s| s.source == source)
                 .ok_or_else(|| format!("no audio strip `{source}`"))
         }
+        fn monitor(&self) -> Option<castwright_api::MonitorInfo> {
+            use castwright_media::mixer::MONITOR_BUS;
+            let b = self.0.buses().into_iter().find(|b| b.id == MONITOR_BUS)?;
+            Some(castwright_api::MonitorInfo {
+                device: self.3.lock().unwrap().clone(),
+                volume: b.volume,
+                mute: b.mute,
+                peak_db: b
+                    .peak_db
+                    .is_finite()
+                    .then_some((b.peak_db * 10.0).round() / 10.0),
+            })
+        }
+        fn set_monitor(
+            &self,
+            c: castwright_api::MonitorChange,
+        ) -> Result<castwright_api::MonitorInfo, String> {
+            use castwright_media::mixer::MONITOR_BUS;
+            if c.device
+                .as_ref()
+                .is_some_and(|d| d.as_deref().is_some_and(|d| d.trim().is_empty()))
+            {
+                return Err("an empty device; send null to play nowhere".into());
+            }
+            self.0.set_bus(MONITOR_BUS, c.volume, c.mute)?;
+            if let Some(device) = c.device {
+                let mut sup = self.2.lock().unwrap();
+                set_monitor_output(&mut sup, &self.3, device, Instant::now());
+            }
+            self.monitor().ok_or_else(|| "no monitor bus".into())
+        }
+        fn set_monitor_mode(
+            &self,
+            source: &str,
+            mode: castwright_core::audio::MonitorMode,
+        ) -> Result<castwright_api::StripInfo, String> {
+            self.0.set_monitor_mode(source, mode)?;
+            self.strips()
+                .into_iter()
+                .find(|s| s.source == source)
+                .ok_or_else(|| format!("no audio strip `{source}`"))
+        }
         fn buses(&self) -> Vec<castwright_api::BusInfo> {
             let config = self.1.read().unwrap().clone();
             self.0
                 .buses()
                 .into_iter()
+                .filter(|b| b.id != castwright_media::mixer::MONITOR_BUS)
                 .map(|b| {
                     let bus = config.buses.iter().find(|c| c.id.as_str() == b.id);
                     castwright_api::BusInfo {
                         name: bus.map(|c| c.name.clone()).unwrap_or_else(|| b.id.clone()),
                         device: bus.and_then(|c| c.device.clone()),
+                        volume: b.volume,
+                        mute: b.mute,
                         peak_db: b
                             .peak_db
                             .is_finite()
@@ -2517,6 +2593,7 @@ fn mixer_unit(
         }
     }
     fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {
+        let monitor = s.strip.monitor_mode();
         castwright_api::StripInfo {
             source: s.strip.source,
             volume: s.strip.volume,
@@ -2526,12 +2603,18 @@ fn mixer_unit(
                 .peak_db
                 .is_finite()
                 .then_some((s.peak_db * 10.0).round() / 10.0),
-            sends: s.strip.sends,
             ducking: s.strip.ducking,
             ducked_db: (s.ducked_db * 10.0).round() / 10.0,
             filters: s.strip.filters,
             filters_off: s.strip.filters_off,
             filters_dropped: s.filters_dropped,
+            monitor,
+            sends: s
+                .strip
+                .sends
+                .into_iter()
+                .filter(|(b, _)| b != castwright_media::mixer::MONITOR_BUS)
+                .collect(),
         }
     }
 
@@ -2544,26 +2627,77 @@ fn mixer_unit(
     let control = Arc::new(MixerControl::new(strips).with_buses(bus_specs(config)));
     (
         Box::new(MixerUnit::new(control.clone())),
-        Arc::new(Mixer(control.clone(), current)),
+        Arc::new(Mixer(control.clone(), current, supervisor, monitor_device)),
         control,
     )
 }
 
-/// The mixer's view of the config's buses.
+/// The mixer's view of the config's buses, with the built-in monitor last.
 #[cfg(media)]
 fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
+    use castwright_core::audio::MonitorMode;
+    use castwright_media::mixer::{BusSpec, MONITOR_BUS, SendPoint};
+    let monitor = &config.audio.monitor;
     config
         .buses
         .iter()
-        .map(|b| castwright_media::mixer::BusSpec {
+        .map(|b| BusSpec {
             id: b.id.as_str().into(),
             sends: b
                 .sends
                 .iter()
                 .map(|(source, point)| (source.as_str().into(), *point))
                 .collect(),
+            volume: 1.0,
+            mute: false,
         })
+        .chain(std::iter::once(BusSpec {
+            id: MONITOR_BUS.into(),
+            sends: monitor
+                .modes
+                .iter()
+                .filter(|(_, m)| **m != MonitorMode::Off)
+                .map(|(source, _)| (source.as_str().into(), SendPoint::Post))
+                .collect(),
+            volume: monitor.volume,
+            mute: monitor.mute,
+        }))
         .collect()
+}
+
+/// The device the monitor bus plays to right now: the config's, or one set over the API since.
+#[cfg(media)]
+type MonitorDevice = Arc<Mutex<Option<String>>>;
+
+/// Play the monitor to `device` (or nowhere), restarting its output unit only if it changed.
+/// The unit runs on its own: headphones unplugged fail it (and it retries), never the mix.
+#[cfg(media)]
+fn set_monitor_output(
+    sup: &mut Supervisor,
+    current: &MonitorDevice,
+    device: Option<String>,
+    now: Instant,
+) {
+    use castwright_media::mixer::MONITOR_BUS;
+    let mut cur = current.lock().unwrap();
+    if *cur == device {
+        return;
+    }
+    let unit = bus_output_unit(&castwright_core::model::Id::new(MONITOR_BUS));
+    if cur.is_some() {
+        sup.remove(&unit);
+    }
+    if let Some(d) = &device {
+        sup.add(
+            unit,
+            Box::new(castwright_media::mixer::bus_output(MONITOR_BUS, d)),
+            now,
+        );
+        info!(device = %d, "monitor playing");
+    } else {
+        info!("monitor playing nowhere");
+    }
+    *cur = device;
 }
 
 /// The supervisor's name for the unit that plays bus `id` to its device.
@@ -2631,6 +2765,9 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
             }
             if let Some(f) = config.audio.filters_off.get(&s.id) {
                 strip.filters_off = f.clone();
+            }
+            if let Some(m) = config.audio.monitor.modes.get(&s.id) {
+                strip = strip.with_monitor_mode(*m);
             }
             strip
         })

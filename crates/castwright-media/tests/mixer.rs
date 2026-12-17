@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use castwright_core::unit::{Unit, UnitHealth};
 use castwright_media::mixer::{
-    AudioFilter, BusSpec, Ducking, MixerControl, MixerUnit, SendPoint, Strip,
+    AudioFilter, BusSpec, Ducking, MONITOR_BUS, MixerControl, MixerUnit, MonitorMode, SendPoint,
+    Strip,
 };
 use castwright_media::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
 use gstreamer as gst;
@@ -639,6 +640,84 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
         "{:?}",
         mixer.health()
     );
+    mixer.stop();
+}
+
+#[test]
+fn monitor_modes_put_strips_in_the_headphones_on_stream_or_both() {
+    let _turn = program_turn();
+    let Some(mic) = fake_source_at("m-mic", 0.05, 440.0) else {
+        return;
+    };
+    let Some(music) = fake_source_at("m-music", 0.1, 553.3) else {
+        return;
+    };
+    let Some(tone) = fake_source_at("m-tone", 0.6, 661.7) else {
+        return;
+    };
+    let _sources = [Stops(mic), Stops(music), Stops(tone)];
+    let ctl = Arc::new(
+        MixerControl::new(vec![
+            Strip::new("m-mic"),
+            Strip::new("m-music").with_monitor_mode(MonitorMode::MonitorAndOutput),
+            Strip::new("m-tone").with_monitor_mode(MonitorMode::MonitorOnly),
+        ])
+        .with_buses(vec![BusSpec::new(MONITOR_BUS)]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+    let phones = || bus_peak(&ctl, MONITOR_BUS);
+    let from = program.lock().unwrap().len();
+
+    // Measured by the mixer's own meters. The tone is in the headphones only: they get past
+    // the music alone (0.1) to the tone's 0.6, while Program (mic 0.05 + music 0.1) can never
+    // get near it.
+    assert!(
+        wait(|| phones() > -6.0),
+        "tone + music in the headphones: {:?}",
+        ctl.buses()
+    );
+    assert!(
+        wait(|| program_peak_since(&program, from) > 0.1),
+        "mic + music on Program"
+    );
+    assert!(
+        holds(Duration::from_secs(1), || program_peak_since(
+            &program, from
+        ) < 0.3),
+        "no tone on Program: {}",
+        program_peak_since(&program, from)
+    );
+
+    // Everything but the mic out of the headphones: they go quiet and stay quiet, so the mic
+    // (always `off`) is never in them. The tone comes back to Program.
+    ctl.set_monitor_mode("m-music", MonitorMode::Off).unwrap();
+    ctl.set_monitor_mode("m-tone", MonitorMode::Off).unwrap();
+    let from = program.lock().unwrap().len();
+    assert!(wait(|| phones() == f64::NEG_INFINITY), "{:?}", ctl.buses());
+    assert!(
+        holds(Duration::from_secs(1), || phones() == f64::NEG_INFINITY),
+        "the mic stays out of the headphones: {:?}",
+        ctl.buses()
+    );
+    assert!(
+        wait(|| program_peak_since(&program, from) > 0.55),
+        "the tone is back on Program: {}",
+        program_peak_since(&program, from)
+    );
+    assert_eq!(
+        status(&ctl, "m-tone").strip.monitor_mode(),
+        MonitorMode::Off
+    );
+
+    // The master: muted, the headphones go quiet; Program doesn't notice.
+    ctl.set_monitor_mode("m-music", MonitorMode::MonitorAndOutput)
+        .unwrap();
+    assert!(wait(|| phones() > -23.0), "{:?}", ctl.buses());
+    ctl.set_bus(MONITOR_BUS, None, Some(true)).unwrap();
+    assert!(wait(|| phones() == f64::NEG_INFINITY), "{:?}", ctl.buses());
+    assert!(wait(|| peak(&ctl, "m-music") > -21.0), "{:?}", ctl.status());
     mixer.stop();
 }
 
