@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.82](https://github.com/castwright/castwright/compare/v0.1.81...v0.1.82) (2026-12-16)
+
+
+### Bug Fixes
+
+* **media:** keep the mixer in PLAYING as buses come and go, and meter steady levels steadily ([cd67a47](https://github.com/castwright/castwright/commit/cd67a479a26b7867b997f8da3d2355ddf072e6e4))
+* **media:** keep the mixer in PLAYING as buses come and go, and meter steady levels steadily ([02fa38a](https://github.com/castwright/castwright/commit/02fa38a3e061b16564c14bcfc3cd7d21e0a8b7b2))
+
 ## [0.1.81](https://github.com/castwright/castwright/compare/v0.1.80...v0.1.81) (2026-12-16)
 
 
