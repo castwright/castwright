@@ -123,7 +123,8 @@ shows up in `filters_dropped` as not installed.
 
 A fader moved in the booth or over the API goes back into the show file the engine loaded,
 about a second after the last change — and straight away when the engine stops (Ctrl-C or
-SIGTERM). Restart it and the levels are where you left them.
+SIGTERM). Restart it and the levels are where you left them. This needs engine 0.1.85 or
+later; an older engine forgets mixer changes when it restarts.
 
 - **Only the changed keys are written.** Comments, key order and everything else in the file
   stay as they are, including a hand edit made while the engine ran.

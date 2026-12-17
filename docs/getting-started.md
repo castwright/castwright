@@ -309,8 +309,10 @@ castwright-engine control-url
 !!! note "Edits save to the file"
     Changes you make in the booth's scene editor are saved straight into
     `castwright.toml`, with the previous version kept beside it as `castwright.toml.bak`.
-    Hand edits need an engine restart; booth edits don't. Don't mix the two: a booth edit
-    writes the engine's copy of the config over any hand edit it hasn't loaded yet.
+    Hand edits need an engine restart; booth edits don't. Don't mix the two: a scene-editor
+    edit writes the engine's copy of the config over any hand edit it hasn't loaded yet.
+    Mixer levels and mutes save too, but only the keys they change, so they never undo a
+    hand edit ([Changes stick](audio.md#changes-stick)).
 
 ## 6. Do a test push
 
