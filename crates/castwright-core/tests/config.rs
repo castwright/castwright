@@ -134,6 +134,35 @@ fn source_settings_dont_leak_into_extra() {
 }
 
 #[test]
+fn encoders_adapt_their_bitrate_unless_told_not_to() {
+    let c = Config::from_toml(BENCH).unwrap();
+    let stream = &c.encoders[0];
+    assert!(stream.adaptive_bitrate, "on by default (#608)");
+    assert_eq!(
+        stream.min_bitrate_kbps, None,
+        "40% of the target, in the engine"
+    );
+    assert!(stream.extra.is_empty(), "{:?}", stream.extra);
+    let text = c.to_toml().unwrap();
+    assert!(
+        !text.contains("adaptive_bitrate"),
+        "the default isn't saved"
+    );
+
+    let text = BENCH.replacen(
+        "bitrate_kbps = 4500\n",
+        "bitrate_kbps = 4500\nadaptive_bitrate = false\nmin_bitrate_kbps = 2500\n",
+        1,
+    );
+    let c = Config::from_toml(&text).unwrap();
+    assert!(!c.encoders[0].adaptive_bitrate);
+    assert_eq!(c.encoders[0].min_bitrate_kbps, Some(2500));
+    assert!(c.encoders[0].extra.is_empty());
+    let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(again, c);
+}
+
+#[test]
 fn defaults_are_omitted_when_saving() {
     let text = Config::from_toml(BENCH).unwrap().to_toml().unwrap();
     assert!(!text.contains("visible = true"));

@@ -3499,7 +3499,7 @@ impl LiveControl {
     fn start_use(&self, run: &mut Running, what: Use) -> Result<Started, String> {
         use castwright_core::model::OutputKind;
         use castwright_media::output::{
-            DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
+            AdaptiveBitrate, DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
         };
 
         let ctx = media_context();
@@ -3552,7 +3552,17 @@ impl LiveControl {
                 return Ok((e.hub(), e.tap()));
             }
             // The compositor hands encoders the program through feeds (VA frames, no copy).
-            let enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps, &ctx.program);
+            let mut enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps, &ctx.program);
+            if let Some(e) = config
+                .encoders
+                .iter()
+                .find(|e| &e.id == id && e.adaptive_bitrate)
+            {
+                let min = e
+                    .min_bitrate_kbps
+                    .unwrap_or_else(|| AdaptiveBitrate::default_min_kbps(e.bitrate_kbps));
+                enc = enc.with_adaptive_bitrate(AdaptiveBitrate::new(min));
+            }
             let out = (enc.hub(), enc.tap());
             new_encoders.push((id.clone(), enc));
             Ok(out)
