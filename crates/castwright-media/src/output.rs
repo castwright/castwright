@@ -675,7 +675,8 @@ impl AdaptiveBitrate {
 pub struct LinkLoad {
     /// Queued plus stuck unacknowledged, in ms.
     pub backlog_ms: u64,
-    /// What the link took over the last second, in kbps; 0 before it's measured.
+    /// What the link took over the last few seconds ([`LINK_RATE_OVER`]), in kbps; 0 before
+    /// it's measured.
     pub kbps: u64,
 }
 
@@ -687,13 +688,18 @@ struct BitrateControl {
     current: u32,
     last_change: Option<Instant>,
     clean_since: Option<Instant>,
-    /// Since when a link has been congested and still moving, slower than the stream.
+    /// Since when a link has been squeezed: congested and still moving, slower than the
+    /// stream. With the last time it was, and the rate it took then.
     squeezed_since: Option<Instant>,
+    squeezed_last: Option<(Instant, u64)>,
 }
 
-/// How long a link must stay squeezed before a step down: the second a blackout starts, a
-/// link still shows the last few bytes it took, and that isn't a squeeze.
-const SQUEEZED_FOR: Duration = Duration::from_secs(2);
+/// How long a link must stay squeezed before a step down. As a blackout starts a link still
+/// shows the last bytes it took for a second or two, and that isn't a squeeze.
+const SQUEEZED_FOR: Duration = Duration::from_secs(5);
+/// A squeezed link may take nothing for this long and still be squeezed: a slow link takes
+/// bytes in bursts, a second or so apart.
+const SQUEEZE_GAP: Duration = Duration::from_secs(2);
 
 impl BitrateControl {
     fn new(cfg: AdaptiveBitrate, target: u32) -> Self {
@@ -707,6 +713,7 @@ impl BitrateControl {
             last_change: None,
             clean_since: None,
             squeezed_since: None,
+            squeezed_last: None,
         }
     }
 
@@ -723,16 +730,26 @@ impl BitrateControl {
             .filter(|l| l.backlog_ms > cfg.congested_ms && l.kbps > 0 && l.kbps < stream)
             .map(|l| l.kbps)
             .min();
-        let since = match squeezed {
-            Some(_) => *self.squeezed_since.get_or_insert(now),
-            None => {
-                self.squeezed_since = None;
-                now
+        match squeezed {
+            Some(kbps) => {
+                self.squeezed_since.get_or_insert(now);
+                self.squeezed_last = Some((now, kbps));
             }
-        };
+            None if self
+                .squeezed_last
+                .is_none_or(|(t, _)| now.duration_since(t) >= SQUEEZE_GAP) =>
+            {
+                (self.squeezed_since, self.squeezed_last) = (None, None);
+            }
+            None => {}
+        }
         if links.iter().any(|l| l.backlog_ms > cfg.congested_ms) {
             self.clean_since = None;
-            let link = squeezed?;
+            // Squeezed right now, and for a while: as a blackout starts the link's rate fades
+            // to nothing over a few seconds, and that isn't a squeeze.
+            let (Some(since), Some(link)) = (self.squeezed_since, squeezed) else {
+                return None;
+            };
             if !due || self.current <= cfg.min_kbps || now.duration_since(since) < SQUEEZED_FOR {
                 return None;
             }
@@ -1261,6 +1278,8 @@ pub struct DestinationUnit {
     kbps: Option<f64>,
     /// The last rate the link took anything at: what a backlog drains at.
     drain_kbps: Option<f64>,
+    /// (out-bytes-total, when) over the last [`LINK_RATE_OVER`], for the encoder.
+    recent: std::collections::VecDeque<(u64, Instant)>,
     backlog_ms: f64,
     /// Where the encoder reads this destination's link, to step its bitrate.
     gauge: Arc<LinkGauge>,
@@ -1296,6 +1315,9 @@ impl FrameCount {
 
 /// How often a destination's bitrate is worked out.
 const RATE_WINDOW: Duration = Duration::from_secs(1);
+/// What the encoder judges a link's rate over. A slow link takes bytes in bursts a second or
+/// two apart, so one second reads as nothing, then as more than the stream.
+const LINK_RATE_OVER: Duration = Duration::from_secs(4);
 
 impl DestinationUnit {
     /// `location` is the full RTMP(S) URL including the stream key. It never appears in logs.
@@ -1311,10 +1333,31 @@ impl DestinationUnit {
             window: None,
             kbps: None,
             drain_kbps: None,
+            recent: Default::default(),
             backlog_ms: 0.0,
             bytes_before: 0,
             bytes_now: 0,
             frames: Arc::default(),
+        }
+    }
+
+    /// The link's rate over the last [`LINK_RATE_OVER`], in kbps; 0 until it's been measured
+    /// that long.
+    fn link_rate(&mut self, sent: u64, now: Instant) -> u64 {
+        self.recent.push_back((sent, now));
+        while self
+            .recent
+            .get(1)
+            .is_some_and(|(_, t)| now.duration_since(*t) >= LINK_RATE_OVER)
+        {
+            self.recent.pop_front();
+        }
+        match self.recent.front() {
+            Some(&(bytes, at)) if now.duration_since(at) >= LINK_RATE_OVER => {
+                let secs = now.duration_since(at).as_secs_f64();
+                (sent.saturating_sub(bytes) as f64 * 8.0 / 1000.0 / secs).round() as u64
+            }
+            _ => 0,
         }
     }
 
@@ -1398,6 +1441,7 @@ impl Unit for DestinationUnit {
         self.window = None;
         self.kbps = None;
         self.drain_kbps = None;
+        self.recent.clear();
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         Ok(())
     }
@@ -1479,9 +1523,10 @@ impl Unit for DestinationUnit {
         };
         let backlog = Duration::from_nanos(queued) + hidden;
         self.backlog_ms = backlog.as_secs_f64() * 1e3;
+        let kbps = self.link_rate(sent, now);
         self.gauge.store(LinkLoad {
             backlog_ms: backlog.as_millis() as u64,
-            kbps: self.kbps.map_or(0, |k| k.round() as u64),
+            kbps,
         });
         let state = self.link.judge(sent, acked, window, backlog, now);
         self.congested = state == LinkState::Congested;
@@ -1940,6 +1985,24 @@ mod tests {
     }
 
     #[test]
+    fn a_links_rate_for_the_encoder_smooths_out_bursts() {
+        let mut d = DestinationUnit::new("rtmp://x/app/key", Arc::new(FlvHub::default()));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // 250 kB every 2 s: 1000 kbps, though a single second reads 0 or 2000.
+        let mut rates = Vec::new();
+        for i in 0..40u64 {
+            let sent = (i * 250 / 2000 + 1) * 250_000;
+            rates.push(d.link_rate(sent, at(i * 250)));
+        }
+        assert_eq!(rates[..16], [0; 16], "not measured for the first 4 s");
+        assert!(
+            rates[17..].iter().all(|r| (750..=1250).contains(r)),
+            "{rates:?}"
+        );
+    }
+
+    #[test]
     fn destination_bitrate_is_measured_over_a_window() {
         let mut d = DestinationUnit::new("rtmp://x/app/key", Arc::new(FlvHub::default()));
         assert_eq!(
@@ -2297,19 +2360,22 @@ mod tests {
         assert_eq!(
             apply(&mut c, link(1500, 3600), 1),
             None,
-            "squeezed for 2 s first"
+            "squeezed for 5 s first"
         );
+        // A slow link takes bytes in bursts: a second with nothing is still a squeeze.
+        assert_eq!(apply(&mut c, link(1800, 0), 2), None);
+        assert_eq!(apply(&mut c, link(2000, 3600), 3), None);
         assert_eq!(
-            apply(&mut c, link(1500, 3600), 3),
+            apply(&mut c, link(2200, 3600), 6),
             Some(2630),
             "3600 × 0.8 - 250"
         );
         assert_eq!(
-            apply(&mut c, link(2500, 2400), 5),
+            apply(&mut c, link(2500, 2400), 8),
             None,
             "one change per 10 s"
         );
-        assert_eq!(apply(&mut c, link(2500, 2400), 13), Some(1800), "the floor");
+        assert_eq!(apply(&mut c, link(2500, 2400), 16), Some(1800), "the floor");
         assert_eq!(apply(&mut c, link(2500, 1000), 30), None, "nowhere lower");
         // Draining (between a quarter and all of the threshold): hold.
         assert_eq!(apply(&mut c, link(600, 4000), 40), None);
@@ -2342,8 +2408,13 @@ mod tests {
         let mut c = BitrateControl::new(AdaptiveBitrate::new(1800), 4500);
         assert_eq!(c.update(&[link(1200, 300)], t0), None);
         assert_eq!(c.update(&[link(1500, 300)], t0 + secs(1)), None);
-        assert_eq!(c.update(&[link(2500, 0)], t0 + secs(2)), None);
-        assert_eq!(c.update(&[link(3500, 0)], t0 + secs(3)), None);
+        for s in 2..12 {
+            assert_eq!(
+                c.update(&[link(s * 1000, 0)], t0 + secs(s)),
+                None,
+                "{s} s in"
+            );
+        }
         // Draining at line rate after it: faster than the stream, no step either.
         assert_eq!(c.update(&[link(8000, 20_000)], t0 + secs(31)), None);
     }
