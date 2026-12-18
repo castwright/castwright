@@ -337,13 +337,24 @@ struct Seen {
 }
 
 fn run(enc: &mut StreamEncoderUnit, dest: &mut DestinationUnit, for_: Duration) -> Seen {
+    run_until(enc, dest, for_, for_, |_| true)
+}
+
+/// [`run`] for at least `min`, then on until `done` says so or `max` is up.
+fn run_until(
+    enc: &mut StreamEncoderUnit,
+    dest: &mut DestinationUnit,
+    min: Duration,
+    max: Duration,
+    done: impl Fn(&Seen) -> bool,
+) -> Seen {
     let mut seen = Seen {
         lowest_kbps: f64::MAX,
         ..Default::default()
     };
-    let end = Instant::now() + for_;
+    let start = Instant::now();
     let (mut frames, mut moved) = (metrics(dest)["frames_sent"], Instant::now());
-    while Instant::now() < end {
+    while start.elapsed() < max && !(start.elapsed() >= min && done(&seen)) {
         let _ = enc.health();
         let h = dest.health();
         if !matches!(h, UnitHealth::Live { .. }) {
@@ -460,7 +471,18 @@ fn a_blackout_past_the_pipelines_stall_timeout_stays_live() {
     let warm = run(enc, &mut dest, Duration::from_secs(3));
     assert!(warm.not_live.is_empty(), "warm-up: {warm:?}");
     px.set(Link::Blackout);
-    let blackout = run(enc, &mut dest, Duration::from_secs(9));
+    // The tap goes quiet once the buffers between it and the proxy fill. That took 4.4 s of a
+    // 9 s blackout on a loaded macOS runner, which left the quiet short of the 5.5 s this test
+    // is about (#645). So the blackout runs on, a poll at a time, until the tap has been quiet
+    // that long, up to 10.5 s: under the ~11 s an overdue ack takes to call the link dead.
+    let quiet = Duration::from_millis(5500);
+    let blackout = run_until(
+        enc,
+        &mut dest,
+        Duration::from_secs(9),
+        Duration::from_millis(10_500),
+        |s| s.longest_quiet > quiet,
+    );
     px.set(Link::Open);
     let drain = run(enc, &mut dest, Duration::from_secs(8));
     let d = metrics(&dest);
@@ -468,7 +490,7 @@ fn a_blackout_past_the_pipelines_stall_timeout_stays_live() {
     eprintln!("blackout {blackout:?}\ndrain {drain:?}\ndestination {d:?}");
 
     assert!(
-        blackout.longest_quiet > Duration::from_millis(5500),
+        blackout.longest_quiet > quiet,
         "the tap really went quiet past the 5 s stall timeout: {blackout:?}"
     );
     assert!(blackout.not_live.is_empty(), "went down: {blackout:?}");
@@ -496,6 +518,26 @@ fn decode_errors(file: &Path) -> String {
         .output()
         .expect("ffmpeg");
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The first second of `file`'s video packets, `pts,dts,flags` a line: for a failure's message.
+/// Both times a CI runner failed the bitrate test, the repeated timestamps were all in the
+/// first 0.7 s (#645).
+fn first_second_of_packets(file: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+1",
+        ])
+        .args(["-show_entries", "packet=pts,dts,flags", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .expect("ffprobe");
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn frames_in(file: &Path) -> u64 {
@@ -563,8 +605,9 @@ fn a_bitrate_change_mid_stream_stays_decodable_for_every_destination() {
         let errors = decode_errors(f);
         assert!(
             errors.is_empty(),
-            "{} doesn't decode cleanly:\n{errors}",
-            f.display()
+            "{} doesn't decode cleanly:\n{errors}\nits first second of video (pts,dts,flags):\n{}",
+            f.display(),
+            first_second_of_packets(f)
         );
     }
     assert!(
