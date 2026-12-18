@@ -8,7 +8,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use castwright_core::unit::Unit;
-use castwright_media::dynamics::{LoudnessMeter, TruePeak, lin_to_db};
+use castwright_media::dynamics::{Compressor, LoudnessMeter, TruePeak, lin_to_db};
 use castwright_media::mixer::{MixerControl, MixerUnit, ProgramAudio, Strip};
 use castwright_media::{MIX_CAPS, audio_channel};
 use gstreamer as gst;
@@ -231,16 +231,26 @@ fn a_compressor_on_a_strip_brings_a_loud_tone_down_by_its_ratio() {
     let frames = record_program(&mixer);
     measure_next(&frames, 0.5);
     let from = frames.lock().unwrap().len();
-    measure_next(&frames, 1.0);
-    let peak = frames.lock().unwrap()[from..]
-        .iter()
-        .map(|f| f[0].abs())
-        .fold(0.0, f32::max);
-    // -6 dBFS in, 14 dB over the threshold, 3/4 of that off: about -16.5 dBFS out. The
-    // detector eases off between a sine's peaks, so they come out a dB or so over that.
-    let db = lin_to_db(peak.into());
-    eprintln!("compressed: {db:.1} dBFS");
-    assert!(db < -15.0 && db > -19.0, "{db:.1} dBFS");
+    measure_next(&frames, 1.3);
+    // Steady state only: skip 300 ms, then the RMS of each 50 ms (22 whole cycles of the
+    // 440 Hz tone), and the median of those. A peak over the whole stretch read any hiccup
+    // in the source: a ~30 ms dropout lets the compressor release, and the tone's first
+    // peaks back come through 2 dB hot (-13.4 dBFS on a slow CI runner, -15.6 here).
+    let window = 2_400;
+    let mut rms: Vec<f64> = frames.lock().unwrap()[from + 14_400..from + 62_400]
+        .chunks_exact(window)
+        .map(|w| {
+            let power = w.iter().map(|f| f64::from(f[0]).powi(2)).sum::<f64>() / window as f64;
+            10.0 * power.log10()
+        })
+        .collect();
+    rms.sort_by(f64::total_cmp);
+    let db = rms[rms.len() / 2];
+    // -6 dBFS in, 14 dB over the threshold, 3/4 of that off: -16.5 dBFS peaks, -19.5 dBFS
+    // RMS. The detector eases off between a sine's peaks, so it comes out under a dB over.
+    let want = -6.0 - f64::from(Compressor::static_reduction(-6.0, -20.0, 4.0)) - 3.01;
+    eprintln!("compressed: {db:.2} dBFS RMS (static curve {want:.2}), windows {rms:.1?}");
+    assert!((db - want).abs() < 1.5, "{db:.2} dBFS RMS, want {want:.2}");
     let strip = ctl.status().into_iter().next().unwrap();
     assert!(
         strip.filters_dropped.is_empty(),
