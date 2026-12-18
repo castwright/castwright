@@ -90,7 +90,7 @@ scope head and boom) and how much is still mat blue. After `hold` looks agree �
 at the defaults — the arm has moved. A picture that hasn't changed for 30 looks counts as
 frozen, and the arm reads as unsure until it moves.
 
-The first settled reading counts even though the arm didn't move. At engine start, and after
+Since engine 0.1.90, the first settled reading counts even though the arm didn't move. At engine start, and after
 the references change, it puts program on the camera the arm says — parked while
 `scope_scene` is on → `overhead_scene`, in while `overhead_scene` is on → `scope_scene`. So
 an engine that starts on the wrong camera doesn't sit there until the arm moves. Any other
