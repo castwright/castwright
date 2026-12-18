@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.89](https://github.com/castwright/castwright/compare/v0.1.88...v0.1.89) (2026-12-18)
+
+
+### Features
+
+* **audio:** program master gain, -14 LUFS loudness control, true-peak limiter and a compressor filter ([e9c5661](https://github.com/castwright/castwright/commit/e9c56612b2facee63bc61d05bf76c3827e1e117f))
+
 ## [0.1.88](https://github.com/castwright/castwright/compare/v0.1.87...v0.1.88) (2026-12-18)
 
 
