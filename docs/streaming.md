@@ -40,6 +40,13 @@ the same bad link. Now each destination queues up to **10 seconds** of stream:
 - **It reconnects only when the link is dead:** no acknowledgement from the server for 10 s
   past when one was due (15 s at most), a socket error, or a connect that sends nothing for
   5 s.
+- **A shared squeeze gets more patience.** When the uplink is too slow for both, one
+  destination's connection can take the whole link for seconds while it catches up its
+  backlog, and the other gets nothing. While another destination is congested but still
+  sending, a destination that's taking nothing gets **25 s** before it counts as dead — a
+  reconnect would only queue behind the same squeeze.
+- **A catch-up leaves room for the others.** While one destination is starved, the rest
+  send at most 1.25× the stream's rate, so draining one backlog doesn't shut the other out.
 - **Each destination rides it out on its own.** Twitch struggling doesn't hold up YouTube.
 
 While a destination's backlog is over a second, it stays `live` but reads **congested**: in
