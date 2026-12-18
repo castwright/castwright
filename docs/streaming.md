@@ -44,15 +44,26 @@ the same bad link. Now each destination queues up to **10 seconds** of stream:
   destination's connection can take the whole link for seconds while it catches up its
   backlog, and the other gets nothing. While another destination is congested but still
   sending, a destination that's taking nothing gets **25 s** before it counts as dead — a
-  reconnect would only queue behind the same squeeze.
+  reconnect would only queue behind the same squeeze. A squeezed link takes bytes in
+  bursts, so the longer patience holds for 10 s after the other destination last looked
+  congested. With no congested destination beside it, a dead link still reconnects at 10 s.
+  Needs engine 0.1.92 or later; before that, the starved destination reconnected at 10 s.
 - **A catch-up leaves room for the others.** While one destination is starved, the rest
   send at most 1.25× the stream's rate, so draining one backlog doesn't shut the other out.
+  Pacing holds for 5 s after the last sign of a starved destination. Also 0.1.92 or later.
 - **Each destination rides it out on its own.** Twitch struggling doesn't hold up YouTube.
 
 While a destination's backlog is over a second, it stays `live` but reads **congested**: in
 the engine's web UI, as `"congested": true` on the output in `GET /stats`, and as
 `"link": "congested"` on its unit in `GET /status`. Preflight, Stream Deck and the
 obs-websocket API all still treat it as up.
+
+The engine log says when a shared squeeze changes how it behaves:
+
+- `another destination is congested on the same uplink; waiting longer before calling this link dead`
+- `no other destination congested; back to the usual patience`
+- `another destination is starved; pacing this one's catch-up`
+- `no destination starved; pacing off`
 
 ## Adaptive bitrate
 
