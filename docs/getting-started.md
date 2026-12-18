@@ -179,7 +179,8 @@ What the pieces are:
 - **`[[scene]]`** is a layout. Each `[[scene.items]]` places one source. `transform` is the
   box on the canvas in pixels, from the top-left corner. `fit = "contain"` scales the window
   to fit inside the box without stretching it.
-- **`[[encoder]]`** turns the program into H.264. **`[[output]]`** sends an encoder
+- **`[[encoder]]`** turns the program into H.264. It never runs faster than the canvas, so
+  60 fps out needs `fps = 60` on the canvas too. **`[[output]]`** sends an encoder
   somewhere — here, Twitch over RTMP.
 - **`bandwidth_test = true`** pushes to Twitch without putting the channel on air. It stays
   on for the test in step 6, and comes out in step 7.
@@ -393,8 +394,11 @@ What to look for:
 - **`"mode": "bandwidth-test"`** — the test is on, so the channel isn't public.
 - **`kbps`** — near the encoder's `bitrate_kbps` (6000 here).
 - **`frames_dropped`** — should stay at or near zero.
-- **`backlog_ms`** — how far behind the push is. It should stay low; a climbing number means
-  your upload can't keep up, so lower `bitrate_kbps`.
+- **`backlog_ms`** — how far behind the push is. It should stay low. A short climb is a
+  dropout the engine is riding out; while it's over a second the output reads `"link":
+  "congested"`, and the encoder steps its bitrate down to fit. If it's congested most of the
+  time, your upload can't carry `bitrate_kbps`: lower it. See
+  [Encoders and a shaky uplink](streaming.md).
 
 `/health` needs no token and only says the engine is up, with its version:
 
