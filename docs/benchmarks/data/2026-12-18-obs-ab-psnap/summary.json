@@ -1,0 +1,54 @@
+{
+ "castwright": [
+  {
+   "recv_avg_fps": 30.0,
+   "recv_worst_3s": 29.67,
+   "recv_gaps": 0,
+   "recv_longest_gap_ms": 34.0,
+   "recv_repeated_pct": 8.7,
+   "recv_camera_repeats_pct": 0.0,
+   "app_cpu_core_pct": 133.9,
+   "app_cpu_core_p95": 156.0,
+   "sys_cpu_pct": 41.4,
+   "gpu_busy_pct": 99.0,
+   "gpu_busy_p95": 99,
+   "app_gfx_pct": 14.4,
+   "app_enc_pct": 24.2,
+   "pss_mib": 996.6,
+   "vram_mib": 366.8,
+   "gtt_mib": 106.4,
+   "procs": 28,
+   "render_skipped": 0,
+   "render_total": 9000,
+   "output_skipped": 0,
+   "output_total": 9000,
+   "samples": 300
+  }
+ ],
+ "obs": [
+  {
+   "recv_avg_fps": 30.0,
+   "recv_worst_3s": 30.0,
+   "recv_gaps": 0,
+   "recv_longest_gap_ms": 34.0,
+   "recv_repeated_pct": 8.6,
+   "recv_camera_repeats_pct": 1.73,
+   "app_cpu_core_pct": 139.0,
+   "app_cpu_core_p95": 170.0,
+   "sys_cpu_pct": 64.6,
+   "gpu_busy_pct": 99.0,
+   "gpu_busy_p95": 99,
+   "app_gfx_pct": 18.1,
+   "app_enc_pct": 20.0,
+   "pss_mib": 913.0,
+   "vram_mib": 352.6,
+   "gtt_mib": 71.3,
+   "procs": 17,
+   "render_skipped": 41,
+   "render_total": 9033,
+   "output_skipped": 51,
+   "output_total": 9033,
+   "samples": 301
+  }
+ ]
+}
