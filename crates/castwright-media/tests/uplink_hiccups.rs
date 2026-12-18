@@ -520,24 +520,47 @@ fn decode_errors(file: &Path) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// The first second of `file`'s video packets, `pts,dts,flags` a line: for a failure's message.
-/// Both times a CI runner failed the bitrate test, the repeated timestamps were all in the
-/// first 0.7 s (#645).
-fn first_second_of_packets(file: &Path) -> String {
+/// Every packet in `file` whose DTS doesn't move past the one before it in its stream, with
+/// the packets either side: `stream,pts,dts,size,flags,hash` a line. The hash tells a packet
+/// sent twice (same bytes) from two packets that share a timestamp. For a failure's message
+/// (#645: repeated DTS in video and audio, at different points in different runs).
+fn repeated_dts_packets(file: &Path) -> String {
     let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_data_hash", "CRC32"])
         .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-read_intervals",
-            "%+1",
+            "-show_entries",
+            "packet=stream_index,pts,dts,size,flags,data_hash",
+            "-of",
+            "csv=p=0",
         ])
-        .args(["-show_entries", "packet=pts,dts,flags", "-of", "csv=p=0"])
         .arg(file)
         .output()
         .expect("ffprobe");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rows: Vec<&str> = text.lines().collect();
+    let field = |r: &str, i: usize| r.split(',').nth(i).and_then(|v| v.parse::<i64>().ok());
+    let mut last: std::collections::HashMap<i64, i64> = Default::default();
+    let mut hits = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let (Some(stream), Some(dts)) = (field(r, 0), field(r, 2)) else {
+            continue;
+        };
+        if last.get(&stream).is_some_and(|&l| dts <= l) {
+            hits.push(i);
+        }
+        last.insert(stream, dts);
+    }
+    if hits.is_empty() {
+        return format!("no repeated DTS in the file's {} packets", rows.len());
+    }
+    let mut msg = format!("{} packets of {} repeat a DTS:\n", hits.len(), rows.len());
+    for &i in hits.iter().take(6) {
+        for r in &rows[i.saturating_sub(3)..(i + 2).min(rows.len())] {
+            msg += &format!("  {r}\n");
+        }
+        msg += "  --\n";
+    }
+    msg
 }
 
 fn frames_in(file: &Path) -> u64 {
@@ -605,9 +628,9 @@ fn a_bitrate_change_mid_stream_stays_decodable_for_every_destination() {
         let errors = decode_errors(f);
         assert!(
             errors.is_empty(),
-            "{} doesn't decode cleanly:\n{errors}\nits first second of video (pts,dts,flags):\n{}",
+            "{} doesn't decode cleanly:\n{errors}\n{}",
             f.display(),
-            first_second_of_packets(f)
+            repeated_dts_packets(f)
         );
     }
     assert!(
