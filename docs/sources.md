@@ -197,3 +197,18 @@ Two keys on `kind = "browser"`, both off by default:
   program, so a page that starts something when it loads — a countdown — starts it again.
   It's OBS's "Refresh browser when scene becomes active", and `import-obs` carries that
   setting over. A page that stays on program across a switch isn't reloaded.
+
+### Looking inside the browser
+
+For debugging only: set `CASTWRIGHT_BROWSER_DEBUG_PORT=<port>` (1024 or above) in the
+engine's environment, and the browser helper opens Chromium's DevTools on
+`127.0.0.1:<port>`. It's off unless set, and the helper picks it up from the engine. Needs
+engine 0.1.93 or later.
+
+- **`http://127.0.0.1:<port>/json/list`** lists the pages and frames each browser source holds.
+- **`SystemInfo.getProcessInfo`** over the DevTools websocket lists Chromium's processes by
+  type — renderers, GPU, network and so on.
+
+It has to be this variable: CEF ignores `--remote-debugging-port` in
+`CASTWRIGHT_BROWSER_FLAGS`. Anything on the machine can drive the pages while it's open,
+so leave it off when you stream.
