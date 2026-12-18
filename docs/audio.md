@@ -201,6 +201,38 @@ later; an older engine forgets mixer changes when it restarts.
 - The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
   warning in the log, and the mixer carries on — the changes just won't survive a restart.
 
+## Audio stays in step with video
+
+Audio crosses from pipeline to pipeline on its way out — a source into its strip, the mix into
+the encoders — and each crossing has a small buffer. If one end stalls and catches up in a
+burst, or an encoder starts after the mix is already running, audio piles up in that buffer.
+Left alone it would stay there for good, and every hitch would put the sound a little further
+behind the picture.
+
+Since engine 0.1.91, every crossing keeps itself short:
+
+- **It aims for 40 ms** and never holds more than 200 ms.
+- **Once it's held over 80 ms for a whole second, it trims back.** Ordinary running never
+  trims; a device that hands over audio in bursts still drains the buffer between them.
+- **A trim isn't heard.** With sound playing it takes out at most 1 ms per 10 ms of audio,
+  with a 5 ms crossfade, so a 190 ms backlog clears in about 1.5–2.5 seconds as a time
+  squeeze too small to pick out. In near-silence it cuts faster, since cutting silence can't
+  be heard.
+- **After a stall, expect audio up to about 130 ms behind the picture** until it settles a
+  few seconds later. It doesn't grow from one stall to the next.
+
+`[[source]]`'s `offset_ms` is still how to line up a source that's late or early on its own —
+a camera's picture that lags its mic, say. The trimming only takes out delay the engine
+itself added.
+
+To see it: `GET /stats` has an `audio` section with `latency_ms` (from a source's audio
+arriving to the encoder taking it, for the slowest strip), `strip_buffered_ms` and
+`program_buffered_ms` (what's waiting in the strips' channels and in Program's), and
+`strip_trimmed_ms` and `program_trimmed_ms` (everything trimmed since they started). Each strip
+in `GET /audio` has its own `buffered_ms` and `trimmed_ms`. On a steady run, how fast the
+trimmed totals grow is the clock drift between the pipelines. The log says
+`trimmed X ms from <channel> in the last minute`, at most once a minute per channel.
+
 ## When a mic won't open
 
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless
