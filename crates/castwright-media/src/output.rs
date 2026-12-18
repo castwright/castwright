@@ -1296,6 +1296,33 @@ const PACE_OVER_STREAM: f64 = 1.25;
 const PACE_BURST: Duration = Duration::from_millis(250);
 /// The longest a paced destination waits before any one tag.
 const PACE_SLEEP_MAX: Duration = Duration::from_millis(500);
+/// How long the longer patience holds after another destination last looked congested and
+/// moving. A squeezed link takes bytes in bursts, so its rate over a few seconds keeps
+/// dropping to nothing mid-squeeze: without a hold the patience flickered on and off every
+/// second or two on the bench (2026-12-18), and could lapse right when it mattered.
+const SHARED_HOLD: Duration = Duration::from_secs(10);
+/// How long pacing holds after another destination last looked starved, for the same reason.
+const PACE_HOLD: Duration = Duration::from_secs(5);
+
+/// A condition that stays on for a while after it was last seen.
+#[derive(Debug, Default)]
+struct Hold {
+    until: Option<Instant>,
+}
+
+impl Hold {
+    /// Whether it's on at `now`, with `seen` this poll.
+    fn update(&mut self, seen: bool, hold: Duration, now: Instant) -> bool {
+        if seen {
+            self.until = Some(now + hold);
+        }
+        self.until.is_some_and(|u| now < u)
+    }
+
+    fn clear(&mut self) {
+        self.until = None;
+    }
+}
 
 /// A token bucket for a destination's sends, in time: each tag costs its bytes at the paced
 /// rate, with up to [`PACE_BURST`] of credit built up while idle.
@@ -1410,8 +1437,12 @@ pub struct DestinationUnit {
     /// The rate the sink is paced at, in kbps (0: not paced), while another destination is
     /// starved (#637).
     pace: Arc<AtomicU32>,
-    /// Whether the last poll judged this link with [`STARVED_PATIENCE`].
+    /// Whether the last poll judged this link with [`STARVED_PATIENCE`], held for
+    /// [`SHARED_HOLD`].
     shared: bool,
+    shared_hold: Hold,
+    /// Another destination starved lately, held for [`PACE_HOLD`].
+    others_starved: Hold,
     /// Bytes the server took over earlier connections, and over this one so far.
     bytes_before: u64,
     bytes_now: u64,
@@ -1461,6 +1492,8 @@ impl DestinationUnit {
             hub,
             pace: Arc::default(),
             shared: false,
+            shared_hold: Hold::default(),
+            others_starved: Hold::default(),
             inner: None,
             feeder: None,
             link: Link::default(),
@@ -1606,6 +1639,8 @@ impl Unit for DestinationUnit {
         self.link = Link::default();
         self.congested = false;
         self.shared = false;
+        self.shared_hold.clear();
+        self.others_starved.clear();
         self.pace.store(0, Ordering::Relaxed);
         self.window = None;
         self.kbps = None;
@@ -1627,6 +1662,8 @@ impl Unit for DestinationUnit {
         self.gauge.store(LinkLoad::default());
         self.congested = false;
         self.shared = false;
+        self.shared_hold.clear();
+        self.others_starved.clear();
         self.pace.store(0, Ordering::Relaxed);
     }
 
@@ -1697,7 +1734,11 @@ impl Unit for DestinationUnit {
         self.backlog_ms = backlog.as_secs_f64() * 1e3;
         let kbps = self.link_rate(sent, now);
         let others = self.hub.other_links(&self.gauge);
-        let shared = others.iter().any(LinkLoad::congested_and_moving);
+        let shared = self.shared_hold.update(
+            others.iter().any(LinkLoad::congested_and_moving),
+            SHARED_HOLD,
+            now,
+        );
         if shared != self.shared {
             if shared {
                 tracing::info!(
@@ -1719,7 +1760,10 @@ impl Unit for DestinationUnit {
             starved,
         });
         let stream = self.hub.stream_kbps();
-        let pace = if stream > 0 && !starved && others.iter().any(|l| l.starved) {
+        let others_starved =
+            self.others_starved
+                .update(others.iter().any(|l| l.starved), PACE_HOLD, now);
+        let pace = if stream > 0 && !starved && others_starved {
             (f64::from(stream) * PACE_OVER_STREAM).round() as u32
         } else {
             0
@@ -2569,6 +2613,28 @@ mod tests {
         for (i, ((t, b), want)) in run.into_iter().enumerate() {
             assert_eq!(g.admit(t, b), want, "tag {i}");
         }
+    }
+
+    #[test]
+    fn a_hold_stays_on_after_it_was_last_seen() {
+        let mut h = Hold::default();
+        let t0 = Instant::now();
+        assert!(!h.update(false, secs(10), t0));
+        assert!(h.update(true, secs(10), t0 + secs(1)));
+        // A squeezed sibling's rate reads nothing between bursts: still on.
+        assert!(h.update(false, secs(10), t0 + secs(5)));
+        assert!(h.update(true, secs(10), t0 + secs(9)));
+        assert!(h.update(false, secs(10), t0 + secs(18)));
+        assert!(
+            !h.update(false, secs(10), t0 + secs(19)),
+            "10 s past the last sighting"
+        );
+        h.update(true, secs(10), t0 + secs(20));
+        h.clear();
+        assert!(
+            !h.update(false, secs(10), t0 + secs(21)),
+            "cleared on restart"
+        );
     }
 
     #[test]
