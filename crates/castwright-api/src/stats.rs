@@ -17,7 +17,7 @@
 //!   "engine": {"cpu_percent": 41.5, "memory_mib": 412, "heap_in_use_mib": 60,
 //!              "heap_free_mib": 250, "fps": 60.0, "disk_free_mib": 81234},
 //!   "audio": {"latency_ms": 75.0, "strip_buffered_ms": 10.0, "mix_latency_ms": 30.0,
-//!             "program_buffered_ms": 10.0}
+//!             "program_buffered_ms": 10.0, "strip_trimmed_ms": 0.0, "program_trimmed_ms": 1.0}
 //! }
 //! ```
 //!
@@ -200,12 +200,16 @@ pub(crate) fn build(status: &Value, catalog: &Catalog, base: &Baseline) -> Value
         },
         // How late audio reaches the encoders (#615): from a source's audio arriving to the
         // encoder taking it, for the slowest strip; what waits in the strips' channels (the
-        // most any holds) and in Program's; and how long the mix waits for its strips.
+        // most any holds) and in Program's; and how long the mix waits for its strips. Plus
+        // everything trimmed from those channels since they started: on a steady run, how
+        // fast that grows is the clock drift between the pipelines.
         "audio": {
             "latency_ms": num(metric("mixer", "audio_latency_ms")),
             "strip_buffered_ms": num(metric("mixer", "strip_audio_ms")),
             "mix_latency_ms": num(metric("mixer", "mix_latency_ms")),
             "program_buffered_ms": num(metric("mixer", "program_audio_ms")),
+            "strip_trimmed_ms": num(metric("mixer", "strip_trimmed_ms")),
+            "program_trimmed_ms": num(metric("mixer", "program_trimmed_ms")),
         },
     })
 }
@@ -346,12 +350,15 @@ mod tests {
             "no mixer, no reading"
         );
         st["units"]["mixer"] = json!({"state": "live", "audio_latency_ms": 75.0,
-            "strip_audio_ms": 10.0, "mix_latency_ms": 30.0, "program_audio_ms": 15.0});
+            "strip_audio_ms": 10.0, "mix_latency_ms": 30.0, "program_audio_ms": 15.0,
+            "strip_trimmed_ms": 2.5, "program_trimmed_ms": 150.0});
         let s = build(&st, &catalog(), &Baseline::default());
         assert_eq!(s["audio"]["latency_ms"], 75.0);
         assert_eq!(s["audio"]["strip_buffered_ms"], 10.0);
         assert_eq!(s["audio"]["mix_latency_ms"], 30.0);
         assert_eq!(s["audio"]["program_buffered_ms"], 15.0);
+        assert_eq!(s["audio"]["strip_trimmed_ms"], 2.5);
+        assert_eq!(s["audio"]["program_trimmed_ms"], 150.0);
     }
 
     #[test]
