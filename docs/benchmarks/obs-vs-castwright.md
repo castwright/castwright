@@ -8,6 +8,8 @@ Since then, Castwright has run for an hour on loopback and two and a half hours 
 
 **A fourth run against OBS, overnight on 2026-12-16,** included two hours per app to two destinations with crashed browser renderers. Neither app lost a frame, and Castwright kept its CPU and VRAM lead. It also turned up one question: Castwright's camera picture held still between keyframes for that whole run. The same two-hour run on 0.1.77 that afternoon came back clean (0.0% repeats, no frames lost), so it was most likely the 0.1.70 build. See [Fourth run](#fourth-run-overnight-2026-12-16).
 
+**A fifth run, on 0.1.89 on 2026-12-18,** came back the same: no frames lost by either app, Castwright's camera repeats at 0.0%, the bench about 21–23 points lighter, and VRAM flat where OBS's climbed. OBS started with less memory and VRAM than Castwright this time. See [Fifth run](#fifth-run-0189-2026-12-18).
+
 | | First run (12-09) | Second run (12-10) | Third run (12-10) |
 |---|---|---|---|
 | Castwright frames lost, per 5½-min round | 3–8 gaps | 11–16 | **0, 1, 1** |
@@ -19,7 +21,7 @@ Since then, Castwright has run for an hour on loopback and two and a half hours 
 | OBS encoder time, % of wall | 19.5 | 20.1 | 20.1 |
 | VRAM (Castwright / OBS) | 282 / 450 MiB | 367 / 462 MiB | **367 / 457 MiB** |
 
-Everything here is reproducible. The harness is in [`scripts/bench/obs-ab/`](../../scripts/bench/obs-ab/), and the raw data is in [`data/2026-12-09-obs-ab/`](data/2026-12-09-obs-ab/), [`data/2026-12-10-obs-ab/`](data/2026-12-10-obs-ab/) and [`data/2026-12-10b-obs-ab/`](data/2026-12-10b-obs-ab/).
+Everything here is reproducible. The harness is in [`scripts/bench/obs-ab/`](../../scripts/bench/obs-ab/), and the raw data is in [`data/2026-12-09-obs-ab/`](data/2026-12-09-obs-ab/), [`data/2026-12-10-obs-ab/`](data/2026-12-10-obs-ab/) and [`data/2026-12-10b-obs-ab/`](data/2026-12-10b-obs-ab/); later runs link their own.
 
 ## Why bother
 
@@ -253,6 +255,43 @@ OBS crashed with a core dump as it shut down, in both long runs ("GPU process is
 
 **The repeated camera frames didn't survive a rerun.** Two clean hours on 0.1.77 put them down to the 0.1.70 build.
 
+## Fifth run: 0.1.89, 2026-12-18
+
+Same harness and settings as the fourth run, on Castwright 0.1.89, 03:38–05:52 with nobody at the bench: the usual three 5-minute rounds per app, then 45 minutes per app to two destinations with a browser renderer killed at 10 and 30 minutes. Data in [`data/2026-12-18-obs-ab-short/`](data/2026-12-18-obs-ab-short/) and [`data/2026-12-18-obs-ab-long/`](data/2026-12-18-obs-ab-long/).
+
+### What viewers get
+
+| | OBS, short | Castwright, short | OBS, long | Castwright, long |
+|---|---|---|---|---|
+| Received fps, average | 30.0 | 30.0 | 30.0 | 30.0 |
+| Received fps, worst 3 s | 30.0 | 29.8 | 30.0 | 30.0 |
+| Frames lost (gaps of 60 ms or more) | 0 | 0 | 0 / 0 | 0 / 0 |
+| Frames lost in fault windows | — | — | 0 | 0 |
+| Repeated frames on camera scenes | 0.1% | **0.0%** | 0.05% / 0.17% | **0.0% / 0.0%** |
+| Self-reported skipped (render / output) | 31 / 40 per round | **0 / 0** | 367 / 523 | **0 / 0** |
+
+The short run's received-side numbers are back now that the harness bug is fixed. Long-run pairs are destination 1 / 2. Both apps held one connection per destination for the whole run, and the second destination was up at all 9 checks.
+
+### What it costs
+
+| | OBS, short | Castwright, short | OBS, long | Castwright, long |
+|---|---|---|---|---|
+| App CPU, % of one core | 138.4 | 142.0 | 135.0 | 134.3 |
+| App CPU, p95 | 162.0 | 160.3 | — | — |
+| System CPU, % of all 8 cores | 63.6 | **42.5** | 69.4 | **46.5** |
+| App video-encoder time, % of wall | 20.1 | 24.3 | — | — |
+| App GPU (GFX) time, % of wall | 18.0 | 15.3 | — | — |
+| App memory (PSS) | 911 MiB | 1074 MiB | 917 → 929 MiB | 1078 → 1036 MiB |
+| App VRAM | 355 MiB | 367 MiB | 354 → 394 MiB | 367 MiB, flat |
+
+### What it means
+
+**Nothing regressed.** No frames lost by either app, no camera repeats from Castwright, and the same CPU as OBS with the bench about 21–23 points lighter. Both apps' system CPU came in a few points over the fourth run's (OBS 59.8 → 63.6, Castwright 40.2 → 42.5 on the short run), by about the same amount, which reads as background load on the bench rather than either app.
+
+**Memory flipped.** Castwright's PSS was about 160 MiB over OBS's this time, where in the fourth run it was about 65 MiB under. OBS came in well under its earlier runs (911 against 1064 MiB). Castwright's held steady and drifted down over the long run. VRAM changed too: OBS started under Castwright this time (355 against 367 MiB), where it used to start about 90 MiB over. Castwright's stayed flat at 367 MiB, while OBS's climbed 40 MiB in 45 minutes and passed it.
+
+**Neither app replaces a crashed browser renderer.** Each kill took one renderer away for good in both apps, as in the fourth run, and cost no frames either way. OBS dumped core on shutdown once more, after round 1 of the short run, outside the measured window.
+
 ## Since then: longer runs and real platforms
 
 The A/B answers one question: is Castwright as good as OBS for five minutes on loopback? A real stream runs for hours, on Twitch and YouTube. So the next runs were longer, and two of them went live for real. They're Castwright only, with no OBS round, so nothing in this section is a comparison.
@@ -339,7 +378,7 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
 - **The encoder-time gap that's left:** 24% against OBS's 20%, with the same encode on the same video block.
-- **More OBS rounds** to put a number on how often it falls over. One bad round in eleven so far, plus four clean hours.
+- **More OBS rounds** to put a number on how often it falls over. One bad round in fourteen so far, plus four and three-quarter clean hours.
 
 ## Running it yourself
 
