@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.91](https://github.com/castwright/castwright/compare/v0.1.90...v0.1.91) (2026-12-18)
+
+
+### Bug Fixes
+
+* **media:** bound and trim inter audio channels so audio can't drift behind video ([1fd2171](https://github.com/castwright/castwright/commit/1fd2171c125a5a9209244844dcc9e506d5b302ef))
+
 ## [0.1.90](https://github.com/castwright/castwright/compare/v0.1.89...v0.1.90) (2026-12-18)
 
 
