@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.90](https://github.com/castwright/castwright/compare/v0.1.89...v0.1.90) (2026-12-18)
+
+
+### Bug Fixes
+
+* **auto-switch:** apply the arm's first reading after start, drop-outs and freezes ([aff129b](https://github.com/castwright/castwright/commit/aff129b23fc83cf8d1b7bdcc3b442fa6b0c6f44c))
+* **auto-switch:** leave a hand-picked camera alone after drop-outs and freezes ([8fc2426](https://github.com/castwright/castwright/commit/8fc2426453f92382ca4b2f8b42558646d996bc78))
+
 ## [0.1.89](https://github.com/castwright/castwright/compare/v0.1.88...v0.1.89) (2026-12-18)
 
 
