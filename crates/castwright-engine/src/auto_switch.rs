@@ -17,11 +17,16 @@
 //! Anything else on program is left alone, so a scene picked by hand is never fought. A
 //! picture that hasn't changed for [`STALE`] looks counts as frozen: unsure until it moves.
 //!
-//! **The first reading.** After start, after the watched source drops out or freezes, and
-//! after the references change, the first settled position is applied once even though it
-//! isn't a change (#617): parked while scope is on program → overhead, in while overhead is
-//! on program → scope. Only between those two scenes, so a scene picked by hand still isn't
-//! fought. Otherwise whatever camera the engine started on would win until the arm moved.
+//! **The first reading.** After start and after the references change, the first settled
+//! position is applied once even though it isn't a change (#617): parked while scope is on
+//! program → overhead, in while overhead is on program → scope. Only between those two
+//! scenes, so any other scene on program isn't fought. Otherwise whatever camera the engine
+//! started on would win until the arm moved.
+//!
+//! After the watched source drops out or freezes, the first reading is guarded: it may only
+//! correct a camera scene the auto switch put on itself, still on program as it was when the
+//! picture went. A camera picked by hand stays until the arm actually moves — the Mevo drops
+//! at random on Wi-Fi, and a blip mustn't undo the operator.
 //!
 //! **Focus.** [`Focus`] turns window activations into at most one target per change of app:
 //! an app in `apps` → its scene, the HUD → whichever camera scene the arm says, anything else
@@ -42,7 +47,7 @@ use castwright_core::auto_switch::AutoSwitchConfig;
 use castwright_core::model::Id;
 use castwright_core::switch_rules::{Rule, Target, TransitionSpec, When, rules_for, transition_to};
 use serde_json::{Value, json};
-use tracing::info;
+use tracing::{debug, info};
 
 /// The size every look is measured at.
 pub const LOOK: (u32, u32) = (160, 90);
@@ -442,16 +447,51 @@ struct Watch {
     same: u32,
     /// Why the decider is fresh, for the log: "after start" and the like.
     after: String,
+    /// Set when the decider was started over after a drop-out or freeze: the scene on
+    /// program then. Its first reading may only correct that scene, and only if it's still
+    /// [`Watch::ours`]. `None` after start and after the references change: no guard.
+    guard: Option<Option<String>>,
+    /// The scene the switcher itself last put on program, until program is seen on any
+    /// other scene — then the operator (or something else) has picked one.
+    ours: Option<String>,
+    /// The last `hold` measured looks, `(white, blue)`: the ones that settled a
+    /// position, for the log.
+    looks: std::collections::VecDeque<(f64, f64)>,
 }
 
 impl Watch {
     /// Starts the decider over (see [`Decider::restart`]) unless it's fresh already, so the
-    /// reason given is the first one.
-    fn refresh(&mut self, after: impl Into<String>) {
+    /// reason given is the first one. `program` is the scene on program now, for the guard.
+    fn refresh(&mut self, after: impl Into<String>, program: Option<String>) {
         if !self.decider.fresh() {
             self.decider.restart();
             self.after = after.into();
+            self.guard = Some(program);
         }
+    }
+
+    /// Program as seen at a look: anything but the scene the switcher put on means it's no
+    /// longer the switcher's.
+    fn see_program(&mut self, program: Option<&str>) {
+        if self.ours.as_deref() != program {
+            self.ours = None;
+        }
+    }
+
+    /// The looks behind a settled position and the limits they were held to, for the log.
+    fn evidence(&self) -> String {
+        let looks: Vec<String> = self
+            .looks
+            .iter()
+            .map(|(w, b)| format!("{w:.3}/{b:.3}"))
+            .collect();
+        let limits = self.limits.map_or_else(String::new, |l| {
+            format!(
+                "; in at white ≥ {:.3}, parked at white ≤ {:.3} with blue ≥ {:.3}",
+                l.in_white, l.parked_white, l.blue_floor
+            )
+        });
+        format!("looks white/blue {}{limits}", looks.join(" "))
     }
 }
 
@@ -498,6 +538,9 @@ impl Switcher {
                 last: None,
                 same: 0,
                 after: "after start".into(),
+                guard: None,
+                ours: None,
+                looks: std::collections::VecDeque::new(),
             }),
             visit: Mutex::new(Visit {
                 scene: None,
@@ -540,13 +583,18 @@ impl Switcher {
             Ok(rgb) if self.stage.source_down(d.source.as_str()) != Some(true) => rgb,
             _ => {
                 let mut w = self.watch.lock().unwrap();
-                w.refresh(format!("after `{}` dropped out", d.source));
+                let program = self.stage.scene();
+                w.see_program(program.as_deref());
+                w.refresh(format!("after `{}` dropped out", d.source), program);
                 w.decider.settle(None);
                 return None;
             }
         };
-        let (settled, after) = {
+        let (settled, evidence) = {
             let mut w = self.watch.lock().unwrap();
+            // Read under the watch lock, so a switch made meanwhile is seen as ours.
+            let program = self.stage.scene();
+            w.see_program(program.as_deref());
             let small = reduce(&rgb, LOOK.0, LOOK.1);
             w.same = if w.last.as_ref() == Some(&small) {
                 w.same + 1
@@ -559,24 +607,31 @@ impl Switcher {
                     "auto switch: the picture from `{}` has not changed for {STALE} looks; holding off until it moves",
                     d.source
                 );
-                w.refresh(format!("after the picture from `{}` froze", d.source));
+                w.refresh(
+                    format!("after the picture from `{}` froze", d.source),
+                    program,
+                );
             }
             let seen = if w.same >= STALE {
                 None
             } else {
                 let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, d.mat);
+                w.looks.push_back((white, blue));
+                while w.looks.len() > d.hold.max(1) as usize {
+                    w.looks.pop_front();
+                }
                 classify(white, blue, w.limits.as_ref())
             };
             let settled = w.decider.settle(seen);
             if let Some(p) = w.decider.position {
                 w.arm = Some(p);
             }
-            (settled, w.after.clone())
+            (settled, settled.map(|_| w.evidence()).unwrap_or_default())
         };
         let change = match settled {
             Some(Settled::Change(arm)) => Some(arm),
             Some(Settled::First(arm)) => {
-                self.first(d, arm, &after);
+                self.first(d, arm, &evidence);
                 None
             }
             None => None,
@@ -586,7 +641,7 @@ impl Switcher {
                 Arm::In => When::ArmIn,
                 Arm::Parked => When::ArmParked,
             };
-            let why = format!("arm {}", arm.as_str());
+            let why = format!("arm {} ({evidence})", arm.as_str());
             if self.fire(&why, |r| r.when == want).is_none() {
                 info!(
                     "{why}: no rule for it on `{}`, leaving it alone",
@@ -598,28 +653,46 @@ impl Switcher {
     }
 
     /// The first settled reading: if program is on one of the two camera scenes and the arm
-    /// says the other, switch once. Any other scene on program is left alone.
-    fn first(&self, d: &AutoSwitchConfig, arm: Arm, after: &str) -> Option<String> {
+    /// says the other, switch once. Any other scene on program is left alone. After a
+    /// drop-out or freeze it's guarded: only a scene the switcher put on itself, unchanged
+    /// since, is corrected — a camera picked by hand waits for the arm to move.
+    fn first(&self, d: &AutoSwitchConfig, arm: Arm, evidence: &str) -> Option<String> {
         let (scope, overhead) = (d.scope_scene.as_ref()?, d.overhead_scene.as_ref()?);
         let _one = self.switching.lock().unwrap();
         let scene = self.stage.scene()?;
+        let (after, guard, ours) = {
+            let mut w = self.watch.lock().unwrap();
+            w.see_program(Some(&scene));
+            (w.after.clone(), w.guard.clone(), w.ours.clone())
+        };
+        let head = format!("auto switch: first reading {after}: arm {}", arm.as_str());
         let to = match arm {
             Arm::Parked if scene == scope.as_str() => overhead,
             Arm::In if scene == overhead.as_str() => scope,
             _ => {
-                info!(
-                    "auto switch: first reading {after}: arm {}, `{scene}` stays",
-                    arm.as_str()
-                );
+                // After start it's worth a line; after every Wi-Fi blip it's noise.
+                if guard.is_some() {
+                    debug!("{head}, `{scene}` stays");
+                } else {
+                    info!("{head}, `{scene}` stays");
+                }
                 return None;
             }
         };
+        if let Some(was) = guard {
+            let unchanged = was.as_deref() == Some(scene.as_str());
+            if !unchanged || ours.as_deref() != Some(scene.as_str()) {
+                info!("{head}, `{scene}` was picked by hand: it stays until the arm moves");
+                return None;
+            }
+        }
         let config = self.stage.config();
         let transition = transition_to(&config, to.as_str(), None);
-        let why = format!("auto switch: first reading {after}: arm {}", arm.as_str());
+        let why = format!("{head} ({evidence})");
         match self.stage.switch(to.as_str(), transition) {
             Ok(()) => {
                 info!("{why}, {scene} → {to}");
+                self.watch.lock().unwrap().ours = Some(to.to_string());
                 self.visit.lock().unwrap().scene = None;
                 Some(to.to_string())
             }
@@ -726,6 +799,7 @@ impl Switcher {
         match self.stage.switch(to.as_str(), transition) {
             Ok(()) => {
                 info!("{why}: {scene} -> {to}");
+                self.watch.lock().unwrap().ours = Some(to.to_string());
                 // A new visit starts at the clock's next look, even if program comes back
                 // to `scene` before then.
                 self.visit.lock().unwrap().scene = None;
@@ -754,6 +828,8 @@ impl Switcher {
         w.limits = lim;
         w.decider = Decider::new(d.hold);
         w.after = "after the references changed".into();
+        w.guard = None;
+        w.looks.clear();
         lim
     }
 
@@ -1254,7 +1330,7 @@ burnwright = "chip"
     }
 
     #[test]
-    fn first_reading_after_a_frozen_picture_switches_once() {
+    fn first_reading_after_a_frozen_picture_leaves_a_hand_pick_alone() {
         let (dir, fake, s) = calibrated("first-frozen", "overhead");
         show(&fake, &s, 0.0, 3);
         assert!(fake.switches().is_empty());
@@ -1265,18 +1341,19 @@ burnwright = "chip"
         }
         assert_eq!(s.status().unwrap()["frozen"], true);
         *fake.scene.lock().unwrap() = "scope".into();
-        // It moves again, still parked: no change of position, but the first reading since
-        // the hold disagrees with program. (The first look of `show` is the frozen picture.)
-        show(&fake, &s, 0.0, 4);
-        assert_eq!(fake.switches(), ["overhead"]);
-        *fake.scene.lock().unwrap() = "scope".into();
+        // It moves again, still parked: the first reading disagrees with program, but scope
+        // was picked by hand, so it stays until the arm moves.
         show(&fake, &s, 0.0, 10);
-        assert_eq!(fake.switches(), ["overhead"], "once");
+        assert!(fake.switches().is_empty());
+        // The arm swings in and parks again: that's a move, and it goes overhead.
+        show(&fake, &s, 0.5, 3);
+        show(&fake, &s, 0.0, 3);
+        assert_eq!(fake.switches(), ["overhead"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn first_reading_after_a_drop_out_switches_once() {
+    fn first_reading_after_a_drop_out_leaves_a_hand_pick_alone() {
         let (dir, fake, s) = calibrated("first-drop", "overhead");
         show(&fake, &s, 0.0, 3);
         // The source goes down; scope is picked by hand meanwhile.
@@ -1285,6 +1362,101 @@ burnwright = "chip"
         assert!(fake.switches().is_empty(), "nothing while it's down");
         *fake.scene.lock().unwrap() = "scope".into();
         fake.down.lock().unwrap().clear();
+        show(&fake, &s, 0.0, 10);
+        assert!(fake.switches().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drop_out_doesnt_undo_overhead_picked_by_hand_with_the_arm_in() {
+        let (dir, fake, s) = calibrated("hand-overhead", "overhead");
+        // Arm in: the first reading puts scope on.
+        show(&fake, &s, 0.5, 3);
+        assert_eq!(fake.switches(), ["scope"]);
+        // Overhead picked by hand, arm still in.
+        *fake.scene.lock().unwrap() = "overhead".into();
+        show(&fake, &s, 0.5, 5);
+        // A Wi-Fi blip.
+        fake.down.lock().unwrap().push("mevo".into());
+        show(&fake, &s, 0.5, 3);
+        fake.down.lock().unwrap().clear();
+        show(&fake, &s, 0.5, 10);
+        assert_eq!(fake.switches(), ["scope"], "overhead stays");
+        assert_eq!(&*fake.scene.lock().unwrap(), "overhead");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hand_pick_during_a_drop_out_isnt_undone_even_if_it_comes_back() {
+        let (dir, fake, s) = calibrated("hand-back", "overhead");
+        show(&fake, &s, 0.5, 3);
+        assert_eq!(fake.switches(), ["scope"]);
+        // During a drop-out, overhead is picked by hand and then scope again.
+        fake.down.lock().unwrap().push("mevo".into());
+        show(&fake, &s, 0.5, 1);
+        *fake.scene.lock().unwrap() = "overhead".into();
+        show(&fake, &s, 0.5, 1);
+        *fake.scene.lock().unwrap() = "scope".into();
+        show(&fake, &s, 0.5, 1);
+        // …and overhead again, right before it's back.
+        *fake.scene.lock().unwrap() = "overhead".into();
+        fake.down.lock().unwrap().clear();
+        show(&fake, &s, 0.5, 10);
+        assert_eq!(fake.switches(), ["scope"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_arm_parking_during_a_drop_out_goes_overhead_after_it() {
+        let (dir, fake, s) = calibrated("drop-parks", "overhead");
+        show(&fake, &s, 0.5, 3);
+        assert_eq!(fake.switches(), ["scope"], "set by the auto switch");
+        fake.down.lock().unwrap().push("mevo".into());
+        show(&fake, &s, 0.5, 3);
+        // Parked while the camera was gone.
+        fake.down.lock().unwrap().clear();
+        show(&fake, &s, 0.0, 3);
+        assert_eq!(fake.switches(), ["scope", "overhead"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_reading_after_a_drop_out_corrects_a_scene_the_switcher_put_on() {
+        let mut c = bench();
+        add(
+            &mut c,
+            "intro",
+            "when = \"after\"\nseconds = 5\nto = \"overhead\"",
+        );
+        let dir = tempdir("ours");
+        let fake = Fake::new(c, "intro");
+        let s = Switcher::new(Some(cfg()), Refs::new(dir.clone()), fake.clone());
+        *fake.look.lock().unwrap() = Some(look(0.0, 0));
+        s.calibrate("parked").unwrap();
+        *fake.look.lock().unwrap() = Some(look(0.5, 0));
+        s.calibrate("in").unwrap();
+        // The arm is in while intro runs: not a camera scene, it stays.
+        show(&fake, &s, 0.5, 3);
+        assert!(fake.switches().is_empty());
+        // Intro's own rule puts overhead on, though the arm is in.
+        let t0 = Instant::now();
+        s.poll(t0);
+        assert_eq!(s.poll(t0 + Duration::from_secs(5)), Some("overhead".into()));
+        show(&fake, &s, 0.5, 2);
+        // A blip: the first reading after it may correct the switcher's own scene.
+        fake.down.lock().unwrap().push("mevo".into());
+        show(&fake, &s, 0.5, 2);
+        fake.down.lock().unwrap().clear();
+        show(&fake, &s, 0.5, 3);
+        assert_eq!(fake.switches(), ["overhead", "scope"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hand_pick_before_the_first_reading_at_start_is_still_corrected() {
+        // Start-up is unchanged: no history, so the first reading applies.
+        let (dir, fake, s) = calibrated("start-hand", "overhead");
+        *fake.scene.lock().unwrap() = "scope".into();
         show(&fake, &s, 0.0, 3);
         assert_eq!(fake.switches(), ["overhead"]);
         let _ = std::fs::remove_dir_all(&dir);

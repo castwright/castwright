@@ -90,6 +90,18 @@ scope head and boom) and how much is still mat blue. After `hold` looks agree �
 at the defaults — the arm has moved. A picture that hasn't changed for 30 looks counts as
 frozen, and the arm reads as unsure until it moves.
 
+The first settled reading counts even though the arm didn't move. At engine start, and after
+the references change, it puts program on the camera the arm says — parked while
+`scope_scene` is on → `overhead_scene`, in while `overhead_scene` is on → `scope_scene`. So
+an engine that starts on the wrong camera doesn't sit there until the arm moves. Any other
+scene on program is left alone.
+
+After the camera drops out or freezes, that first reading only corrects a camera the auto
+switch put on itself, still on program as it was when the picture went. A camera you picked
+by hand stays until the arm actually moves — a Wi-Fi blip doesn't undo it. Each switch the
+arm makes logs the looks behind it (white and blue shares, and the limits they were held to),
+so a false switch can be traced from the log.
+
 ### Calibrating
 
 The detector needs a reference picture for each position. With the engine running:
