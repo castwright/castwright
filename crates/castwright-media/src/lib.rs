@@ -1352,10 +1352,16 @@ mod tests {
             "alsa_input.usb-DJI_Mic",
             "alsa_output.pci-0000_05_00.1.hdmi-stereo-extra1.monitor",
         ];
-        for node in nodes.into_iter().chain(DEFAULT_MONITOR_NAMES.iter().copied()) {
+        for node in nodes
+            .into_iter()
+            .chain(DEFAULT_MONITOR_NAMES.iter().copied())
+        {
             let s = src(SourceKind::PipewireAudio { node: node.into() });
             let d = source_pipeline(&s, VA).unwrap();
-            assert!(d.contains("pipewiresrc ") && d.contains(" min-buffers=8 "), "{d}");
+            assert!(
+                d.contains("pipewiresrc ") && d.contains(" min-buffers=8 "),
+                "{d}"
+            );
         }
     }
 
