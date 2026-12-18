@@ -15,6 +15,7 @@ pub mod browser_gpu;
 #[cfg(feature = "gst")]
 pub mod compositor;
 pub mod drift;
+pub mod dynamics;
 pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;

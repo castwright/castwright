@@ -18,6 +18,9 @@
 //! ```
 //!
 //! Sends leave through a leaky queue, so a bus that stops pulling can never hold up Program.
+//!
+//! Program's master section (#609) sits between its mix and its channel: master gain, the
+//! loudness control and the true-peak limiter ([`crate::dynamics::ProgramDsp`]), metered after.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -27,7 +30,11 @@ use castwright_core::unit::{Unit, UnitHealth};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-pub use castwright_core::audio::{AudioFilter, Ducking, MONITOR_BUS, MonitorMode, SendPoint};
+pub use castwright_core::audio::{
+    AudioFilter, Ducking, MONITOR_BUS, MonitorMode, ProgramAudio, SendPoint,
+};
+
+use crate::dynamics::{Compressor, ProgramDsp, ProgramMeter};
 
 use crate::pipeline::PipelineUnit;
 use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
@@ -356,6 +363,17 @@ struct State {
 /// Shared between the mixer and the API. Settings survive mixer restarts.
 pub struct MixerControl {
     state: Mutex<State>,
+    /// Program's master section, shared with the probe that runs it.
+    program: Arc<Mutex<ProgramDsp>>,
+}
+
+/// Program's master section as the API sees it: its settings and what it measures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramStatus {
+    pub settings: ProgramAudio,
+    pub meter: ProgramMeter,
+    /// Whether the mixer is running, so the meter means something.
+    pub running: bool,
 }
 
 impl MixerControl {
@@ -368,6 +386,31 @@ impl MixerControl {
                 buses: Vec::new(),
                 mix: None,
             }),
+            program: Arc::new(Mutex::new(ProgramDsp::default())),
+        }
+    }
+
+    /// Starting with Program's master section set so.
+    pub fn with_program(self, settings: ProgramAudio) -> Self {
+        self.set_program(settings);
+        self
+    }
+
+    /// Program's master section: gain, loudness and the limiter, clamped to their ranges.
+    /// Takes effect from the next buffer; gain ramps across it rather than jumping.
+    pub fn set_program(&self, settings: ProgramAudio) -> ProgramStatus {
+        self.program.lock().unwrap().set(settings);
+        self.program()
+    }
+
+    /// Program's master settings and its loudness, gain and limiting right now.
+    pub fn program(&self) -> ProgramStatus {
+        let running = self.state.lock().unwrap().mix.is_some();
+        let dsp = self.program.lock().unwrap();
+        ProgramStatus {
+            settings: dsp.settings.clone(),
+            meter: dsp.meter_now(),
+            running,
         }
     }
 
@@ -924,12 +967,20 @@ fn duck_pad(pad: &gst::Pad, duck: &Arc<Mutex<Duck>>) {
     });
 }
 
+/// A filter that runs in Rust, in a probe: its settings and its state.
+type Probed = Arc<Mutex<(AudioFilter, ProbeDsp)>>;
+
+enum ProbeDsp {
+    Gate(Gate),
+    Compressor(Compressor),
+}
+
 /// One filter running in a strip's chain.
 struct LiveFilter {
     filter: AudioFilter,
     element: gst::Element,
-    /// The gate's state, shared with the probe that runs it.
-    gate: Option<Arc<Mutex<(AudioFilter, Gate)>>>,
+    /// A gate's or compressor's state, shared with the probe that runs it.
+    probed: Option<Probed>,
 }
 
 impl LiveFilter {
@@ -937,8 +988,8 @@ impl LiveFilter {
     fn update(&mut self, f: &AudioFilter) {
         self.filter = f.clone();
         match f {
-            AudioFilter::NoiseGate { .. } => {
-                if let Some(g) = &self.gate {
+            AudioFilter::NoiseGate { .. } | AudioFilter::Compressor { .. } => {
+                if let Some(g) = &self.probed {
                     g.lock().unwrap().0 = f.clone();
                 }
             }
@@ -968,29 +1019,9 @@ fn build_chain(filters: &[AudioFilter]) -> (Vec<LiveFilter>, Vec<String>) {
 
 fn build_filter(f: &AudioFilter) -> Result<LiveFilter, String> {
     match f {
-        AudioFilter::NoiseGate { .. } => {
-            let element = gst::ElementFactory::make("identity")
-                .property("silent", true)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let gate = Arc::new(Mutex::new((f.clone(), Gate::default())));
-            let src = element.static_pad("src").ok_or("identity has no src")?;
-            let g = gate.clone();
-            src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let Some(buf) = info.buffer_mut()
-                    && let Ok(mut map) = buf.make_mut().map_writable()
-                {
-                    let mut g = g.lock().unwrap();
-                    let (settings, gate) = &mut *g;
-                    gate.process(map.as_mut_slice(), settings);
-                }
-                gst::PadProbeReturn::Ok
-            });
-            Ok(LiveFilter {
-                filter: f.clone(),
-                element,
-                gate: Some(gate),
-            })
+        AudioFilter::NoiseGate { .. } => probed_filter(f, ProbeDsp::Gate(Gate::default())),
+        AudioFilter::Compressor { .. } => {
+            probed_filter(f, ProbeDsp::Compressor(Compressor::default()))
         }
         AudioFilter::NoiseSuppression { voice_threshold } => {
             let element = gst::ElementFactory::make("audiornnoise")
@@ -1002,10 +1033,68 @@ fn build_filter(f: &AudioFilter) -> Result<LiveFilter, String> {
             Ok(LiveFilter {
                 filter: f.clone(),
                 element,
-                gate: None,
+                probed: None,
             })
         }
     }
+}
+
+/// A filter that runs in a probe on an `identity`, in the strip's own thread.
+fn probed_filter(f: &AudioFilter, dsp: ProbeDsp) -> Result<LiveFilter, String> {
+    let element = gst::ElementFactory::make("identity")
+        .property("silent", true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let probed = Arc::new(Mutex::new((f.clone(), dsp)));
+    let src = element.static_pad("src").ok_or("identity has no src")?;
+    let p = probed.clone();
+    src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buf) = info.buffer_mut()
+            && let Ok(mut map) = buf.make_mut().map_writable()
+        {
+            let mut p = p.lock().unwrap();
+            let (settings, dsp) = &mut *p;
+            match dsp {
+                ProbeDsp::Gate(g) => g.process(map.as_mut_slice(), settings),
+                ProbeDsp::Compressor(c) => c.process(map.as_mut_slice(), settings),
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(LiveFilter {
+        filter: f.clone(),
+        element,
+        probed: Some(probed),
+    })
+}
+
+/// Run Program's master section on every buffer leaving `pad`, in place. It always runs, so
+/// Program's latency stays the same whatever is switched on; with nothing on, the audio comes
+/// out as it went in.
+fn program_pad(pad: &gst::Pad, dsp: &Arc<Mutex<ProgramDsp>>) {
+    let dsp = dsp.clone();
+    let warned: Mutex<Option<Instant>> = Mutex::new(None);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(buf) = info.buffer_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Ok(mut map) = buf.make_mut().map_writable() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut dsp = dsp.lock().unwrap();
+        let bad = dsp.nonfinite;
+        dsp.process_bytes(map.as_mut_slice());
+        let mut warned = warned.lock().unwrap();
+        if dsp.nonfinite > bad && warned.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            tracing::warn!(
+                samples = dsp.nonfinite - bad,
+                total = dsp.nonfinite,
+                "NaN or infinite samples reached Program; sent as silence"
+            );
+            *warned = Some(Instant::now());
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Put `new` between `hear` and `pre` in place of `old`. While the strip runs this happens on
@@ -1619,7 +1708,7 @@ impl MixerUnit {
     /// they join later.
     pub fn description(&self) -> String {
         format!(
-            "audiomixer name=mix ! {MIX_CAPS} ! identity name=cw-tap silent=true ! interaudiosink sync=false async=false channel={PROGRAM_AUDIO_CHANNEL} \
+            "audiomixer name=mix ! {MIX_CAPS} ! identity name=master silent=true ! identity name=cw-tap silent=true ! interaudiosink sync=false async=false channel={PROGRAM_AUDIO_CHANNEL} \
              audiotestsrc is-live=true wave=silence ! {MIX_CAPS} ! mix. "
         )
     }
@@ -1639,6 +1728,13 @@ impl Unit for MixerUnit {
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(2));
         inner.start()?;
         let mix = inner.element("mix").ok_or("the mixer has no audiomixer")?;
+        let master = inner
+            .element("master")
+            .and_then(|m| m.static_pad("src"))
+            .ok_or("the mixer has no master section")?;
+        // A fresh run: nothing of the last one left in the delay line or the meters.
+        self.control.program.lock().unwrap().reset();
+        program_pad(&master, &self.control.program);
         let pipeline = mix
             .parent()
             .and_downcast::<gst::Bin>()
