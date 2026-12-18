@@ -131,7 +131,7 @@ Program has a master section between the mix and the encoders:
 strips → mix → master gain → loudness control → true-peak limiter → encoders
 ```
 
-All of it is off by default — the mix goes out as it is, about 5 ms later (see the limiter,
+It needs engine 0.1.89 or later. All of it is off by default — the mix goes out as it is, about 5 ms later (see the limiter,
 below). Turn it on in `[audio.program]`:
 
 ```toml
