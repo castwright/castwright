@@ -768,6 +768,10 @@ pub struct Cadence {
     pub planned: Duration,
     /// After a failed open: the first wait, doubling up to `max`.
     pub retry: Duration,
+    /// How long after the reader starts an open answering "the chat is over" is taken as
+    /// "not up yet" and retried (2 min): right after go-live YouTube can still say
+    /// `liveChatNotFound`/`liveChatEnded` (#624).
+    pub grace: Duration,
 }
 
 impl Default for Cadence {
@@ -777,6 +781,7 @@ impl Default for Cadence {
             max: Duration::from_secs(60),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_secs(5),
+            grace: Duration::from_secs(120),
         }
     }
 }
@@ -815,6 +820,8 @@ pub struct Status {
 }
 
 struct Shared {
+    /// The broadcast whose chat this is.
+    broadcast: String,
     status: Mutex<Status>,
     stop: AtomicBool,
     /// The last page token: kept across restarts so nothing is counted twice.
@@ -843,6 +850,19 @@ impl Shared {
     fn feed(&self, event: &'static str, data: Value) {
         if let Some(f) = &self.feed {
             f(event, data);
+        }
+    }
+
+    /// Once stopped, a reader whose chat had ended says `stopped` too, so the feed's last word
+    /// on the broadcast is that the engine let go of it. Once: the state becomes `stopped`.
+    fn stopped_after_end(&self) {
+        let mut st = self.status.lock().unwrap();
+        if st.state == "ended" {
+            st.state = "stopped";
+            self.feed(
+                FEED_STATE,
+                self.feed_state("stopped", &self.broadcast, None),
+            );
         }
     }
 }
@@ -957,6 +977,7 @@ impl Reader {
         options: Options,
     ) -> Self {
         let shared = Arc::new(Shared {
+            broadcast: broadcast.clone(),
             status: Mutex::new(Status {
                 state: "connecting",
                 ..Default::default()
@@ -983,6 +1004,7 @@ impl Reader {
 
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.stopped_after_end();
     }
 
     /// The live chat's id, once the reader has found it: where a poll goes (#443). `None`
@@ -1041,7 +1063,12 @@ fn supervise(
             Ok(Exit::Stopped) => return set("stopped", None),
             Ok(Exit::Ended) => {
                 tracing::info!("youtube live chat ended");
-                return set("ended", None);
+                set("ended", None);
+                // Stopped while it ended: stop() may have looked before `ended` was set.
+                if shared.stop.load(Ordering::SeqCst) {
+                    shared.stopped_after_end();
+                }
+                return;
             }
             Err(_) => {
                 tracing::warn!("youtube live chat reader crashed; restarting");
@@ -1275,6 +1302,13 @@ fn run(
                 if shared.backfill && !shared.backfill_tried.swap(true, Ordering::SeqCst) {
                     backfill(&api, ledger, sink, shared);
                 }
+            }
+            // Right after go-live the chat may not be up yet: retry, don't stop (#624).
+            Err(OpenError::Ended) if started.elapsed() < cadence.grace => {
+                failures += 1;
+                let e = "YouTube says the live chat isn't live (yet); retrying".to_string();
+                tracing::info!("youtube live chat: {e}");
+                set("error", Some(e));
             }
             Err(OpenError::Ended) => return Exit::Ended,
             Err(OpenError::Unauthorized) => match connect() {
@@ -1817,6 +1851,7 @@ mod tests {
             max: Duration::from_millis(200),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_millis(30),
+            grace: Duration::ZERO,
         }
     }
 
@@ -2634,6 +2669,131 @@ mod tests {
         assert_eq!(fake_state.lock().unwrap().opens.len(), 2);
     }
 
+    fn not_found() -> (u16, Vec<String>) {
+        (
+            404,
+            vec![
+                json!({"error": {"code": 404, "message": "The live chat was not found.",
+                "errors": [{"reason": "liveChatNotFound"}]}})
+                .to_string(),
+            ],
+        )
+    }
+
+    /// A reader on `base` that tells the feed its states.
+    fn heard_reader(base: &str, cadence: Cadence) -> (Reader, Arc<Mutex<Vec<Value>>>) {
+        let ledger = Ledger::open(None, DAILY_QUOTA);
+        let heard = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let h = heard.clone();
+        let feed: FeedSink = Arc::new(move |event: &'static str, data: Value| {
+            if event == FEED_STATE {
+                h.lock().unwrap().push(data);
+            }
+        });
+        let r = Reader::spawn_with(
+            "B1".into(),
+            connect_to(base, &ledger),
+            ledger,
+            Arc::new(|_| Ok(true)),
+            cadence,
+            Options {
+                feed: Some(feed),
+                ..Options::default()
+            },
+        );
+        (r, heard)
+    }
+
+    /// #624: right after go-live YouTube can say the chat isn't there yet. Inside the grace
+    /// window that's retried on the backoff, with `error` on the feed, until the chat reads.
+    #[test]
+    fn a_chat_not_up_yet_at_go_live_is_retried_until_it_reads() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            if f.opens.len() <= 2 {
+                return not_found();
+            }
+            (
+                200,
+                vec![json!({"items": [], "nextPageToken": "P"}).to_string()],
+            )
+        }));
+        let cadence = Cadence {
+            grace: Duration::from_secs(60),
+            ..quick()
+        };
+        let (r, heard) = heard_reader(&base, cadence);
+        wait_for("reading", || r.status()["state"] == "reading");
+        r.stop();
+        assert!(fake_state.lock().unwrap().opens.len() >= 3);
+        let heard = heard.lock().unwrap();
+        let states: Vec<&str> = heard.iter().map(|d| d["state"].as_str().unwrap()).collect();
+        assert_eq!(states[..2], ["error", "error"], "{states:?}");
+        assert!(heard[0]["expect_s"].as_u64().unwrap() >= 70);
+        assert_eq!(states[2], "reading", "{states:?}");
+        assert!(!states.contains(&"ended"), "{states:?}");
+    }
+
+    /// #624: past the grace window "the chat is over" still ends the reader for good.
+    #[test]
+    fn a_chat_that_says_its_over_after_the_grace_window_ends_the_reader() {
+        let (base, fake_state) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            not_found()
+        }));
+        let cadence = Cadence {
+            grace: Duration::from_millis(300),
+            ..quick()
+        };
+        let (r, heard) = heard_reader(&base, cadence);
+        wait_for("the end", || r.status()["state"] == "ended");
+        let opens = fake_state.lock().unwrap().opens.len();
+        assert!(opens >= 2, "retried inside the window: {opens} opens");
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard[0]["state"], "error");
+        assert_eq!(
+            *heard.last().unwrap(),
+            json!({"state": "ended", "video": "B1", "expect_s": 0})
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fake_state.lock().unwrap().opens.len(),
+            opens,
+            "no opens after the end"
+        );
+    }
+
+    /// duplexchat#206: an ended reader that's then stopped (off air) says `stopped` once, so
+    /// replies stop following a finished broadcast.
+    #[test]
+    fn an_ended_reader_says_stopped_once_when_its_stopped() {
+        let (base, _) = fake(Box::new(|path, f| {
+            if let Some(a) = broadcast_answer(path) {
+                return a;
+            }
+            f.opens.push(page_token(path));
+            not_found()
+        }));
+        let (r, heard) = heard_reader(&base, quick());
+        wait_for("the end", || r.status()["state"] == "ended");
+        r.stop();
+        r.stop();
+        drop(r);
+        let heard = heard.lock().unwrap();
+        let states: Vec<&str> = heard.iter().map(|d| d["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["ended", "stopped"]);
+        assert_eq!(
+            *heard.last().unwrap(),
+            json!({"state": "stopped", "video": "B1", "expect_s": 0})
+        );
+    }
+
     #[test]
     fn a_panic_in_the_sink_restarts_the_reader_from_the_same_page() {
         let (base, fake_state) = fake(Box::new(|path, f| {
@@ -2719,6 +2879,7 @@ mod tests {
             max: Duration::from_secs(600),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_secs(600),
+            grace: Duration::ZERO,
         };
         let r = Reader::spawn_with_sign_ins("B1".into(), connect, ledger, sink, slow, Some(rx));
         wait_for("the failed sign-in", || r.status()["state"] == "error");

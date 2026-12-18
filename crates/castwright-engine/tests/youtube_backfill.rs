@@ -132,6 +132,7 @@ fn reader(base: &str, api: &castwright_api::Api) -> Reader {
             max: Duration::from_millis(200),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_millis(30),
+            ..Cadence::default()
         },
         Options {
             backfill: true,
