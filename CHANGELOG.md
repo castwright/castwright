@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.87](https://github.com/castwright/castwright/compare/v0.1.86...v0.1.87) (2026-12-18)
+
+
+### Bug Fixes
+
+* **youtube:** retry the live chat when it isn't ready at go-live ([b7f6513](https://github.com/castwright/castwright/commit/b7f651396def05ff0d25dc657d3a5f03c38a225c))
+* **youtube:** retry the live chat when it isn't ready at go-live ([3ecd642](https://github.com/castwright/castwright/commit/3ecd6421f1f58b52e03ffb9775a1e8a2a5d1fd42))
+* **youtube:** say the chat feed stopped when an ended reader is stopped ([6698279](https://github.com/castwright/castwright/commit/66982798d3357552e5d13b36341b95c80e44cb6e))
+
 ## [0.1.86](https://github.com/castwright/castwright/compare/v0.1.85...v0.1.86) (2026-12-17)
 
 
