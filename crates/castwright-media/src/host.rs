@@ -20,8 +20,11 @@ use castwright_core::model::{Source, SourceKind};
 
 /// Whether a source runs in a source host: every kind but browser sources, which already run
 /// in their own helper process, data-bound text and images, which read the engine's data
-/// channel and touch no device or decoder, and image files, decoded once in the engine when
-/// they change (#403).
+/// channel and touch no device or decoder, image files, decoded once in the engine when
+/// they change (#403), and audio captures (#628). Captured audio sent through the host's
+/// socket reached the mixer with whole periods missing: the strip found its channel short on
+/// about 40% of its reads and padded them with silence, which chopped live audio on air. In
+/// the engine the same capture plays clean, and an audio capture has no decoder to crash.
 pub fn hostable(source: &Source) -> bool {
     !matches!(
         source.kind,
@@ -29,5 +32,38 @@ pub fn hostable(source: &Source) -> bool {
             | SourceKind::Text { .. }
             | SourceKind::DataImage { .. }
             | SourceKind::Image { .. }
+            | SourceKind::PipewireAudio { .. }
+            | SourceKind::AudioInput { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use castwright_core::model::{AudioPolicy, Id};
+
+    fn source(kind: SourceKind) -> Source {
+        Source {
+            fallback: None,
+            id: Id::new("s"),
+            name: "s".into(),
+            kind,
+            audio: AudioPolicy::Use,
+            volume: 1.0,
+            mute: false,
+            offset_ms: 0,
+            profiles: Vec::new(),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn audio_captures_run_in_the_engine() {
+        let system = source(SourceKind::PipewireAudio {
+            node: "@DEFAULT_MONITOR@".into(),
+        });
+        let input = source(SourceKind::AudioInput { device: None });
+        assert!(!hostable(&system));
+        assert!(!hostable(&input));
+    }
 }
