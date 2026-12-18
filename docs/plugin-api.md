@@ -815,6 +815,15 @@ over) or `stopped` (off air). The next `chat.youtube.feed` comes within `expect_
 or the feed is gone. `ended` and `stopped` have `expect_s: 0`. There's no feed while the
 engine is off air or has no YouTube sign-in, so a provider keeps its own reader for then.
 
+- **Right after go-live, "the chat is over" means "not up yet"** (#624). For the first 2
+  minutes after the reader starts, YouTube can answer `liveChatNotFound`, `liveChatEnded`
+  or `liveChatDisabled` before the broadcast's chat exists. The feed says `error` and retries
+  on its usual backoff until the chat reads. After those 2 minutes, the same answer is
+  `ended`, for good.
+- **`stopped` is the last word on a broadcast.** A feed that ended says `stopped` once more
+  when the engine goes off air, so a provider following `video` knows the engine has let go
+  of it — follow it while live, whatever the feed's health, and drop it on `stopped`.
+
 **`video` and `channel` are what the engine is live on** (#555). The engine goes live on the
 channel that owns its stream key, and refuses YouTube when its sign-in is another channel's,
 so this is the stream viewers are watching. The broadcast can be Unlisted, so a provider
