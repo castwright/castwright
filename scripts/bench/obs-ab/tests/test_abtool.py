@@ -7,6 +7,8 @@ app, touches the network beyond 127.0.0.1, or needs sudo.
 The driver test needs `websockets` and is skipped without it.
 """
 import asyncio
+import contextlib
+import io
 import glob
 import json
 import os
@@ -596,3 +598,30 @@ class ReceivedTest(unittest.TestCase):
         self.assertGreater(res["avg_fps"], 29)
         self.assertLess(res["camera_repeats_pct"], 20)
         self.assertGreater(res["repeats_by_scene_pct"]["ending"], 80)
+
+
+class Pages(unittest.TestCase):
+    def test_lists_each_configs_browser_pages(self):
+        lines = abtool.pages_lines(os.path.join(FIX, "obs-studio"), os.path.join(FIX, "bench.toml"))
+        self.assertEqual(lines, ["pages: obs 1: Chat", "pages: castwright 1: chat"])
+
+    def test_warns_when_the_page_counts_differ(self):
+        with tempfile.TemporaryDirectory() as d:
+            cw = os.path.join(d, "bench.toml")
+            with open(os.path.join(FIX, "bench.toml")) as f:
+                text = f.read()
+            with open(cw, "w") as f:
+                f.write(text + '\n[[source]]\nid = "poll"\nname = "Poll"\nkind = "browser"\n'
+                        'url = "http://127.0.0.1:1/p"\nwidth = 1920\nheight = 1080\n')
+            lines = abtool.pages_lines(os.path.join(FIX, "obs-studio"), cw)
+        self.assertEqual(lines[1], "pages: castwright 2: chat, poll 1920x1080")
+        self.assertTrue(lines[2].startswith("pages: WARNING: obs renders 1 browser pages and castwright 2"))
+
+    def test_the_report_leads_with_the_pages(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "env.txt"), "w") as f:
+                f.write("started: x\npages: obs 9: a\npages: castwright 11: b\nother heavy processes:\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                abtool.report(d)
+            text = open(os.path.join(d, "report.md")).read()
+        self.assertIn("Browser pages in each config:\n\n- obs 9: a\n- castwright 11: b\n", text)
