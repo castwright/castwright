@@ -213,6 +213,7 @@ async fn a_youtube_ban_and_tombstone_take_events_off_the_feed_and_the_overlays()
             max: Duration::from_millis(200),
             planned: Duration::from_secs(6 * 3600),
             retry: Duration::from_millis(30),
+            ..Cadence::default()
         },
         Options {
             removals: Some(Arc::new(move |r: Removal| {

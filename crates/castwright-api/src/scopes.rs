@@ -19,7 +19,7 @@
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record` |
 //! | `stream-info:write` | `stream-info.set` |
-//! | `audio:write` | `audio.set` |
+//! | `audio:write` | `audio.set`, `audio.program.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
@@ -117,6 +117,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/audio/{source}/ducking", AUDIO_DUCK),
     ("POST", "/audio/{source}/monitor", AUDIO_MONITOR),
     ("POST", "/monitor", AUDIO_MONITOR),
+    ("POST", "/program/audio", AUDIO_WRITE),
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
@@ -237,6 +238,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("audio.devices", STATE_READ),
     ("audio.filters", STATE_READ),
     ("audio.set", AUDIO_WRITE),
+    ("audio.program.set", AUDIO_WRITE),
     ("audio.duck", AUDIO_DUCK),
     ("audio.monitor.set", AUDIO_MONITOR),
     ("audio.monitor.mode", AUDIO_MONITOR),
@@ -308,9 +310,8 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
-        | "audio.monitor" | "status" | "stats" | "audio.meters" | "source.controls" => {
-            Some(STATE_READ)
-        }
+        | "audio.monitor" | "audio.program" | "status" | "stats" | "audio.meters"
+        | "source.controls" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),

@@ -78,6 +78,7 @@ nav:
   - Features:
       - Sources and cameras: sources.md
       - Audio: audio.md
+      - Encoders and a shaky uplink: streaming.md
       - Switch rules and transitions: auto-switch.md
       - Alerts: alerts.md
       - Polls: polls.md

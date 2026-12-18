@@ -1039,6 +1039,14 @@ pub struct Encoder {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// Streams only: step the bitrate down while a destination's send backlog builds (a slow
+    /// uplink), and back up once it clears (castwright/castwright#608).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub adaptive_bitrate: bool,
+    /// The floor for `adaptive_bitrate`. Default: 40% of `bitrate_kbps`; never under 10% of
+    /// it or 300 kbps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bitrate_kbps: Option<u32>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }

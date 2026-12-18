@@ -50,7 +50,19 @@
 //! mic = [
 //!   { type = "noise-suppression" },
 //!   { type = "noise-gate", open_db = -38, close_db = -45 },
+//!   { type = "compressor", threshold_db = -24, ratio = 4 },
 //! ]
+//! ```
+//!
+//! Program's master section (#609) sits after the mix and before the encoders: a master gain,
+//! an optional slow loudness control toward a target (EBU R128 / BS.1770), and a true-peak
+//! limiter. All off by default; the limiter comes on by itself once gain or loudness is on.
+//!
+//! ```toml
+//! [audio.program]
+//! gain_db = 12
+//! loudness = true      # ride the gain toward target_lufs
+//! target_lufs = -14
 //! ```
 
 use std::collections::BTreeMap;
@@ -122,6 +134,9 @@ pub struct AudioConfig {
     /// The headphones bus.
     #[serde(default, skip_serializing_if = "Monitor::is_default")]
     pub monitor: Monitor,
+    /// Program's master section: gain, loudness and the limiter.
+    #[serde(default, skip_serializing_if = "ProgramAudio::is_default")]
+    pub program: ProgramAudio,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -159,6 +174,94 @@ impl Monitor {
     }
 }
 
+/// Program's master section (#609), after the mix and before the encoders: gain, then the
+/// loudness control, then the true-peak limiter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramAudio {
+    /// Master gain, dB. -30 – +30.
+    #[serde(default)]
+    pub gain_db: f64,
+    /// Ride a slow automatic gain toward `target_lufs`.
+    #[serde(default)]
+    pub loudness: bool,
+    /// The loudness it aims for, LUFS. -30 – -5. YouTube and Twitch normalize to -14.
+    #[serde(default = "target_lufs")]
+    pub target_lufs: f64,
+    /// The most the loudness control adds, dB. 0 – 30.
+    #[serde(default = "max_boost_db")]
+    pub max_boost_db: f64,
+    /// Below this momentary loudness, LUFS, the program counts as silence and the loudness
+    /// control holds its gain. -80 – -20. (Its estimate is gated the R128 way besides.)
+    #[serde(default = "gate_lufs")]
+    pub gate_lufs: f64,
+    /// The loudness control's time constant going up, seconds; it comes down four times as
+    /// fast. 1 – 120.
+    #[serde(default = "speed_s")]
+    pub speed_s: f64,
+    /// The true-peak limiter. Unset: on while gain or loudness is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiter: Option<bool>,
+    /// The limiter's ceiling, dBTP. -12 – 0.
+    #[serde(default = "ceiling_dbtp")]
+    pub ceiling_dbtp: f64,
+}
+
+impl Default for ProgramAudio {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            loudness: false,
+            target_lufs: target_lufs(),
+            max_boost_db: max_boost_db(),
+            gate_lufs: gate_lufs(),
+            speed_s: speed_s(),
+            limiter: None,
+            ceiling_dbtp: ceiling_dbtp(),
+        }
+    }
+}
+
+impl ProgramAudio {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the limiter runs: as set, else while gain or loudness is on.
+    pub fn limiter_on(&self) -> bool {
+        self.limiter.unwrap_or(self.gain_db != 0.0 || self.loudness)
+    }
+
+    /// The same, with every number in its range.
+    pub fn clamped(mut self) -> Self {
+        self.gain_db = finite_or(self.gain_db, 0.0).clamp(-30.0, 30.0);
+        self.target_lufs = finite_or(self.target_lufs, target_lufs()).clamp(-30.0, -5.0);
+        self.max_boost_db = finite_or(self.max_boost_db, max_boost_db()).clamp(0.0, 30.0);
+        self.gate_lufs = finite_or(self.gate_lufs, gate_lufs()).clamp(-80.0, -20.0);
+        self.speed_s = finite_or(self.speed_s, speed_s()).clamp(1.0, 120.0);
+        self.ceiling_dbtp = finite_or(self.ceiling_dbtp, ceiling_dbtp()).clamp(-12.0, 0.0);
+        self
+    }
+}
+
+fn finite_or(v: f64, or: f64) -> f64 {
+    if v.is_finite() { v } else { or }
+}
+fn target_lufs() -> f64 {
+    -14.0
+}
+fn max_boost_db() -> f64 {
+    20.0
+}
+fn gate_lufs() -> f64 {
+    -60.0
+}
+fn speed_s() -> f64 {
+    20.0
+}
+fn ceiling_dbtp() -> f64 {
+    -1.0
+}
+
 fn unit() -> f64 {
     1.0
 }
@@ -182,6 +285,7 @@ impl AudioConfig {
             && self.filters.is_empty()
             && self.filters_off.is_empty()
             && self.monitor.is_default()
+            && self.program.is_default()
             && self.extra.is_empty()
     }
 }
@@ -210,6 +314,20 @@ pub enum AudioFilter {
         #[serde(default)]
         voice_threshold: f32,
     },
+    /// Evens a voice out: above `threshold_db` the level rises only 1/`ratio` as fast,
+    /// reaching that over `attack_ms` and letting go over `release_ms`; `makeup_db` adds back.
+    Compressor {
+        #[serde(default = "comp_threshold_db")]
+        threshold_db: f32,
+        #[serde(default = "comp_ratio")]
+        ratio: f32,
+        #[serde(default = "comp_attack_ms")]
+        attack_ms: u32,
+        #[serde(default = "comp_release_ms")]
+        release_ms: u32,
+        #[serde(default)]
+        makeup_db: f32,
+    },
 }
 
 fn gate_open_db() -> f32 {
@@ -227,6 +345,18 @@ fn gate_hold_ms() -> u32 {
 fn gate_release_ms() -> u32 {
     150
 }
+fn comp_threshold_db() -> f32 {
+    -20.0
+}
+fn comp_ratio() -> f32 {
+    4.0
+}
+fn comp_attack_ms() -> u32 {
+    10
+}
+fn comp_release_ms() -> u32 {
+    150
+}
 
 impl AudioFilter {
     /// The default gate.
@@ -240,11 +370,23 @@ impl AudioFilter {
         }
     }
 
+    /// The default compressor.
+    pub fn compressor() -> Self {
+        Self::Compressor {
+            threshold_db: comp_threshold_db(),
+            ratio: comp_ratio(),
+            attack_ms: comp_attack_ms(),
+            release_ms: comp_release_ms(),
+            makeup_db: 0.0,
+        }
+    }
+
     /// Its `type`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::NoiseGate { .. } => "noise-gate",
             Self::NoiseSuppression { .. } => "noise-suppression",
+            Self::Compressor { .. } => "compressor",
         }
     }
 
@@ -267,6 +409,17 @@ impl AudioFilter {
                 kind: "noise-suppression",
                 about: "RNNoise: take steady noise out of a voice. voice_threshold above 0 also mutes what isn't voice.",
                 params: vec![P::number("voice_threshold", 0.0, 0.0, 1.0)],
+            },
+            FilterKind {
+                kind: "compressor",
+                about: "Even a voice out. Above threshold_db the level rises 1/ratio as fast; makeup_db adds back.",
+                params: vec![
+                    P::number("threshold_db", comp_threshold_db(), -60.0, 0.0),
+                    P::number("ratio", comp_ratio(), 1.0, 20.0),
+                    P::number("attack_ms", comp_attack_ms() as f32, 1.0, 500.0),
+                    P::number("release_ms", comp_release_ms() as f32, 20.0, 5000.0),
+                    P::number("makeup_db", 0.0, 0.0, 30.0),
+                ],
             },
         ]
     }
@@ -293,6 +446,22 @@ impl AudioFilter {
             }
             Self::NoiseSuppression { voice_threshold } => (!(0.0..=1.0).contains(&voice_threshold))
                 .then(|| "noise-suppression voice_threshold is 0 to 1".into()),
+            Self::Compressor {
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                makeup_db,
+            } => (!(-60.0..=0.0).contains(&threshold_db)
+                || !(1.0..=20.0).contains(&ratio)
+                || !(1..=500).contains(&attack_ms)
+                || !(20..=5000).contains(&release_ms)
+                || !(0.0..=30.0).contains(&makeup_db))
+            .then(|| {
+                "compressor threshold_db is -60–0, ratio 1–20, attack_ms 1–500, \
+                 release_ms 20–5000, makeup_db 0–30"
+                    .into()
+            }),
         }
     }
 }
@@ -396,6 +565,13 @@ pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
                 out.push(format!("audio.filters.{strip}: {p}"));
             }
         }
+    }
+    if audio.program != audio.program.clone().clamped() {
+        out.push(
+            "audio.program: gain_db -30–30, target_lufs -30 – -5, max_boost_db 0–30, \
+             gate_lufs -80 – -20, speed_s 1–120, ceiling_dbtp -12–0"
+                .into(),
+        );
     }
     for (strip, d) in &audio.ducking {
         if !sources.contains(&strip) {
@@ -508,7 +684,62 @@ sends = { music = "post", alerts = "pre" }
         let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
         assert_eq!(back, a);
         let kinds: Vec<_> = AudioFilter::kinds().iter().map(|k| k.kind).collect();
-        assert_eq!(kinds, [AudioFilter::gate().kind(), "noise-suppression"]);
+        assert_eq!(
+            kinds,
+            [
+                AudioFilter::gate().kind(),
+                "noise-suppression",
+                AudioFilter::compressor().kind()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_compressor_reads_with_defaults_and_checks_its_ranges() {
+        let a: AudioConfig = toml::from_str(
+            "[filters]\nmic = [{ type = \"compressor\", threshold_db = -24 }, { type = \"compressor\", ratio = 0.5 }]\n",
+        )
+        .unwrap();
+        let chain = &a.filters[&Id::new("mic")];
+        assert!(
+            matches!(chain[0], AudioFilter::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db }
+                if threshold_db == -24.0 && ratio == 4.0 && attack_ms == 10 && release_ms == 150 && makeup_db == 0.0)
+        );
+        let mic = Id::new("mic");
+        let p = audio_problems(&a, &[&mic]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("ratio 1–20"), "{p:?}");
+        let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+    }
+
+    #[test]
+    fn program_reads_with_defaults_and_the_limiter_follows_gain_and_loudness() {
+        let a: AudioConfig = toml::from_str("[program]\ngain_db = 12\n").unwrap();
+        let p = &a.program;
+        assert_eq!(
+            (p.target_lufs, p.max_boost_db, p.gate_lufs, p.ceiling_dbtp),
+            (-14.0, 20.0, -60.0, -1.0)
+        );
+        assert!(p.limiter_on(), "gain on: the limiter comes with it");
+        assert!(!ProgramAudio::default().limiter_on(), "all off by default");
+        let loud = ProgramAudio {
+            loudness: true,
+            ..Default::default()
+        };
+        assert!(loud.limiter_on());
+        let forced_off = ProgramAudio {
+            limiter: Some(false),
+            ..loud
+        };
+        assert!(!forced_off.limiter_on());
+        assert!(!a.is_empty());
+        assert!(audio_problems(&a, &[]).is_empty());
+        let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        let wild: AudioConfig = toml::from_str("[program]\ngain_db = 50\n").unwrap();
+        assert_eq!(audio_problems(&wild, &[]).len(), 1);
+        assert_eq!(wild.program.clamped().gain_db, 30.0);
     }
 
     #[test]

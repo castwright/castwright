@@ -15,6 +15,7 @@
 //! - ducking: `[audio.ducking.<source>]`, or just its `enabled`
 //! - filters: `[audio.filters]` and `[audio.filters_off]`
 //! - the monitor bus: `device`, `volume` and `mute` in `[audio.monitor]`
+//! - Program's master section (#609): `[audio.program]`
 //!
 //! A setting at its default isn't added to a file that doesn't have it; one already written
 //! is set in place, comment and all.
@@ -24,7 +25,7 @@ use std::path::Path;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::Config;
-use crate::audio::{AudioFilter, Ducking, MONITOR_BUS, MonitorMode, SendPoint};
+use crate::audio::{AudioFilter, Ducking, MONITOR_BUS, MonitorMode, ProgramAudio, SendPoint};
 use crate::model::Id;
 
 /// One mixer setting changed at runtime.
@@ -74,6 +75,8 @@ pub enum Patch {
     MonitorDevice(Option<String>),
     MonitorVolume(f64),
     MonitorMute(bool),
+    /// Program's master section, whole: gain, loudness and the limiter.
+    Program(ProgramAudio),
 }
 
 impl Patch {
@@ -90,9 +93,10 @@ impl Patch {
             | Patch::DuckingEnabled { source, .. }
             | Patch::Filters { source, .. }
             | Patch::FiltersOff { source, .. } => (d, source, ""),
-            Patch::MonitorDevice(_) | Patch::MonitorVolume(_) | Patch::MonitorMute(_) => {
-                (d, "", "")
-            }
+            Patch::MonitorDevice(_)
+            | Patch::MonitorVolume(_)
+            | Patch::MonitorMute(_)
+            | Patch::Program(_) => (d, "", ""),
         }
     }
 
@@ -111,6 +115,7 @@ impl Patch {
             Patch::MonitorDevice(_) | Patch::MonitorVolume(_) | Patch::MonitorMute(_) => {
                 "the monitor".into()
             }
+            Patch::Program(_) => "Program's master section".into(),
         }
     }
 }
@@ -187,6 +192,7 @@ pub fn apply(config: &mut Config, patches: &[Patch]) {
             Patch::MonitorDevice(d) => audio.monitor.device = d.clone(),
             Patch::MonitorVolume(v) => audio.monitor.volume = *v,
             Patch::MonitorMute(m) => audio.monitor.mute = *m,
+            Patch::Program(p) => audio.program = p.clone(),
         }
     }
 }
@@ -341,6 +347,46 @@ fn patch_doc(doc: &mut DocumentMut, p: &Patch) -> Result<bool, PatchError> {
         Patch::MonitorMute(m) => {
             monitor_scalar(root, "mute", (*m).into(), !m);
             Ok(true)
+        }
+        Patch::Program(p) => {
+            program(root, p);
+            Ok(true)
+        }
+    }
+}
+
+/// `[audio.program]`, key by key: each one set in place, and one at its default added only
+/// where it's written already. `limiter` back on automatic is taken out.
+fn program(root: &mut dyn TableLike, p: &ProgramAudio) {
+    let d = ProgramAudio::default();
+    let floats = [
+        ("gain_db", p.gain_db, d.gain_db),
+        ("target_lufs", p.target_lufs, d.target_lufs),
+        ("max_boost_db", p.max_boost_db, d.max_boost_db),
+        ("gate_lufs", p.gate_lufs, d.gate_lufs),
+        ("speed_s", p.speed_s, d.speed_s),
+        ("ceiling_dbtp", p.ceiling_dbtp, d.ceiling_dbtp),
+    ];
+    let mut keys: Vec<(&str, Value, bool)> = floats
+        .into_iter()
+        .map(|(k, v, def)| (k, v.into(), (v - def).abs() < 1e-9))
+        .collect();
+    keys.insert(1, ("loudness", p.loudness.into(), !p.loudness));
+    if let Some(l) = p.limiter {
+        keys.push(("limiter", l.into(), false));
+    }
+    let all_default = keys.iter().all(|(_, _, def)| *def);
+    let create = if all_default {
+        Create::No
+    } else {
+        Create::Table
+    };
+    if let Some(t) = at(root, &["audio", "program"], create) {
+        for (k, v, def) in keys {
+            set_scalar(t, k, v, def);
+        }
+        if p.limiter.is_none() {
+            t.remove("limiter");
         }
     }
 }
@@ -715,6 +761,60 @@ amount_db = 12 # how far it drops
             p.text,
             "schema_version = 1\n\n[audio.monitor]\nvolume = 0.5\nmodes = { music = \"monitor-and-output\" }\n"
         );
+    }
+
+    #[test]
+    fn program_settings_land_in_their_table_and_keep_comments() {
+        let show = "schema_version = 1\n\n[audio.program]\n# Bench mix is quiet.\ngain_db = 12.0 # sound check\nlimiter = true\n";
+        let p = ProgramAudio {
+            gain_db: 18.0,
+            loudness: true,
+            target_lufs: -16.0,
+            ..Default::default()
+        };
+        let patches = [Patch::Program(p.clone())];
+        let text = patch_text(show, &patches).unwrap().text;
+        assert!(
+            text.contains("# Bench mix is quiet.\ngain_db = 18.0 # sound check"),
+            "{text}"
+        );
+        assert!(!text.contains("limiter"), "back on automatic: {text}");
+        assert!(
+            !text.contains("max_boost_db"),
+            "defaults aren't added: {text}"
+        );
+        let c = Config::from_toml(&text).unwrap();
+        assert_eq!(c.audio.program, p);
+        let mut want = Config::from_toml(show).unwrap();
+        apply(&mut want, &patches);
+        assert_eq!(c, want);
+    }
+
+    #[test]
+    fn a_new_program_table_is_made_and_defaults_write_nothing() {
+        let show = "schema_version = 1\n";
+        let p = patch_text(
+            show,
+            &[Patch::Program(ProgramAudio {
+                gain_db: 20.0,
+                limiter: Some(false),
+                ..Default::default()
+            })],
+        )
+        .unwrap();
+        assert_eq!(
+            p.text,
+            "schema_version = 1\n\n[audio.program]\ngain_db = 20.0\nlimiter = false\n"
+        );
+        let p = patch_text(show, &[Patch::Program(ProgramAudio::default())]).unwrap();
+        assert_eq!(p.text, show);
+        // Back to defaults where a table is written: it's set in place.
+        let p = patch_text(
+            "[audio.program]\ngain_db = 6.0\n",
+            &[Patch::Program(ProgramAudio::default())],
+        )
+        .unwrap();
+        assert_eq!(p.text, "[audio.program]\ngain_db = 0.0\n");
     }
 
     #[test]

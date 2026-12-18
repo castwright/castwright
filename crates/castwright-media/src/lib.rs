@@ -15,6 +15,7 @@ pub mod browser_gpu;
 #[cfg(feature = "gst")]
 pub mod compositor;
 pub mod drift;
+pub mod dynamics;
 pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
@@ -364,21 +365,26 @@ fn pipewire_audio_src(node: &str) -> String {
     // A named node must fail when it's missing, not silently capture the default one
     // (dont-fallback), and must not move to another device later (dont-reconnect).
     const PINNED: &str = "node.dont-fallback=true,node.dont-reconnect=true";
+    // Left to itself the stream often negotiates two buffers. Then any cycle where the engine
+    // is a beat late handing one back is lost: a quarter or more of the audio on some starts,
+    // heard as ~10 ms dropouts (#628). Eight is plenty of slack at 512-frame quanta.
+    const POOL: &str = "min-buffers=8";
     match audio_target(node) {
         AudioTarget::Input(n) => format!(
-            "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
+            "pipewiresrc target-object={} do-timestamp=true {POOL} on-disconnect=error \
              stream-properties=\"props,{PINNED}\"",
             quoted(n)
         ),
         AudioTarget::Output(sink) => format!(
-            "pipewiresrc target-object={} do-timestamp=true on-disconnect=error \
+            "pipewiresrc target-object={} do-timestamp=true {POOL} on-disconnect=error \
              stream-properties=\"props,stream.capture.sink=true,{PINNED}\"",
             quoted(sink)
         ),
         // No target: PipeWire links it to the default output and moves it when that changes.
-        AudioTarget::DefaultOutput => "pipewiresrc do-timestamp=true \
+        AudioTarget::DefaultOutput => format!(
+            "pipewiresrc do-timestamp=true {POOL} \
              stream-properties=\"props,stream.capture.sink=true\""
-            .into(),
+        ),
     }
 }
 
@@ -1338,6 +1344,26 @@ mod tests {
             d.contains("interaudiosink sync=false"),
             "a mic is paced by its device: {d}"
         );
+    }
+
+    #[test]
+    fn every_audio_capture_asks_for_a_pool_with_slack() {
+        // Two buffers lost whole cycles on some starts (#628).
+        let nodes = [
+            "alsa_input.usb-DJI_Mic",
+            "alsa_output.pci-0000_05_00.1.hdmi-stereo-extra1.monitor",
+        ];
+        for node in nodes
+            .into_iter()
+            .chain(DEFAULT_MONITOR_NAMES.iter().copied())
+        {
+            let s = src(SourceKind::PipewireAudio { node: node.into() });
+            let d = source_pipeline(&s, VA).unwrap();
+            assert!(
+                d.contains("pipewiresrc ") && d.contains(" min-buffers=8 "),
+                "{d}"
+            );
+        }
     }
 
     #[test]

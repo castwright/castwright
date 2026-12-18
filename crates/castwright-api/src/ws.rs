@@ -21,6 +21,9 @@
 //! `audio.monitor.set` {device?, volume?, mute?} and `audio.monitor.mode` {source, mode:
 //! "off"|"monitor-only"|"monitor-and-output"} (the headphones, #480), `audio.devices`
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
+//! `audio.program.set` {gain_db?, loudness?, target_lufs?, max_boost_db?, gate_lufs?, speed_s?,
+//! limiter?: bool|null, ceiling_dbtp?} (Program's master section, #609; `audio.get` has it
+//! under `program` with its loudness),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
 //! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
@@ -56,7 +59,8 @@
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
 //! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
-//! `audio.strip` (whoever made the change, HTTP or WebSocket), `status` every second
+//! `audio.strip` (whoever made the change, HTTP or WebSocket), `audio.program` (after
+//! `audio.program.set`), `status` every second
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
 //! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),
 //! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
@@ -264,6 +268,7 @@ impl AppState {
                 self.set_strip(&source, change)
             }
             "audio.monitor.set" => self.set_monitor(params(p)?),
+            "audio.program.set" => self.set_program_audio(params(p)?),
             "audio.monitor.mode" => {
                 let MonitorModeParams { source, change } = params(p)?;
                 self.set_monitor_mode(&source, change)

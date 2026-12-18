@@ -2275,6 +2275,11 @@ impl Editor {
         // Buses play to their devices on their own, so one coming or going never touches
         // the mix.
         sync_bus_outputs(&mut sup, &old, next, now);
+        // Program's master section changes in place, between two buffers.
+        if old.audio.program != next.audio.program {
+            self.mix.set_program(next.audio.program.clone());
+            info!("program master section changed");
+        }
         if old.audio.monitor.device != next.audio.monitor.device {
             set_monitor_output(
                 &mut sup,
@@ -2569,6 +2574,19 @@ fn mixer_unit(
             self.keep(keep);
             Ok(m)
         }
+        fn program(&self) -> Option<castwright_api::ProgramInfo> {
+            Some(program_info(self.0.program()))
+        }
+        fn set_program(
+            &self,
+            c: castwright_api::ProgramChange,
+        ) -> Result<castwright_api::ProgramInfo, String> {
+            let next = c.apply(self.0.program().settings);
+            let status = self.0.set_program(next);
+            // Saved to `[audio.program]`, like the faders (#606).
+            self.keep(vec![Patch::Program(status.settings.clone())]);
+            Ok(program_info(status))
+        }
         fn set_monitor_mode(
             &self,
             source: &str,
@@ -2699,6 +2717,22 @@ fn mixer_unit(
                 .collect()
         }
     }
+    fn program_info(p: castwright_media::mixer::ProgramStatus) -> castwright_api::ProgramInfo {
+        let tenth = |v: f64| (v * 10.0).round() / 10.0;
+        let reading = |v: f64| (p.running && v.is_finite()).then(|| tenth(v));
+        let m = p.meter;
+        castwright_api::ProgramInfo {
+            limiter_on: p.settings.limiter_on(),
+            momentary_lufs: reading(m.momentary_lufs),
+            short_term_lufs: reading(m.short_term_lufs),
+            true_peak_db: reading(m.true_peak_db),
+            auto_gain_db: tenth(m.auto_gain_db),
+            gain_applied_db: tenth(p.settings.gain_db + m.auto_gain_db),
+            // + 0.0: a limiter at rest reads 0, not -0.
+            limiter_db: tenth(m.limiter_db) + 0.0,
+            settings: p.settings,
+        }
+    }
     fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {
         let monitor = s.strip.monitor_mode();
         castwright_api::StripInfo {
@@ -2731,7 +2765,11 @@ fn mixer_unit(
         buses = config.buses.len(),
         "audio mixer"
     );
-    let control = Arc::new(MixerControl::new(strips).with_buses(bus_specs(config)));
+    let control = Arc::new(
+        MixerControl::new(strips)
+            .with_buses(bus_specs(config))
+            .with_program(config.audio.program.clone()),
+    );
     (
         Box::new(MixerUnit::new(control.clone())),
         Arc::new(Mixer(
@@ -3645,7 +3683,7 @@ impl LiveControl {
     fn start_use(&self, run: &mut Running, what: Use) -> Result<Started, String> {
         use castwright_core::model::OutputKind;
         use castwright_media::output::{
-            DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
+            AdaptiveBitrate, DestinationUnit, EncoderSpec, RecordingUnit, StreamEncoderUnit,
         };
 
         let ctx = media_context();
@@ -3698,7 +3736,17 @@ impl LiveControl {
                 return Ok((e.hub(), e.tap()));
             }
             // The compositor hands encoders the program through feeds (VA frames, no copy).
-            let enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps, &ctx.program);
+            let mut enc = StreamEncoderUnit::new(spec(id)?, canvas, ctx.caps, &ctx.program);
+            if let Some(e) = config
+                .encoders
+                .iter()
+                .find(|e| &e.id == id && e.adaptive_bitrate)
+            {
+                let min = e
+                    .min_bitrate_kbps
+                    .unwrap_or_else(|| AdaptiveBitrate::default_min_kbps(e.bitrate_kbps));
+                enc = enc.with_adaptive_bitrate(AdaptiveBitrate::new(min));
+            }
             let out = (enc.hub(), enc.tap());
             new_encoders.push((id.clone(), enc));
             Ok(out)

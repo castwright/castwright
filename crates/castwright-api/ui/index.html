@@ -833,6 +833,8 @@ function renderMeters() {
 
 function pill(u) {
   if (!u) return el("span", "pill", "off air");
+  // Live with a building backlog: a slow uplink riding it out, not an outage (#608).
+  if (u.state === "live" && u.link === "congested") return el("span", "pill starting", "congested");
   const label = { live: "live", starting: "starting", stalled: "stalled", offline: "offline", stopped: "stopped" }[u.state] || u.state;
   return el("span", "pill " + u.state, label);
 }
