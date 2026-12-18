@@ -8,7 +8,7 @@ Since then, Castwright has run for an hour on loopback and two and a half hours 
 
 **A fourth run against OBS, overnight on 2026-12-16,** included two hours per app to two destinations with crashed browser renderers. Neither app lost a frame, and Castwright kept its CPU and VRAM lead. It also turned up one question: Castwright's camera picture held still between keyframes for that whole run. The same two-hour run on 0.1.77 that afternoon came back clean (0.0% repeats, no frames lost), so it was most likely the 0.1.70 build. See [Fourth run](#fourth-run-overnight-2026-12-16).
 
-**A fifth run, on 0.1.89 on 2026-12-18,** came back the same: no frames lost by either app, Castwright's camera repeats at 0.0%, the bench about 21–23 points lighter, and VRAM flat where OBS's climbed. OBS started with less memory and VRAM than Castwright this time, but the two apps weren't running the same browser pages that night. A matched rerun that afternoon, with 9 pages each, put Castwright's memory about 97 MiB over OBS's and its VRAM about 13 MiB over, with the same CPU and the bench 21 points lighter. See [Fifth run](#fifth-run-0189-2026-12-18) and [the matched rerun](#matched-rerun-0191-2026-12-18).
+**A fifth run, on 0.1.89 on 2026-12-18,** came back the same: no frames lost by either app, Castwright's camera repeats at 0.0%, the bench about 21–23 points lighter, and VRAM flat where OBS's climbed. OBS started with less memory and VRAM than Castwright this time, but the two apps weren't running the same browser pages that night. A matched rerun that afternoon, with 9 pages each, put Castwright's memory about 97 MiB over OBS's, nearly all of it in the browser pages, and its VRAM about 13 MiB over, with the same CPU and the bench 21 points lighter. See [Fifth run](#fifth-run-0189-2026-12-18) and [the matched rerun](#matched-rerun-0191-2026-12-18).
 
 | | First run (12-09) | Second run (12-10) | Third run (12-10) |
 |---|---|---|---|
@@ -312,7 +312,17 @@ To get a like-for-like memory number, both apps ran from frozen copies of their 
 
 Castwright's worst 3-second fps reads 29.67 in every round. That's how the window lines up with the frames, not a lost frame: 0 gaps and 0 frames lost in each round.
 
-**On matched pages, OBS uses less memory.** Taking the two extra pages and the system-audio capture out brought Castwright's PSS from 1074 to 992 MiB, but that still leaves it about 97 MiB over OBS's, with about 13 MiB more VRAM and 34 MiB more GTT. The likeliest reason is the process split: every Castwright source runs in its own process so a crash in one can't take down the stream, and the matched run had 28 of them against OBS's 17. That's not broken down process by process yet, so treat it as a lead, not a finding.
+**On matched pages, OBS uses less memory.** Taking the two extra pages and the system-audio capture out brought Castwright's PSS from 1074 to 992 MiB, but that still leaves it about 97 MiB over OBS's, with about 13 MiB more VRAM and 34 MiB more GTT. It isn't the process split. A one-round rerun on the same matched configs took a per-process memory snapshot every 30 seconds (11:34–11:48, totals 913 MiB for OBS and 997 for Castwright). Mid-round, it breaks down like this:
+
+| PSS, MiB | OBS | Castwright |
+|---|---|---|
+| Main process | 530 (sources, compositor, encoder and the browser's main process, all in one) | 143 (engine) |
+| Source hosts | — | 222 (9 processes, much of it shared frame buffers) |
+| Browser main process and services | 150 (GPU 65, network 34, audio 22, zygotes 22, storage 7) | 220 (browser 150, network 46, audio 24) |
+| Page renderers | about 233 | 389 (12 renderers and 2 zygotes, for 9 pages) |
+| duplexchat | — | 20 |
+
+OBS's renderer figure is inferred: the snapshot couldn't read those processes, so it's the harness total minus everything it could read. A 5-minute round also catches Castwright mid-warm-up. The engine's PSS climbed from 65 to 189 MiB, but its private memory levelled off at 72 MiB by 11:44 and the rest is shared frame buffers, mapped as each scene's sources show up for the first time. The long runs are the steady state, and there Castwright's memory drifted down: 959 → 922 MiB over two hours on 12-16, and 1078 → 1036 over 45 minutes on 12-18. Castwright's engine and source hosts together (365 MiB) come in under OBS's one main process. The gap is in the browser stack, mostly more renderers than pages — that's [#653](https://github.com/castwright/castwright/issues/653). Data in [`data/2026-12-18-obs-ab-psnap/`](data/2026-12-18-obs-ab-psnap/).
 
 **Everything else held.** Same app CPU as OBS, the bench 21 points lighter, no skipped frames where OBS skipped a few dozen a round, and the encoder-time gap unchanged at 24% against 20%. [#649](https://github.com/castwright/castwright/pull/649) makes the harness list each app's browser pages in `env.txt` and the report, and warn when the counts differ, so a drift like this one shows up in the run itself.
 
