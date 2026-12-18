@@ -576,6 +576,10 @@ fn main() -> ExitCode {
         } else {
             LogSeverity::WARNING
         },
+        // `CASTWRIGHT_BROWSER_DEBUG_PORT=9333`: Chromium's DevTools on 127.0.0.1, to see
+        // which pages and frames the renderers hold (#653). Off unless set. CEF takes it here,
+        // not as a command-line switch.
+        remote_debugging_port: debug_port(),
         ..Default::default()
     };
     if initialize(
@@ -761,6 +765,21 @@ fn gpu_switches() -> Vec<(String, Option<String>)> {
     out
 }
 
+/// `CASTWRIGHT_BROWSER_DEBUG_PORT`, if it's a port: 0 (off) otherwise.
+fn debug_port() -> i32 {
+    parse_debug_port(
+        std::env::var("CASTWRIGHT_BROWSER_DEBUG_PORT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_debug_port(v: Option<&str>) -> i32 {
+    v.and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p >= 1024)
+        .map_or(0, i32::from)
+}
+
 /// `CASTWRIGHT_BROWSER_DEBUG=1` logs view and paint events to stderr.
 fn debug(msg: impl FnOnce() -> String) {
     use std::sync::OnceLock;
@@ -773,5 +792,20 @@ fn debug(msg: impl FnOnce() -> String) {
 fn close(v: View) {
     if let Some(host) = v.browser.host() {
         host.close_browser(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_debug_port;
+
+    #[test]
+    fn the_devtools_port_is_off_unless_a_usable_port_is_set() {
+        assert_eq!(parse_debug_port(None), 0);
+        assert_eq!(parse_debug_port(Some("")), 0);
+        assert_eq!(parse_debug_port(Some("nope")), 0);
+        assert_eq!(parse_debug_port(Some("80")), 0, "no privileged ports");
+        assert_eq!(parse_debug_port(Some("70000")), 0);
+        assert_eq!(parse_debug_port(Some(" 9333 ")), 9333);
     }
 }
