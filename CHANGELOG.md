@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.88](https://github.com/castwright/castwright/compare/v0.1.87...v0.1.88) (2026-12-18)
+
+
+### Bug Fixes
+
+* **media:** give audio captures a buffer pool with slack so no cycle is dropped ([19d6629](https://github.com/castwright/castwright/commit/19d6629a309c73a4c4210ba36b655f0deaefe187))
+* **media:** give audio captures a buffer pool with slack so no cycle is dropped ([7a76c20](https://github.com/castwright/castwright/commit/7a76c20fe9e0d0d65a0c9e3dc9a7392c0afd2353))
+
 ## [0.1.87](https://github.com/castwright/castwright/compare/v0.1.86...v0.1.87) (2026-12-18)
 
 
