@@ -2735,7 +2735,13 @@ fn mixer_unit(
     }
     fn info(s: castwright_media::mixer::StripStatus) -> castwright_api::StripInfo {
         let monitor = s.strip.monitor_mode();
+        let channel = castwright_media::audio_channel(&s.strip.source);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let buffered_ms = castwright_media::inter_audio::standing(&channel).map(ms);
+        let trimmed_ms = castwright_media::inter_audio::trimmed(&channel).map(ms);
         castwright_api::StripInfo {
+            buffered_ms,
+            trimmed_ms,
             source: s.strip.source,
             volume: s.strip.volume,
             mute: s.strip.mute,

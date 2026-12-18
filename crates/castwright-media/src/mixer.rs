@@ -1799,6 +1799,12 @@ impl Unit for MixerUnit {
             None => UnitHealth::Failed("not running".into()),
         }
     }
+
+    /// How late audio reaches the encoders (#615): [`crate::inter_audio::metrics`].
+    fn metrics(&self) -> Vec<(&'static str, f64)> {
+        let strips = self.control.status().into_iter().map(|s| s.strip.source);
+        crate::inter_audio::metrics(strips, self.element("mix").as_ref())
+    }
 }
 
 impl Drop for MixerUnit {

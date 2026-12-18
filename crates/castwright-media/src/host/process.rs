@@ -750,6 +750,7 @@ fn audio_feed(source: &Source) -> Result<gst::Pipeline, String> {
         .map_err(|e| format!("the audio feed: {e}"))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "the audio feed isn't a pipeline".to_string())?;
+    crate::inter_audio::watch(p.upcast_ref());
     if let Err(e) = p.set_state(gst::State::Playing) {
         let _ = p.set_state(gst::State::Null);
         return Err(format!("the audio feed won't play: {e}"));
