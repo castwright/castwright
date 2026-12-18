@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.92](https://github.com/castwright/castwright/compare/v0.1.91...v0.1.92) (2026-12-18)
+
+
+### Bug Fixes
+
+* **docs:** let fenced blocks with schema/result tags render on the docs site ([2387771](https://github.com/castwright/castwright/commit/2387771871326491f57d9a2366308d636cb059ea))
+* **docs:** let fenced blocks with schema/result tags render on the docs site ([49857dc](https://github.com/castwright/castwright/commit/49857dca8e387b2d9752baba7d05785dba0e0072))
+* **output:** hold the starved-link patience and pacing through a squeeze's bursts ([58c0e7e](https://github.com/castwright/castwright/commit/58c0e7e5a641edfe10ef823dc3a458139f042f7c))
+* **output:** ride out a starved output under a shared bottleneck ([e170cec](https://github.com/castwright/castwright/commit/e170cecce1e78da1b0784d3e1d937d4a5a5be0c0))
+* **output:** ride out a starved output under a shared bottleneck ([90515b5](https://github.com/castwright/castwright/commit/90515b5214763f383b27c3a9bd3945c6932928ac))
+
 ## [0.1.91](https://github.com/castwright/castwright/compare/v0.1.90...v0.1.91) (2026-12-18)
 
 
