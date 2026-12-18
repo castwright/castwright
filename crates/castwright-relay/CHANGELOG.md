@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.28](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.27...castwright-relay-v0.1.28) (2026-12-18)
+
+
+### Features
+
+* **relay:** public treat menu page, set by the engine over its socket ([#442](https://github.com/castwright/castwright/issues/442)) ([6460dbe](https://github.com/castwright/castwright/commit/6460dbe5d9f6e8ffb00a19c22b5414f060562f6a))
+* **relay:** public treat menu page, set by the engine over its socket ([#442](https://github.com/castwright/castwright/issues/442)) ([548da83](https://github.com/castwright/castwright/commit/548da83aef86745f8c312804c8786fc7bbd86f0b))
+
 ## [0.1.27](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.26...castwright-relay-v0.1.27) (2026-12-11)
 
 

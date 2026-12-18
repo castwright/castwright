@@ -24,11 +24,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: GStreamer (Homebrew)
-        run: brew install gstreamer pkgconf
+        id: gst
+        run: |
+          brew install gstreamer pkgconf
+          echo "version=$(brew list --versions gstreamer | awk '{print $2}')" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # Keyed on the GStreamer version: Homebrew moves its install path on every update, and a
+      # cache built against the old path fails to link (`library 'gstvideo-1.0' not found`).
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: gst-${{ steps.gst.outputs.version }}
       - run: cargo clippy --workspace --exclude castwright-browser --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude castwright-browser --locked
       # Tests only for now: the media layer's non-Linux branches still have clippy warnings,

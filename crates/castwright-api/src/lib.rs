@@ -295,6 +295,79 @@ pub trait Audio: Send + Sync {
         let _ = enabled;
         Err(format!("audio strip `{source}` has no ducking set up"))
     }
+    /// Program's master section (#609): its settings, loudness and gain.
+    fn program(&self) -> Option<ProgramInfo> {
+        None
+    }
+    /// Change Program's master gain, loudness control or limiter.
+    fn set_program(&self, change: ProgramChange) -> Result<ProgramInfo, String> {
+        let _ = change;
+        Err("no program master section".into())
+    }
+}
+
+/// Program's master section (#609): master gain → loudness control → true-peak limiter,
+/// before the encoders, and what leaves it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ProgramInfo {
+    /// The settings, as `[audio.program]` has them (`limiter: null` is automatic).
+    #[serde(flatten)]
+    pub settings: castwright_core::audio::ProgramAudio,
+    /// Whether the limiter is running.
+    pub limiter_on: bool,
+    /// Loudness of what goes out, LUFS: the last 400 ms and the last 3 s. `null` in silence.
+    pub momentary_lufs: Option<f64>,
+    pub short_term_lufs: Option<f64>,
+    /// The loudest true peak out over the last 3 s, dBTP; `null` in silence.
+    pub true_peak_db: Option<f64>,
+    /// What the loudness control adds right now, dB, and that plus the master gain.
+    pub auto_gain_db: f64,
+    pub gain_applied_db: f64,
+    /// How far the limiter has it down right now, dB (0 or below).
+    pub limiter_db: f64,
+}
+
+/// `audio.program.set` / `POST /program/audio`: `None` leaves a setting as it is;
+/// `limiter: null` puts the limiter back on automatic.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProgramChange {
+    pub gain_db: Option<f64>,
+    pub loudness: Option<bool>,
+    pub target_lufs: Option<f64>,
+    pub max_boost_db: Option<f64>,
+    pub gate_lufs: Option<f64>,
+    pub speed_s: Option<f64>,
+    #[serde(default, deserialize_with = "some_even_if_null")]
+    pub limiter: Option<Option<bool>>,
+    pub ceiling_dbtp: Option<f64>,
+}
+
+impl ProgramChange {
+    /// `to` with this change applied.
+    pub fn apply(
+        self,
+        mut to: castwright_core::audio::ProgramAudio,
+    ) -> castwright_core::audio::ProgramAudio {
+        let Self {
+            gain_db,
+            loudness,
+            target_lufs,
+            max_boost_db,
+            gate_lufs,
+            speed_s,
+            limiter,
+            ceiling_dbtp,
+        } = self;
+        to.gain_db = gain_db.unwrap_or(to.gain_db);
+        to.loudness = loudness.unwrap_or(to.loudness);
+        to.target_lufs = target_lufs.unwrap_or(to.target_lufs);
+        to.max_boost_db = max_boost_db.unwrap_or(to.max_boost_db);
+        to.gate_lufs = gate_lufs.unwrap_or(to.gate_lufs);
+        to.speed_s = speed_s.unwrap_or(to.speed_s);
+        to.limiter = limiter.unwrap_or(to.limiter);
+        to.ceiling_dbtp = ceiling_dbtp.unwrap_or(to.ceiling_dbtp);
+        to.clamped()
+    }
 }
 
 /// A mix bus beside Program: headphones, a guest send.
@@ -1048,7 +1121,19 @@ impl AppState {
             "strips": a.strips(),
             "buses": a.buses(),
             "monitor": a.monitor(),
+            "program": a.program(),
         }))
+    }
+
+    fn set_program_audio(&self, change: ProgramChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let p = a.set_program(change).map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(p).unwrap_or_default();
+        self.emit("audio.program", data.clone());
+        Ok(data)
     }
 
     fn get_audio_devices(&self) -> Reply {
@@ -1868,6 +1953,14 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/program/audio",
+            post(
+                |State(s): State<AppState>, Json(change): Json<ProgramChange>| async move {
+                    s.set_program_audio(change).map(Json)
+                },
+            ),
+        )
+        .route(
             "/monitor",
             post(
                 |State(s): State<AppState>, Json(change): Json<MonitorChange>| async move {
@@ -2558,6 +2651,110 @@ name = "Overhead"
             d.enabled = enabled.unwrap_or(!d.enabled);
             Ok(s.clone())
         }
+    }
+
+    /// Program's master section and nothing else.
+    #[derive(Default)]
+    struct FakeMaster(Mutex<castwright_core::audio::ProgramAudio>);
+
+    impl Audio for FakeMaster {
+        fn strips(&self) -> Vec<StripInfo> {
+            Vec::new()
+        }
+        fn set(&self, source: &str, _: StripChange) -> Result<StripInfo, String> {
+            Err(format!("no audio strip `{source}`"))
+        }
+        fn program(&self) -> Option<ProgramInfo> {
+            let settings = self.0.lock().unwrap().clone();
+            Some(ProgramInfo {
+                limiter_on: settings.limiter_on(),
+                momentary_lufs: Some(-14.2),
+                short_term_lufs: None,
+                true_peak_db: None,
+                auto_gain_db: 0.0,
+                gain_applied_db: settings.gain_db,
+                limiter_db: 0.0,
+                settings,
+            })
+        }
+        fn set_program(&self, change: ProgramChange) -> Result<ProgramInfo, String> {
+            let next = change.apply(self.0.lock().unwrap().clone());
+            *self.0.lock().unwrap() = next;
+            Ok(self.program().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn program_loudness_reads_and_changes() {
+        let app = {
+            let audio = Arc::new(FakeMaster::default());
+            move || {
+                router_with(
+                    Arc::new(|| serde_json::json!({})),
+                    Controls {
+                        audio: Some(audio.clone()),
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        let (code, json) = call(app(), Request::get("/audio").body(Body::empty()).unwrap()).await;
+        assert_eq!(code, StatusCode::OK);
+        let p = &json["program"];
+        assert_eq!(
+            (
+                p["gain_db"].clone(),
+                p["loudness"].clone(),
+                p["target_lufs"].clone(),
+                p["limiter_on"].clone(),
+                p["momentary_lufs"].clone(),
+                p["short_term_lufs"].clone(),
+            ),
+            (
+                0.0.into(),
+                false.into(),
+                (-14.0).into(),
+                false.into(),
+                (-14.2).into(),
+                serde_json::Value::Null
+            ),
+            "{p}"
+        );
+        // Gain on brings the limiter; out-of-range numbers clamp.
+        let (code, json) = call(
+            app(),
+            post(
+                "/program/audio",
+                serde_json::json!({"gain_db": 12, "loudness": true, "target_lufs": -40}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{json}");
+        assert_eq!(
+            (
+                json["gain_db"].clone(),
+                json["target_lufs"].clone(),
+                json["limiter_on"].clone()
+            ),
+            (12.0.into(), (-30.0).into(), true.into())
+        );
+        // The limiter forced off, then back to automatic with null.
+        let (_, json) = call(
+            app(),
+            post("/program/audio", serde_json::json!({"limiter": false})),
+        )
+        .await;
+        assert_eq!(
+            (json["limiter_on"].clone(), json["gain_db"].clone()),
+            (false.into(), 12.0.into())
+        );
+        let (_, json) = call(
+            app(),
+            post("/program/audio", serde_json::json!({"limiter": null})),
+        )
+        .await;
+        assert_eq!(json["limiter_on"], true);
+        assert!(json.get("limiter").is_none(), "automatic: {json}");
     }
 
     #[tokio::test]

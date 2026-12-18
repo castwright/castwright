@@ -225,7 +225,7 @@ PR.
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
 | `record:control` | Starting and stopping recording. |
 | `stream-info:write` | Setting the title, category and tags. |
-| `audio:write` | Volume, mute, sync offset, bus sends, ducking settings and mic filters. |
+| `audio:write` | Volume, mute, sync offset, bus sends, ducking settings, mic filters, and Program's master gain, loudness and limiter. |
 | `audio:duck` | Turning a strip's ducking on and off, and nothing else: a deck key. |
 | `audio:monitor` | The headphones: their device, level and mute, and which strips are in them. |
 | `themes:write` | Checking, installing and switching themes. |
@@ -253,7 +253,7 @@ read them. They stay in the keyring.
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
 | `stream-info:write` | `stream-info.set` |
-| `audio:write` | `audio.set` |
+| `audio:write` | `audio.set`, `audio.program.set` |
 | `audio:duck` | `audio.duck` |
 | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
@@ -281,7 +281,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
 | `record:control` | `POST /record` |
 | `stream-info:write` | `POST /stream-info` |
-| `audio:write` | `POST /audio/{source}` |
+| `audio:write` | `POST /audio/{source}`, `POST /program/audio` |
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `audio:monitor` | `POST /monitor`, `POST /audio/{source}/monitor` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
@@ -295,7 +295,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.meters`, `source.controls` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.program`, `audio.meters`, `source.controls` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
@@ -814,6 +814,15 @@ latency. After each open the engine says so:
 over) or `stopped` (off air). The next `chat.youtube.feed` comes within `expect_s` seconds,
 or the feed is gone. `ended` and `stopped` have `expect_s: 0`. There's no feed while the
 engine is off air or has no YouTube sign-in, so a provider keeps its own reader for then.
+
+- **Right after go-live, "the chat is over" means "not up yet"** (#624). For the first 2
+  minutes after the reader starts, YouTube can answer `liveChatNotFound`, `liveChatEnded`
+  or `liveChatDisabled` before the broadcast's chat exists. The feed says `error` and retries
+  on its usual backoff until the chat reads. After those 2 minutes, the same answer is
+  `ended`, for good.
+- **`stopped` is the last word on a broadcast.** A feed that ended says `stopped` once more
+  when the engine goes off air, so a provider following `video` knows the engine has let go
+  of it — follow it while live, whatever the feed's health, and drop it on `stopped`.
 
 **`video` and `channel` are what the engine is live on** (#555). The engine goes live on the
 channel that owns its stream key, and refuses YouTube when its sign-in is another channel's,

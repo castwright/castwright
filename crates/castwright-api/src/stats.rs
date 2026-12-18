@@ -7,11 +7,11 @@
 //!   "since_ms": 61000,                // since the counters were last reset (or the engine started)
 //!   "outputs": [{"id": "twitch", "name": "Twitch", "kind": "stream", "state": "live",
 //!                "kbps": 6012, "bytes": 45123456, "frames_sent": 3600, "frames_dropped": 4,
-//!                "dropped_percent": 0.1, "backlog_ms": 0},
+//!                "dropped_percent": 0.1, "backlog_ms": 0, "congested": false},
 //!               {"id": "rec", "kind": "recording", "kbps": 12000, "bytes": …, "disk_free_mib": 81234, …}],
 //!   "encoders": [{"id": "encoder:main", "name": "main encoder", "encoder": "vah264enc",
 //!                 "hardware": true, "state": "live", "frames_in": 3604,
-//!                 "frames_skipped": 0, "skipped_percent": 0.0}],
+//!                 "frames_skipped": 0, "skipped_percent": 0.0, "bitrate_kbps": 4500}],
 //!   "render": {"fps": 60.0, "frames_rendered": 3660, "frames_missed": 0,
 //!              "missed_percent": 0.0, "render_ms": 2.4},
 //!   "engine": {"cpu_percent": 41.5, "memory_mib": 412, "heap_in_use_mib": 60,
@@ -136,6 +136,8 @@ pub(crate) fn build(status: &Value, catalog: &Catalog, base: &Baseline) -> Value
                     "frames_dropped": num(dropped),
                     "dropped_percent": percent(dropped, sent.zip(dropped).map(|(s, d)| s + d)),
                     "backlog_ms": num(metric(id, "backlog_ms")),
+                    // Live but its backlog is building: a slow uplink, not an outage (#608).
+                    "congested": units[id]["link"].as_str().map(|l| l == "congested"),
                 })
             }
         })
@@ -159,6 +161,8 @@ pub(crate) fn build(status: &Value, catalog: &Catalog, base: &Baseline) -> Value
                 "frames_in": num(pushed),
                 "frames_skipped": num(skipped),
                 "skipped_percent": percent(skipped, pushed),
+                // Below the configured rate while an adaptive encode rides out a slow uplink.
+                "bitrate_kbps": num(metric(id, "bitrate_kbps")),
             })
         })
         .collect();
@@ -262,8 +266,9 @@ mod tests {
                 "program": {"state": "live", "fps": 60.0, "frames_rendered": 1000.0 * scale,
                             "frames_missed": 10.0 * scale, "render_ms": 2.5},
                 "encoder:main": {"state": "live", "encoder": "vah264enc",
-                                 "frames_in": 1000.0 * scale, "frames_skipped": 5.0 * scale},
-                "twitch": {"state": "live", "kbps": 6000.0, "backlog_ms": 0.0,
+                                 "frames_in": 1000.0 * scale, "frames_skipped": 5.0 * scale,
+                                 "bitrate_kbps": 3000.0},
+                "twitch": {"state": "live", "kbps": 6000.0, "backlog_ms": 0.0, "link": "congested",
                            "bytes_sent": 1e6 * scale, "frames_sent": 990.0 * scale,
                            "frames_dropped": 10.0 * scale},
                 "rec": {"state": "live", "encoder": "x264enc", "kbps": 12000.0,
@@ -284,6 +289,7 @@ mod tests {
         assert_eq!(twitch["kbps"], 6000.0);
         assert_eq!(twitch["bytes"], 1e6);
         assert_eq!(twitch["dropped_percent"], 1.0, "10 of 1000");
+        assert_eq!(twitch["congested"], true);
         // An output that isn't running yet: listed, stopped, no numbers.
         let yt = &s["outputs"][1];
         assert_eq!(
@@ -292,6 +298,7 @@ mod tests {
         );
         assert_eq!(yt["kbps"], Value::Null);
         assert_eq!(yt["dropped_percent"], Value::Null);
+        assert_eq!(yt["congested"], Value::Null);
         let rec = &s["outputs"][2];
         assert_eq!(rec["kind"], "recording");
         assert_eq!(rec["bytes"], 2e6);
@@ -301,6 +308,7 @@ mod tests {
         assert_eq!(enc["encoder"], "vah264enc");
         assert_eq!(enc["hardware"], true);
         assert_eq!(enc["skipped_percent"], 0.5);
+        assert_eq!(enc["bitrate_kbps"], 3000.0, "stepped down from its target");
         assert_eq!(s["encoders"][1]["hardware"], false);
         assert_eq!(s["render"]["missed_percent"], 1.0, "10 of 1010, to a tenth");
         assert_eq!(s["render"]["render_ms"], 2.5);
