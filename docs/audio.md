@@ -151,6 +151,10 @@ Those are the defaults, except `gain_db` and `loudness`, which default to 0 and 
 - **Why -14 LUFS.** YouTube and Twitch both normalize toward about -14. YouTube only turns
   loud content *down* — a quiet stream stays quiet — and Twitch plays it as sent. A program
   that peaks at -40 dBFS plays back very quietly on both.
+- **It lands where it should.** On a bench test stream on 2026-12-18 (engine 0.1.92,
+  `gain_db = 20`, `max_boost_db = 20`, the -14 target and a -1 dBTP ceiling), YouTube's
+  "Stats for nerds" read `Volume / Normalized 100%/100% (live -14.4dB)`: no turn-down, music
+  and all.
 - **Master gain** is plain gain, in dB, and ramps across one buffer when it changes, so it
   doesn't click.
 - **The loudness control** measures Program after the master gain the way EBU R128 / ITU-R
