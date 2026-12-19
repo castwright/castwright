@@ -22,6 +22,9 @@ bitrate_kbps = 6000
   `width` and `height`, so a 1080p canvas can go out at 720p.
 - **An encode never runs faster than the canvas.** A 60 fps encode of a 30 fps canvas runs at
   30, since the extra frames would only be repeats. For 60 fps out, set `[canvas] fps = 60`.
+  Preflight warns when it happens — "Encoder stream asks for 60 fps but the canvas runs at
+  30: it will encode at 30" — once per encoder, never blocking the go-live. `GET /stats`
+  shows the real rate as `fps` on each encoder. Both need engine 0.1.94 or later.
 - **On an Intel Mac, preflight warns** when the encoders your enabled outputs use add up to
   more than the machine keeps up with: about 1080p60 through VideoToolbox, or 720p30 in
   software. It's a warning, not a refusal — a short show may still hold. There's no such
