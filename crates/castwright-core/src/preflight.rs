@@ -21,6 +21,12 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::model::{AudioPolicy, Id, OutputKind, SourceKind};
 
+/// A PipeWire node that captures what an output plays (`@DEFAULT_MONITOR@`, `<sink>.monitor`)
+/// rather than a microphone.
+fn is_monitor(node: &str) -> bool {
+    node == "@DEFAULT_MONITOR@" || node.ends_with(".monitor")
+}
+
 /// `[preflight]` in the config.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreflightConfig {
@@ -189,11 +195,13 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
         match facts.source(src.id.as_str()) {
             // A live mic that sends exact zero: the device is up but nothing reaches it. A
             // real mic's noise floor is never exact zero; music files can be, so only inputs.
+            // A sink's monitor (desktop audio) is exact zero whenever nothing plays: not a mic.
             Some(SourceState::Live) => {
-                let input = matches!(
-                    src.kind,
-                    SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. }
-                );
+                let input = match &src.kind {
+                    SourceKind::PipewireAudio { node } => !is_monitor(node),
+                    SourceKind::AudioInput { .. } => true,
+                    _ => false,
+                };
                 if let (true, Some(limit), Some(quiet)) = (
                     input,
                     config.preflight.mic_silence(),
@@ -562,6 +570,22 @@ dir = "/rec"
             "Mic has sent pure silence for 20 s, not even background noise: is its transmitter on?"
         );
         assert!(r.clear(), "a warning doesn't stop going live");
+    }
+
+    #[test]
+    fn desktop_audio_going_quiet_is_not_a_dead_mic() {
+        let mut f = all_well();
+        f.silent = [("mic", Duration::from_secs(600))].into();
+        for node in ["@DEFAULT_MONITOR@", "alsa_output.usb-speakers.monitor"] {
+            let mut c = config();
+            let src = c
+                .sources
+                .iter_mut()
+                .find(|s| s.id.as_str() == "mic")
+                .unwrap();
+            src.kind = SourceKind::PipewireAudio { node: node.into() };
+            assert_eq!(check(&c, &Id::new("main"), &f).problems, vec![], "{node}");
+        }
     }
 
     #[test]
