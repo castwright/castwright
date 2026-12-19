@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.96](https://github.com/castwright/castwright/compare/v0.1.95...v0.1.96) (2026-12-19)
+
+
+### Features
+
+* **sources:** add video_delay_ms to hold a camera's frames until its audio catches up ([2f4e360](https://github.com/castwright/castwright/commit/2f4e36097741461d0d8d2b1ea30f1ada3c551ca5))
+
 ## [0.1.95](https://github.com/castwright/castwright/compare/v0.1.94...v0.1.95) (2026-12-19)
 
 
