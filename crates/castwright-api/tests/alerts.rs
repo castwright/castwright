@@ -254,6 +254,9 @@ async fn one_alert_at_a_time_a_gift_is_one_and_minimums_hold() {
     let s = serve("queue").await;
     go_live(&s, true, true).await;
     let (mut ws, _) = connect(s.addr, &format!("token={TOKEN}")).await;
+    // Hold the queue while posting: a slow runner could otherwise finish the gift's second
+    // before the cheer is in, and the queue would go idle between them.
+    post(&s, "/stream-events/alerts", json!({"pause": true})).await;
     post(
         &s,
         "/stream-events",
@@ -282,6 +285,10 @@ async fn one_alert_at_a_time_a_gift_is_one_and_minimums_hold() {
                "amount": {"bits": 500}}),
     )
     .await;
+    let (_, st) = http(s.addr, "GET", "/stream-events/alerts", None, TOKEN).await;
+    assert_eq!(st["queued"], 2, "{st}");
+    assert_eq!(st["current"], Value::Null, "{st}");
+    post(&s, "/stream-events/alerts", json!({"pause": false})).await;
 
     let seen = until_idle(&mut ws).await;
     let mut plays: Vec<(u64, String)> = seen
