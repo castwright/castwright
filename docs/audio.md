@@ -201,6 +201,19 @@ later; an older engine forgets mixer changes when it restarts.
 - The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
   warning in the log, and the mixer carries on — the changes just won't survive a restart.
 
+## A field it doesn't know is an error
+
+`audio.set`, `audio.duck` and `audio.monitor.mode` refuse a field they don't know with a 400
+that names it. Before, they answered as if the change worked and changed nothing. The same
+goes for their HTTP bodies: `POST /audio/{source}`, `/audio/{source}/ducking` and
+`/audio/{source}/monitor`. Needs engine 0.1.94 or later.
+
+- **Fields go flat beside `source`:** `{"source": "mic", "volume": 0.5}`. A nested
+  `{"source": "mic", "change": {…}}` is refused, and so is a typo like `volum`.
+- **What each one takes:** `audio.set` takes `volume`, `mute`, `offset_ms`, `sends`,
+  `ducking`, `filters` and `filters_off`. `audio.duck` takes `enabled`. `audio.monitor.mode`
+  takes `mode`. Over the WebSocket, each also takes `source`, and leaving it out is a 400 too.
+
 ## Audio stays in step with video
 
 Audio crosses from pipeline to pipeline on its way out — a source into its strip, the mix into
