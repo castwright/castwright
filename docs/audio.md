@@ -246,6 +246,25 @@ in `GET /audio` has its own `buffered_ms` and `trimmed_ms`. On a steady run, how
 trimmed totals grow is the clock drift between the pipelines. The log says
 `trimmed X ms from <channel> in the last minute`, at most once a minute per channel.
 
+## When a mic sends nothing
+
+A mic that's open but sends exact digital zero for 15 seconds gets a preflight warning:
+"Mic has sent pure silence for 20 s, not even background noise: is its transmitter on?" A
+real mic always picks up some noise, so exact zero means the device is there and its signal
+isn't — a wireless receiver whose transmitter is off, say. It's a warning, so it never blocks
+going live.
+
+```toml
+[preflight]
+mic_silence_s = 30   # how long before it warns; the default is 15, 0 turns it off
+```
+
+- **Only inputs are checked:** `audio-input` and `pipewire-audio` sources. Music files can be
+  exact zero, so they aren't.
+- **Desktop audio is left out.** A `pipewire-audio` source on `@DEFAULT_MONITOR@` or a
+  `<sink>.monitor` node is exact zero whenever nothing plays. Needs engine 0.1.94 or later;
+  an older engine warns about it too.
+
 ## When a mic won't open
 
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless
