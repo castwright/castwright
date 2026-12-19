@@ -288,6 +288,9 @@ reg harness $$
     echo "long: ${DURATION}s per app, dests=$DESTS faults=$FAULTS mevo_fault=$MEVO_FAULT repeats=$REPEATS keep_video=${KEEP_VIDEO:-0}"
   fi
   echo "load before: $(cut -d' ' -f1-3 /proc/loadavg)  gpu busy: $(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | head -1)%"
+  # Each browser page is its own renderer: different pages, different memory (12-18).
+  $TOOL pages "$OBS_CONF" "$CW_CONF" || echo "pages: couldn't read the configs"
+  [ "$NATIVE_OVERLAYS" = 1 ] && echo "pages: castwright's alert browsers become its native alert + poll pages (NATIVE_OVERLAYS=1)"
   echo "other heavy processes:"; ps -eo pcpu,rss,comm --sort=-pcpu | head -8
 } > "$RUN/env.txt"
 cat "$RUN/env.txt"

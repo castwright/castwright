@@ -19,6 +19,8 @@ To compare two Castwright builds instead, name them in `ORDER` as `castwright-<l
 - The encode: 1080p30 canvas, 720p30 H.264 on VA-API, 4500 kbps, one output. That's OBS's bench profile. `bench.toml` has the stream encoder at 60 fps, so the scratch copy sets it to 30.
 - The bench itself: the display stays awake, and benchhud and duplexchat keep running.
 
+What isn't pinned: both apps read the live configs (`OBS_CONF`, `CW_CONF`), and those drift. Every browser page is its own Chromium renderer, so a page added on one side shows up as memory and CPU. `env.txt` lists each config's browser pages, and the report leads with them — with a warning when the counts differ. On 2026-12-18 OBS had 9 and Castwright 11, and Castwright's memory "lost" for that reason alone. For a like-for-like run, point `OBS_CONF` and `CW_CONF` at frozen copies with the same pages.
+
 ## What it measures
 
 | Metric | How |
