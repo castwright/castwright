@@ -1110,13 +1110,15 @@ impl Unit for StreamEncoderUnit {
 
     /// `frames_in`: frames pushed toward the encoder; `frames_skipped`: those it fell too far
     /// behind to take. Both count from the unit's creation. `bitrate_kbps`: what it encodes
-    /// at now, lower than configured while an adaptive encode rides out a slow uplink.
+    /// at now, lower than configured while an adaptive encode rides out a slow uplink. `fps`:
+    /// what it encodes at, never over the canvas's rate (#636).
     fn metrics(&self) -> Vec<(&'static str, f64)> {
         let (pushed, skipped) = self.lag.counts(self.queued);
         vec![
             ("frames_in", pushed as f64),
             ("frames_skipped", skipped as f64),
             ("bitrate_kbps", f64::from(self.bitrate_kbps())),
+            ("fps", f64::from(self.spec.fps)),
         ]
     }
 
@@ -2928,10 +2930,10 @@ mod tests {
         let d = enc.description();
         assert!(d.contains("vah264enc bitrate=2970 "), "{d}");
         assert!(d.contains(" name=cw-enc ! h264parse"), "{d}");
-        assert_eq!(
-            enc.metrics().last(),
-            Some(&("bitrate_kbps", 2970.0)),
-            "shown in the stats"
+        assert!(
+            enc.metrics().contains(&("bitrate_kbps", 2970.0)),
+            "shown in the stats: {:?}",
+            enc.metrics()
         );
     }
 
@@ -2998,6 +3000,12 @@ mod tests {
     fn encodes_never_outrun_the_canvas() {
         let enc = StreamEncoderUnit::new(STREAM, (1920, 1080, 30), VA, &feeds());
         assert_eq!(enc.spec.fps, 30);
+        // The stats say what it encodes at, not what the config asked for (#636).
+        assert!(
+            enc.metrics().contains(&("fps", 30.0)),
+            "{:?}",
+            enc.metrics()
+        );
         let d = enc.description();
         assert!(
             d.contains("key-int-max=60 "),

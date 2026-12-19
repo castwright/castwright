@@ -11,7 +11,8 @@
 //!               {"id": "rec", "kind": "recording", "kbps": 12000, "bytes": …, "disk_free_mib": 81234, …}],
 //!   "encoders": [{"id": "encoder:main", "name": "main encoder", "encoder": "vah264enc",
 //!                 "hardware": true, "state": "live", "frames_in": 3604,
-//!                 "frames_skipped": 0, "skipped_percent": 0.0, "bitrate_kbps": 4500}],
+//!                 "frames_skipped": 0, "skipped_percent": 0.0, "bitrate_kbps": 4500,
+//!                 "fps": 30}],             // what it encodes at: never over the canvas's fps
 //!   "render": {"fps": 60.0, "frames_rendered": 3660, "frames_missed": 0,
 //!              "missed_percent": 0.0, "render_ms": 2.4},
 //!   "engine": {"cpu_percent": 41.5, "memory_mib": 412, "heap_in_use_mib": 60,
@@ -163,6 +164,8 @@ pub(crate) fn build(status: &Value, catalog: &Catalog, base: &Baseline) -> Value
                 "skipped_percent": percent(skipped, pushed),
                 // Below the configured rate while an adaptive encode rides out a slow uplink.
                 "bitrate_kbps": num(metric(id, "bitrate_kbps")),
+                // What it encodes at: capped at the canvas's rate whatever the config asks (#636).
+                "fps": num(metric(id, "fps")),
             })
         })
         .collect();
@@ -271,7 +274,7 @@ mod tests {
                             "frames_missed": 10.0 * scale, "render_ms": 2.5},
                 "encoder:main": {"state": "live", "encoder": "vah264enc",
                                  "frames_in": 1000.0 * scale, "frames_skipped": 5.0 * scale,
-                                 "bitrate_kbps": 3000.0},
+                                 "bitrate_kbps": 3000.0, "fps": 30.0},
                 "twitch": {"state": "live", "kbps": 6000.0, "backlog_ms": 0.0, "link": "congested",
                            "bytes_sent": 1e6 * scale, "frames_sent": 990.0 * scale,
                            "frames_dropped": 10.0 * scale},
@@ -313,6 +316,7 @@ mod tests {
         assert_eq!(enc["hardware"], true);
         assert_eq!(enc["skipped_percent"], 0.5);
         assert_eq!(enc["bitrate_kbps"], 3000.0, "stepped down from its target");
+        assert_eq!(enc["fps"], 30.0, "what it encodes at");
         assert_eq!(s["encoders"][1]["hardware"], false);
         assert_eq!(s["render"]["missed_percent"], 1.0, "10 of 1010, to a tenth");
         assert_eq!(s["render"]["render_ms"], 2.5);

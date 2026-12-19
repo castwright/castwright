@@ -325,6 +325,30 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
         }
     }
 
+    // An encode never runs faster than the canvas draws (`at_most_canvas` in the media
+    // crate): a 60 fps encode of a 30 fps canvas would only repeat frames. Say so, or a
+    // config that asks for 60 streams at 30 with nothing to show for it (#636).
+    let canvas_fps = config.canvas.fps.max(1);
+    let mut capped = BTreeSet::new();
+    for o in &enabled {
+        if let Some(e) = config.encoders.iter().find(|e| e.id == o.encoder)
+            && e.fps > canvas_fps
+            && capped.insert(e.id.as_str())
+        {
+            add(
+                Severity::Warning,
+                Area::Encode,
+                e.id.as_str(),
+                format!(
+                    "Encoder {} asks for {} fps but the canvas runs at {canvas_fps}: it will encode at {canvas_fps}. Raise [canvas] fps for a real {}.",
+                    e.id.as_str(),
+                    e.fps,
+                    e.fps
+                ),
+            );
+        }
+    }
+
     if let Some((used, total)) = facts.vram()
         && total > 0
         && used as f64 / total as f64 > VRAM_WARN
@@ -590,6 +614,43 @@ dir = "/rec"
             msgs,
             ["Twitch is in bandwidth-test mode: it streams to ingest but won't go on air."]
         );
+    }
+
+    #[test]
+    fn an_encoder_faster_than_the_canvas_warns_that_it_is_capped() {
+        // The bench's config: a 30 fps canvas, the stream encoder asking for 60.
+        let toml = CONFIG
+            .replace(
+                "program_scene = \"main\"",
+                "program_scene = \"main\"\n\n[canvas]\nwidth = 1920\nheight = 1080\nfps = 30",
+            )
+            .replace(
+                "fps = 30\nbitrate_kbps = 8000",
+                "fps = 60\nbitrate_kbps = 8000",
+            );
+        let config = crate::config::Config::from_toml(&toml).unwrap();
+        assert_eq!(config.canvas.fps, 30);
+        let r = check(&config, &Id::new("main"), &all_well());
+        assert_eq!(r.fatal().count(), 0);
+        assert_eq!(
+            r.problems,
+            [Problem {
+                severity: Severity::Warning,
+                area: Area::Encode,
+                subject: "x".into(),
+                message: "Encoder x asks for 60 fps but the canvas runs at 30: it will encode at 30. Raise [canvas] fps for a real 60.".into(),
+            }]
+        );
+        // An encoder no enabled output uses isn't going out: nothing to say.
+        let off = toml
+            .replace("kind = \"rtmp\"", "kind = \"rtmp\"\nenabled = false")
+            .replace(
+                "kind = \"recording\"",
+                "kind = \"recording\"\nenabled = false",
+            );
+        let config = crate::config::Config::from_toml(&off).unwrap();
+        let r = check(&config, &Id::new("main"), &all_well());
+        assert!(r.problems.iter().all(|p| p.area != Area::Encode), "{r:?}");
     }
 
     #[test]
