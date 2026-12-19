@@ -92,6 +92,13 @@ pub struct Source {
     /// The mixer strip's sync offset, ms: how late its audio plays to line up with video.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset_ms: u32,
+    /// How long each of its frames is held before the compositor shows it, ms
+    /// (castwright#675): lines a camera up with audio that arrives later than its picture.
+    /// The video side of `offset_ms`. At most [`MAX_VIDEO_DELAY_MS`](crate::config::MAX_VIDEO_DELAY_MS).
+    /// Applies to sources run in a source host (cameras, SRT/RTSP, media, captures); browser,
+    /// text and image sources ignore it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub video_delay_ms: u32,
     /// What every item showing this source shows while it's offline, unless the item has its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +137,8 @@ struct RawSource {
     #[serde(default)]
     offset_ms: u32,
     #[serde(default)]
+    video_delay_ms: u32,
+    #[serde(default)]
     fallback: Option<Fallback>,
     #[serde(default)]
     profiles: Vec<Id>,
@@ -150,6 +159,7 @@ impl From<RawSource> for Source {
                 "volume",
                 "mute",
                 "offset_ms",
+                "video_delay_ms",
                 "fallback",
                 "profiles",
             ],
@@ -168,6 +178,7 @@ impl From<RawSource> for Source {
             volume: r.volume,
             mute: r.mute,
             offset_ms: r.offset_ms,
+            video_delay_ms: r.video_delay_ms,
             fallback: r.fallback,
             profiles: r.profiles,
             extra,

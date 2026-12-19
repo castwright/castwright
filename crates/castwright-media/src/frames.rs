@@ -57,6 +57,90 @@ impl FrameRegistry {
     }
 }
 
+/// Holds a source's frames `delay` before they reach its mailbox (`video_delay_ms`,
+/// castwright#675), so a camera whose picture arrives ahead of its audio lines up with it.
+/// Frames go in as they arrive; a thread puts each in the mailbox once it's due. Frames are
+/// copied on the way in: a host's ring has room for only a few, and holding them in place
+/// would stall the camera.
+pub struct DelayLine {
+    tx: Option<std::sync::mpsc::Sender<(std::time::Instant, gst::Sample)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The most frames a delay line holds: 2 s at 120 fps. Past it the oldest is shown early.
+const DELAY_DEPTH: usize = 240;
+
+impl DelayLine {
+    /// Start holding frames `delay` for `mailbox`. The thread ends when the line is dropped.
+    pub fn new(name: &str, mailbox: Mailbox, delay: std::time::Duration) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, gst::Sample)>();
+        let thread = std::thread::Builder::new()
+            .name(format!("cw-delay-{name}"))
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                let mut held: std::collections::VecDeque<(std::time::Instant, gst::Sample)> =
+                    std::collections::VecDeque::new();
+                loop {
+                    let now = std::time::Instant::now();
+                    let mut due = None;
+                    while held.front().is_some_and(|(at, _)| *at <= now) {
+                        due = held.pop_front().map(|(_, s)| s);
+                    }
+                    if let Some(s) = due {
+                        *mailbox.lock().unwrap() = Some(s);
+                    }
+                    let wait = held
+                        .front()
+                        .map_or(std::time::Duration::from_secs(1), |(at, _)| {
+                            at.saturating_duration_since(now)
+                        });
+                    match rx.recv_timeout(wait) {
+                        Ok((arrived, s)) => {
+                            if held.len() == DELAY_DEPTH
+                                && let Some((_, s)) = held.pop_front()
+                            {
+                                *mailbox.lock().unwrap() = Some(s);
+                            }
+                            held.push_back((arrived + delay, s));
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        })
+    }
+
+    /// Hold `sample`, copied out of whatever memory it came in, from now.
+    pub fn push(&self, sample: &gst::Sample) -> Result<(), String> {
+        let buffer = sample.buffer().ok_or("a frame with no buffer")?;
+        let copy = buffer.copy_deep().map_err(|e| e.to_string())?;
+        let caps = sample.caps_owned();
+        let mut b = gst::Sample::builder().buffer(&copy);
+        if let Some(caps) = &caps {
+            b = b.caps(caps);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send((std::time::Instant::now(), b.build()));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DelayLine {
+    /// Frames still held are dropped, and none reaches the mailbox after this returns: a
+    /// stopped source's mailbox is cleared right after its reader (and its line) goes.
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 const VA_DISPLAY: &str = "gst.va.display.handle";
 
 fn shared_va() -> &'static Mutex<Option<gst::Context>> {
@@ -193,6 +277,50 @@ mod tests {
         let (n, s) = feed.next_after(n, wait).unwrap();
         assert_eq!((n, pts(&s)), (2, 20));
         assert!(feed.next_after(n, wait).is_none());
+    }
+
+    #[test]
+    fn a_delay_line_shows_each_frame_only_once_its_delay_is_up() {
+        gst::init().unwrap();
+        let mailbox = Mailbox::default();
+        let line = DelayLine::new("t", mailbox.clone(), Duration::from_millis(150)).unwrap();
+        line.push(&sample(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        line.push(&sample(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(mailbox.lock().unwrap().is_none(), "nothing due yet");
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(pts(mailbox.lock().unwrap().as_ref().unwrap()), 1);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(pts(mailbox.lock().unwrap().as_ref().unwrap()), 2);
+    }
+
+    #[test]
+    fn a_dropped_delay_line_shows_nothing_more() {
+        gst::init().unwrap();
+        let mailbox = Mailbox::default();
+        let line = DelayLine::new("t", mailbox.clone(), Duration::from_millis(50)).unwrap();
+        line.push(&sample(1)).unwrap();
+        drop(line);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(mailbox.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_delay_line_holds_a_copy_not_the_frame_it_was_given() {
+        gst::init().unwrap();
+        let mailbox = Mailbox::default();
+        let line = DelayLine::new("t", mailbox.clone(), Duration::from_millis(10)).unwrap();
+        let given = sample(7);
+        line.push(&given).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let shown = mailbox.lock().unwrap().clone().unwrap();
+        assert_eq!(pts(&shown), 7);
+        assert_ne!(
+            shown.buffer().unwrap().as_ptr(),
+            given.buffer().unwrap().as_ptr(),
+            "the ring's slot must be free to go back to the camera"
+        );
     }
 
     #[test]

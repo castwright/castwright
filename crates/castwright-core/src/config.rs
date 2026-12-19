@@ -14,6 +14,10 @@ use crate::model::{
 /// The longest fallback grace or fade, in seconds.
 pub const MAX_FALLBACK_S: f32 = 60.0;
 
+/// The longest a source's frames may be held (`video_delay_ms`): each held frame is a full
+/// copy, so this bounds the memory a typo can take.
+pub const MAX_VIDEO_DELAY_MS: u32 = 2000;
+
 /// The config schema this build writes and the newest it can read.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -208,6 +212,11 @@ pub enum Problem {
         owner: String,
         color: String,
     },
+    /// A source's `video_delay_ms` past [`MAX_VIDEO_DELAY_MS`].
+    VideoDelay {
+        source: Id,
+        ms: u32,
+    },
     /// A negative, endless or absurdly long grace or fade.
     FallbackTiming {
         owner: String,
@@ -335,6 +344,10 @@ impl fmt::Display for Problem {
             Problem::FallbackBadColor { owner, color } => write!(
                 f,
                 "{owner}'s fallback has colour `{color}`; use #rrggbb or #rrggbbaa"
+            ),
+            Problem::VideoDelay { source, ms } => write!(
+                f,
+                "source `{source}` has video_delay_ms {ms}; it must be 0–{MAX_VIDEO_DELAY_MS}"
             ),
             Problem::FallbackTiming { owner } => write!(
                 f,
@@ -788,6 +801,14 @@ impl Config {
                 .map(Problem::Audio),
         );
 
+        for s in &self.sources {
+            if s.video_delay_ms > MAX_VIDEO_DELAY_MS {
+                problems.push(Problem::VideoDelay {
+                    source: s.id.clone(),
+                    ms: s.video_delay_ms,
+                });
+            }
+        }
         if self.canvas.compositor == crate::model::CompositorKind::Gl {
             problems.push(Problem::RemovedCompositor);
         }
