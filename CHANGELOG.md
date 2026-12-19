@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.95](https://github.com/castwright/castwright/compare/v0.1.94...v0.1.95) (2026-12-19)
+
+
+### Bug Fixes
+
+* **preflight:** don't call desktop audio a dead mic when nothing is playing ([2a5b93c](https://github.com/castwright/castwright/commit/2a5b93cfef9eb55f271fa3bdcc7ce497720eff56))
+* **preflight:** don't call desktop audio a dead mic when nothing is playing ([d3496e4](https://github.com/castwright/castwright/commit/d3496e4e79d4340ebb3e877fb0fa3289c09f944f))
+
 ## [0.1.94](https://github.com/castwright/castwright/compare/v0.1.93...v0.1.94) (2026-12-19)
 
 
