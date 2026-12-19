@@ -460,6 +460,7 @@ impl Importer<'_> {
             volume,
             mute: false,
             offset_ms: 0,
+            video_delay_ms: 0,
             profiles: Vec::new(),
             extra: toml::Table::new(),
         });

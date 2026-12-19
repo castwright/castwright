@@ -57,6 +57,7 @@ fn srt_source(port: u16) -> Source {
         volume: 1.0,
         mute: false,
         offset_ms: 0,
+        video_delay_ms: 0,
         profiles: Vec::new(),
         extra: Default::default(),
     }

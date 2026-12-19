@@ -39,6 +39,7 @@ fn v4l2(device: String, format: Option<V4l2Format>, size: Option<(u32, u32, u32)
         volume: 1.0,
         mute: false,
         offset_ms: 0,
+        video_delay_ms: 0,
         profiles: Vec::new(),
         extra: Default::default(),
     }

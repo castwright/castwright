@@ -1434,6 +1434,12 @@ fn source_unit(
             ),
         }
     }
+    if source.video_delay_ms > 0 {
+        warn!(
+            source = source.id.as_str(),
+            "video_delay_ms works only in a source host; this source runs in the engine, undelayed"
+        );
+    }
     castwright_media::source_unit_in(source, &ctx).map(|u| {
         castwright_engine::stuck_camera::explained(
             source,

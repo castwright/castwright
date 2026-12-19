@@ -872,3 +872,51 @@ fn an_rtsp_camera_as_the_api_sends_it_holds_only_the_logins_reference() {
     );
     assert_eq!(v["credentials_ref"], "keyring:castwright/overhead");
 }
+
+const DELAYED: &str = r#"schema_version = 1
+
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "test-pattern"
+video_delay_ms = DELAY
+
+[[scene]]
+id = "main"
+name = "Main"
+  [[scene.items]]
+  source = "pixy"
+"#;
+
+#[test]
+fn a_video_delay_reads_stays_out_of_extra_and_round_trips() {
+    let c = castwright_core::Config::from_toml(&DELAYED.replace("DELAY", "130")).unwrap();
+    let s = c.source(&castwright_core::model::Id::new("pixy")).unwrap();
+    assert_eq!(s.video_delay_ms, 130);
+    assert!(s.extra.is_empty(), "{:?}", s.extra);
+    let again = castwright_core::Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(again, c);
+    // Unset isn't written out.
+    let plain =
+        castwright_core::Config::from_toml(&DELAYED.replace("video_delay_ms = DELAY\n", ""))
+            .unwrap();
+    assert!(!plain.to_toml().unwrap().contains("video_delay_ms"));
+}
+
+#[test]
+fn a_video_delay_past_the_cap_is_refused() {
+    let max = castwright_core::config::MAX_VIDEO_DELAY_MS;
+    assert!(
+        castwright_core::Config::from_toml(&DELAYED.replace("DELAY", &max.to_string())).is_ok()
+    );
+    match castwright_core::Config::from_toml(&DELAYED.replace("DELAY", &(max + 1).to_string())) {
+        Err(castwright_core::ConfigError::Invalid(p)) => assert_eq!(
+            p.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![format!(
+                "source `pixy` has video_delay_ms {}; it must be 0–{max}",
+                max + 1
+            )]
+        ),
+        other => panic!("{other:?}"),
+    }
+}
