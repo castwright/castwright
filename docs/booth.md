@@ -123,12 +123,13 @@ works with the mouse, a touchscreen, or the ++space++ bar while the button has f
 
 | The button reads | What it means | Holding it |
 |---|---|---|
-| **Go live** / **hold** | Off air, ready. | Goes live. |
+| **Hold to go live** | Off air, ready. | Goes live. |
 | **LIVE 0:12:34** / **hold to end** | On air, with the time since you went live. | Ends the stream. |
-| **Go live** / **no outputs** | The engine has reported nothing to go live with. | Greyed out. |
+| **No outputs to go live on** | The engine has reported nothing to go live with. | Greyed out. |
 | **Starting…** or **Ending…** | Waiting for the engine's answer. | Greyed out. |
 
-The button is also greyed out while the booth isn't connected.
+The button is also greyed out while the booth isn't connected. Booth 0.1.10 and older word
+the off-air states as **Go live** / **hold** and **Go live** / **no outputs**.
 
 **Preflight.** While you're off air, the booth asks the engine's preflight checks every 30
 seconds, and lists anything they find under the bar. Red lines are fatal: the engine won't go
