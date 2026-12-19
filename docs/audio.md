@@ -262,7 +262,7 @@ mic_silence_s = 30   # how long before it warns; the default is 15, 0 turns it o
 - **Only inputs are checked:** `audio-input` and `pipewire-audio` sources. Music files can be
   exact zero, so they aren't.
 - **Desktop audio is left out.** A `pipewire-audio` source on `@DEFAULT_MONITOR@` or a
-  `<sink>.monitor` node is exact zero whenever nothing plays. Needs engine 0.1.94 or later;
+  `<sink>.monitor` node is exact zero whenever nothing plays. Needs engine 0.1.95 or later;
   an older engine warns about it too.
 
 ## When a mic won't open
