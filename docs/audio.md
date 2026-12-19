@@ -238,6 +238,32 @@ Since engine 0.1.91, every crossing keeps itself short:
 a camera's picture that lags its mic, say. The trimming only takes out delay the engine
 itself added.
 
+### A picture that's ahead of its sound
+
+`offset_ms` only holds audio back. When it's the other way round — the camera's picture
+arrives before the mic's sound — hold the picture with `video_delay_ms` on that `[[source]]`:
+
+```toml
+[[source]]
+id = "cam"
+# ...
+video_delay_ms = 130   # 0 (the default) is off; 2000 at most
+```
+
+- **Find the number with a clap.** Record, clap on camera, and compare the frame where the
+  hands meet with where the clap starts in the audio. The gap is the value. On the bench, a
+  PIXY camera ran 120–150 ms ahead of a DJI mic; an OBSBOT Tiny 2 was in sync.
+- **Over 2000 is refused** when the config loads: "source `cam` has video_delay_ms 3000; it
+  must be 0–2000".
+- **It works on sources that run in a source host:** cameras, SRT and RTSP feeds, media files,
+  and window and screen captures. Browser, text and image sources ignore it. With source hosts
+  off (`CASTWRIGHT_SOURCE_HOSTS=0`, or on Windows) nothing's delayed, and the log says so.
+- **It costs CPU and memory.** Each held frame is a copy, so a delayed source keeps about the
+  delay's worth of frames around. Sources without a delay are unchanged.
+- It's OBS's Render Delay filter. `import-obs` doesn't bring that filter across yet.
+
+Needs engine 0.1.96 or later.
+
 To see it: `GET /stats` has an `audio` section with `latency_ms` (from a source's audio
 arriving to the encoder taking it, for the slowest strip), `strip_buffered_ms` and
 `program_buffered_ms` (what's waiting in the strips' channels and in Program's), and
