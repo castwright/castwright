@@ -625,12 +625,31 @@ fn a_bitrate_change_mid_stream_stays_decodable_for_every_destination() {
     eprintln!("first {:?}\nlate {:?}", m.0, m.1);
 
     for f in &files {
-        let errors = decode_errors(f);
+        // The file's own timestamps, checked directly: every stream's DTS moves forward.
+        let repeats = repeated_dts_packets(f);
+        assert!(
+            repeats.starts_with("no repeated DTS"),
+            "{} sent a timestamp twice:\n{repeats}",
+            f.display()
+        );
+        // And it decodes. ffmpeg's null output rounds the decoded frames onto a frame rate it
+        // guesses, and frames a slow runner spaced unevenly can round onto the same tick: it
+        // then logs "non monotonically increasing dts to muxer" for a file whose own DTS are
+        // all in order (#645: four of those, and "no repeated DTS in the file's 1673
+        // packets"). That's the checker's rounding, not the stream: the line above covers the
+        // timestamps, so only the other errors count here.
+        let errors: Vec<_> = decode_errors(f)
+            .lines()
+            .filter(|l| !l.contains("non monotonically increasing dts to muxer"))
+            .filter(|l| !l.trim_start().starts_with("Last message repeated"))
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from)
+            .collect();
         assert!(
             errors.is_empty(),
-            "{} doesn't decode cleanly:\n{errors}\n{}",
+            "{} doesn't decode cleanly:\n{}",
             f.display(),
-            repeated_dts_packets(f)
+            errors.join("\n")
         );
     }
     assert!(
