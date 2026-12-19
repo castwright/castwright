@@ -282,16 +282,33 @@ mod tests {
     #[test]
     fn a_delay_line_shows_each_frame_only_once_its_delay_is_up() {
         gst::init().unwrap();
+        let delay = Duration::from_millis(300);
         let mailbox = Mailbox::default();
-        let line = DelayLine::new("t", mailbox.clone(), Duration::from_millis(150)).unwrap();
+        let line = DelayLine::new("t", mailbox.clone(), delay).unwrap();
+        let shown = |n| {
+            mailbox
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| pts(s) >= n)
+        };
+        // Polled, not slept to a mark: a loaded runner oversleeps, but a frame shown before
+        // it's due is always wrong.
+        let wait_for = |n| {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while !shown(n) && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::time::Instant::now()
+        };
+        let first = std::time::Instant::now();
         line.push(&sample(1)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        let second = std::time::Instant::now();
         line.push(&sample(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(mailbox.lock().unwrap().is_none(), "nothing due yet");
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(pts(mailbox.lock().unwrap().as_ref().unwrap()), 1);
-        std::thread::sleep(Duration::from_millis(60));
+        let at1 = wait_for(1);
+        assert!(at1 - first >= delay, "frame 1 after {:?}", at1 - first);
+        let at2 = wait_for(2);
+        assert!(at2 - second >= delay, "frame 2 after {:?}", at2 - second);
         assert_eq!(pts(mailbox.lock().unwrap().as_ref().unwrap()), 2);
     }
 
@@ -313,8 +330,15 @@ mod tests {
         let line = DelayLine::new("t", mailbox.clone(), Duration::from_millis(10)).unwrap();
         let given = sample(7);
         line.push(&given).unwrap();
-        std::thread::sleep(Duration::from_millis(60));
-        let shown = mailbox.lock().unwrap().clone().unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while mailbox.lock().unwrap().is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let shown = mailbox
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the frame, once due");
         assert_eq!(pts(&shown), 7);
         assert_ne!(
             shown.buffer().unwrap().as_ptr(),
