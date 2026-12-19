@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.94](https://github.com/castwright/castwright/compare/v0.1.93...v0.1.94) (2026-12-19)
+
+
+### Features
+
+* **preflight:** warn when an encoder asks for more fps than the canvas runs at ([8ff0c35](https://github.com/castwright/castwright/commit/8ff0c352fdfd70c4f1a9057be8d949e25f7fbb64))
+* **preflight:** warn when an encoder asks for more fps than the canvas runs at ([49f3308](https://github.com/castwright/castwright/commit/49f33081bc49b2b8c4f02335181e846673719037))
+
 ## [0.1.93](https://github.com/castwright/castwright/compare/v0.1.92...v0.1.93) (2026-12-18)
 
 
