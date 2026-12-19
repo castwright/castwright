@@ -289,6 +289,46 @@ async fn requests_get_replies_and_changes_reach_every_client() {
     let s = next(&mut a, |v| v["event"] == "status").await;
     assert_eq!(s["data"]["units"]["program"]["state"], "live");
 
+    // A change it doesn't understand is refused, not answered as if it worked (#635).
+    let r = call(
+        &mut b,
+        20,
+        "audio.set",
+        json!({"source": "mic", "change": {"volume": 0.05}}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 400, "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("change"),
+        "names the field: {r}"
+    );
+    let r = call(
+        &mut b,
+        21,
+        "audio.set",
+        json!({"source": "mic", "volum": 0.5}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 400, "a misspelling too: {r}");
+    let r = call(&mut b, 22, "audio.set", json!({"mute": true})).await;
+    assert_eq!(r["error"]["code"], 400, "no source: {r}");
+    let r = call(
+        &mut b,
+        23,
+        "audio.duck",
+        json!({"source": "mic", "on": true}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 400, "{r}");
+    let r = call(
+        &mut b,
+        24,
+        "audio.monitor.mode",
+        json!({"source": "mic", "mode": "off", "extra": 1}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 400, "{r}");
+
     let r = call(&mut a, 3, "program.switch", json!({"scene": "nope"})).await;
     assert_eq!(r["error"]["code"], 404);
     assert_eq!(r["error"]["message"], "no scene `nope`");
