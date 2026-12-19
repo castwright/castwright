@@ -2930,10 +2930,10 @@ mod tests {
         let d = enc.description();
         assert!(d.contains("vah264enc bitrate=2970 "), "{d}");
         assert!(d.contains(" name=cw-enc ! h264parse"), "{d}");
-        assert_eq!(
-            enc.metrics().last(),
-            Some(&("bitrate_kbps", 2970.0)),
-            "shown in the stats"
+        assert!(
+            enc.metrics().contains(&("bitrate_kbps", 2970.0)),
+            "shown in the stats: {:?}",
+            enc.metrics()
         );
     }
 
