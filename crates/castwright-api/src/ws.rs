@@ -164,29 +164,30 @@ struct KeysParams {
 }
 
 #[derive(Deserialize)]
-struct StripParams {
-    source: String,
-    #[serde(flatten)]
-    change: StripChange,
-}
-
-#[derive(Deserialize)]
-struct MonitorModeParams {
-    source: String,
-    #[serde(flatten)]
-    change: crate::MonitorModeChange,
-}
-
-#[derive(Deserialize)]
-struct DuckParams {
-    source: String,
-    #[serde(flatten)]
-    change: crate::DuckChange,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct IdParams {
     pub(crate) id: String,
+}
+
+/// `{"source": …, <the change's fields>}`: the source, and the rest as a change that refuses
+/// fields it doesn't know. `#[serde(flatten)]` can't refuse them, so a nested or misspelled
+/// change used to be dropped without a word (#635).
+fn source_and<T: serde::de::DeserializeOwned>(
+    p: serde_json::Value,
+) -> Result<(String, T), ApiError> {
+    let bad = |e: String| ApiError::new(StatusCode::BAD_REQUEST, e);
+    let mut map = match p {
+        serde_json::Value::Object(m) => m,
+        serde_json::Value::Null => Default::default(),
+        _ => return Err(bad("params must be an object".into())),
+    };
+    let source = match map.remove("source") {
+        Some(serde_json::Value::String(s)) => s,
+        Some(_) => return Err(bad("source must be a string".into())),
+        None => return Err(bad("missing field `source`".into())),
+    };
+    let change =
+        serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| bad(e.to_string()))?;
+    Ok((source, change))
 }
 
 fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
@@ -264,17 +265,17 @@ impl AppState {
             "audio.devices" => self.get_audio_devices(),
             "audio.filters" => Ok(crate::audio_filter_kinds()),
             "audio.set" => {
-                let StripParams { source, change } = params(p)?;
+                let (source, change): (_, StripChange) = source_and(p)?;
                 self.set_strip(&source, change)
             }
             "audio.monitor.set" => self.set_monitor(params(p)?),
             "audio.program.set" => self.set_program_audio(params(p)?),
             "audio.monitor.mode" => {
-                let MonitorModeParams { source, change } = params(p)?;
+                let (source, change): (_, crate::MonitorModeChange) = source_and(p)?;
                 self.set_monitor_mode(&source, change)
             }
             "audio.duck" => {
-                let DuckParams { source, change } = params(p)?;
+                let (source, change): (_, crate::DuckChange) = source_and(p)?;
                 self.duck_strip(&source, change)
             }
             "themes.list" => Ok(self.themes()),

@@ -407,6 +407,7 @@ pub struct MonitorChange {
 
 /// `audio.monitor.mode` / `POST /audio/{source}/monitor`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MonitorModeChange {
     pub mode: castwright_core::audio::MonitorMode,
 }
@@ -458,7 +459,10 @@ pub struct StripInfo {
     pub trimmed_ms: Option<f64>,
 }
 
+/// A field it doesn't know is an error, not ignored: `{"change": {"volume": 0.05}}` used to
+/// answer as if it worked and change nothing (#635).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StripChange {
     pub volume: Option<f64>,
     pub mute: Option<bool>,
@@ -488,6 +492,7 @@ where
 
 /// `audio.duck` / `POST /audio/{source}/ducking`: on, off, or (absent) flip.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DuckChange {
     pub enabled: Option<bool>,
 }
