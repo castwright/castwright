@@ -361,8 +361,8 @@ between **This stream** and **All time**; the choice is remembered on this booth
 
 ### Credits
 
-Who the end-of-stream credits will list: gifters, subs and members, cheerers, Super Chats, tips
-and raiders, names only. The engine works it out from the stream's own events. After a stream
+Who the end-of-stream credits will list: Patreon patrons by tier, gifters, subs and members,
+cheerers, Super Chats, tips and raiders, names only. The engine works it out from the stream's own events. After a stream
 ends, the list stays that stream's until the next one starts, which leaves time for an outro.
 
 - **Roll credits** starts every credits overlay from the top.
