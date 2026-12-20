@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.98](https://github.com/castwright/castwright/compare/v0.1.97...v0.1.98) (2026-12-20)
+
+
+### Bug Fixes
+
+* **mevo:** log mDNS leave and return once, not per removal record ([f3f4be0](https://github.com/castwright/castwright/commit/f3f4be0cc40fa8f10dd262fa96e2b9d60824386a))
+* **mevo:** log mDNS leave and return once, not per removal record ([f4acd26](https://github.com/castwright/castwright/commit/f4acd26c1247f64ed9412f810e49a6bb2df67b42))
+
 ## [0.1.97](https://github.com/castwright/castwright/compare/v0.1.96...v0.1.97) (2026-12-20)
 
 
