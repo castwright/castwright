@@ -228,9 +228,11 @@ pub fn explain_missing(node: &str, inputs: &[String], usb: &[UsbDevice]) -> Opti
             .iter()
             .any(|d| d.vendor == "2ca3" && d.product.contains("Mic Rx"));
         return Some(if plugged {
-            "the DJI receiver is plugged in but has no audio input: it lost its transmitter. \
-             Once the TX is on, hold the receiver's button for 5 s"
-                .into()
+            format!(
+                "the DJI receiver is plugged in but has no audio input: {}. \
+                 Once the TX is on, hold the receiver's button for 5 s",
+                castwright_core::audio::LOST_TRANSMITTER
+            )
         } else {
             "the DJI receiver isn't plugged in".into()
         });

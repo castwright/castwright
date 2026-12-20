@@ -310,8 +310,8 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
-        | "audio.monitor" | "audio.program" | "status" | "stats" | "audio.meters"
-        | "source.controls" => Some(STATE_READ),
+        | "audio.alert" | "audio.monitor" | "audio.program" | "status" | "stats"
+        | "audio.meters" | "source.controls" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
