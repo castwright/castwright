@@ -311,7 +311,7 @@ left out when nothing reports a battery.
 Batteries come from UPower and BlueZ over the system D-Bus, read every 30 seconds, so for now
 that's Bluetooth mics on Linux (`bluez_input.…` nodes). `charging` is `null` when only BlueZ
 knows the device. The DJI receiver isn't covered: it doesn't report a battery anywhere the OS
-can see. Needs engine 0.1.98 or later.
+can see. Needs engine 0.1.99 or later.
 
 ## When a mic is lost
 
@@ -322,7 +322,7 @@ while the engine keeps trying.
 
 Going `lost` sends `audio.alert` with `"alert": "input-lost"`, and coming back sends
 `"input-back"`. Each change to `battery` or `input` also goes out as `audio.strip`. Needs
-engine 0.1.98 or later.
+engine 0.1.99 or later.
 
 `audio.alert` is a WebSocket event under the `state:read` scope. It's for the booth and the
 deck, not a stream event: it never shows on stream. Each one carries `source`, `name`,
