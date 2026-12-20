@@ -340,6 +340,43 @@ def prep_cw(src, dst, url, url2=None, overlays=None):
             raise Unsafe("; ".join(bad))
 
 
+# ---------------------------------------------------------------- pages
+
+def obs_pages(conf):
+    """The browser sources in the scene collection OBS opens from `conf` (global.ini's
+    SceneCollectionFile): (name, width, height) each."""
+    gini = open(os.path.join(conf, "global.ini")).read()
+    m = re.search(r"(?m)^SceneCollectionFile=(.+)$", gini)
+    if not m:
+        sys.exit(f"pages: no SceneCollectionFile in {conf}/global.ini")
+    d = json.load(open(os.path.join(conf, "basic", "scenes", m.group(1).strip() + ".json")))
+    return sorted((s.get("name", ""), s.get("settings", {}).get("width"), s.get("settings", {}).get("height"))
+                  for s in d.get("sources", []) if s.get("id") == "browser_source")
+
+
+def cw_pages(path):
+    """The browser sources in a Castwright config: (id, width, height) each."""
+    import tomllib
+    cfg = tomllib.load(open(path, "rb"))
+    return sorted((s.get("id", ""), s.get("width"), s.get("height"))
+                  for s in cfg.get("source", []) if s.get("kind") == "browser")
+
+
+def pages_lines(obs_conf, cw_conf):
+    """What each app's config renders in Chromium, for env.txt and the report. Every browser
+    page is its own renderer (15-55 MiB PSS on the bench), so two configs with different
+    pages aren't a like-for-like memory or CPU comparison: the 12-18 run had OBS at 9 pages
+    and Castwright at 11, after both live configs drifted."""
+    o, c = obs_pages(obs_conf), cw_pages(cw_conf)
+    def fmt(ps):
+        return ", ".join(n if w is None or h is None else f"{n} {w}x{h}" for n, w, h in ps)
+    lines = [f"pages: obs {len(o)}: {fmt(o)}", f"pages: castwright {len(c)}: {fmt(c)}"]
+    if len(o) != len(c):
+        lines.append(f"pages: WARNING: obs renders {len(o)} browser pages and castwright {len(c)}; "
+                     "memory and CPU aren't like-for-like")
+    return lines
+
+
 # ---------------------------------------------------------------- sample
 
 CLK = os.sysconf("SC_CLK_TCK")
@@ -1156,6 +1193,10 @@ def report(run):
     apps = [a for a in ("obs", "castwright") if a in rounds] + sorted(
         a for a in rounds if a not in ("obs", "castwright"))
     lines = [f"# OBS vs Castwright A/B: {os.path.basename(run.rstrip('/'))}", ""]
+    env = read(os.path.join(run, "env.txt"))
+    pages = [ln for ln in env.splitlines() if ln.startswith("pages: ")]
+    if pages:
+        lines += ["Browser pages in each config:", ""] + [f"- {ln[len('pages: '):]}" for ln in pages] + [""]
     if rounds:
         lines += ["Mean over rounds; each round's value in brackets.", "",
                   "| Metric | " + " | ".join(apps) + " |", "|---|" + "---|" * len(apps)]
@@ -1651,6 +1692,8 @@ def main():
     p.add_argument("--url2", help="a second loopback output (id ab2)")
     p.add_argument("--overlays", type=int, help="the test engine's API port: native alert + poll pages")
     p = sub.add_parser("check"); p.add_argument("--obs"); p.add_argument("--cw"); p.add_argument("--ports", required=True)
+    p = sub.add_parser("pages", help="read-only: each config's browser pages")
+    p.add_argument("obs_conf"); p.add_argument("cw_conf")
     p = sub.add_parser("schedule"); p.add_argument("duration", type=float)
     p.add_argument("--every", type=float, default=1800); p.add_argument("--plan", default="")
     p.add_argument("--block", type=float, default=30); p.add_argument("--observe", type=float, default=60)
@@ -1697,7 +1740,9 @@ def main():
 
 
 def run(a):
-    if a.cmd == "prep-obs":
+    if a.cmd == "pages":
+        print("\n".join(pages_lines(a.obs_conf, a.cw_conf)))
+    elif a.cmd == "prep-obs":
         mevo = mevo_from(a.mevo_from) if a.mevo_from else None
         prep_obs(a.src, a.dst, a.server, a.port, a.password, mevo, a.aitum_server, a.aitum_key)
     elif a.cmd == "prep-cw":
