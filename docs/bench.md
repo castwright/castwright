@@ -9,6 +9,9 @@ and `!temp` in chat on Twitch and YouTube — and runs a "Will it live?" predict
 Everything here goes through the on-air whitelist (`[data] on_air`). If a key can't go on a
 data-bound source, it can't go on the job card or into a chat reply either.
 
+Needs the engine release after 0.1.104. It's been tested in CI only — not yet on the bench or
+in real chat.
+
 ## The job on the bench
 
 The card is built from the `job.*` keys:

@@ -61,6 +61,7 @@ fn seed(p: &mut Points, wallets: &[(&Wallet, &str, u64)]) {
             name: Some(name.to_string()),
             login: None,
             balance: *b,
+            linked: None,
         })
         .collect();
     p.import(
@@ -516,4 +517,44 @@ fn the_rules_on_opening_and_betting() {
     assert_eq!(pts.balance(&host), 500);
     // Other chat isn't a bet.
     assert_eq!(bet(&mut preds, &mut pts, &a, "A", "bet yes 10"), "");
+}
+
+#[test]
+fn a_linked_viewer_bets_and_wins_from_one_wallet() {
+    let d = TempDir::new();
+    let mut pts = points(&d, true);
+    let (a, a_yt, b) = (tw("a"), yt("a"), tw("b"));
+    seed(
+        &mut pts,
+        &[(&a, "A", 1000), (&a_yt, "A", 0), (&b, "B", 1000)],
+    );
+    pts.link(&a, &a_yt, "test", T0).unwrap();
+    let mut preds = predictions(&d, &pts);
+    preds
+        .open(
+            &pts,
+            None,
+            Some(&job("42", Some(JobStatus::Diagnosing))),
+            T0,
+        )
+        .unwrap();
+    // From YouTube, the bet comes off the one (Twitch) wallet; from Twitch it's the same
+    // viewer, so it adds to that side.
+    assert_eq!(
+        bet(&mut preds, &mut pts, &a_yt, "A", "!bet yes 100"),
+        "@A 100 points on yes. Pot: 100."
+    );
+    assert_eq!(
+        bet(&mut preds, &mut pts, &a, "A", "!bet yes 50"),
+        "@A 150 points on yes. Pot: 150."
+    );
+    assert_eq!(pts.balance(&a), 850);
+    assert_eq!(pts.balance(&a_yt), 850);
+    assert_eq!(
+        bet(&mut preds, &mut pts, &b, "B", "!bet no 150"),
+        "@B 150 points on no. Pot: 300."
+    );
+    preds.resolve(&mut pts, Side::Yes, "test", T0 + 2).unwrap();
+    assert_eq!(pts.balance(&a), 1150, "the whole pot to the one wallet");
+    assert_eq!(pts.balance(&a_yt), 1150);
 }

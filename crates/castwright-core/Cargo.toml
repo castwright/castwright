@@ -16,6 +16,8 @@ memmap2 = "0.9.12"
 dirs = "6"
 serde.workspace = true
 serde_json.workspace = true
+# Link codes for viewer points (#684).
+getrandom = "0.3"
 thiserror.workspace = true
 toml.workspace = true
 # Saving edits into the file as it stands, comments and all.

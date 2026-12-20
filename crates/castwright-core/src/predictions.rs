@@ -703,7 +703,8 @@ impl Predictions {
         };
         let side = words.next().and_then(Side::parse);
         let amount = words.next();
-        let wallet = Wallet::new(m.platform, &m.user.id);
+        // A linked viewer bets from the one wallet, on either platform.
+        let wallet = points.home(&Wallet::new(m.platform, &m.user.id));
         let Some(side) = side else {
             // `!bet` alone: where it stands.
             return Ok((

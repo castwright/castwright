@@ -6,8 +6,11 @@
 //! [`Points::tick`] while live, and sends the chat replies it returns through the chat plugin.
 //!
 //! **A wallet is one viewer on one platform**: `(platform, user id)`, the platform's own id
-//! (a Twitch user id, a YouTube channel id), never a name. Linking a Twitch and a YouTube
-//! account to one wallet is a follow-up.
+//! (a Twitch user id, a YouTube channel id), never a name. A viewer can **link** their Twitch
+//! and YouTube accounts into one wallet: the YouTube side's balance moves to the Twitch side in
+//! one `link` change, and from then on everything aimed at either account (earning, `!give`,
+//! spends, balance lookups) lands on the Twitch one. The link itself lives in the ledger too,
+//! so it replays, exports and rolls back like any other change. See [`Points::link`].
 //!
 //! **Every change is a ledger entry**, kept in an append-only JSON-lines file and replayed on
 //! open, so a balance is always the sum of its entries. An entry says how much, why, who did it
@@ -97,6 +100,11 @@ pub enum Reason {
     Payout,
     /// A prediction's stake given back: cancelled, or nobody called it.
     Refund,
+    /// Two accounts became one wallet: one entry out of the YouTube side, one into the Twitch
+    /// side, each naming the other account in `link`.
+    Link,
+    /// A link ended: one entry per side, both moving nothing (the balance stays on Twitch).
+    Unlink,
 }
 
 /// One change to one wallet.
@@ -128,6 +136,9 @@ pub struct Entry {
     /// On a rollback: the entry it undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoes: Option<u64>,
+    /// On a `link` or `unlink` entry: the other account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Wallet>,
 }
 
 /// A viewer's last known name, for replies, `!give @name` and the leaderboard.
@@ -148,6 +159,29 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
     pub balance: u64,
+    /// The account this one is linked to, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Linked>,
+}
+
+/// The other side of a link, as a [`Row`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Linked {
+    pub platform: Platform,
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// One link, as [`Points::links`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkRow {
+    /// The Twitch side, where the balance is kept.
+    pub home: Row,
+    /// The YouTube side.
+    pub other: Row,
+    /// The `link` change's group id: roll it back to split the wallet again.
+    pub group: u64,
 }
 
 /// What [`Points::export`] writes and [`Points::import`] reads.
@@ -208,6 +242,10 @@ pub struct PointsConfig {
     pub cooldown_secs: u64,
     /// Whether `!give` works.
     pub give: bool,
+    /// Whether `!link` works. `!unlink` always does.
+    pub link: bool,
+    /// How long a `!link` code, and then its confirmation, stay good.
+    pub link_minutes: u64,
 }
 
 impl Default for PointsConfig {
@@ -226,6 +264,8 @@ impl Default for PointsConfig {
             raid_per_viewer: 1,
             cooldown_secs: 30,
             give: true,
+            link: true,
+            link_minutes: 5,
         }
     }
 }
@@ -258,6 +298,9 @@ impl PointsConfig {
         }
         if self.chat_window_minutes == 0 {
             return Err("`chat_window_minutes` must be at least 1".into());
+        }
+        if !(1..=60).contains(&self.link_minutes) {
+            return Err("`link_minutes` must be 1 to 60".into());
         }
         let amounts = [
             self.per_minute,
@@ -305,6 +348,9 @@ pub enum PointsError {
     AlreadyRolledBack(u64),
     #[error("entry {0} is a rollback; it can't be rolled back")]
     IsRollback(u64),
+    /// A link that can't be made or undone as asked: already linked, not linked, gone.
+    #[error("{0}")]
+    Link(String),
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -361,6 +407,8 @@ struct Book {
     by_name: HashMap<(Platform, String), Wallet>,
     keys: HashMap<String, u64>,
     undone: HashSet<u64>,
+    /// Both sides of every link: account → (the other account, the link's group id).
+    links: HashMap<Wallet, (Wallet, u64)>,
     next_id: u64,
 }
 
@@ -374,6 +422,36 @@ impl Book {
 
     fn balance(&self, w: &Wallet) -> u64 {
         self.balances.get(w).copied().unwrap_or(0)
+    }
+
+    /// The wallet an account's points live in: the Twitch side of a link, else itself.
+    fn home(&self, w: &Wallet) -> Wallet {
+        match self.links.get(w) {
+            Some((other, _)) if other.platform < w.platform => other.clone(),
+            _ => w.clone(),
+        }
+    }
+
+    /// The other side of `w`'s link, as a row shows it.
+    fn linked(&self, w: &Wallet) -> Option<Linked> {
+        let (o, _) = self.links.get(w)?;
+        Some(Linked {
+            platform: o.platform,
+            user_id: o.user_id.clone(),
+            name: self.names.get(o).map(|n| n.display.clone()),
+        })
+    }
+
+    fn row(&self, w: &Wallet) -> Row {
+        let n = self.names.get(w);
+        Row {
+            platform: w.platform,
+            user_id: w.user_id.clone(),
+            name: n.map(|n| n.display.clone()),
+            login: n.and_then(|n| n.login.clone()),
+            balance: self.balance(w),
+            linked: self.linked(w),
+        }
     }
 
     /// Applies an entry, setting its `balance`. The delta was checked when it was made; on
@@ -390,6 +468,26 @@ impl Book {
         }
         if let Some(u) = e.undoes {
             self.undone.insert(u);
+        }
+        match e.reason {
+            Reason::Link => {
+                if let Some(o) = &e.link {
+                    let group = e.group.unwrap_or(e.id);
+                    self.links.insert(e.wallet.clone(), (o.clone(), group));
+                }
+            }
+            Reason::Unlink => {
+                self.links.remove(&e.wallet);
+            }
+            // Rolling back a link ends it, a side per entry.
+            Reason::Rollback
+                if e.undoes
+                    .and_then(|u| self.entry(u))
+                    .is_some_and(|t| t.reason == Reason::Link) =>
+            {
+                self.links.remove(&e.wallet);
+            }
+            _ => {}
         }
         self.entries.push(e);
     }
@@ -433,6 +531,7 @@ impl Book {
                         note: None,
                         group: None,
                         undoes: None,
+                        link: None,
                     });
                 }
             }
@@ -454,19 +553,7 @@ impl Book {
                 .keys()
                 .filter(|w| !self.balances.contains_key(*w)),
         );
-        let mut rows: Vec<Row> = wallets
-            .into_iter()
-            .map(|w| {
-                let n = self.names.get(w);
-                Row {
-                    platform: w.platform,
-                    user_id: w.user_id.clone(),
-                    name: n.map(|n| n.display.clone()),
-                    login: n.and_then(|n| n.login.clone()),
-                    balance: self.balance(w),
-                }
-            })
-            .collect();
+        let mut rows: Vec<Row> = wallets.into_iter().map(|w| self.row(w)).collect();
         rows.sort_by(|a, b| {
             b.balance
                 .cmp(&a.balance)
@@ -484,6 +571,15 @@ struct Seen {
     broadcaster: bool,
 }
 
+/// A `!link` code waiting to be used: who asked for it, until when, and who claimed it from
+/// the other platform (then it waits for the asker's `!link confirm`).
+#[derive(Debug, Clone)]
+struct Pending {
+    from: Wallet,
+    expires_ms: u64,
+    claim: Option<Wallet>,
+}
+
 /// The points store: the ledger on disk and the balances worked out from it.
 pub struct Points {
     path: PathBuf,
@@ -493,6 +589,8 @@ pub struct Points {
     book: Book,
     seen: HashMap<Wallet, Seen>,
     commands: HashMap<Wallet, u64>,
+    /// `!link` codes in flight, by code. Memory only: a restart drops them.
+    codes: HashMap<String, Pending>,
     /// When the next minute of watch points is due, while live.
     next_minute_ms: Option<u64>,
     replay: Replay,
@@ -523,6 +621,7 @@ impl Points {
             book,
             seen: HashMap::new(),
             commands: HashMap::new(),
+            codes: HashMap::new(),
             next_minute_ms: None,
             replay,
         };
@@ -590,42 +689,85 @@ impl Points {
             note: None,
             group: None,
             undoes: None,
+            link: None,
         }
     }
 
+    /// An account's balance: its wallet's, which for a linked account is the shared one.
     pub fn balance(&self, w: &Wallet) -> u64 {
-        self.book.balance(w)
+        self.book.balance(&self.book.home(w))
+    }
+
+    /// The wallet an account's points live in: the Twitch side when it's linked, else itself.
+    pub fn home(&self, w: &Wallet) -> Wallet {
+        self.book.home(w)
+    }
+
+    /// The account `w` is linked to, if it is.
+    pub fn linked_to(&self, w: &Wallet) -> Option<&Wallet> {
+        self.book.links.get(w).map(|(o, _)| o)
     }
 
     pub fn name(&self, w: &Wallet) -> Option<&Name> {
         self.book.names.get(w)
     }
 
-    /// One wallet as a row.
+    /// One account as a row: its own ids and name, with the balance it can spend (the shared
+    /// one, when it's linked) and the account it's linked to.
     pub fn row(&self, w: &Wallet) -> Row {
-        let n = self.name(w);
-        Row {
-            platform: w.platform,
-            user_id: w.user_id.clone(),
-            name: n.map(|n| n.display.clone()),
-            login: n.and_then(|n| n.login.clone()),
-            balance: self.balance(w),
-        }
+        let mut r = self.book.row(w);
+        r.balance = self.balance(w);
+        r
     }
 
-    /// Every wallet, most points first.
+    /// Every account, most points first. A linked pair's balance is on its Twitch row; the
+    /// YouTube row shows 0 and names the Twitch account in `linked`.
     pub fn balances(&self) -> Vec<Row> {
         self.book.rows()
     }
 
-    /// The top `limit` wallets with points, on one platform or both.
+    /// The top `limit` wallets with points, on one platform or both. A linked pair is one row
+    /// (its Twitch side, with the YouTube side in `linked`), on either platform's board, under
+    /// the Twitch name or, when there isn't one, the YouTube name.
     pub fn leaderboard(&self, platform: Option<Platform>, limit: usize) -> Vec<Row> {
         self.book
             .rows()
             .into_iter()
-            .filter(|r| r.balance > 0 && platform.is_none_or(|p| p == r.platform))
+            .filter(|r| {
+                r.balance > 0
+                    && self.book.home(&Wallet::new(r.platform, &r.user_id))
+                        == Wallet::new(r.platform, &r.user_id)
+            })
+            .filter(|r| {
+                platform.is_none_or(|p| {
+                    p == r.platform || r.linked.as_ref().is_some_and(|l| l.platform == p)
+                })
+            })
+            .map(|mut r| {
+                if r.name.is_none() {
+                    r.name = r.linked.as_ref().and_then(|l| l.name.clone());
+                }
+                r
+            })
             .take(limit)
             .collect()
+    }
+
+    /// Every link, oldest first.
+    pub fn links(&self) -> Vec<LinkRow> {
+        let mut out: Vec<LinkRow> = self
+            .book
+            .links
+            .iter()
+            .filter(|(w, (o, _))| o.platform > w.platform)
+            .map(|(w, (o, g))| LinkRow {
+                home: self.book.row(w),
+                other: self.book.row(o),
+                group: *g,
+            })
+            .collect();
+        out.sort_by_key(|l| l.group);
+        out
     }
 
     /// Ledger entries, oldest first: one wallet's or all, after id `since`, the last `limit`.
@@ -681,11 +823,12 @@ impl Points {
         }
         self.next_minute_ms = Some(next);
         let window = self.config.chat_window_minutes * 60_000;
+        // A linked viewer chatting on both platforms is one wallet, paid once.
         let mut wallets: Vec<Wallet> = self
             .seen
             .iter()
             .filter(|(_, s)| !s.broadcaster && s.at_ms + window >= now_ms)
-            .map(|(w, _)| w.clone())
+            .map(|(w, _)| self.book.home(w))
             .collect();
         // Forget chatters long gone, so the map doesn't grow all stream.
         self.seen.retain(|_, s| s.at_ms + window >= now_ms);
@@ -694,6 +837,7 @@ impl Points {
             return Ok(0);
         }
         wallets.sort();
+        wallets.dedup();
         let n = wallets.len();
         self.commit(Line::Watch {
             first: self.book.next_id,
@@ -791,7 +935,8 @@ impl Points {
                 },
             )?;
         }
-        let mut entry = self.entry(&wallet, amount as i64, reason, "engine", now_ms);
+        let home = self.book.home(&wallet);
+        let mut entry = self.entry(&home, amount as i64, reason, "engine", now_ms);
         entry.key = Some(key);
         Ok(self.change(vec![entry])?.pop())
     }
@@ -799,11 +944,12 @@ impl Points {
     // ---- chat -------------------------------------------------------------------------
 
     /// A chat message: remembers who chatted (for watch points) and their name, and answers a
-    /// points command. Returns the reply to send, if any.
-    pub fn on_chat(&mut self, m: &ChatMessage, now_ms: u64) -> Result<Option<Reply>> {
+    /// points command. Returns the replies to send: usually one, on the platform the command
+    /// came from; a `!link` step also tells the other platform's side.
+    pub fn on_chat(&mut self, m: &ChatMessage, now_ms: u64) -> Result<Vec<Reply>> {
         // A system line (a raid notice, a mode change) isn't the viewer talking.
         if !self.config.enabled || m.kind == crate::chat::Kind::System {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let wallet = Wallet::new(m.platform, &m.user.id);
         let roles = &m.user.roles;
@@ -833,23 +979,192 @@ impl Points {
             .collect::<Vec<_>>()
             .join(" ");
         let Some(cmd) = Command::parse(&text) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        if !moderator {
+        // Confirming a link is the last step of one; the cooldown from `!link` mustn't eat it.
+        let confirming = matches!(&cmd, Command::Link(Some(a)) if is_confirm(a))
+            && self
+                .codes
+                .values()
+                .any(|p| p.from == wallet && p.claim.is_some() && p.expires_ms > now_ms);
+        if !moderator && !confirming {
             let cooldown = self.config.cooldown_secs * 1000;
             if let Some(last) = self.commands.get(&wallet)
                 && now_ms < last + cooldown
             {
-                return Ok(None);
+                return Ok(Vec::new());
             }
         }
         self.commands.insert(wallet.clone(), now_ms);
         let who = format!("@{}", m.user.display.trim_start_matches('@'));
+        if let Command::Link(arg) = cmd {
+            return self.link_command(arg, &wallet, &who, now_ms);
+        }
         let text = self.command(cmd, &wallet, &who, moderator, now_ms)?;
-        Ok(text.map(|text| Reply {
-            platform: m.platform,
+        Ok(text
+            .map(|text| Reply {
+                platform: m.platform,
+                text,
+            })
+            .into_iter()
+            .collect())
+    }
+
+    /// `@Name` for an account the engine knows a name for, else `fallback`.
+    fn shown(&self, w: &Wallet, fallback: &str) -> String {
+        self.name(w)
+            .map(|n| format!("@{}", n.display.trim_start_matches('@')))
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// `!link`, `!link <code>` and `!link confirm`.
+    fn link_command(
+        &mut self,
+        arg: Option<String>,
+        me: &Wallet,
+        who: &str,
+        now_ms: u64,
+    ) -> Result<Vec<Reply>> {
+        if !self.config.link {
+            return Ok(Vec::new());
+        }
+        let here = me.platform;
+        let there = other_platform(here);
+        let window = self.config.link_minutes * 60_000;
+        let mins = self.config.link_minutes;
+        let reply = |text: String| Reply {
+            platform: here,
             text,
-        }))
+        };
+        self.codes.retain(|_, p| p.expires_ms > now_ms);
+        if let Some(o) = self.linked_to(me).cloned()
+            && !arg.as_deref().is_some_and(is_confirm)
+        {
+            return Ok(vec![reply(format!(
+                "{who}: you're already linked to {} on {}. !unlink first.",
+                self.shown(&o, "an account"),
+                label(o.platform)
+            ))]);
+        }
+        match arg {
+            None => {
+                self.codes.retain(|_, p| &p.from != me);
+                let code = loop {
+                    let c = new_code();
+                    if !self.codes.contains_key(&c) {
+                        break c;
+                    }
+                };
+                self.codes.insert(
+                    code.clone(),
+                    Pending {
+                        from: me.clone(),
+                        expires_ms: now_ms + window,
+                        claim: None,
+                    },
+                );
+                Ok(vec![reply(format!(
+                    "{who}: to share one wallet with your {} account, type !link {code} in {} \
+                     chat within {mins} minutes.",
+                    label(there),
+                    label(there)
+                ))])
+            }
+            Some(a) if is_confirm(&a) => {
+                let found = self
+                    .codes
+                    .iter()
+                    .find(|(_, p)| &p.from == me && p.claim.is_some())
+                    .map(|(c, p)| (c.clone(), p.claim.clone().expect("checked")));
+                let Some((code, claim)) = found else {
+                    return Ok(vec![reply(format!(
+                        "{who}: there's no link to confirm. Type !link to start one."
+                    ))]);
+                };
+                self.codes.remove(&code);
+                let by = format!("chat:{}:{}", here.as_str(), me.user_id);
+                match self.link(me, &claim, &by, now_ms) {
+                    Ok(_) => {
+                        let unit = &self.config.name;
+                        let total = grouped(self.balance(me));
+                        Ok(vec![
+                            reply(format!(
+                                "{who}: linked with {} on {}. One wallet, {total} {unit}.",
+                                self.shown(&claim, "your account"),
+                                label(claim.platform)
+                            )),
+                            Reply {
+                                platform: claim.platform,
+                                text: format!(
+                                    "{}: linked with {who} on {}. One wallet, {total} {unit}.",
+                                    self.shown(&claim, "you"),
+                                    label(here)
+                                ),
+                            },
+                        ])
+                    }
+                    Err(PointsError::Link(why)) => Ok(vec![reply(format!("{who}: {why}"))]),
+                    Err(e) => Err(e),
+                }
+            }
+            Some(a) => {
+                let code = a.to_uppercase();
+                let again = format!("Type !link in {} chat for a new one.", label(there));
+                let Some(p) = self.codes.get(&code).cloned() else {
+                    return Ok(vec![reply(format!(
+                        "{who}: that code isn't one I know, or it ran out. {again}"
+                    ))]);
+                };
+                if p.from.platform == here {
+                    return Ok(vec![reply(format!(
+                        "{who}: type that code in {} chat, not here.",
+                        label(there)
+                    ))]);
+                }
+                match &p.claim {
+                    Some(c) if c == me => {
+                        return Ok(vec![reply(format!(
+                            "{who}: got it already. Now type !link confirm in {} chat.",
+                            label(there)
+                        ))]);
+                    }
+                    Some(_) => {
+                        return Ok(vec![reply(format!(
+                            "{who}: that code was used already. {again}"
+                        ))]);
+                    }
+                    None => {}
+                }
+                if let Some(o) = self.linked_to(&p.from).cloned() {
+                    self.codes.remove(&code);
+                    return Ok(vec![reply(format!(
+                        "{who}: that account is already linked to {} on {}.",
+                        self.shown(&o, "an account"),
+                        label(o.platform)
+                    ))]);
+                }
+                let pending = self.codes.get_mut(&code).expect("found above");
+                pending.claim = Some(me.clone());
+                pending.expires_ms = now_ms + window;
+                let asker = self.shown(&p.from, "you");
+                Ok(vec![
+                    reply(format!(
+                        "{who}: nearly there. Now type !link confirm in {} chat within {mins} \
+                         minutes.",
+                        label(there)
+                    )),
+                    Reply {
+                        platform: p.from.platform,
+                        text: format!(
+                            "{asker}: {} on {} wants to share your wallet. If that's you, type \
+                             !link confirm within {mins} minutes.",
+                            who,
+                            label(here)
+                        ),
+                    },
+                ])
+            }
+        }
     }
 
     fn command(
@@ -862,12 +1177,40 @@ impl Points {
     ) -> Result<Option<String>> {
         let unit = self.config.name.clone();
         let by = format!("chat:{}:{}", me.platform.as_str(), me.user_id);
-        let shown = |p: &Self, w: &Wallet, fallback: &str| {
-            p.name(w)
-                .map(|n| format!("@{}", n.display.trim_start_matches('@')))
-                .unwrap_or_else(|| fallback.to_owned())
-        };
+        let shown = |p: &Self, w: &Wallet, fallback: &str| -> String { p.shown(w, fallback) };
         Ok(Some(match cmd {
+            Command::Link(_) => return Ok(None),
+            Command::Unlink(None) => match self.linked_to(me).cloned() {
+                None => format!("{who}: you're not linked to another account."),
+                Some(o) => {
+                    let gone = shown(self, &o, "your other account");
+                    self.unlink(me, &by, now_ms)?;
+                    format!(
+                        "{who}: unlinked from {gone} on {}. The {unit} stay with the Twitch \
+                         account.",
+                        label(o.platform)
+                    )
+                }
+            },
+            Command::Unlink(Some(_)) if !moderator => return Ok(None),
+            Command::Unlink(Some(name)) => {
+                let Some(w) = self.find(me.platform, &name) else {
+                    return Ok(Some(format!("{who}: I don't know {} yet.", at(&name))));
+                };
+                let Some(o) = self.linked_to(&w).cloned() else {
+                    return Ok(Some(format!(
+                        "{who}: {} isn't linked to another account.",
+                        shown(self, &w, &name)
+                    )));
+                };
+                self.unlink(&w, &by, now_ms)?;
+                format!(
+                    "{who}: {} is unlinked from {} on {}.",
+                    shown(self, &w, &name),
+                    shown(self, &o, "their other account"),
+                    label(o.platform)
+                )
+            }
             Command::Points(None) => format!("{who} has {} {unit}.", grouped(self.balance(me))),
             Command::Points(Some(name)) => match self.find(me.platform, &name) {
                 Some(w) => format!(
@@ -887,7 +1230,7 @@ impl Points {
                 let Some(to) = self.find(me.platform, &name) else {
                     return Ok(Some(format!("{who}: I don't know {} yet.", at(&name))));
                 };
-                if &to == me {
+                if self.book.home(&to) == self.book.home(me) {
                     return Ok(Some(format!("{who}: you can't give {unit} to yourself.")));
                 }
                 match self.transfer(me, &to, n as u64, &by, now_ms) {
@@ -910,9 +1253,10 @@ impl Points {
                 let Some(n) = n.filter(|n| n.unsigned_abs() <= MAX_AMOUNT && *n != 0) else {
                     return Ok(Some(format!("{who}: !addpoints <name> <{unit}>")));
                 };
-                let Some(w) = self.find(me.platform, &name) else {
+                let Some(named) = self.find(me.platform, &name) else {
                     return Ok(Some(format!("{who}: I don't know {} yet.", at(&name))));
                 };
+                let w = self.book.home(&named);
                 let balance = self.balance(&w);
                 if n < 0 && n.unsigned_abs() > balance {
                     return Ok(Some(format!(
@@ -930,7 +1274,7 @@ impl Points {
                 let e = self.change(vec![e])?.remove(0);
                 format!(
                     "{} now has {} {unit}.",
-                    shown(self, &w, &name),
+                    shown(self, &named, &name),
                     grouped(e.balance)
                 )
             }
@@ -938,22 +1282,24 @@ impl Points {
                 let Some(n) = n.filter(|n| *n >= 0 && *n as u64 <= MAX_AMOUNT) else {
                     return Ok(Some(format!("{who}: !setpoints <name> <{unit}>")));
                 };
-                let Some(w) = self.find(me.platform, &name) else {
+                let Some(named) = self.find(me.platform, &name) else {
                     return Ok(Some(format!("{who}: I don't know {} yet.", at(&name))));
                 };
+                let w = self.book.home(&named);
                 let delta = n - self.balance(&w) as i64;
                 let e = self.entry(&w, delta, Reason::Set, &by, now_ms);
                 let e = self.change(vec![e])?.remove(0);
                 format!(
                     "{} now has {} {unit}.",
-                    shown(self, &w, &name),
+                    shown(self, &named, &name),
                     grouped(e.balance)
                 )
             }
         }))
     }
 
-    /// Moves `n` points from `from` to `to` in one line: both entries or neither.
+    /// Moves `n` points from `from` to `to` in one line: both entries or neither. Linked
+    /// accounts resolve to their shared wallet first.
     pub fn transfer(
         &mut self,
         from: &Wallet,
@@ -962,6 +1308,7 @@ impl Points {
         by: &str,
         now_ms: u64,
     ) -> Result<Vec<Entry>> {
+        let (from, to) = (&self.book.home(from), &self.book.home(to));
         if n == 0 || n > MAX_AMOUNT {
             return Err(invalid(format!("an amount must be 1 to {MAX_AMOUNT}")));
         }
@@ -1023,6 +1370,7 @@ impl Points {
                 duplicate: true,
             });
         }
+        let wallet = &self.book.home(wallet);
         let balance = self.balance(wallet);
         if balance < amount {
             return Err(PointsError::Insufficient { balance });
@@ -1071,6 +1419,7 @@ impl Points {
         if self.book.keys.contains_key(&key) {
             return Err(invalid(format!("`{key}` is in the ledger already")));
         }
+        let wallet = &self.book.home(wallet);
         let balance = self.balance(wallet);
         if balance < amount {
             return Err(PointsError::Insufficient { balance });
@@ -1103,7 +1452,8 @@ impl Points {
             .filter(|(_, a)| *a > 0)
             .zip(first..)
             .map(|((w, a), id)| {
-                let mut e = self.entry(w, (*a).min(MAX_AMOUNT) as i64, reason, by, now_ms);
+                let w = self.book.home(w);
+                let mut e = self.entry(&w, (*a).min(MAX_AMOUNT) as i64, reason, by, now_ms);
                 e.id = id;
                 e.note = Some(note.to_owned());
                 e.group = (n > 1).then_some(first);
@@ -1119,14 +1469,97 @@ impl Points {
         self.change(entries)
     }
 
+    // ---- linking ------------------------------------------------------------------------
+
+    /// Links two accounts on different platforms into one wallet, in one change: the YouTube
+    /// side's balance moves to the Twitch side (a `link` entry on each, naming the other), and
+    /// from then on both accounts resolve to the Twitch one. Refused when either is linked
+    /// already. Chat gets here through `!link`; the API can link directly.
+    pub fn link(&mut self, a: &Wallet, b: &Wallet, by: &str, now_ms: u64) -> Result<Vec<Entry>> {
+        if a.platform == b.platform {
+            return Err(invalid("a link joins a Twitch and a YouTube account"));
+        }
+        if a.user_id.is_empty() || b.user_id.is_empty() {
+            return Err(invalid("a link needs two user ids"));
+        }
+        for w in [a, b] {
+            if let Some(o) = self.linked_to(w) {
+                return Err(PointsError::Link(format!(
+                    "{} is already linked to {} on {}; unlink it first.",
+                    self.shown(w, &format!("{} account {}", label(w.platform), w.user_id)),
+                    self.shown(o, &o.user_id),
+                    label(o.platform)
+                )));
+            }
+        }
+        let (home, other) = if a.platform < b.platform {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let moved = self.book.balance(other);
+        if self.book.balance(home) + moved > MAX_AMOUNT {
+            return Err(invalid("together that's more than a wallet holds"));
+        }
+        let mut out = self.entry(other, -(moved as i64), Reason::Link, by, now_ms);
+        let mut into = self.entry(home, moved as i64, Reason::Link, by, now_ms);
+        into.id = out.id + 1;
+        out.group = Some(out.id);
+        into.group = Some(out.id);
+        out.link = Some(home.clone());
+        into.link = Some(other.clone());
+        self.change(vec![out, into])
+    }
+
+    /// Ends `w`'s link. Nothing moves: the wallet's balance stays with the Twitch account and
+    /// the YouTube one starts again from zero. To split it back the way it came in, roll back
+    /// the `link` change instead.
+    pub fn unlink(&mut self, w: &Wallet, by: &str, now_ms: u64) -> Result<Vec<Entry>> {
+        let Some(o) = self.linked_to(w).cloned() else {
+            return Err(PointsError::Link(format!(
+                "{} isn't linked to another account.",
+                self.shown(w, &w.user_id)
+            )));
+        };
+        let (home, other) = if w.platform < o.platform {
+            (w.clone(), o)
+        } else {
+            (o, w.clone())
+        };
+        let mut a = self.entry(&home, 0, Reason::Unlink, by, now_ms);
+        let mut b = self.entry(&other, 0, Reason::Unlink, by, now_ms);
+        b.id = a.id + 1;
+        a.group = Some(a.id);
+        b.group = Some(a.id);
+        a.link = Some(other.clone());
+        b.link = Some(home.clone());
+        self.change(vec![a, b])
+    }
+
     // ---- audit ------------------------------------------------------------------------
 
-    /// Undoes entry `id` (and the rest of its change, for a give) with new entries. Each entry
-    /// is rolled back at most once; a balance never goes below zero.
+    /// Undoes entry `id` (and the rest of its change, for a give or a link) with new entries.
+    /// Each entry is rolled back at most once; a balance never goes below zero. An entry on an
+    /// account that's linked now is taken from the shared wallet. Rolling back a link splits
+    /// the wallet as it came in and ends the link; it has to be the link that's in place.
     pub fn rollback(&mut self, id: u64, by: &str, now_ms: u64) -> Result<Vec<Entry>> {
         let target = self.book.entry(id).ok_or(PointsError::NoEntry(id))?;
         if target.reason == Reason::Rollback {
             return Err(PointsError::IsRollback(id));
+        }
+        if target.reason == Reason::Unlink {
+            return Err(invalid(format!(
+                "entry {id} is an unlink; link the accounts again instead"
+            )));
+        }
+        let is_link = target.reason == Reason::Link;
+        if is_link {
+            let current = self.book.links.get(&target.wallet).map(|(_, g)| *g);
+            if current != target.group && !self.book.undone.contains(&id) {
+                return Err(PointsError::Link(format!(
+                    "entry {id}'s link has ended already; only the link in place rolls back"
+                )));
+            }
         }
         let ids: Vec<u64> = match target.group {
             Some(g) => self
@@ -1141,22 +1574,27 @@ impl Points {
         if let Some(done) = ids.iter().find(|i| self.book.undone.contains(i)) {
             return Err(PointsError::AlreadyRolledBack(*done));
         }
+        if is_link {
+            return self.unmerge(&ids, by, now_ms);
+        }
         let mut out = Vec::new();
         let first = self.book.next_id;
         // Working balances, so two entries on one wallet clamp together.
         let mut balances: HashMap<Wallet, u64> = HashMap::new();
         for (next, i) in (first..).zip(&ids) {
             let e = self.book.entry(*i).expect("listed above");
+            // Out of the wallet those points live in now.
+            let wallet = self.book.home(&e.wallet);
             let bal = balances
-                .entry(e.wallet.clone())
-                .or_insert_with(|| self.book.balance(&e.wallet));
+                .entry(wallet.clone())
+                .or_insert_with(|| self.book.balance(&wallet));
             let after = (*bal as i128 - e.delta as i128).clamp(0, MAX_AMOUNT as i128) as u64;
             let delta = after as i64 - *bal as i64;
             *bal = after;
             out.push(Entry {
                 id: next,
                 at_ms: now_ms,
-                wallet: e.wallet.clone(),
+                wallet,
                 delta,
                 balance: 0,
                 reason: Reason::Rollback,
@@ -1165,9 +1603,40 @@ impl Points {
                 note: None,
                 group: (ids.len() > 1).then_some(self.book.next_id),
                 undoes: Some(*i),
+                link: None,
             });
         }
         self.change(out)
+    }
+
+    /// Rolls back a link change (`ids`, its two entries): the Twitch side gives back what came
+    /// in from YouTube, or what's left of it if some was spent, and the YouTube side gets
+    /// exactly that, so a rollback never makes points. Ends the link.
+    fn unmerge(&mut self, ids: &[u64], by: &str, now_ms: u64) -> Result<Vec<Entry>> {
+        let entries: Vec<Entry> = ids
+            .iter()
+            .filter_map(|i| self.book.entry(*i).cloned())
+            .collect();
+        let side = |home: bool| {
+            entries.iter().find(|e| {
+                e.link
+                    .as_ref()
+                    .is_some_and(|o| (o.platform > e.wallet.platform) == home)
+            })
+        };
+        let (Some(h), Some(o)) = (side(true), side(false)) else {
+            return Err(invalid("that link change isn't whole in the ledger"));
+        };
+        let taken = (h.delta.max(0) as u64).min(self.book.balance(&h.wallet));
+        let first = self.book.next_id;
+        let mut a = self.entry(&h.wallet, -(taken as i64), Reason::Rollback, by, now_ms);
+        let mut b = self.entry(&o.wallet, taken as i64, Reason::Rollback, by, now_ms);
+        b.id = first + 1;
+        a.group = Some(first);
+        b.group = Some(first);
+        a.undoes = Some(h.id);
+        b.undoes = Some(o.id);
+        self.change(vec![a, b])
     }
 
     /// Every balance and the whole ledger.
@@ -1217,6 +1686,10 @@ impl Points {
             let mut next = self.book.next_id;
             for r in &x.balances {
                 let w = Wallet::new(r.platform, &r.user_id);
+                // A linked account's points are on its Twitch side; its own row sets nothing.
+                if self.book.home(&w) != w {
+                    continue;
+                }
                 let delta = r.balance as i64 - self.balance(&w) as i64;
                 if delta == 0 {
                     continue;
@@ -1349,6 +1822,10 @@ enum Command {
     Add(String, Option<i64>),
     /// `!setpoints <name> <n>`, moderators only.
     Set(String, Option<i64>),
+    /// `!link` (a new code), `!link <code>` (from the other platform), `!link confirm`.
+    Link(Option<String>),
+    /// `!unlink`, or a moderator's `!unlink <name>`.
+    Unlink(Option<String>),
 }
 
 impl Command {
@@ -1363,9 +1840,46 @@ impl Command {
             "give" => two(Command::Give).or_else(|| Some(Command::Give(String::new(), None))),
             "addpoints" => two(Command::Add).or_else(|| Some(Command::Add(String::new(), None))),
             "setpoints" => two(Command::Set).or_else(|| Some(Command::Set(String::new(), None))),
+            "link" => Some(Command::Link(name.clone())),
+            "unlink" => Some(Command::Unlink(name.clone())),
             _ => None,
         }
     }
+}
+
+/// `!link confirm` (or `yes`).
+fn is_confirm(word: &str) -> bool {
+    word.eq_ignore_ascii_case("confirm") || word.eq_ignore_ascii_case("yes")
+}
+
+fn other_platform(p: Platform) -> Platform {
+    match p {
+        Platform::Twitch => Platform::Youtube,
+        Platform::Youtube => Platform::Twitch,
+    }
+}
+
+/// A platform's name the way chat writes it.
+fn label(p: Platform) -> &'static str {
+    match p {
+        Platform::Twitch => "Twitch",
+        Platform::Youtube => "YouTube",
+    }
+}
+
+/// The letters a link code uses: no 0/O, 1/I/L, so it reads back off a stream without doubt.
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+/// How long a link code is.
+pub const CODE_LEN: usize = 6;
+
+/// A fresh link code, from the OS's randomness: anyone in chat sees it, so it mustn't be
+/// guessable before it's shown.
+fn new_code() -> String {
+    let mut buf = [0u8; CODE_LEN];
+    getrandom::fill(&mut buf).expect("the OS has randomness");
+    buf.iter()
+        .map(|b| CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char)
+        .collect()
 }
 
 fn at(name: &str) -> String {

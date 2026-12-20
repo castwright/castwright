@@ -24,7 +24,17 @@
         "user_id": { "type": "string" },
         "name": { "description": "The last display name seen.", "type": "string" },
         "login": { "type": "string" },
-        "balance": { "type": "integer", "minimum": 0 }
+        "balance": { "description": "What this account can spend: for a linked account, the shared wallet's balance.", "type": "integer", "minimum": 0 },
+        "linked": {
+          "description": "The account this one is linked to, when it is (a Twitch and a YouTube account sharing one wallet).",
+          "type": "object",
+          "required": ["platform", "user_id"],
+          "properties": {
+            "platform": { "$ref": "#/$defs/platform" },
+            "user_id": { "type": "string" },
+            "name": { "type": "string" }
+          }
+        }
       }
     },
     "spend": {
@@ -58,13 +68,14 @@
         "reason": {
           "description": "An open list.",
           "type": "string",
-          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "rollback", "import", "bet", "payout", "refund"]
+          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "rollback", "import", "link", "unlink", "bet", "payout", "refund"]
         },
         "by": { "description": "engine, api, plugin:<id>, token:<id> or chat:<platform>:<user id>.", "type": "string" },
         "key": { "type": "string" },
         "note": { "type": "string" },
         "group": { "type": "integer" },
-        "undoes": { "type": "integer" }
+        "undoes": { "type": "integer" },
+        "link": { "description": "On a link or unlink entry: the other account.", "$ref": "#/$defs/wallet" }
       }
     },
     "spend-result": {
@@ -90,10 +101,11 @@
       "required": ["leaderboard"],
       "properties": {
         "leaderboard": {
-          "description": "Wallets with points, most first.",
+          "description": "Wallets with points, most first. A linked pair is one row, its Twitch side, with the YouTube side in `linked`; it counts on both platforms' boards.",
           "type": "array",
           "items": { "$ref": "#/$defs/row" }
-        }
+        },
+        "name": { "description": "What the streamer calls their points ([points] name).", "type": "string" }
       }
     }
   }

@@ -9,7 +9,8 @@
 //! points.balances {limit?}                  GET /points/balances?limit=
 //! ← {"balances": [<row>…]}                  points:read; most points first
 //! points.leaderboard {platform?, limit?}    GET /points/leaderboard?platform=&limit=
-//! ← {"leaderboard": [<row>…]}               events:read; wallets with points, top 10 by default
+//! ← {"leaderboard": [<row>…], "name"}       events:read; wallets with points, top 10 by default;
+//!                                           a linked pair is one row; `name` is the unit
 //! points.spend {platform, user_id, amount, note?, ref?}       POST /points/spend
 //! ← {"balance", "entry", "duplicate"?}      points:spend; 409 when short, `data: {balance}`
 //! points.ledger {platform?, user_id?, since?, limit?}         GET /points/ledger
@@ -20,11 +21,22 @@
 //! ← {"version": 1, "balances": [<row>…], "ledger": [<entry>…]}     admin
 //! points.import <export>                    POST /points/import
 //! ← {"mode": "replace" | "balances", "wallets", "entries", "backup"?}    admin
+//! points.links                              GET /points/links
+//! ← {"links": [{"home": <row>, "other": <row>, "group"}…]}             admin
+//! points.link {a: <wallet>, b: <wallet>}    POST /points/link
+//! ← {"entries": [<entry>…]}                 admin; 409 when either is linked already
+//! points.unlink <wallet>                    POST /points/unlink
+//! ← {"entries": [<entry>…]}                 admin; 409 when it isn't linked
 //!
-//! <row> = {"platform": "twitch" | "youtube", "user_id", "name"?, "login"?, "balance"}
-//! <entry> = {"id", "at_ms", "wallet": {"platform", "user_id"}, "delta", "balance", "reason",
-//!            "by", "key"?, "note"?, "group"?, "undoes"?}
+//! <wallet> = {"platform": "twitch" | "youtube", "user_id"}
+//! <row> = {"platform", "user_id", "name"?, "login"?, "balance",
+//!          "linked"?: {"platform", "user_id", "name"?}}
+//! <entry> = {"id", "at_ms", "wallet": <wallet>, "delta", "balance", "reason",
+//!            "by", "key"?, "note"?, "group"?, "undoes"?, "link"?: <wallet>}
 //! ```
+//!
+//! A linked account (#684) reads and spends the shared wallet: `points.get` and
+//! `points.spend` take either account's ids.
 //!
 //! A spend's `by` is `plugin:<id>` for a plugin's token, `token:<id>` for another token and
 //! `api` for the API token, and its `ref` is kept per `by`: a plugin retrying a spend after a
@@ -71,7 +83,7 @@ fn points_error(e: PointsError) -> ApiError {
         }
         PointsError::Invalid(_) => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
         PointsError::NoEntry(_) => ApiError::not_found(e.to_string()),
-        PointsError::AlreadyRolledBack(_) | PointsError::IsRollback(_) => {
+        PointsError::AlreadyRolledBack(_) | PointsError::IsRollback(_) | PointsError::Link(_) => {
             ApiError::new(StatusCode::CONFLICT, e.to_string())
         }
         PointsError::Io { .. } => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -132,6 +144,13 @@ pub(crate) struct RollbackParams {
     pub id: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LinkParams {
+    pub a: WalletParams,
+    pub b: WalletParams,
+}
+
 impl AppState {
     fn points(&self) -> Result<&SharedPoints, ApiError> {
         self.points
@@ -164,7 +183,39 @@ impl AppState {
     pub(crate) fn points_leaderboard(&self, p: LeaderboardParams) -> Reply {
         let points = self.points()?.lock().unwrap();
         let rows = points.leaderboard(p.platform, p.limit.unwrap_or(10).min(MAX_LIMIT));
-        Ok(json!({ "leaderboard": rows }))
+        Ok(json!({ "leaderboard": rows, "name": points.config().name }))
+    }
+
+    pub(crate) fn points_links(&self) -> Reply {
+        let links = self.points()?.lock().unwrap().links();
+        Ok(json!({ "links": links }))
+    }
+
+    pub(crate) fn points_link(&self, p: LinkParams, role: &Role) -> Reply {
+        let by = self.points_by(role);
+        let entries = self
+            .points()?
+            .lock()
+            .unwrap()
+            .link(
+                &Wallet::new(p.a.platform, p.a.user_id),
+                &Wallet::new(p.b.platform, p.b.user_id),
+                &by,
+                now_ms(),
+            )
+            .map_err(points_error)?;
+        Ok(json!({ "entries": entries }))
+    }
+
+    pub(crate) fn points_unlink(&self, p: WalletParams, role: &Role) -> Reply {
+        let by = self.points_by(role);
+        let entries = self
+            .points()?
+            .lock()
+            .unwrap()
+            .unlink(&Wallet::new(p.platform, p.user_id), &by, now_ms())
+            .map_err(points_error)?;
+        Ok(json!({ "entries": entries }))
     }
 
     pub(crate) fn points_spend(&self, p: SpendParams, role: &Role) -> Reply {
@@ -239,8 +290,11 @@ impl AppState {
         };
         let said = points.lock().unwrap().on_chat(m, now_ms());
         match said {
-            Ok(Some(r)) => self.points_say(r),
-            Ok(None) => {}
+            Ok(replies) => {
+                for r in replies {
+                    self.points_say(r);
+                }
+            }
             Err(e) => tracing::warn!("points: {e}"),
         }
     }
@@ -355,6 +409,30 @@ pub(crate) fn routes() -> axum::Router<AppState> {
                  ext: axum::http::Extensions,
                  Json(p): Json<RollbackParams>| async move {
                     s.points_rollback(p, &Role::of(&ext)).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/points/links",
+            get(|State(s): State<AppState>| async move { s.points_links().map(Json) }),
+        )
+        .route(
+            "/points/link",
+            post(
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(p): Json<LinkParams>| async move {
+                    s.points_link(p, &Role::of(&ext)).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/points/unlink",
+            post(
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(p): Json<WalletParams>| async move {
+                    s.points_unlink(p, &Role::of(&ext)).map(Json)
                 },
             ),
         )

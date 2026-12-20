@@ -102,6 +102,9 @@ pub const ADMIN: &[&str] = &[
     "predictions.close",
     "predictions.resolve",
     "predictions.cancel",
+    "points.links",
+    "points.link",
+    "points.unlink",
 ];
 
 pub fn method(name: &str) -> Option<&'static str> {
