@@ -80,6 +80,12 @@ pub struct Config {
     /// Per-strip audio settings ([`crate::audio`]): ducking.
     #[serde(default, skip_serializing_if = "crate::audio::AudioConfig::is_empty")]
     pub audio: crate::audio::AudioConfig,
+    /// Stream markers ([`crate::markers`], #687): `!clip` from chat and its cooldown.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::markers::MarkersConfig::is_empty"
+    )]
+    pub markers: crate::markers::MarkersConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -423,6 +429,7 @@ impl Config {
             switch: Vec::new(),
             buses: Vec::new(),
             audio: Default::default(),
+            markers: Default::default(),
             extra: toml::Table::new(),
         }
     }

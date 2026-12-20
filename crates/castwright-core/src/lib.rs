@@ -20,6 +20,7 @@ pub mod goals;
 pub mod import_obs;
 pub mod import_plan;
 pub mod keep_layout;
+pub mod markers;
 pub mod mixer_patch;
 pub mod model;
 pub mod paths;

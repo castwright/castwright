@@ -1101,6 +1101,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let events_platforms = platforms.clone();
     let counts_platforms = platforms.clone();
     let poll_platforms = platforms.clone();
+    let marker_platforms = platforms.clone();
+    // Stream markers (#687) live beside the stream events whose sessions they belong to, one
+    // file per stream in `markers/`. A store that can't open costs markers, not the stream.
+    let markers = stream_events_dir().filter(|_| events_on).and_then(|dir| {
+        match castwright_core::markers::Store::open(dir.join("markers")) {
+            Ok(store) => Some(Arc::new(std::sync::Mutex::new(store))),
+            Err(e) => {
+                warn!("markers are off: {e}");
+                None
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     // Plugins (#234): found and checked here, started by the plugin supervisor (#235) once
@@ -1163,6 +1175,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             stream_events,
             alerts: config.alerts.clone(),
             goals,
+            markers,
+            markers_config: config.markers.clone(),
             catalog,
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
@@ -1190,6 +1204,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(move || chat.lock().unwrap().as_ref().and_then(|r| r.live_chat_id())),
         )));
     }
+    // Stream markers (#687): Twitch's own beside ours.
+    api.set_marker_platforms(marker_platforms);
     let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
@@ -4109,6 +4125,11 @@ impl castwright_api::Live for LiveControl {
             .problems
             .extend(castwright_engine::preflight::twitch_events(
                 self.platforms.check_twitch_events(),
+            ));
+        report
+            .problems
+            .extend(castwright_engine::preflight::twitch_markers(
+                self.platforms.check_twitch_markers(),
             ));
         #[cfg(media)]
         {
