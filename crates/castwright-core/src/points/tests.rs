@@ -76,12 +76,16 @@ fn chat(platform: Platform, name: &str, text: &str, roles: &[&str]) -> ChatMessa
 fn say(p: &mut Points, name: &str, text: &str, now: u64) -> Option<String> {
     p.on_chat(&chat(Platform::Twitch, name, text, &[]), now)
         .unwrap()
+        .into_iter()
+        .next()
         .map(|r| r.text)
 }
 
 fn modsay(p: &mut Points, name: &str, text: &str, now: u64) -> Option<String> {
     p.on_chat(&chat(Platform::Twitch, name, text, &["moderator"]), now)
         .unwrap()
+        .into_iter()
+        .next()
         .map(|r| r.text)
 }
 
@@ -456,7 +460,7 @@ fn replies_go_to_the_platform_the_command_came_from_and_wallets_stay_apart() {
     let r = p
         .on_chat(&chat(Platform::Youtube, "Alice", "!points", &[]), T0)
         .unwrap()
-        .unwrap();
+        .remove(0);
     assert_eq!(r.platform, Platform::Youtube);
     assert_eq!(
         r.text, "@Alice has 0 points.",
@@ -576,7 +580,7 @@ fn only_mods_and_the_broadcaster_add_and_set() {
             T0,
         )
         .unwrap()
-        .unwrap();
+        .remove(0);
     assert_eq!(r.text, "@Alice now has 7 points.");
     assert_eq!(
         modsay(&mut p, "Mod", "!setpoints alice -1", T0).as_deref(),
@@ -981,4 +985,649 @@ fn leaderboard_and_ledger_queries() {
     assert_eq!(grouped(0), "0");
     assert_eq!(grouped(1_000), "1,000");
     assert_eq!(grouped(12_345_678), "12,345,678");
+}
+
+// ---- linking --------------------------------------------------------------------------
+
+/// Every reply to one chat line, as (platform, text).
+fn said(
+    p: &mut Points,
+    platform: Platform,
+    name: &str,
+    text: &str,
+    now: u64,
+) -> Vec<(Platform, String)> {
+    p.on_chat(&chat(platform, name, text, &[]), now)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.platform, r.text))
+        .collect()
+}
+
+/// The code out of a `!link` reply: the word after "!link ".
+fn code_in(reply: &str) -> String {
+    reply
+        .split("!link ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .expect("a code in the reply")
+        .to_owned()
+}
+
+/// Alice on Twitch with 100, AliceYT on YouTube with 40, linked through chat at T0.
+fn linked_alice(d: &TempDir) -> Points {
+    let mut p = open(d);
+    seed(&mut p, &tw("id-Alice"), "Alice", 100);
+    seed(&mut p, &yt("id-AliceYT"), "AliceYT", 40);
+    let r = said(&mut p, Platform::Twitch, "Alice", "!link", T0);
+    let code = code_in(&r[0].1);
+    said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        &format!("!link {code}"),
+        T0 + 10_000,
+    );
+    let r = said(
+        &mut p,
+        Platform::Twitch,
+        "Alice",
+        "!link confirm",
+        T0 + 20_000,
+    );
+    assert!(r[0].1.contains("linked with @AliceYT on YouTube"), "{r:?}");
+    p
+}
+
+#[test]
+fn a_link_takes_a_code_from_one_platform_and_a_confirm_back_on_the_first() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    seed(&mut p, &tw("id-Alice"), "Alice", 100);
+    seed(&mut p, &yt("id-AliceYT"), "AliceYT", 40);
+
+    let r = said(&mut p, Platform::Twitch, "Alice", "!link", T0);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0, Platform::Twitch);
+    assert!(
+        r[0].1.contains("in YouTube chat within 5 minutes"),
+        "{}",
+        r[0].1
+    );
+    let code = code_in(&r[0].1);
+    assert_eq!(code.len(), CODE_LEN);
+    assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)), "{code}");
+
+    // The claim, in lower case: answered on YouTube, and Twitch is asked to confirm.
+    let r = said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        &format!("!link {}", code.to_lowercase()),
+        T0 + 10_000,
+    );
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0].0, Platform::Youtube);
+    assert!(
+        r[0].1.contains("!link confirm in Twitch chat"),
+        "{}",
+        r[0].1
+    );
+    assert_eq!(r[1].0, Platform::Twitch);
+    assert!(
+        r[1].1
+            .starts_with("@Alice: @AliceYT on YouTube wants to share your wallet"),
+        "{}",
+        r[1].1
+    );
+    assert_eq!(
+        p.linked_to(&tw("id-Alice")),
+        None,
+        "nothing links before the confirm"
+    );
+
+    // The confirm lands inside Alice's command cooldown and still counts.
+    let r = said(
+        &mut p,
+        Platform::Twitch,
+        "Alice",
+        "!link confirm",
+        T0 + 20_000,
+    );
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(
+        r[0],
+        (
+            Platform::Twitch,
+            "@Alice: linked with @AliceYT on YouTube. One wallet, 140 points.".into()
+        )
+    );
+    assert_eq!(r[1].0, Platform::Youtube);
+    assert_eq!(p.linked_to(&tw("id-Alice")), Some(&yt("id-AliceYT")));
+    assert_eq!(p.linked_to(&yt("id-AliceYT")), Some(&tw("id-Alice")));
+}
+
+#[test]
+fn a_link_merges_balances_into_the_twitch_side_in_one_audited_change() {
+    let d = TempDir::new();
+    let p = linked_alice(&d);
+    assert_eq!(p.balance(&tw("id-Alice")), 140);
+    assert_eq!(
+        p.balance(&yt("id-AliceYT")),
+        140,
+        "either account sees the wallet"
+    );
+    assert_eq!(p.home(&yt("id-AliceYT")), tw("id-Alice"));
+    // Raw, the points sit on Twitch and the YouTube row is empty but says where they went.
+    let rows = p.balances();
+    let ytrow = rows.iter().find(|r| r.user_id == "id-AliceYT").unwrap();
+    assert_eq!(ytrow.balance, 0);
+    assert_eq!(ytrow.linked.as_ref().unwrap().user_id, "id-Alice");
+    // Two entries, one group, each naming the other side.
+    let link: Vec<Entry> = p
+        .ledger(None, None, 100)
+        .into_iter()
+        .filter(|e| e.reason == Reason::Link)
+        .collect();
+    assert_eq!(link.len(), 2);
+    assert_eq!(
+        (link[0].wallet.clone(), link[0].delta),
+        (yt("id-AliceYT"), -40)
+    );
+    assert_eq!(
+        (link[1].wallet.clone(), link[1].delta),
+        (tw("id-Alice"), 40)
+    );
+    assert_eq!(link[0].group, link[1].group);
+    assert_eq!(link[0].link, Some(tw("id-Alice")));
+    assert_eq!(link[1].link, Some(yt("id-AliceYT")));
+    assert_eq!(link[0].by, "chat:twitch:id-Alice");
+
+    // The link survives a restart: it's in the ledger, not memory.
+    drop(p);
+    let p = open(&d);
+    assert_eq!(p.linked_to(&yt("id-AliceYT")), Some(&tw("id-Alice")));
+    assert_eq!(p.balance(&yt("id-AliceYT")), 140);
+}
+
+#[test]
+fn earning_giving_and_spending_resolve_through_a_link() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    seed(&mut p, &yt("id-Bob"), "Bob", 0);
+    let now = T0 + 10 * MIN;
+
+    // A YouTube membership pays into the shared wallet.
+    p.on_event(
+        &event(EvPlatform::Youtube, Kind::Member, "m1", "AliceYT", None),
+        now,
+    )
+    .unwrap();
+    assert_eq!(p.balance(&tw("id-Alice")), 640);
+    assert_eq!(
+        p.balances()
+            .iter()
+            .find(|r| r.user_id == "id-AliceYT")
+            .unwrap()
+            .balance,
+        0
+    );
+
+    // `!points` on YouTube is the shared balance; `!give` from YouTube spends it.
+    assert_eq!(
+        said(&mut p, Platform::Youtube, "AliceYT", "!points", now),
+        vec![(Platform::Youtube, "@AliceYT has 640 points.".into())]
+    );
+    said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        "!give bob 40",
+        now + MIN,
+    );
+    assert_eq!(p.balance(&tw("id-Alice")), 600);
+    assert_eq!(p.balance(&yt("id-Bob")), 40);
+
+    // Giving to your own other account is giving to yourself.
+    seed(&mut p, &tw("id-Carol"), "Carol", 0);
+    let r = said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        "!give alice 5",
+        now + 2 * MIN,
+    );
+    assert!(
+        r[0].1.contains("I don't know @alice"),
+        "names are per platform: {r:?}"
+    );
+    let r = p.transfer(&yt("id-AliceYT"), &tw("id-Alice"), 5, "test", now);
+    assert!(matches!(r, Err(PointsError::Invalid(_))), "{r:?}");
+
+    // A plugin spending against the YouTube id takes from the shared wallet.
+    let s = p
+        .spend(
+            &yt("id-AliceYT"),
+            100,
+            "plugin:spritewright",
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    assert_eq!(s.balance, 500);
+    assert_eq!(s.entry.wallet, tw("id-Alice"));
+    assert!(matches!(
+        p.spend(
+            &yt("id-AliceYT"),
+            501,
+            "plugin:spritewright",
+            None,
+            None,
+            now
+        ),
+        Err(PointsError::Insufficient { balance: 500 })
+    ));
+
+    // A mod's `!addpoints` on YouTube lands on the shared wallet too.
+    p.on_chat(
+        &chat(
+            Platform::Youtube,
+            "Mod",
+            "!addpoints aliceyt 10",
+            &["moderator"],
+        ),
+        now,
+    )
+    .unwrap();
+    assert_eq!(p.balance(&tw("id-Alice")), 510);
+}
+
+#[test]
+fn a_linked_viewer_chatting_on_both_platforms_is_paid_one_minute_not_two() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    let start = T0 + 10 * MIN;
+    p.tick(start, true).unwrap();
+    said(&mut p, Platform::Twitch, "Alice", "hi", start + 1_000);
+    said(&mut p, Platform::Youtube, "AliceYT", "hi", start + 2_000);
+    assert_eq!(p.tick(start + MIN, true).unwrap(), 1);
+    assert_eq!(p.balance(&tw("id-Alice")), 150);
+}
+
+#[test]
+fn a_link_code_runs_out_and_so_does_its_confirm() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    let r = said(&mut p, Platform::Twitch, "Alice", "!link", T0);
+    let code = code_in(&r[0].1);
+    // Five minutes and a millisecond later, the code's gone.
+    let r = said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        &format!("!link {code}"),
+        T0 + 5 * MIN + 1,
+    );
+    assert!(r[0].1.contains("isn't one I know, or it ran out"), "{r:?}");
+    assert_eq!(r.len(), 1, "nothing goes to Twitch");
+
+    // A fresh code, claimed in time, but the confirm comes too late.
+    let r = said(&mut p, Platform::Twitch, "Alice", "!link", T0 + 6 * MIN);
+    let code = code_in(&r[0].1);
+    said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        &format!("!link {code}"),
+        T0 + 7 * MIN,
+    );
+    let r = said(
+        &mut p,
+        Platform::Twitch,
+        "Alice",
+        "!link confirm",
+        T0 + 12 * MIN + 1,
+    );
+    assert!(r[0].1.contains("no link to confirm"), "{r:?}");
+    assert_eq!(p.linked_to(&tw("id-Alice")), None);
+    assert!(
+        p.ledger(None, None, 100)
+            .iter()
+            .all(|e| e.reason != Reason::Link),
+        "nothing written"
+    );
+}
+
+#[test]
+fn a_wrong_code_a_same_platform_code_and_a_second_claim_are_refused() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    let r = said(&mut p, Platform::Twitch, "Alice", "!link", T0);
+    let code = code_in(&r[0].1);
+
+    // 0 and O aren't in the alphabet, so this is never a real code.
+    let r = said(
+        &mut p,
+        Platform::Youtube,
+        "Mallory",
+        "!link 0O0O0O",
+        T0 + 1_000,
+    );
+    assert!(r[0].1.contains("isn't one I know"), "{r:?}");
+
+    // The code typed back on Twitch, by anyone, does nothing.
+    let r = said(
+        &mut p,
+        Platform::Twitch,
+        "Bob",
+        &format!("!link {code}"),
+        T0 + 1_000,
+    );
+    assert!(r[0].1.contains("in YouTube chat, not here"), "{r:?}");
+
+    // First claim wins; a second account can't take it over.
+    said(
+        &mut p,
+        Platform::Youtube,
+        "AliceYT",
+        &format!("!link {code}"),
+        T0 + 2_000,
+    );
+    let r = said(
+        &mut p,
+        Platform::Youtube,
+        "Mallory",
+        &format!("!link {code}"),
+        T0 + 40_000,
+    );
+    assert!(r[0].1.contains("used already"), "{r:?}");
+    assert_eq!(r.len(), 1);
+
+    // Only the asker can confirm: Bob's confirm finds nothing of his.
+    let r = said(
+        &mut p,
+        Platform::Twitch,
+        "Bob",
+        "!link confirm",
+        T0 + 40_000,
+    );
+    assert!(r[0].1.contains("no link to confirm"), "{r:?}");
+    said(
+        &mut p,
+        Platform::Twitch,
+        "Alice",
+        "!link confirm",
+        T0 + 3_000,
+    );
+    assert_eq!(p.linked_to(&tw("id-Alice")), Some(&yt("id-AliceYT")));
+    assert_eq!(p.linked_to(&yt("id-Mallory")), None);
+}
+
+#[test]
+fn an_account_links_once_until_it_unlinks() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    let later = T0 + 10 * MIN;
+    // Either side asking again is told it's linked.
+    let r = said(&mut p, Platform::Twitch, "Alice", "!link", later);
+    assert!(
+        r[0].1.contains("already linked to @AliceYT on YouTube"),
+        "{r:?}"
+    );
+    let r = said(&mut p, Platform::Youtube, "AliceYT", "!link", later);
+    assert!(
+        r[0].1.contains("already linked to @Alice on Twitch"),
+        "{r:?}"
+    );
+    // A YouTube account claiming a code from a Twitch account that's linked: refused.
+    seed(&mut p, &yt("id-Carol"), "Carol", 5);
+    let r = p.link(&tw("id-Alice"), &yt("id-Carol"), "api", later);
+    assert!(matches!(r, Err(PointsError::Link(_))), "{r:?}");
+    let r = p.link(&tw("id-Bob"), &tw("id-Alice"), "api", later);
+    assert!(
+        matches!(r, Err(PointsError::Invalid(_))),
+        "same platform: {r:?}"
+    );
+    assert_eq!(
+        p.balance(&yt("id-Carol")),
+        5,
+        "a refused link moves nothing"
+    );
+
+    // `!unlink` from YouTube: the points stay on Twitch, YouTube starts over.
+    let r = said(&mut p, Platform::Youtube, "AliceYT", "!unlink", later + MIN);
+    assert!(r[0].1.contains("unlinked from @Alice on Twitch"), "{r:?}");
+    assert_eq!(p.balance(&tw("id-Alice")), 140);
+    assert_eq!(p.balance(&yt("id-AliceYT")), 0);
+    let un: Vec<Entry> = p
+        .ledger(None, None, 100)
+        .into_iter()
+        .filter(|e| e.reason == Reason::Unlink)
+        .collect();
+    assert_eq!(un.len(), 2);
+    assert!(un.iter().all(|e| e.delta == 0));
+    // A YouTube bonus now pays YouTube again.
+    p.on_event(
+        &event(EvPlatform::Youtube, Kind::Member, "m2", "AliceYT", None),
+        later + 2 * MIN,
+    )
+    .unwrap();
+    assert_eq!(p.balance(&yt("id-AliceYT")), 500);
+    assert_eq!(p.balance(&tw("id-Alice")), 140);
+
+    // Now the YouTube account can link with someone else.
+    p.link(&tw("id-Carol2"), &yt("id-AliceYT"), "api", later + 3 * MIN)
+        .unwrap();
+    assert_eq!(p.balance(&tw("id-Carol2")), 500);
+}
+
+#[test]
+fn only_mods_unlink_someone_else_and_link_can_be_turned_off() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    let later = T0 + 10 * MIN;
+    assert!(said(&mut p, Platform::Twitch, "Bob", "!unlink alice", later).is_empty());
+    assert!(p.linked_to(&tw("id-Alice")).is_some());
+    assert_eq!(
+        modsay(&mut p, "Mod", "!unlink alice", later).as_deref(),
+        Some("@Mod: @Alice is unlinked from @AliceYT on YouTube.")
+    );
+    assert!(p.linked_to(&tw("id-Alice")).is_none());
+    assert_eq!(
+        modsay(&mut p, "Mod", "!unlink alice", later + 1).as_deref(),
+        Some("@Mod: @Alice isn't linked to another account.")
+    );
+
+    let d2 = TempDir::new();
+    let mut off = Points::open(
+        d2.ledger(),
+        PointsConfig {
+            enabled: true,
+            link: false,
+            ..PointsConfig::default()
+        },
+        Rates::default(),
+    )
+    .unwrap();
+    assert!(said(&mut off, Platform::Twitch, "Alice", "!link", T0).is_empty());
+}
+
+#[test]
+fn rolling_back_a_link_splits_the_wallet_as_it_came_in_and_ends_it() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    let link_id = p
+        .ledger(None, None, 100)
+        .into_iter()
+        .find(|e| e.reason == Reason::Link)
+        .unwrap()
+        .id;
+    let r = p.rollback(link_id, "api", T0 + MIN).unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(p.balance(&tw("id-Alice")), 100);
+    assert_eq!(p.balance(&yt("id-AliceYT")), 40);
+    assert_eq!(p.linked_to(&tw("id-Alice")), None);
+    assert_eq!(p.linked_to(&yt("id-AliceYT")), None);
+    assert!(matches!(
+        p.rollback(link_id, "api", T0 + MIN),
+        Err(PointsError::AlreadyRolledBack(_))
+    ));
+    // And it stays split after a restart.
+    drop(p);
+    let p = open(&d);
+    assert_eq!(p.linked_to(&yt("id-AliceYT")), None);
+    assert_eq!(p.balance(&yt("id-AliceYT")), 40);
+}
+
+#[test]
+fn rolling_back_a_link_after_spending_never_makes_points() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    p.spend(&tw("id-Alice"), 120, "plugin:x", None, None, T0 + MIN)
+        .unwrap();
+    let link_id = p
+        .ledger(None, None, 100)
+        .into_iter()
+        .find(|e| e.reason == Reason::Link)
+        .unwrap()
+        .id;
+    let r = p.rollback(link_id, "api", T0 + 2 * MIN).unwrap();
+    // 20 left; YouTube brought 40, gets back the 20 there is.
+    assert_eq!(r[0].delta, -20);
+    assert_eq!(r[1].delta, 20);
+    assert_eq!(
+        p.balance(&tw("id-Alice")) + p.balance(&yt("id-AliceYT")),
+        20
+    );
+}
+
+#[test]
+fn an_ended_link_and_an_unlink_dont_roll_back_but_older_entries_follow_the_link() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    p.on_event(
+        &event(EvPlatform::Youtube, Kind::Member, "m1", "AliceYT", None),
+        T0,
+    )
+    .unwrap();
+    let bonus = p.ledger(None, None, 1)[0].id;
+    seed(&mut p, &tw("id-Alice"), "Alice", 100);
+    p.link(&tw("id-Alice"), &yt("id-AliceYT"), "api", T0)
+        .unwrap();
+    assert_eq!(p.balance(&tw("id-Alice")), 600);
+    // A YouTube bonus from before the link comes back out of the shared wallet.
+    let r = p.rollback(bonus, "api", T0 + MIN).unwrap();
+    assert_eq!(r[0].wallet, tw("id-Alice"));
+    assert_eq!(p.balance(&tw("id-Alice")), 100);
+
+    let link_id = p
+        .ledger(None, None, 100)
+        .into_iter()
+        .find(|e| e.reason == Reason::Link)
+        .unwrap()
+        .id;
+    let un = p.unlink(&tw("id-Alice"), "api", T0 + 2 * MIN).unwrap();
+    assert!(matches!(
+        p.rollback(un[0].id, "api", T0 + 3 * MIN),
+        Err(PointsError::Invalid(_))
+    ));
+    assert!(matches!(
+        p.rollback(link_id, "api", T0 + 3 * MIN),
+        Err(PointsError::Link(_))
+    ));
+    // Linking again makes a new link; the old link entry still can't roll back.
+    p.link(&tw("id-Alice"), &yt("id-AliceYT"), "api", T0 + 4 * MIN)
+        .unwrap();
+    assert!(matches!(
+        p.rollback(link_id, "api", T0 + 5 * MIN),
+        Err(PointsError::Link(_))
+    ));
+}
+
+#[test]
+fn links_export_and_import_with_the_ledger() {
+    let d = TempDir::new();
+    let p = linked_alice(&d);
+    let x = p.export();
+    assert_eq!(p.links().len(), 1);
+    let d2 = TempDir::new();
+    let mut q = open(&d2);
+    q.import(x, "api", T0).unwrap();
+    assert_eq!(q.linked_to(&yt("id-AliceYT")), Some(&tw("id-Alice")));
+    assert_eq!(q.balance(&yt("id-AliceYT")), 140);
+    let l = &q.links()[0];
+    assert_eq!(
+        (l.home.user_id.as_str(), l.other.user_id.as_str()),
+        ("id-Alice", "id-AliceYT")
+    );
+    assert_eq!(l.home.balance, 140);
+
+    // A balances-only import skips the YouTube side's row: its points are on Twitch.
+    let mut balances = q.export();
+    balances.ledger.clear();
+    for r in &mut balances.balances {
+        r.balance = 7;
+    }
+    q.import(balances, "api", T0 + 1).unwrap();
+    assert_eq!(q.balance(&tw("id-Alice")), 7);
+}
+
+// ---- leaderboard ----------------------------------------------------------------------
+
+#[test]
+fn the_leaderboard_orders_by_balance_then_platform_then_id_and_shows_a_link_once() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    seed(&mut p, &tw("b"), "Bee", 50);
+    seed(&mut p, &yt("a"), "Ay", 50);
+    seed(&mut p, &tw("a"), "Tay", 50);
+    seed(&mut p, &yt("big"), "Big", 300);
+    seed(&mut p, &tw("zero"), "Zero", 0);
+    // A linked pair: no Twitch name known, so it shows the YouTube one.
+    seed(&mut p, &yt("linked-yt"), "Both", 100);
+    p.link(&tw("linked-tw"), &yt("linked-yt"), "api", T0)
+        .unwrap();
+    seed(&mut p, &tw("linked-tw"), "", 20);
+
+    let board = p.leaderboard(None, 10);
+    let ids: Vec<(&str, u64)> = board
+        .iter()
+        .map(|r| (r.user_id.as_str(), r.balance))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("big", 300),
+            ("linked-tw", 120),
+            ("a", 50), // twitch before youtube on a tie
+            ("b", 50),
+            ("a", 50),
+        ]
+    );
+    assert_eq!(board[2].platform, Platform::Twitch);
+    assert_eq!(board[4].platform, Platform::Youtube);
+    assert_eq!(board[1].name.as_deref(), Some("Both"));
+    assert_eq!(board[1].linked.as_ref().unwrap().user_id, "linked-yt");
+    assert!(
+        board
+            .iter()
+            .all(|r| r.user_id != "linked-yt" && r.user_id != "zero"),
+        "the YouTube side and empty wallets stay off"
+    );
+
+    // Limit, and a per-platform board that counts a link as on both.
+    assert_eq!(p.leaderboard(None, 2).len(), 2);
+    let yt_board: Vec<String> = p
+        .leaderboard(Some(Platform::Youtube), 10)
+        .into_iter()
+        .map(|r| r.user_id)
+        .collect();
+    assert_eq!(yt_board, vec!["big", "linked-tw", "a"]);
+    let tw_board: Vec<String> = p
+        .leaderboard(Some(Platform::Twitch), 10)
+        .into_iter()
+        .map(|r| r.user_id)
+        .collect();
+    assert_eq!(tw_board, vec!["linked-tw", "a", "b"]);
 }

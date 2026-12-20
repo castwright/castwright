@@ -5,7 +5,8 @@ by hanging out and chatting, and by following, subbing, cheering, Super Chatting
 Plugins spend them (cosmetics, emote effects, predictions later on). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
-Points are **off** until you turn them on. Needs engine 0.1.100 or later.
+Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
+the points overlay need the release after 0.1.103.
 
 ## Config
 
@@ -24,10 +25,12 @@ raid = 200                 # to the raider
 raid_per_viewer = 1        # plus this per viewer they brought
 cooldown_secs = 30         # between one viewer's commands
 give = true                # whether !give works
+link = true                # whether !link works (!unlink always does)
+link_minutes = 5           # how long a link code, then its confirm, stays good
 ```
 
 Every key is optional; the values above are the defaults. Set a bonus to `0` to turn it off.
-`chat_window_minutes` is at least 1.
+`chat_window_minutes` is at least 1; `link_minutes` is 1 to 60.
 A Super Chat in another currency converts through `[goals.rates]`; one with no rate earns
 nothing rather than a guess.
 
@@ -41,8 +44,8 @@ nothing rather than a guess.
   (EventSub resending, a YouTube reconnect) pays once, across restarts too. Test events,
   refunds, anonymous gifts and the people who *received* a gifted sub earn nothing; the
   gifter gets the gift bonus.
-- **A wallet is one viewer on one platform**, keyed by the platform's user id. Someone on
-  both Twitch and YouTube has two wallets for now.
+- **A wallet is one viewer on one platform**, keyed by the platform's user id — until they
+  [link](#linking-twitch-and-youtube) their Twitch and YouTube accounts into one.
 
 ## Chat commands
 
@@ -56,26 +59,59 @@ on the platform the command came from.
 | `!give <name> <n>` | anyone | moves `n` of yours to them |
 | `!addpoints <name> <n>` | mods, broadcaster | adds `n` (negative takes away) |
 | `!setpoints <name> <n>` | mods, broadcaster | sets the balance to `n` |
+| `!link` | anyone | starts linking this account with your other platform's |
+| `!link <code>` / `!link confirm` | anyone | the other two steps (below) |
+| `!unlink` | anyone | ends your link |
+| `!unlink <name>` | mods, broadcaster | ends someone else's |
 
 `<name>` is a login or display name, `@` optional, of someone the engine has seen in chat or
 an event on that platform. Each viewer gets one command per `cooldown_secs`; a command inside
 the cooldown is ignored, not answered. Mods skip the cooldown.
 
+## Linking Twitch and YouTube
+
+Someone who watches on both platforms can put both accounts in one wallet. It's three steps,
+because the code shows up in public chat:
+
+1. On Twitch (or YouTube), type `!link`. The reply has a six-letter code.
+2. In the other platform's chat, type `!link <code>` within `link_minutes`.
+3. Back on the first platform, type `!link confirm`. The reply names the account that used
+   the code, so if someone else grabbed it first, don't confirm — just `!link` again.
+
+Then it's one wallet: whatever the YouTube account had moves onto the Twitch account, and from
+then on everything aimed at either account lands there — watch points (paid once a minute,
+not twice, when they chat on both), bonuses, `!points`, `!give` to or from either name,
+mods' `!addpoints` and `!setpoints`, and plugin spends. The leaderboard shows the pair once.
+
+- **One link per account.** A linked account asking again is told to `!unlink` first.
+- **`!unlink` keeps the points on Twitch.** The YouTube account starts again from zero. A mod
+  can `!unlink <name>` for someone.
+- **To split it back the way it came in, roll back the link** instead
+  (`POST /points/rollback` with either `link` entry's id). Twitch hands back what YouTube
+  brought, or what's left of it if some was spent — a rollback never makes points — and the
+  link ends. Only the link that's in place rolls back; an unlink doesn't.
+- Codes live in memory and run out: an engine restart drops any in flight, never a finished
+  link. Wrong codes go through the same per-viewer cooldown as every other command.
+- The booth can link and unlink by hand: `POST /points/link`, `POST /points/unlink`, and
+  `GET /points/links` lists them.
+
 ## The ledger
 
 Every change is an entry: the wallet, how much, the balance after, why (`watch`, `follow`,
 `sub`, `gift`, `cheer`, `super_chat`, `raid`, `give`, `add`, `set`, `spend`, `rollback`,
-`import`) and who did it. It lives in the engine's state folder,
+`import`, `link`, `unlink`) and who did it. It lives in the engine's state folder,
 `stream-events/points/ledger.jsonl`, one line per change, written before anything moves.
 
 - **Roll back** any entry with `POST /points/rollback {"id": n}`. A give rolls back both sides.
+  An entry on an account that's linked now comes out of the shared wallet.
   An entry rolls back once. A balance never goes below zero, so rolling back a bonus that was
   already spent takes back what's left, and the rollback entry says how much that was.
 - **Export** with `GET /points/export`: every balance and the whole ledger as JSON.
 - **Import** with `POST /points/import`. An export with its `ledger` replaces this one (the old
   file stays beside it as `ledger.before-import-<time>.jsonl`) and must add up to its balances.
   A file with `balances` only sets each wallet to its number, with an `import` entry per change
-  — handy for moving balances over from another bot.
+  — handy for moving balances over from another bot. A linked YouTube account's row sets
+  nothing; its points are on the Twitch row. Links come along with a whole ledger.
 
 ## The API
 
@@ -89,13 +125,25 @@ Every change is an entry: the wallet, how much, the balance after, why (`watch`,
 | `points.rollback` / `POST /points/rollback` | admin |
 | `points.export` / `GET /points/export` | admin |
 | `points.import` / `POST /points/import` | admin |
+| `points.links` / `GET /points/links` | admin |
+| `points.link` / `POST /points/link {a, b}` | admin |
+| `points.unlink` / `POST /points/unlink {platform, user_id}` | admin |
+
+`points.get` and `points.spend` take either account of a linked pair and use the shared
+wallet; a row carries `linked` with the other account.
 
 A plugin's spend is atomic and refuses a short balance with a 409; a `ref` makes a retry safe.
 The [plugin API](plugin-api.md#viewer-points) has the details.
 
+## The overlay
+
+`/overlays/points` is a points leaderboard in the gifter leaderboard's look: the top `limit`
+viewers (default 5), on both platforms or one (`platform=twitch|youtube`; a linked viewer
+counts on both), a linked pair as one row with both badges. The heading defaults to "Top" and
+your `name`. It asks the engine for the board every `every` seconds (default 5), since
+balances move all stream. Add it from the booth's overlay picker like the others.
+
 ## Not yet
 
-- Linking a Twitch and a YouTube account to one wallet.
-- A leaderboard overlay. The leaderboard call is there for it.
 - Plugins awarding points. They can read and spend, not add.
 - A live event when a balance changes. Poll `points.get` or the leaderboard for now.

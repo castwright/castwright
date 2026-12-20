@@ -127,6 +127,54 @@ pub const PAGES: &[Page] = &[
         html: include_str!("../ui/overlays/leaderboard.html"),
     },
     Page {
+        name: "points",
+        title: "Points leaderboard",
+        description: "The viewers with the most points (#684), Twitch and YouTube on one \
+                      board; someone who linked both accounts is one row. Needs [points] in \
+                      the config.",
+        options: &[
+            PageOption {
+                name: "limit",
+                kind: OptionKind::Int { min: 1, max: 20 },
+                default: "5",
+                label: "Rows",
+                help: "How many viewers to show.",
+            },
+            PageOption {
+                name: "platform",
+                kind: OptionKind::Choice {
+                    choices: &["both", "twitch", "youtube"],
+                },
+                default: "both",
+                label: "Platform",
+                help: "Both platforms, or one. A linked viewer counts on both.",
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "",
+                label: "Heading",
+                help: "The heading over the rows. Empty says \"Top\" and what [points] name \
+                       calls them.",
+            },
+            PageOption {
+                name: "badges",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Platform badges",
+                help: "A Twitch or YouTube badge on each row, both for a linked viewer.",
+            },
+            PageOption {
+                name: "every",
+                kind: OptionKind::Int { min: 2, max: 60 },
+                default: "5",
+                label: "Refresh",
+                help: "Seconds between looks at the balances.",
+            },
+        ],
+        html: include_str!("../ui/overlays/points.html"),
+    },
+    Page {
         name: "alerts",
         title: "Alert box",
         description: "Follows, subs, gifts, cheers, Super Chats, members and raids, one at a \
@@ -546,6 +594,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/overlays/assets/leaderboard.css"),
     ),
     (
+        "points.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/points.js"),
+    ),
+    (
         "alerts.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/overlays/assets/alerts.js"),
@@ -831,6 +884,27 @@ mod tests {
         assert!(p.check(&q(&[("period", "week")])).is_err());
         assert!(p.check(&q(&[("badges", "maybe")])).is_err());
         assert!(p.check(&q(&[("title", &"x".repeat(61))])).is_err());
+    }
+
+    #[test]
+    fn points_leaderboard_options_are_checked() {
+        let p = page("points").unwrap();
+        assert!(
+            p.check(&q(&[
+                ("platform", "youtube"),
+                ("limit", "20"),
+                ("every", "2")
+            ]))
+            .is_ok()
+        );
+        assert!(p.check(&q(&[("platform", "kick")])).is_err());
+        assert!(p.check(&q(&[("every", "1")])).is_err());
+        assert!(p.check(&q(&[("limit", "21")])).is_err());
+        let js = ASSETS.iter().find(|(n, _, _)| *n == "points.js").unwrap().2;
+        for o in p.options {
+            assert!(js.contains(&format!("option(\"{}\"", o.name)), "{}", o.name);
+        }
+        assert!(js.contains("\"points.leaderboard\""));
     }
 
     #[test]

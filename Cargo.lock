@@ -567,6 +567,7 @@ dependencies = [
  "boon",
  "dirs",
  "flate2",
+ "getrandom 0.3.4",
  "memmap2",
  "pretty_assertions",
  "proptest",
