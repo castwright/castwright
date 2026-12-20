@@ -65,6 +65,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["streamelements-login", method] => return streamelements_login(Some(method)),
         ["streamlabs-login"] => return streamlabs_login(),
         ["relay-login"] => return relay_login(),
+        ["patreon-login"] => return patreon_login(),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
         ["auto-switch", "status"] => return auto_switch_cli("status", None),
@@ -81,7 +82,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | patreon-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -645,6 +646,49 @@ fn relay_login() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `castwright-engine patreon-login`: store a Patreon creator token (#689) as
+/// `<service>/patreon` in the keyring, for the credits' patron roster. Asks for the access
+/// token, then optionally the refresh token, client id and client secret (all from the client
+/// page at patreon.com/portal/registration/register-clients), each with echo off; from a pipe,
+/// one per line. Never prints any of them.
+fn patreon_login() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let tty = std::io::stdin().is_terminal();
+    let mut lines = std::io::stdin().lock().lines();
+    let mut ask = |prompt: &str| -> std::io::Result<String> {
+        if tty {
+            eprintln!("{prompt}");
+            rpassword_line()
+        } else {
+            Ok(lines.next().transpose()?.unwrap_or_default())
+        }
+    };
+    let access = ask("Paste the Creator's Access Token and press Enter (it won't be shown):")?;
+    let refresh = ask(
+        "To refresh it when it expires, paste the Creator's Refresh Token (or just press Enter to skip):",
+    )?;
+    let (id, secret) = if refresh.trim().is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            ask("Paste the Client ID:")?,
+            ask("Paste the Client Secret (it won't be shown):")?,
+        )
+    };
+    let c = castwright_engine::patreon::Credentials::new(&access, &refresh, &id, &secret)?;
+    castwright_engine::patreon::store(&c)?;
+    eprintln!(
+        "stored as {}{} — a running engine picks it up within a minute",
+        castwright_engine::secrets::sign_in_ref(castwright_engine::patreon::KEYRING_ACCOUNT),
+        if c.refreshable() {
+            " (refreshable)"
+        } else {
+            ""
+        },
+    );
+    Ok(())
+}
+
 /// Read one line from the terminal with echo off (Unix and Windows consoles).
 fn rpassword_line() -> std::io::Result<String> {
     rpassword::read_password()
@@ -722,6 +766,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = DATA.set(data.clone());
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
+    // Mic batteries and lost inputs on the strips (#611).
+    #[cfg(media)]
+    let mics = Arc::new(castwright_engine::mic_watch::MicWatch::default());
     #[allow(unused_mut)] // only the Linux build has a program compositor and mixer yet
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
     #[allow(unused_mut)] // set with the program compositor, on Linux
@@ -759,9 +806,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     doc: doc.clone(),
                     current: current.clone(),
                 }),
+                mics.clone(),
             );
             sup.add("mixer", unit, now);
             sync_bus_outputs(&mut sup, &Config::new(), &config, now);
+            sync_guest_output(&mut sup, &Config::new(), &config, now);
             set_monitor_output(
                 &mut sup,
                 &monitor_device,
@@ -859,6 +908,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(media)]
     let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
     #[cfg(media)]
+    let battery_config = current.clone();
+    #[cfg(all(media, target_os = "linux"))]
+    let app_config = current.clone();
+    #[cfg(media)]
     let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
         doc,
         current,
@@ -894,6 +947,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::default();
     // The castwright-relay client (#243: Ko-fi), once started.
     let relay: Arc<std::sync::OnceLock<castwright_engine::relay::RelayClient>> = Arc::default();
+    // The Patreon roster reader (#689), once started (with the stream events store).
+    let patreon: Arc<std::sync::OnceLock<castwright_engine::patreon::PatreonRoster>> =
+        Arc::default();
     // The Twitch counts reader (#218): viewers, subs and followers into the data channel.
     let twitch_counts = castwright_engine::twitch_counts::TwitchCounts::new();
     {
@@ -903,8 +959,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let streamelements = streamelements.clone();
         let streamlabs = streamlabs.clone();
         let relay = relay.clone();
+        let patreon = patreon.clone();
         let twitch_counts = twitch_counts.clone();
         let accounts = accounts.clone();
+        #[cfg(media)]
+        let (mics, events_api) = (mics.clone(), events_api.clone());
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -927,6 +986,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 #[cfg(not(media))]
                 drop(transitions);
+                // A mic lost or back (#611), once the API is there to say so.
+                #[cfg(media)]
+                if let Some(api) = events_api.get() {
+                    let config = fallback_config.read().unwrap().clone();
+                    let found = castwright_engine::mic_watch::mic_sources(&config);
+                    let apps = castwright_engine::mic_watch::app_sources(&config);
+                    castwright_engine::mic_watch::announce(
+                        api,
+                        mics.see_units(&found, &apps, &units),
+                    );
+                }
                 // Sources that aren't live: the compositor shows their fallbacks.
                 #[cfg(media)]
                 if let Some(control) = &fallback_control {
@@ -993,6 +1063,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         castwright_engine::relay::off_json("stream events are off on this engine")
                     }
                 };
+                // Every Patreon patron for the credits (#689).
+                report["platforms"]["patreon"] = match patreon.get() {
+                    Some(reader) => reader.status_json(),
+                    None if platforms.off() => castwright_engine::patreon::off_json(
+                        castwright_engine::secrets::PLATFORMS_OFF,
+                    ),
+                    None => {
+                        castwright_engine::patreon::off_json("stream events are off on this engine")
+                    }
+                };
                 *status.lock().unwrap() = report;
             }
         });
@@ -1040,9 +1120,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Arc::new(std::sync::Mutex::new(goals))
     });
+    // Viewer points (#684) keep their ledger beside the stream events that pay them. The
+    // store opens whether `[points]` is on or not, so balances can be exported or imported
+    // before it's turned on; off, nothing earns and no command answers.
+    let points = stream_events_dir().filter(|_| events_on).and_then(|dir| {
+        let (cfg, problems) = castwright_core::points::PointsConfig::from_config(&config.extra);
+        for p in problems {
+            warn!("points: {p}");
+        }
+        // `[goals.rates]` turn other currencies' Super Chats into dollars; goals warn about it.
+        let (rates, _) = castwright_core::goals::Rates::from_config(&config.extra);
+        let path = castwright_core::points::ledger_path(&dir);
+        match castwright_core::points::Points::open(&path, cfg, rates) {
+            Ok(p) => {
+                let r = p.replay();
+                info!(ledger = %path.display(), on = p.enabled(), entries = r.entries, wallets = r.wallets, skipped_lines = r.skipped_lines, "points");
+                Some(Arc::new(std::sync::Mutex::new(p)))
+            }
+            Err(e) => {
+                warn!("points are off: {e}");
+                None
+            }
+        }
+    });
+    let points_on = points.as_ref().is_some_and(|p| p.lock().unwrap().enabled());
     let events_platforms = platforms.clone();
     let counts_platforms = platforms.clone();
     let poll_platforms = platforms.clone();
+    let marker_platforms = platforms.clone();
+    // Stream markers (#687) live beside the stream events whose sessions they belong to, one
+    // file per stream in `markers/`. A store that can't open costs markers, not the stream.
+    let markers = stream_events_dir().filter(|_| events_on).and_then(|dir| {
+        match castwright_core::markers::Store::open(dir.join("markers")) {
+            Ok(store) => Some(Arc::new(std::sync::Mutex::new(store))),
+            Err(e) => {
+                warn!("markers are off: {e}");
+                None
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     // Plugins (#234): found and checked here, started by the plugin supervisor (#235) once
@@ -1105,11 +1221,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             stream_events,
             alerts: config.alerts.clone(),
             goals,
+            markers,
+            markers_config: config.markers.clone(),
             catalog,
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
             obs_dirs: None,
             plugins: Some(plugins.clone()),
+            points,
         },
     )
     .with_tokens_file(tokens_path())
@@ -1123,6 +1242,59 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("plugins: {p}");
     }
     let _ = events_api.set(api.clone());
+    // Watch points: a minute's pay is due once a minute while live; checking every few
+    // seconds keeps it close to the minute.
+    if points_on {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                every.tick().await;
+                api.points_tick();
+            }
+        });
+    }
+    // Mic batteries (#611): read every 30 s, onto the strips, with an alert to swap one.
+    #[cfg(media)]
+    {
+        let (api, mics) = (api.clone(), mics.clone());
+        tokio::spawn(async move {
+            let provider = castwright_engine::mic_watch::system_provider();
+            let mut every = tokio::time::interval(castwright_engine::mic_watch::EVERY);
+            loop {
+                every.tick().await;
+                let config = battery_config.read().unwrap().clone();
+                let found = castwright_engine::mic_watch::mic_sources(&config);
+                let notices = mics.read_batteries(provider.as_ref(), &found).await;
+                castwright_engine::mic_watch::announce(&api, notices);
+            }
+        });
+    }
+    // App strips (#481): their apps' streams linked to them as they come, and whether each
+    // app plays, from PipeWire every second.
+    #[cfg(all(media, target_os = "linux"))]
+    {
+        let (api, mics, config) = (api.clone(), mics.clone(), app_config);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(castwright_media::app_audio::EVERY);
+            let failed = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+            loop {
+                every.tick().await;
+                let found = {
+                    let config = config.read().unwrap();
+                    castwright_engine::mic_watch::app_sources(&config)
+                };
+                if found.is_empty() {
+                    continue;
+                }
+                let failed = failed.clone();
+                let read = tokio::task::spawn_blocking(move || app_audio_links(&found, &failed));
+                if let Ok(Some(playing)) = read.await {
+                    castwright_engine::mic_watch::announce(&api, mics.see_apps(&playing));
+                }
+            }
+        });
+    }
     // Polls (#443): opened and closed on Twitch and YouTube from here; their counts come
     // back through EventSub, the YouTube live chat reader and the relayed chat.
     {
@@ -1132,6 +1304,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(move || chat.lock().unwrap().as_ref().and_then(|r| r.live_chat_id())),
         )));
     }
+    // Stream markers (#687): Twitch's own beside ours.
+    api.set_marker_platforms(marker_platforms);
     let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
@@ -1235,6 +1409,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
         );
         let _ = relay.set(client);
+    }
+    // Every active Patreon patron, by tier, for the credits (#689).
+    if events_on && !sign_ins.platforms_off {
+        let (cfg, problems) = castwright_engine::patreon::Config::from_extra(&config.extra);
+        for p in problems {
+            warn!("patreon: {p}");
+        }
+        let credits = api.clone();
+        let reader = castwright_engine::patreon::PatreonRoster::new();
+        reader.spawn(
+            cfg,
+            Arc::new(castwright_engine::patreon::stored),
+            Arc::new(castwright_engine::patreon::store),
+            Arc::new(move |roster| credits.set_patrons(Some(roster))),
+        );
+        let _ = patreon.set(reader);
     }
     // Counts don't need the events store; with EventSub they also follow its events.
     if !sign_ins.platforms_off {
@@ -1373,6 +1563,37 @@ impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
     }
 }
 
+/// One read of PipeWire for the app strips (#481): link each app's new streams to its
+/// strip, and say whether each app plays, `(source id, playing)`. `None` when PipeWire can't be
+/// read. A link that fails is logged once, not every second.
+#[cfg(all(media, target_os = "linux"))]
+fn app_audio_links(
+    apps: &[castwright_engine::mic_watch::AppSource],
+    failed: &Mutex<std::collections::BTreeSet<(u64, u64)>>,
+) -> Option<Vec<(String, bool)>> {
+    use castwright_media::app_audio;
+    let dump = castwright_media::audio_devices::pw_dump()?;
+    let wanted: Vec<(String, String)> =
+        apps.iter().map(|a| (a.id.clone(), a.app.clone())).collect();
+    let plan = app_audio::plan(&dump, &wanted);
+    for (s, a) in plan.iter().zip(apps) {
+        for &(out, input) in &s.links {
+            match app_audio::link(out, input) {
+                Ok(()) => {
+                    failed.lock().unwrap().remove(&(out, input));
+                    info!(source = %s.source, app = %a.app, out, input, "app audio linked");
+                }
+                Err(e) => {
+                    if failed.lock().unwrap().insert((out, input)) {
+                        warn!(source = %s.source, app = %a.app, "app audio not linked: {e}");
+                    }
+                }
+            }
+        }
+    }
+    Some(plan.into_iter().map(|s| (s.source, s.playing)).collect())
+}
+
 /// Supervise a source. An audio input backs off further when it keeps failing the same way
 /// — a mic receiver with its transmitter off (castwright#500); cameras keep the quick retries.
 fn add_source(
@@ -1433,6 +1654,12 @@ fn source_unit(
                 "can't find the engine binary to start a source host ({e}); running it in the engine"
             ),
         }
+    }
+    if source.video_delay_ms > 0 {
+        warn!(
+            source = source.id.as_str(),
+            "video_delay_ms works only in a source host; this source runs in the engine, undelayed"
+        );
     }
     castwright_media::source_unit_in(source, &ctx).map(|u| {
         castwright_engine::stuck_camera::explained(
@@ -2243,7 +2470,18 @@ impl Editor {
         };
         let running: Vec<_> = self.mix.status().into_iter().map(|s| s.strip).collect();
         let strips_changed = strip_ids(&strips) != strip_ids(&running);
-        let bus_ids = |c: &Config| c.buses.iter().map(|b| b.id.clone()).collect::<Vec<_>>();
+        let bus_ids = |c: &Config| {
+            let guest = c
+                .audio
+                .guest
+                .is_some()
+                .then(|| castwright_core::model::Id::new(castwright_media::guest::GUEST_BUS));
+            c.buses
+                .iter()
+                .map(|b| b.id.clone())
+                .chain(guest)
+                .collect::<Vec<_>>()
+        };
         let buses_changed = bus_ids(&old) != bus_ids(next);
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
@@ -2275,6 +2513,19 @@ impl Editor {
         // Buses play to their devices on their own, so one coming or going never touches
         // the mix.
         sync_bus_outputs(&mut sup, &old, next, now);
+        sync_guest_output(&mut sup, &old, next, now);
+        // The guest send's level and mute, from a hand edit; its strips stay the operator's,
+        // like every bus's sends.
+        if let (Some(o), Some(n)) = (&old.audio.guest, &next.audio.guest)
+            && (o.volume, o.mute) != (n.volume, n.mute)
+            && let Err(e) = self.mix.set_bus(
+                castwright_media::guest::GUEST_BUS,
+                Some(n.volume),
+                Some(n.mute),
+            )
+        {
+            warn!("audio mixer: {e}");
+        }
         // Program's master section changes in place, between two buffers.
         if old.audio.program != next.audio.program {
             self.mix.set_program(next.audio.program.clone());
@@ -2482,6 +2733,7 @@ fn mixer_unit(
     supervisor: Arc<Mutex<Supervisor>>,
     monitor_device: MonitorDevice,
     persist: Option<Persist>,
+    mics: Arc<castwright_engine::mic_watch::MicWatch>,
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
@@ -2497,6 +2749,8 @@ fn mixer_unit(
         Arc<Mutex<Supervisor>>,
         MonitorDevice,
         Option<Persist>,
+        /// Batteries and lost inputs on the strips (#611).
+        Arc<castwright_engine::mic_watch::MicWatch>,
     );
     impl Mixer {
         /// Keep runtime changes: in the show file, and in the engine's copies of it.
@@ -2514,7 +2768,16 @@ fn mixer_unit(
     }
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
-            self.0.status().into_iter().map(info).collect()
+            self.0
+                .status()
+                .into_iter()
+                .map(info)
+                .map(|mut s| {
+                    s.battery = self.5.battery(&s.source);
+                    s.input = self.5.input(&s.source);
+                    s
+                })
+                .collect()
         }
         fn duck(
             &self,
@@ -2577,6 +2840,39 @@ fn mixer_unit(
         fn program(&self) -> Option<castwright_api::ProgramInfo> {
             Some(program_info(self.0.program()))
         }
+        fn guest(&self) -> Option<castwright_api::GuestInfo> {
+            use castwright_media::guest::{GUEST_BUS, GUEST_SOURCE_NODE};
+            let b = self.0.buses().into_iter().find(|b| b.id == GUEST_BUS)?;
+            Some(castwright_api::GuestInfo {
+                device: cfg!(target_os = "linux").then(|| GUEST_SOURCE_NODE.to_string()),
+                volume: b.volume,
+                mute: b.mute,
+                peak_db: b
+                    .peak_db
+                    .is_finite()
+                    .then_some((b.peak_db * 10.0).round() / 10.0),
+            })
+        }
+        fn set_guest(
+            &self,
+            c: castwright_api::GuestChange,
+        ) -> Result<castwright_api::GuestInfo, String> {
+            use castwright_media::guest::GUEST_BUS;
+            if self.guest().is_none() {
+                return Err("no guest send; add `[audio.guest]` to the show file".into());
+            }
+            self.0.set_bus(GUEST_BUS, c.volume, c.mute)?;
+            let g = self.guest().ok_or("no guest send")?;
+            let mut keep = Vec::new();
+            if c.volume.is_some() {
+                keep.push(Patch::GuestVolume(g.volume));
+            }
+            if c.mute.is_some() {
+                keep.push(Patch::GuestMute(g.mute));
+            }
+            self.keep(keep);
+            Ok(g)
+        }
         fn set_program(
             &self,
             c: castwright_api::ProgramChange,
@@ -2605,7 +2901,10 @@ fn mixer_unit(
             self.0
                 .buses()
                 .into_iter()
-                .filter(|b| b.id != castwright_media::mixer::MONITOR_BUS)
+                .filter(|b| {
+                    b.id != castwright_media::mixer::MONITOR_BUS
+                        && b.id != castwright_media::guest::GUEST_BUS
+                })
                 .map(|b| {
                     let bus = config.buses.iter().find(|c| c.id.as_str() == b.id);
                     castwright_api::BusInfo {
@@ -2708,11 +3007,19 @@ fn mixer_unit(
                         DeviceKind::System => "system",
                         DeviceKind::Input => "input",
                         DeviceKind::Output => "output",
+                        DeviceKind::App => "app",
                     },
-                    node: d.node,
+                    node: if d.app.is_some() {
+                        String::new()
+                    } else {
+                        d.node
+                    },
                     name: d.name,
                     default: d.default,
                     following: d.following,
+                    streams: d.app.as_ref().map(|a| a.streams),
+                    playing: d.app.as_ref().map(|a| a.playing),
+                    app: d.app.map(|a| a.app),
                 })
                 .collect()
         }
@@ -2742,6 +3049,8 @@ fn mixer_unit(
         castwright_api::StripInfo {
             buffered_ms,
             trimmed_ms,
+            battery: None,
+            input: None,
             source: s.strip.source,
             volume: s.strip.volume,
             mute: s.strip.mute,
@@ -2784,17 +3093,30 @@ fn mixer_unit(
             supervisor,
             monitor_device,
             persist,
+            mics,
         )),
         control,
     )
 }
 
-/// The mixer's view of the config's buses, with the built-in monitor last.
+/// The mixer's view of the config's buses, with the built-in guest send (when there is one)
+/// and monitor last.
 #[cfg(media)]
 fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
     use castwright_core::audio::MonitorMode;
+    use castwright_media::guest::GUEST_BUS;
     use castwright_media::mixer::{BusSpec, MONITOR_BUS, SendPoint};
     let monitor = &config.audio.monitor;
+    let guest = config.audio.guest.as_ref().map(|g| BusSpec {
+        id: GUEST_BUS.into(),
+        sends: g
+            .sends
+            .iter()
+            .map(|(source, point)| (source.as_str().into(), *point))
+            .collect(),
+        volume: g.volume,
+        mute: g.mute,
+    });
     config
         .buses
         .iter()
@@ -2808,6 +3130,7 @@ fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
             volume: 1.0,
             mute: false,
         })
+        .chain(guest)
         .chain(std::iter::once(BusSpec {
             id: MONITOR_BUS.into(),
             sends: monitor
@@ -2924,6 +3247,43 @@ fn sync_bus_outputs(sup: &mut Supervisor, old: &Config, next: &Config, now: Inst
     }
 }
 
+/// Start or stop the guest send's unit, `bus:guest` (#484): its PipeWire mic and the player
+/// that feeds it, as `[audio.guest]` comes or goes. Linux only; elsewhere the guest bus mixes
+/// and meters with nowhere to play. Run on its own, so Discord or the mic going away never
+/// touches the mix.
+#[cfg(media)]
+fn sync_guest_output(sup: &mut Supervisor, old: &Config, next: &Config, now: Instant) {
+    use castwright_media::guest::{GUEST_BUS, GUEST_SINK_NODE, GUEST_SOURCE_NAME, GuestUnit};
+    if !cfg!(target_os = "linux") {
+        if old.audio.guest.is_none() && next.audio.guest.is_some() {
+            info!("guest send mixing; no virtual mic off Linux");
+        }
+        return;
+    }
+    let unit = bus_output_unit(&castwright_core::model::Id::new(GUEST_BUS));
+    match (old.audio.guest.is_some(), next.audio.guest.is_some()) {
+        (false, true) => {
+            sup.add(
+                unit,
+                Box::new(GuestUnit::new(
+                    Box::new(castwright_media::guest::LoopbackMic::system()),
+                    Box::new(castwright_media::mixer::bus_output(
+                        GUEST_BUS,
+                        GUEST_SINK_NODE,
+                    )),
+                )),
+                now,
+            );
+            info!(mic = GUEST_SOURCE_NAME, "guest send started");
+        }
+        (true, false) => {
+            sup.remove(&unit);
+            info!("guest send stopped");
+        }
+        _ => {}
+    }
+}
+
 /// A strip for every source whose audio is used: mics, music, audio-only files.
 #[cfg(media)]
 fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
@@ -2933,7 +3293,9 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
         .iter()
         .filter(|s| s.audio == AudioPolicy::Use)
         .filter(|s| match &s.kind {
-            SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. } => true,
+            SourceKind::PipewireAudio { .. }
+            | SourceKind::AppAudio { .. }
+            | SourceKind::AudioInput { .. } => true,
             SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
             _ => false,
         })
@@ -2946,6 +3308,9 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
                 if let Some(point) = b.sends.get(&s.id) {
                     strip = strip.with_send(b.id.as_str(), *point);
                 }
+            }
+            if let Some(point) = config.audio.guest.as_ref().and_then(|g| g.sends.get(&s.id)) {
+                strip = strip.with_send(castwright_media::guest::GUEST_BUS, *point);
             }
             if let Some(d) = config.audio.ducking.get(&s.id) {
                 strip = strip.with_ducking(d.clone());
@@ -4029,6 +4394,11 @@ impl castwright_api::Live for LiveControl {
             .problems
             .extend(castwright_engine::preflight::twitch_events(
                 self.platforms.check_twitch_events(),
+            ));
+        report
+            .problems
+            .extend(castwright_engine::preflight::twitch_markers(
+                self.platforms.check_twitch_markers(),
             ));
         #[cfg(media)]
         {

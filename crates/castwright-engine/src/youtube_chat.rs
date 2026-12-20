@@ -448,6 +448,7 @@ pub fn to_event(item: &Value) -> Option<StreamEvent> {
         gifted,
         gift_platform_id,
         gift_of: None,
+        reward: None,
         test: false,
         ack: false,
         hidden: false,
@@ -546,6 +547,7 @@ pub fn to_backfill_event(item: &Value) -> Option<StreamEvent> {
         gifted: false,
         gift_platform_id: None,
         gift_of: None,
+        reward: None,
         test: false,
         ack: false,
         hidden: false,
@@ -2747,8 +2749,11 @@ mod tests {
             f.opens.push(page_token(path));
             not_found()
         }));
+        // 2 s: room for the first open plus a backed-off retry on a loaded CI runner. At
+        // 300 ms a slow macOS runner fit only one (#652). Retries back off to `max` (200 ms),
+        // so this still ends well inside `wait_for`'s 10 s.
         let cadence = Cadence {
-            grace: Duration::from_millis(300),
+            grace: Duration::from_secs(2),
             ..quick()
         };
         let (r, heard) = heard_reader(&base, cadence);

@@ -46,7 +46,8 @@ address, the shipping address or the shop items.
 
 ### Patreon (#434)
 
-A new patron pops up like a sub: alert box, hit list, credits.
+A new patron pops up like a sub: alert box, hit list, and the credits under their tier (see
+[Every patron in the credits](#every-patron-in-the-credits)).
 
 | Patreon trigger | Stream event |
 | --- | --- |
@@ -72,6 +73,43 @@ A new patron pops up like a sub: alert box, hit list, credits.
 - **Currency:** Patreon puts it on the campaign, not the member. If the webhook's `included`
   doesn't carry the campaign, the pledge still shows with its tier but doesn't count toward
   the dollar total.
+
+### Every patron in the credits
+
+The webhook only hears about pledges that start or end. To thank everyone who's already a
+patron, the engine reads the campaign's members straight from Patreon's API — no relay in
+between — and the credits roll them first, one heading per tier. Needs engine 0.1.97 or later.
+
+Get a token from your client on Patreon's
+[client page](https://www.patreon.com/portal/registration/register-clients), then store it:
+
+```bash
+castwright-engine patreon-login
+```
+
+It asks for the **Creator's Access Token**. The **Refresh Token**, **Client ID** and **Client
+Secret** are optional, but come as a set: with all three, a token Patreon refuses is refreshed
+and the new pair stored. Nothing typed is shown. It's kept in the keyring as
+`<service>/patreon`, and a running engine picks it up within a minute.
+
+- **When it reads:** once at start, then every 30 minutes. Change that with
+  `[patreon] every_minutes = 60` (5 to 1440).
+- **Who's in:** active patrons only. A patron who hid their name is left out.
+- **The order:** the dearest tier first, each under "Patreon — <tier title>"; patrons with no
+  tier come last under "Patrons". Names are alphabetical within a tier.
+- **A pledge made on stream** goes under its tier too, not under subs and members. Ko-fi and
+  Buy Me a Coffee memberships still go under subs.
+- **Before and after the stream:** patrons roll before the first stream too, and after a
+  stream ends.
+- **Kept in memory only:** names and tier titles. A failed read keeps the last list. Nothing
+  goes to disk, and no token or name is ever logged.
+- **The overlay:** the credits overlay's `kinds` option gains `patrons`, first in the default
+  `patrons,gifts,subs,cheers,super_chats,tips,raids`.
+- `CASTWRIGHT_PLATFORMS=off` leaves the token unread.
+
+`status.platforms.patreon` says how it's doing: `state` (`no-token`, `ok`, `refused`,
+`error`, or `off`), `patrons` and `tiers` counts, `fetched_at_ms` (the last good read),
+`fetches`, `errors`, and a `message` when something's wrong.
 
 ## The treat menu (#442)
 

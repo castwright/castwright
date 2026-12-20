@@ -1,9 +1,9 @@
 {
   "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
   "Name": "Castwright",
-  "Version": "0.1.3.0",
+  "Version": "0.1.4.0",
   "Author": "Castwright",
-  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts, live counts and plugin actions.",
+  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts, live counts, stream markers and plugin actions.",
   "URL": "https://github.com/castwright/castwright",
   "UUID": "com.castwright.streamdeck",
   "Icon": "imgs/plugin/marketplace",
@@ -236,6 +236,23 @@
       "States": [
         {
           "Image": "imgs/actions/plugin-action/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Marker",
+      "UUID": "com.castwright.streamdeck.marker",
+      "Icon": "imgs/actions/marker/icon",
+      "Tooltip": "Drops a stream marker for clips and VOD chapters, on Castwright and Twitch. On air only.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/marker/key",
           "ShowTitle": false
         }
       ]

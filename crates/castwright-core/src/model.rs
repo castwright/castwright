@@ -92,6 +92,13 @@ pub struct Source {
     /// The mixer strip's sync offset, ms: how late its audio plays to line up with video.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset_ms: u32,
+    /// How long each of its frames is held before the compositor shows it, ms
+    /// (castwright#675): lines a camera up with audio that arrives later than its picture.
+    /// The video side of `offset_ms`. At most [`MAX_VIDEO_DELAY_MS`](crate::config::MAX_VIDEO_DELAY_MS).
+    /// Applies to sources run in a source host (cameras, SRT/RTSP, media, captures); browser,
+    /// text and image sources ignore it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub video_delay_ms: u32,
     /// What every item showing this source shows while it's offline, unless the item has its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +137,8 @@ struct RawSource {
     #[serde(default)]
     offset_ms: u32,
     #[serde(default)]
+    video_delay_ms: u32,
+    #[serde(default)]
     fallback: Option<Fallback>,
     #[serde(default)]
     profiles: Vec<Id>,
@@ -150,6 +159,7 @@ impl From<RawSource> for Source {
                 "volume",
                 "mute",
                 "offset_ms",
+                "video_delay_ms",
                 "fallback",
                 "profiles",
             ],
@@ -168,6 +178,7 @@ impl From<RawSource> for Source {
             volume: r.volume,
             mute: r.mute,
             offset_ms: r.offset_ms,
+            video_delay_ms: r.video_delay_ms,
             fallback: r.fallback,
             profiles: r.profiles,
             extra,
@@ -281,6 +292,13 @@ pub enum SourceKind {
     /// (`<sink name>.monitor`: what that output plays), or `@DEFAULT_MONITOR@` for what the
     /// default output plays, following it when it changes.
     PipewireAudio { node: String },
+    /// One application's playback (castwright#481): Discord, a music player, the browser.
+    /// `app` matches a PipeWire playback stream's `application.name` or
+    /// `application.process.binary`, case-insensitively (`audio.devices` lists them). Every
+    /// stream the app plays is captured and mixed, alongside its normal playback, and the
+    /// strip follows the app across restarts. While the app isn't playing the strip is silent.
+    /// Linux only for now.
+    AppAudio { app: String },
     /// A camera through the OS's camera API: AVFoundation on macOS (Phase 3, #356), Media
     /// Foundation on Windows later. Linux cameras are `v4l2`. `device_index` picks the camera
     /// (0, the default, is the first); size and rate are what the camera is asked for.
@@ -452,7 +470,9 @@ impl SourceKind {
     pub fn has_video(&self) -> bool {
         const AUDIO: &[&str] = &["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac"];
         match self {
-            SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. } => false,
+            SourceKind::PipewireAudio { .. }
+            | SourceKind::AppAudio { .. }
+            | SourceKind::AudioInput { .. } => false,
             SourceKind::Media { path, .. } => !path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -489,6 +509,25 @@ pub enum RtspCodec {
     Auto,
     H264,
     Hevc,
+}
+
+/// Why an `app-audio` source's `app` won't match anything, if it won't.
+pub fn app_audio_problem(app: &str) -> Option<String> {
+    let t = app.trim();
+    if t.is_empty() {
+        return Some(
+            "its app is empty: name the app or its binary (`spotify`, `discord`), as \
+             `audio.devices` lists it"
+                .into(),
+        );
+    }
+    if t != app {
+        return Some(format!("its app `{app}` has spaces around it: use `{t}`"));
+    }
+    if app.chars().any(char::is_control) {
+        return Some("its app has control characters in it".into());
+    }
+    None
 }
 
 /// Why an `rtsp` source's settings won't work, if they won't. Never quotes the `uri`: one

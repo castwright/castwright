@@ -73,6 +73,14 @@
     },
     "gift_platform_id": { "type": "string", "maxLength": 200 },
     "gift_of": { "description": "Set by the engine.", "type": "integer", "minimum": 0 },
+    "reward": {
+      "description": "On a redemption: the channel-points reward, as the platform names it (#683).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 100 }
+      }
+    },
     "test": { "type": "boolean" },
     "ack": { "description": "Set by the engine.", "type": "boolean" },
     "hidden": { "description": "Set by the engine.", "type": "boolean" },

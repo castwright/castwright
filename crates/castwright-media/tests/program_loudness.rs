@@ -204,8 +204,23 @@ fn master_gain_alone_brings_the_limiter_and_off_means_untouched() {
         tp <= -1.0 && tp > -1.5,
         "limited to the ceiling: {tp:.2} dBTP"
     );
-    let limiting = ctl.program().meter.limiter_db;
-    assert!((limiting + 15.1).abs() < 0.3, "{limiting}");
+    // The meter is the limiter's gain on the last frame out, not an average: a gap in the
+    // tone on a loaded runner lets it go for a moment (-13.4 on a macOS runner, #658). A
+    // limiter that holds 15 dB reads it again within a few polls; one that doesn't never will.
+    let mut readings = Vec::new();
+    let t0 = Instant::now();
+    loop {
+        let limiting = ctl.program().meter.limiter_db;
+        readings.push(limiting);
+        if (limiting + 15.1).abs() < 0.3 {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "never held 15 dB down: {readings:?}"
+        );
+        sleep(Duration::from_millis(50));
+    }
 
     mixer.stop();
     tone.set_state(gst::State::Null).unwrap();

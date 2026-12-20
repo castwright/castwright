@@ -218,23 +218,50 @@ pub enum Settled {
 #[derive(Debug, Clone)]
 pub struct Decider {
     hold: u32,
+    /// See [`AutoSwitchConfig::steady`].
+    steady: f64,
     /// The last position it was sure of.
     pub position: Option<Arm>,
     /// No position settled since start or the last restart.
     fresh: bool,
     candidate: Option<Arm>,
     count: u32,
+    /// The white of the candidate's latest looks, up to `hold` of them.
+    whites: std::collections::VecDeque<f64>,
+    /// The candidate had `hold` looks but they weren't steady: logged once per candidate.
+    pub wobbled: bool,
 }
 
 impl Decider {
     pub fn new(hold: u32) -> Self {
+        Self::steady(hold, castwright_core::auto_switch::DEFAULT_STEADY)
+    }
+
+    /// With the steadiness check at `steady` (see [`AutoSwitchConfig::steady`]).
+    pub fn steady(hold: u32, steady: f64) -> Self {
         Self {
             hold: hold.max(1),
+            steady,
             position: None,
             fresh: true,
             candidate: None,
             count: 0,
+            whites: Default::default(),
+            wobbled: false,
         }
+    }
+
+    /// Whether the looks in `whites` agree on how much white: after the oldest (the arm may
+    /// still have been on its way), they spread by at most `steady`. Fewer than three always do.
+    fn is_steady(whites: &std::collections::VecDeque<f64>, steady: f64) -> bool {
+        if whites.len() < 3 {
+            return true;
+        }
+        let rest = whites.iter().skip(1).copied();
+        let (lo, hi) = rest.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), w| {
+            (lo.min(w), hi.max(w))
+        });
+        hi - lo <= steady
     }
 
     /// Whether no position has settled since start or the last restart.
@@ -246,8 +273,14 @@ impl Decider {
     /// picture dropped out or froze, nobody knows what the arm did meanwhile.
     pub fn restart(&mut self) {
         self.fresh = true;
+        self.drop_candidate();
+    }
+
+    fn drop_candidate(&mut self) {
         self.candidate = None;
         self.count = 0;
+        self.whites.clear();
+        self.wobbled = false;
     }
 
     /// The new position on a confirmed change, else `None`. The first sure position sets
@@ -263,25 +296,40 @@ impl Decider {
     /// looks after start or a restart, whatever the position was before. A first position
     /// that differs from the last known one is a change.
     pub fn settle(&mut self, seen: Option<Arm>) -> Option<Settled> {
+        self.settle_look(seen, None)
+    }
+
+    /// Like [`Decider::settle`], with the look's white share for the steadiness check: a
+    /// candidate with `hold` looks still waits while they wobble (#634).
+    pub fn settle_look(&mut self, seen: Option<Arm>, white: Option<f64>) -> Option<Settled> {
         let known = if self.fresh { None } else { self.position };
         let Some(seen) = seen.filter(|s| Some(*s) != known) else {
-            self.candidate = None;
-            self.count = 0;
+            self.drop_candidate();
             return None;
         };
         if Some(seen) == self.candidate {
             self.count += 1;
         } else {
+            self.drop_candidate();
             self.candidate = Some(seen);
             self.count = 1;
+        }
+        if let Some(w) = white {
+            self.whites.push_back(w);
+            while self.whites.len() > self.hold as usize {
+                self.whites.pop_front();
+            }
         }
         if self.count < self.hold {
             return None;
         }
+        if !Self::is_steady(&self.whites, self.steady) {
+            self.wobbled = true;
+            return None;
+        }
         let before = self.position.replace(seen);
         let fresh = std::mem::replace(&mut self.fresh, false);
-        self.candidate = None;
-        self.count = 0;
+        self.drop_candidate();
         Some(match before {
             Some(b) if b != seen => Settled::Change(seen),
             _ if fresh => Settled::First(seen),
@@ -524,14 +572,19 @@ impl Switcher {
     /// `detector` is `[auto_switch]`: the arm watcher. Without it, the arm rules never fire
     /// and calibrating is refused.
     pub fn new(detector: Option<AutoSwitchConfig>, refs: Refs, stage: Arc<dyn Stage>) -> Self {
-        let (marks, hold) = detector
-            .as_ref()
-            .map_or((Marks::default(), 1), |d| (refs.marks(d.mat), d.hold));
+        let (marks, hold, steady) = detector.as_ref().map_or(
+            (
+                Marks::default(),
+                1,
+                castwright_core::auto_switch::DEFAULT_STEADY,
+            ),
+            |d| (refs.marks(d.mat), d.hold, d.steady),
+        );
         let limits = limits(&marks);
         Self {
             focus: Mutex::new(Focus::new()),
             watch: Mutex::new(Watch {
-                decider: Decider::new(hold),
+                decider: Decider::steady(hold, steady),
                 arm: None,
                 marks,
                 limits,
@@ -612,7 +665,11 @@ impl Switcher {
                     program,
                 );
             }
-            let seen = if w.same >= STALE {
+            let settled = if w.same >= STALE {
+                w.decider.settle(None)
+            } else if w.same > 0 {
+                // The same frame again: the camera didn't send a new one. A held frame (a
+                // smear that sticks until the next keyframe) isn't more evidence (#634).
                 None
             } else {
                 let (white, blue) = measure(&rgb, LOOK.0, LOOK.1, d.mat);
@@ -620,9 +677,18 @@ impl Switcher {
                 while w.looks.len() > d.hold.max(1) as usize {
                     w.looks.pop_front();
                 }
-                classify(white, blue, w.limits.as_ref())
+                let seen = classify(white, blue, w.limits.as_ref());
+                let wobbled = w.decider.wobbled;
+                let settled = w.decider.settle_look(seen, Some(white));
+                if w.decider.wobbled && !wobbled {
+                    info!(
+                        "auto switch: arm {} looks unsteady ({}), waiting for it to settle",
+                        seen.map_or("?", Arm::as_str),
+                        w.evidence()
+                    );
+                }
+                settled
             };
-            let settled = w.decider.settle(seen);
             if let Some(p) = w.decider.position {
                 w.arm = Some(p);
             }
@@ -826,7 +892,7 @@ impl Switcher {
         let mut w = self.watch.lock().unwrap();
         w.marks = marks;
         w.limits = lim;
-        w.decider = Decider::new(d.hold);
+        w.decider = Decider::steady(d.hold, d.steady);
         w.after = "after the references changed".into();
         w.guard = None;
         w.looks.clear();
@@ -1222,6 +1288,107 @@ burnwright = "chip"
                 s.tick()
             })
             .collect()
+    }
+
+    /// Looks at these whites, each a new frame.
+    fn show_each(fake: &Fake, s: &Switcher, whites: &[f64]) -> Vec<Option<Arm>> {
+        whites
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                *fake.look.lock().unwrap() = Some(look(*w, 100 + i as u8));
+                s.tick()
+            })
+            .collect()
+    }
+
+    /// Calibrated (parked at 0.0, in at 0.5), parked and settled on overhead.
+    fn settled_rig(name: &str, hold: u32) -> (Arc<Fake>, Switcher) {
+        let dir = tempdir(name);
+        let fake = Fake::new(bench(), "overhead");
+        let s = Switcher::new(
+            Some(AutoSwitchConfig { hold, ..cfg() }),
+            Refs::new(dir),
+            fake.clone(),
+        );
+        *fake.look.lock().unwrap() = Some(look(0.0, 0));
+        s.calibrate("parked").unwrap();
+        *fake.look.lock().unwrap() = Some(look(0.5, 0));
+        s.calibrate("in").unwrap();
+        show(&fake, &s, 0.0, hold + 1);
+        (fake, s)
+    }
+
+    #[test]
+    fn the_decider_waits_out_looks_that_wobble() {
+        use Arm::*;
+        let mut d = Decider::steady(3, 0.1);
+        for _ in 0..3 {
+            d.settle_look(Some(Parked), Some(0.05));
+        }
+        // A glitch: "in" three times, but all over the place.
+        assert_eq!(d.settle_look(Some(In), Some(0.56)), None);
+        assert_eq!(d.settle_look(Some(In), Some(0.82)), None);
+        assert_eq!(d.settle_look(Some(In), Some(0.37)), None);
+        assert!(d.wobbled);
+        // Back to parked: the candidate's gone, nothing changed.
+        assert_eq!(d.settle_look(Some(Parked), Some(0.05)), None);
+        assert_eq!(d.position, Some(Parked));
+        // A real swing: one look on the way in, then it settles.
+        assert_eq!(d.settle_look(Some(In), Some(0.19)), None);
+        assert_eq!(d.settle_look(Some(In), Some(0.257)), None);
+        assert_eq!(
+            d.settle_look(Some(In), Some(0.26)),
+            Some(Settled::Change(In))
+        );
+        assert!(!d.wobbled);
+    }
+
+    #[test]
+    fn real_arm_moves_from_the_bench_logs_pass_and_the_jumpy_one_doesnt() {
+        // `looks white/blue` logged with real switches on the bench, 12-19 (hold 6).
+        let real: [&[f64]; 4] = [
+            &[0.189, 0.257, 0.260, 0.255, 0.256, 0.262],
+            &[0.262, 0.242, 0.250, 0.272, 0.263, 0.273],
+            &[0.191, 0.242, 0.240, 0.270, 0.247, 0.228],
+            &[0.146, 0.048, 0.046, 0.050, 0.049, 0.052],
+        ];
+        for whites in real {
+            let w = whites.iter().copied().collect();
+            assert!(Decider::is_steady(&w, 0.1), "{whites:?}");
+        }
+        // "arm in" on `chip-programmer` at 09:33:57 with nobody moving the arm.
+        let jumpy: std::collections::VecDeque<f64> =
+            [0.558, 0.816, 0.599, 0.594, 0.369, 0.205].into();
+        assert!(!Decider::is_steady(&jumpy, 0.1));
+    }
+
+    #[test]
+    fn a_picture_glitch_doesnt_switch_but_a_real_swing_does() {
+        let (fake, s) = settled_rig("glitch", 3);
+        assert!(fake.switches().is_empty());
+        // A 1–2 s smear or flicker: "in" by white, but jumping between looks, then gone.
+        let glitch = show_each(&fake, &s, &[0.35, 0.9, 0.45, 0.95, 0.0, 0.0, 0.0]);
+        assert!(glitch.iter().all(Option::is_none), "{glitch:?}");
+        assert!(fake.switches().is_empty(), "{:?}", fake.switches());
+        // The arm swings in and stays: a look on the way, then three steady ones.
+        let swing = show_each(&fake, &s, &[0.3, 0.5, 0.5, 0.52]);
+        assert_eq!(swing, [None, None, None, Some(Arm::In)]);
+        assert_eq!(fake.switches(), ["scope"]);
+    }
+
+    #[test]
+    fn a_held_frame_is_not_more_evidence() {
+        let (fake, s) = settled_rig("held", 3);
+        // One "in" frame that the camera keeps repeating (a smear held to the next keyframe).
+        *fake.look.lock().unwrap() = Some(look(0.5, 7));
+        for _ in 0..5 {
+            assert_eq!(s.tick(), None);
+        }
+        assert!(fake.switches().is_empty());
+        // New frames that agree do switch.
+        assert_eq!(show_each(&fake, &s, &[0.5, 0.51]), [None, Some(Arm::In)]);
+        assert_eq!(fake.switches(), ["scope"]);
     }
 
     #[test]

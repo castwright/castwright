@@ -4,9 +4,9 @@
 //!
 //! Each strip reads its source's inter-pipeline channel (`interaudiosrc`), which plays silence
 //! while the source is down — so a dead mic is a silent strip, never a stalled mix. A silent
-//! live source keeps each mix's clock running with no strips at all. Program goes out on
-//! [`PROGRAM_AUDIO_CHANNEL`](crate::PROGRAM_AUDIO_CHANNEL) for the encoders, and every other
-//! bus on its own [`bus_channel`](crate::bus_channel), where a separate [`bus_output`]
+//! live source keeps each mix's clock running with no strips at all. Program goes out to the
+//! encoders on a channel per reader ([`ProgramTap`](crate::program_tap::ProgramTap)), and
+//! every other bus on its own [`bus_channel`](crate::bus_channel), where a separate [`bus_output`]
 //! pipeline plays it to a device. A device that disappears fails that pipeline only; the
 //! mixer never waits on it. No processing by default: the hardware mix is the source of truth.
 //!
@@ -37,7 +37,7 @@ pub use castwright_core::audio::{
 use crate::dynamics::{Compressor, ProgramDsp, ProgramMeter};
 
 use crate::pipeline::PipelineUnit;
-use crate::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
+use crate::{MIX_CAPS, audio_channel, bus_channel};
 
 /// One strip's settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -1704,11 +1704,13 @@ impl MixerUnit {
         self.inner.as_ref()?.element(name)
     }
 
-    /// Program's mix itself, without buses or strips: those join once it runs, the same way
-    /// they join later.
+    /// Program's mix itself, without buses, strips or readers: those join once it runs, the
+    /// same way they join later. Each reader's channel is a branch of the `program` tee
+    /// ([`crate::program_tap`]); the fakesink keeps the mix running the same with none.
     pub fn description(&self) -> String {
         format!(
-            "audiomixer name=mix ! {MIX_CAPS} ! identity name=master silent=true ! identity name=cw-tap silent=true ! interaudiosink sync=false async=false channel={PROGRAM_AUDIO_CHANNEL} \
+            "audiomixer name=mix ! {MIX_CAPS} ! identity name=master silent=true ! identity name=cw-tap silent=true \
+             ! tee name=program allow-not-linked=true ! fakesink sync=false async=false \
              audiotestsrc is-live=true wave=silence ! {MIX_CAPS} ! mix. "
         )
     }
@@ -1774,11 +1776,17 @@ impl Unit for MixerUnit {
         }
         state.mix = Some(mix);
         drop(guard);
+        if let Some(tee) = inner.element("program") {
+            crate::program_tap::mixer_started(&tee);
+        }
         self.inner = Some(inner);
         Ok(())
     }
 
     fn stop(&mut self) {
+        if let Some(tee) = self.element("program") {
+            crate::program_tap::mixer_stopping(&tee);
+        }
         let mut state = self.control.state.lock().unwrap();
         state.mix = None;
         for e in &mut state.entries {
@@ -1841,8 +1849,12 @@ mod tests {
             "{d}"
         );
         assert!(
-            d.contains("interaudiosink sync=false async=false channel=cw-program-audio"),
-            "unsynced, and never holds the pipeline for preroll: {d}"
+            d.contains("tee name=program allow-not-linked=true ! fakesink sync=false async=false"),
+            "readers' channels join the tee; the sink never holds the pipeline for preroll: {d}"
+        );
+        assert!(
+            !d.contains("interaudiosink"),
+            "no shared Program channel (#619): {d}"
         );
         assert!(d.contains("audiotestsrc is-live=true wave=silence"), "{d}");
         assert!(

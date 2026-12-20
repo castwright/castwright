@@ -1,8 +1,55 @@
-# Audio: buses, headphones, ducking, mic filters and program loudness
+# Audio: app strips, buses, headphones, the guest send, ducking, mic filters and program loudness
 
 Every source with audio gets a strip in the mixer. Program is the mix the encoders hear —
 every strip feeds it, after its fader. Everything on this page is optional, and all of it
 changes live, on air, through the API or a config edit.
+
+## One app as its own strip
+
+Music and a Discord call each want their own fader, mute and monitor mode — and Discord usually
+wants keeping out of the guest send. An `app-audio` source captures one app's playback and
+nothing else. It's Linux-only for now, and needs engine 0.1.102 or later:
+
+```toml
+[[source]]
+id = "music"
+name = "Music"
+kind = "app-audio"
+app = "spotify"
+```
+
+`app` matches the app's PipeWire name or its binary — the whole name, ignoring case, so
+`spot` won't find Spotify. An empty `app`, or one with spaces around it, is a config problem. `GET /audio/devices` (or
+`audio.devices` over the WebSocket) lists every app with a playback stream right now:
+
+```json
+{"kind": "app", "name": "Spotify", "default": false, "app": "spotify", "streams": 1, "playing": true}
+```
+
+Use its `app` as is. A few that aren't obvious: Discord's voice stream calls itself
+`WEBRTC VoiceEngine`, so it's listed under its binary, `discord`; Chrome is `chrome`.
+
+How it behaves:
+
+- **The app still plays where it did.** The strip listens in beside the app's normal output —
+  nothing's rerouted or muted, so your headphones still hear it.
+- **Every stream the app opens is in the strip, mixed** — a browser with music in one tab and a
+  video in another.
+- **Nothing else gets in.** The strip only ever takes the app's own streams, never the default
+  input or what the system's playing.
+- **It follows the app.** Quit and reopen it and the strip picks the new stream up within a
+  second. No config change, no restart.
+- **Not playing is silent, not broken.** With the app closed or paused the strip keeps running
+  at silence, and its `input` reads `idle`; playing, it's `ok`; `down` means the strip itself
+  failed. Each change goes out as `audio.strip`.
+
+The strip shows up in PipeWire tools (`pw-top`, `qpwgraph`) as `castwright-app.<source id>`, with
+a link from each of the app's streams. The engine makes those links with `pw-link`, checking
+once a second.
+
+This has been tested against recorded PipeWire graphs, not yet on a live desktop. If an app's
+strip stays `idle` while it plays, check its name in `GET /audio/devices` and the links in
+`qpwgraph`.
 
 ## Buses
 
@@ -64,6 +111,75 @@ Over the API: `audio.monitor.set` / `POST /monitor` `{device?, volume?, mute?}`
 (`device: null` plays nowhere), and `audio.monitor.mode` / `POST /audio/{source}/monitor`
 `{mode}`. Both need the `audio:monitor` scope. `audio.get` / `GET /audio` returns `monitor`
 with its device, level, mute and `peak_db`, and each strip's `monitor` mode.
+
+## Guest send (co-streams over Discord)
+
+A guest on a call needs to hear you and the music, but never themselves coming back a beat
+late. That's a mix-minus, and `guest` is a built-in bus for it. It carries only the strips
+its `sends` name, with its own level and mute — Program doesn't move when you turn the guest
+down. Needs the engine release after 0.1.102. It's been tested against a stand-in for PipeWire,
+not yet on a real Discord call.
+
+```toml
+[audio.guest]
+volume = 1.0     # master level, linear, 0–4
+mute = false
+sends = { mic = "post", music = "post" }
+```
+
+- **A strip it doesn't name is left out.** That's the point: the guest's own strip (an
+  [`app-audio`](#one-app-as-its-own-strip) source with `app = "discord"`) stays on Program and in your headphones and out of their send. New
+  strips start out of it too, so adding a source never echoes anything back by surprise.
+- **On Linux it's a mic called "Castwright guest".** The engine starts a `pw-loopback` while
+  `[audio.guest]` is there: a sink, `castwright-guest-send`, that the bus plays into, and a
+  source, `castwright-guest`, that Discord picks as its input. Take the table out (or stop the
+  engine) and both go away. Neither shows up in Castwright's own device pickers — captured
+  back into the mix, it would feed itself.
+- **It runs as its own unit, `bus:guest`.** Discord quitting, the guest dropping off or
+  `pw-loopback` dying fails and retries that unit only; Program carries on.
+- **Off Linux there's no mic.** The bus still mixes and meters (watch its `peak_db`), it just
+  plays nowhere.
+- One engine at a time: a second one with a guest send refuses to start its mic while the
+  first one's is there, rather than make two with the same name. An engine that's killed
+  (`kill -9`, a crash) can leave its `pw-loopback` behind with the same effect;
+  `pkill -f castwright-guest-send` clears it.
+- No `[[bus]]` can take the id `guest`, and a `pipewire-audio` source can't capture
+  `castwright-guest`.
+
+### Setting up a co-stream
+
+1. Add `[audio.guest]` with the strips the guest should hear — your mic and the music.
+2. In Discord, **Settings → Voice & Video**: set **Input Device** to **Castwright guest**.
+   Turn off Discord's **Noise Suppression**, **Echo Cancellation**, **Automatic Gain
+   Control** and **Automatically determine input sensitivity** (set the sensitivity slider
+   all the way down instead). Your mic is already processed, and Discord's own processing
+   chews up the music.
+3. Capture Discord with an `app-audio` source (`app = "discord"`) so the guest is on
+   Program, and give it a monitor mode if you want them in your headphones. Leave that strip
+   out of `[audio.guest]`.
+
+   ```toml
+   [[source]]
+   id = "discord"
+   name = "Discord"
+   kind = "app-audio"
+   app = "discord"
+
+   [audio.monitor]
+   modes = { discord = "monitor-and-output" }
+
+   [audio.guest]
+   sends = { mic = "post", music = "post" }   # no discord
+   ```
+4. Check it: the guest bus's `peak_db` in `GET /audio` moves with your mic and the music
+   and stays still when only the guest talks.
+
+Over the API: `audio.guest.set` / `POST /guest` `{volume?, mute?}` (scope `audio:write`).
+`audio.get` / `GET /audio` returns `guest` with its device (`castwright-guest`, or `null` off
+Linux), level, mute and `peak_db` — `null` when there's no `[audio.guest]`. A strip joins or
+leaves it like any bus, with `audio.set` / `POST /audio/{source}` `{"sends": {"guest":
+"post"}}` or `{"sends": {"guest": null}}`. Level, mute and sends are saved back to
+`[audio.guest]`.
 
 ## Ducking
 
@@ -151,6 +267,10 @@ Those are the defaults, except `gain_db` and `loudness`, which default to 0 and 
 - **Why -14 LUFS.** YouTube and Twitch both normalize toward about -14. YouTube only turns
   loud content *down* — a quiet stream stays quiet — and Twitch plays it as sent. A program
   that peaks at -40 dBFS plays back very quietly on both.
+- **It lands where it should.** On a bench test stream on 2026-12-18 (engine 0.1.92,
+  `gain_db = 20`, `max_boost_db = 20`, the -14 target and a -1 dBTP ceiling), YouTube's
+  "Stats for nerds" read `Volume / Normalized 100%/100% (live -14.4dB)`: no turn-down, music
+  and all.
 - **Master gain** is plain gain, in dB, and ramps across one buffer when it changes, so it
   doesn't click.
 - **The loudness control** measures Program after the master gain the way EBU R128 / ITU-R
@@ -196,10 +316,23 @@ later; an older engine forgets mixer changes when it restarts.
   stay as they are, including a hand edit made while the engine ran.
 - **Where they land:** a strip's level, mute and sync offset are `volume`, `mute` and
   `offset_ms` on its `[[source]]`; sends go in the `[[bus]]`'s `sends`; monitor modes,
-  ducking, filters, the monitor's device, level and mute, and Program's master section go in
-  `[audio]` as above.
+  ducking, filters, the monitor's device, level and mute, the guest send's level, mute and
+  sends, and Program's master section go in `[audio]` as above.
 - The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
   warning in the log, and the mixer carries on — the changes just won't survive a restart.
+
+## A field it doesn't know is an error
+
+`audio.set`, `audio.duck` and `audio.monitor.mode` refuse a field they don't know with a 400
+that names it. Before, they answered as if the change worked and changed nothing. The same
+goes for their HTTP bodies: `POST /audio/{source}`, `/audio/{source}/ducking` and
+`/audio/{source}/monitor`. Needs engine 0.1.94 or later.
+
+- **Fields go flat beside `source`:** `{"source": "mic", "volume": 0.5}`. A nested
+  `{"source": "mic", "change": {…}}` is refused, and so is a typo like `volum`.
+- **What each one takes:** `audio.set` takes `volume`, `mute`, `offset_ms`, `sends`,
+  `ducking`, `filters` and `filters_off`. `audio.duck` takes `enabled`. `audio.monitor.mode`
+  takes `mode`. Over the WebSocket, each also takes `source`, and leaving it out is a 400 too.
 
 ## Audio stays in step with video
 
@@ -225,13 +358,100 @@ Since engine 0.1.91, every crossing keeps itself short:
 a camera's picture that lags its mic, say. The trimming only takes out delay the engine
 itself added.
 
+### A picture that's ahead of its sound
+
+`offset_ms` only holds audio back. When it's the other way round — the camera's picture
+arrives before the mic's sound — hold the picture with `video_delay_ms` on that `[[source]]`:
+
+```toml
+[[source]]
+id = "cam"
+# ...
+video_delay_ms = 130   # 0 (the default) is off; 2000 at most
+```
+
+- **Find the number with a clap.** Record, clap on camera, and compare the frame where the
+  hands meet with where the clap starts in the audio. The gap is the value. On the bench, a
+  PIXY camera ran 120–150 ms ahead of a DJI mic; an OBSBOT Tiny 2 was in sync.
+- **Over 2000 is refused** when the config loads: "source `cam` has video_delay_ms 3000; it
+  must be 0–2000".
+- **It works on sources that run in a source host:** cameras, SRT and RTSP feeds, media files,
+  and window and screen captures. Browser, text and image sources ignore it. With source hosts
+  off (`CASTWRIGHT_SOURCE_HOSTS=0`, or on Windows) nothing's delayed, and the log says so.
+- **It costs CPU and memory.** Each held frame is a copy, so a delayed source keeps about the
+  delay's worth of frames around. Sources without a delay are unchanged.
+- It's OBS's Render Delay filter. `import-obs` doesn't bring that filter across yet.
+
+Needs engine 0.1.96 or later.
+
 To see it: `GET /stats` has an `audio` section with `latency_ms` (from a source's audio
 arriving to the encoder taking it, for the slowest strip), `strip_buffered_ms` and
-`program_buffered_ms` (what's waiting in the strips' channels and in Program's), and
-`strip_trimmed_ms` and `program_trimmed_ms` (everything trimmed since they started). Each strip
+`program_buffered_ms` (what's waiting in the strips' channels and in Program's — each encoder
+reads its own channel of Program, and this is the fullest one), and
+`strip_trimmed_ms` (everything trimmed from the strips' channels together) and
+`program_trimmed_ms` (the most trimmed from any one of Program's channels) since they started. Each strip
 in `GET /audio` has its own `buffered_ms` and `trimmed_ms`. On a steady run, how fast the
 trimmed totals grow is the clock drift between the pipelines. The log says
 `trimmed X ms from <channel> in the last minute`, at most once a minute per channel.
+
+## When a mic sends nothing
+
+A mic that's open but sends exact digital zero for 15 seconds gets a preflight warning:
+"Mic has sent pure silence for 20 s, not even background noise: is its transmitter on?" A
+real mic always picks up some noise, so exact zero means the device is there and its signal
+isn't — a wireless receiver whose transmitter is off, say. It's a warning, so it never blocks
+going live.
+
+```toml
+[preflight]
+mic_silence_s = 30   # how long before it warns; the default is 15, 0 turns it off
+```
+
+- **Only inputs are checked:** `audio-input` and `pipewire-audio` sources. Music files can be
+  exact zero, so they aren't.
+- **Desktop audio is left out.** A `pipewire-audio` source on `@DEFAULT_MONITOR@` or a
+  `<sink>.monitor` node is exact zero whenever nothing plays. Needs engine 0.1.95 or later;
+  an older engine warns about it too.
+
+## Mic batteries
+
+A strip whose device reports a battery shows it in `GET /audio` and `audio.get`:
+
+```json
+"battery": {"percent": 42, "charging": false, "source": "upower", "level": "ok"}
+```
+
+`level` is `warning` under 30% and `critical` under 15%. Dropping under 15% sends one
+`audio.alert` (`"alert": "battery-low"`) to swap or charge it. It won't fire again until the
+battery's back to 20% or charging, so a level that wobbles around 15% doesn't nag. The field's
+left out when nothing reports a battery.
+
+Batteries come from UPower and BlueZ over the system D-Bus, read every 30 seconds, so for now
+that's Bluetooth mics on Linux (`bluez_input.…` nodes). `charging` is `null` when only BlueZ
+knows the device. The DJI receiver isn't covered: it doesn't report a battery anywhere the OS
+can see. Needs engine 0.1.99 or later.
+
+## When a mic is lost
+
+Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. An `app-audio` strip uses
+the same field with `idle` in place of `lost`: `ok`, `idle` or `down` (see
+[One app as its own strip](#one-app-as-its-own-strip)). `lost` is a wireless
+receiver that's plugged in with its transmitter gone — on the DJI, usually a dead TX battery. `down` is any other way the
+input's missing, unplugged included. It holds through the retries below, so it doesn't flicker
+while the engine keeps trying.
+
+Going `lost` sends `audio.alert` with `"alert": "input-lost"`, and coming back sends
+`"input-back"`. Each change to `battery` or `input` also goes out as `audio.strip`. Needs
+engine 0.1.99 or later.
+
+`audio.alert` is a WebSocket event under the `state:read` scope. It's for the booth and the
+deck, not a stream event: it never shows on stream. Each one carries `source`, `name`,
+`alert`, `level` (`critical`, or `ok` for `input-back`) and a ready-to-show `message`, like
+"Mic is lost: its receiver is plugged in but the transmitter is gone. Check the TX battery".
+A `battery-low` alert also carries the `battery` object.
+
+A mic that's open but sending exact zero is a different case: see
+[When a mic sends nothing](#when-a-mic-sends-nothing).
 
 ## When a mic won't open
 

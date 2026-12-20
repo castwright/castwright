@@ -1,5 +1,108 @@
 # Changelog
 
+## [0.1.103](https://github.com/castwright/castwright/compare/v0.1.102...v0.1.103) (2026-12-20)
+
+
+### Features
+
+* **audio:** guest send for co-streams, a mix-minus into a PipeWire virtual mic ([a89f80d](https://github.com/castwright/castwright/commit/a89f80da309a21dad95cc9f692ef8919c2e76c8b))
+
+
+### Bug Fixes
+
+* **media:** start the guest mic without unsafe code or PR_SET_PDEATHSIG ([3a009d6](https://github.com/castwright/castwright/commit/3a009d6f7d73fd3149cb5408426f4bcccfc0e811))
+
+## [0.1.102](https://github.com/castwright/castwright/compare/v0.1.101...v0.1.102) (2026-12-20)
+
+
+### Bug Fixes
+
+* **media:** give every Program reader its own audio channel ([3ceb453](https://github.com/castwright/castwright/commit/3ceb4530746d6d8e64fdf5f1375551187e58eb26))
+
+## [0.1.101](https://github.com/castwright/castwright/compare/v0.1.100...v0.1.101) (2026-12-20)
+
+
+### Features
+
+* **markers:** stream markers from the deck, the API and !clip, sent to Twitch too ([433ade0](https://github.com/castwright/castwright/commit/433ade04e84575d79e4a7cbf4916c2146562f129))
+
+## [0.1.100](https://github.com/castwright/castwright/compare/v0.1.99...v0.1.100) (2026-12-20)
+
+
+### Features
+
+* **points:** viewer points across Twitch and YouTube ([33d8d5d](https://github.com/castwright/castwright/commit/33d8d5dc388e6b9cf4ce6d5cf8b58fe4886d43fd))
+
+
+### Bug Fixes
+
+* **media:** write JPEGs in full range so previews and stills aren't washed out ([c140fb9](https://github.com/castwright/castwright/commit/c140fb945528cd9d1206dd5124331c673c24a298))
+
+## [0.1.99](https://github.com/castwright/castwright/compare/v0.1.98...v0.1.99) (2026-12-20)
+
+
+### Features
+
+* **engine:** mic battery and lost-input state on audio strips ([ba08a02](https://github.com/castwright/castwright/commit/ba08a02510703c0dd619928d4dbb963e49deaf1b))
+
+## [0.1.98](https://github.com/castwright/castwright/compare/v0.1.97...v0.1.98) (2026-12-20)
+
+
+### Bug Fixes
+
+* **mevo:** log mDNS leave and return once, not per removal record ([f3f4be0](https://github.com/castwright/castwright/commit/f3f4be0cc40fa8f10dd262fa96e2b9d60824386a))
+* **mevo:** log mDNS leave and return once, not per removal record ([f4acd26](https://github.com/castwright/castwright/commit/f4acd26c1247f64ed9412f810e49a6bb2df67b42))
+
+## [0.1.97](https://github.com/castwright/castwright/compare/v0.1.96...v0.1.97) (2026-12-20)
+
+
+### Features
+
+* **credits:** roll every active Patreon patron by tier ([cd05d62](https://github.com/castwright/castwright/commit/cd05d62fd74e4cc7549dbcc08c12c8154af89824))
+* **credits:** roll every active Patreon patron by tier ([64c15bd](https://github.com/castwright/castwright/commit/64c15bd082b69dad9935187d1a86e52e69c0f84a))
+
+## [0.1.96](https://github.com/castwright/castwright/compare/v0.1.95...v0.1.96) (2026-12-19)
+
+
+### Features
+
+* **sources:** add video_delay_ms to hold a camera's frames until its audio catches up ([2f4e360](https://github.com/castwright/castwright/commit/2f4e36097741461d0d8d2b1ea30f1ada3c551ca5))
+
+## [0.1.95](https://github.com/castwright/castwright/compare/v0.1.94...v0.1.95) (2026-12-19)
+
+
+### Bug Fixes
+
+* **preflight:** don't call desktop audio a dead mic when nothing is playing ([2a5b93c](https://github.com/castwright/castwright/commit/2a5b93cfef9eb55f271fa3bdcc7ce497720eff56))
+* **preflight:** don't call desktop audio a dead mic when nothing is playing ([d3496e4](https://github.com/castwright/castwright/commit/d3496e4e79d4340ebb3e877fb0fa3289c09f944f))
+
+## [0.1.94](https://github.com/castwright/castwright/compare/v0.1.93...v0.1.94) (2026-12-19)
+
+
+### Features
+
+* **preflight:** warn when an encoder asks for more fps than the canvas runs at ([8ff0c35](https://github.com/castwright/castwright/commit/8ff0c352fdfd70c4f1a9057be8d949e25f7fbb64))
+* **preflight:** warn when an encoder asks for more fps than the canvas runs at ([49f3308](https://github.com/castwright/castwright/commit/49f33081bc49b2b8c4f02335181e846673719037))
+
+## [0.1.93](https://github.com/castwright/castwright/compare/v0.1.92...v0.1.93) (2026-12-18)
+
+
+### Features
+
+* **browser:** CASTWRIGHT_BROWSER_DEBUG_PORT opens Chromium's DevTools on localhost for debugging ([484d44d](https://github.com/castwright/castwright/commit/484d44d84378fcfd01f04b524aa4d1364c769165))
+* **browser:** CASTWRIGHT_BROWSER_DEBUG_PORT opens Chromium's DevTools on localhost for debugging ([c605a49](https://github.com/castwright/castwright/commit/c605a49d81383f7f18eae991d0c2fdbe7fd23d77))
+
+## [0.1.92](https://github.com/castwright/castwright/compare/v0.1.91...v0.1.92) (2026-12-18)
+
+
+### Bug Fixes
+
+* **docs:** let fenced blocks with schema/result tags render on the docs site ([2387771](https://github.com/castwright/castwright/commit/2387771871326491f57d9a2366308d636cb059ea))
+* **docs:** let fenced blocks with schema/result tags render on the docs site ([49857dc](https://github.com/castwright/castwright/commit/49857dca8e387b2d9752baba7d05785dba0e0072))
+* **output:** hold the starved-link patience and pacing through a squeeze's bursts ([58c0e7e](https://github.com/castwright/castwright/commit/58c0e7e5a641edfe10ef823dc3a458139f042f7c))
+* **output:** ride out a starved output under a shared bottleneck ([e170cec](https://github.com/castwright/castwright/commit/e170cecce1e78da1b0784d3e1d937d4a5a5be0c0))
+* **output:** ride out a starved output under a shared bottleneck ([90515b5](https://github.com/castwright/castwright/commit/90515b5214763f383b27c3a9bd3945c6932928ac))
+
 ## [0.1.91](https://github.com/castwright/castwright/compare/v0.1.90...v0.1.91) (2026-12-18)
 
 

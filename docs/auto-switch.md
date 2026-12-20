@@ -82,6 +82,7 @@ source = "overhead-cam"          # the camera that sees the mat and the arm
 mat = [0.04, 0.03, 0.625, 0.62]  # where the mat is: left, top, right, bottom, 0–1
 interval_ms = 400                # time between looks, 100–60000
 hold = 3                         # looks in a row that must agree
+steady = 0.1                     # how much those looks may wobble, above 0 to 1
 ```
 
 Only `source` is needed; the rest are the defaults. Each look, the engine takes the camera's
@@ -89,6 +90,14 @@ latest frame, small, and measures how much of the mat is covered by something wh
 scope head and boom) and how much is still mat blue. After `hold` looks agree — about 1.2 s
 at the defaults — the arm has moved. A picture that hasn't changed for 30 looks counts as
 frozen, and the arm reads as unsure until it moves.
+
+**A glitch doesn't switch.** The looks behind a move also have to agree on *how much* white
+the camera sees: after the oldest one (the arm may still have been on its way), they can't
+spread by more than `steady`. A smear or a flicker that jumps around keeps the switch waiting,
+and the log says `auto switch: arm in looks unsteady (...), waiting for it to settle`. A frame
+identical to the one before — a camera holding a smeared frame until its next keyframe — isn't
+counted at all. A real arm move costs a look or two more while it settles, so `hold = 3`
+usually stays right. Needs engine 0.1.98 or later.
 
 Since engine 0.1.90, the first settled reading counts even though the arm didn't move. At engine start, and after
 the references change, it puts program on the camera the arm says — parked while

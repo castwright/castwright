@@ -72,7 +72,7 @@ pub(crate) struct Throttle {
     pending: bool,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -163,7 +163,7 @@ pub(crate) struct TestParams {
 }
 
 /// A sensible amount for a test event of `kind`.
-fn test_amount(kind: Kind) -> Option<Amount> {
+pub(crate) fn test_amount(kind: Kind) -> Option<Amount> {
     use Kind::*;
     Some(match kind {
         Cheer => Amount::Bits { bits: 100 },
@@ -316,6 +316,7 @@ impl AppState {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: true,
             ack: false,
             hidden: false,
@@ -462,9 +463,12 @@ impl AppState {
                     self.goals_test(&e);
                 } else {
                     self.totals_changed();
+                    // Its viewer points bonus, once (#684).
+                    self.points_event(&e);
                 }
                 if alert {
                     self.alert_event(&e);
+                    self.event_actions(&e);
                 }
                 Ok(json!({ "event": event_json(&e, &Role::admin()) }))
             }
@@ -499,12 +503,21 @@ impl AppState {
         let r = {
             let mut store = store.lock().unwrap();
             if live {
-                store.open_session(now_ms()).map(|_| ())
+                let opened = store.open_session(now_ms()).map(|s| s.id);
+                if let Ok(id) = opened {
+                    self.recap_live(id);
+                }
+                opened.map(|_| ())
             } else if end_broadcast {
-                // Goals take this stream's progress while its events are still open.
+                // The recap and the goals take this stream while its events are still open,
+                // the recap first so it sees the goals as they ended.
+                self.recap_end(&store);
                 self.goals_end_of_stream(&store);
                 store.close_session(now_ms()).map(|_| ())
             } else {
+                if let Some(s) = store.session() {
+                    self.recap_off(s.id);
+                }
                 return;
             }
         };
@@ -562,7 +575,7 @@ impl AppState {
     }
 
     /// `stream.totals`, and the `session.*` data keys to match.
-    fn send_totals(&self) {
+    pub(crate) fn send_totals(&self) {
         let Some(store) = &self.stream_events else {
             return;
         };

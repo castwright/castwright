@@ -158,6 +158,8 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                 filters_dropped: Vec::new(),
                 buffered_ms: None,
                 trimmed_ms: None,
+                battery: None,
+                input: None,
                 monitor: Default::default(),
             })))),
             screenshots: Some(Arc::new(FakeShots)),
@@ -173,11 +175,14 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             obs_probe: None,
             obs_dirs: None,
             plugins: None,
+            points: None,
             overlay_token: None,
             rotate_overlay_token: None,
             stream_events: None,
             alerts: Default::default(),
             goals: None,
+            markers: None,
+            markers_config: Default::default(),
             catalog: Catalog {
                 plugin_sources: Vec::new(),
                 scenes: vec![

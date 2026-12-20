@@ -6,7 +6,9 @@
 //! here is stored on its own.
 //!
 //! The rules:
-//! - **Groups**, in roll order: [`Group::Gifts`] (gifted Twitch subs and YouTube
+//! - **Groups**, in roll order: [`Group::Patrons`] (every active Patreon patron, one heading
+//!   per tier, dearest first: the [`Roster`] the engine fetches, #689, plus pledges made during
+//!   the stream), [`Group::Gifts`] (gifted Twitch subs and YouTube
 //!   memberships), [`Group::Subs`] (Twitch subs and resubs, YouTube members and milestones),
 //!   [`Group::Cheers`] (bits), [`Group::SuperChats`] (Super Chats and Super Stickers),
 //!   [`Group::Tips`] (donations and charity) and [`Group::Raids`]. Follows, redemptions and
@@ -19,6 +21,10 @@
 //! - **Never credited:** test events, hidden events (a moderator's removal, #259) and gifted
 //!   subs or memberships (the recipient didn't pay; the gifter is credited under gifts).
 //! - **Names only**: no amounts, no messages.
+//! - **Patrons** come from the roster, which isn't a session's: it's merged in when the credits
+//!   are read ([`Credits::with_roster`]). A pledge made during the stream (#434) goes under its
+//!   tier even before the next roster fetch, and never under subs. A patron who hid their name
+//!   isn't shown.
 
 use std::collections::HashMap;
 
@@ -30,6 +36,7 @@ use crate::stream_events::{ANONYMOUS, Kind, Platform, Session, StreamEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
+    Patrons,
     Gifts,
     Subs,
     Cheers,
@@ -40,7 +47,8 @@ pub enum Group {
 
 impl Group {
     /// Every group, in roll order.
-    pub const ALL: [Group; 6] = [
+    pub const ALL: [Group; 7] = [
+        Group::Patrons,
         Group::Gifts,
         Group::Subs,
         Group::Cheers,
@@ -52,6 +60,7 @@ impl Group {
     /// The name used in URLs and on the wire (`?kinds=gifts,raids`).
     pub fn name(self) -> &'static str {
         match self {
+            Group::Patrons => "patrons",
             Group::Gifts => "gifts",
             Group::Subs => "subs",
             Group::Cheers => "cheers",
@@ -64,6 +73,7 @@ impl Group {
     /// The heading a page shows over the group.
     pub fn heading(self) -> &'static str {
         match self {
+            Group::Patrons => "Patrons",
             Group::Gifts => "Gifted subs & memberships",
             Group::Subs => "Subs & members",
             Group::Cheers => "Cheers",
@@ -100,8 +110,82 @@ pub struct Name {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditGroup {
     pub group: Group,
+    /// For [`Group::Patrons`], the Patreon tier's title: patrons come one group per tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     pub heading: String,
     pub names: Vec<Name>,
+}
+
+/// One Patreon tier's active patrons, as the engine last fetched them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterTier {
+    /// The tier's title; `None` for patrons pledging without a tier.
+    pub title: Option<String>,
+    /// The tier's price, for the order (dearest first).
+    pub amount_cents: u64,
+    pub names: Vec<String>,
+}
+
+/// Every active Patreon patron by tier (#689). Kept in memory only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Roster {
+    pub tiers: Vec<RosterTier>,
+}
+
+impl Roster {
+    /// A roster from `(name, tier title, tier cents)` per patron: names trimmed, empty ones
+    /// left out, one name per tier (ignoring case), tiers dearest first (no tier last), names
+    /// in alphabetical order so the roll doesn't reshuffle between fetches.
+    pub fn from_patrons(
+        patrons: impl IntoIterator<Item = (String, Option<String>, u64)>,
+    ) -> Roster {
+        let mut tiers: Vec<RosterTier> = Vec::new();
+        for (name, title, cents) in patrons {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+            let i = match tiers.iter().position(|t| t.title == title) {
+                Some(i) => i,
+                None => {
+                    tiers.push(RosterTier {
+                        title,
+                        amount_cents: cents,
+                        names: Vec::new(),
+                    });
+                    tiers.len() - 1
+                }
+            };
+            let t = &mut tiers[i];
+            t.amount_cents = t.amount_cents.max(cents);
+            if !t.names.iter().any(|n| same_name(n, name)) {
+                t.names.push(name.to_owned());
+            }
+        }
+        for t in &mut tiers {
+            t.names.sort_by_key(|n| n.to_lowercase());
+        }
+        tiers.sort_by(|a, b| {
+            (a.title.is_none(), std::cmp::Reverse(a.amount_cents))
+                .cmp(&(b.title.is_none(), std::cmp::Reverse(b.amount_cents)))
+        });
+        Roster { tiers }
+    }
+
+    /// How many patrons, over every tier.
+    pub fn patrons(&self) -> usize {
+        self.tiers.iter().map(|t| t.names.len()).sum()
+    }
+}
+
+/// The heading over one tier's patrons.
+fn tier_heading(title: Option<&str>) -> String {
+    match title {
+        Some(t) => format!("Patreon — {t}"),
+        None => Group::Patrons.heading().to_owned(),
+    }
 }
 
 /// A stream's credits.
@@ -126,7 +210,32 @@ impl Credits {
     pub fn of(session: &Session) -> Credits {
         let mut names: HashMap<Group, Vec<Name>> = HashMap::new();
         let mut index: HashMap<(Group, Who), usize> = HashMap::new();
+        // Pledges made during the stream, by tier, in the order they came.
+        let mut pledges: Vec<CreditGroup> = Vec::new();
         for e in session.events.iter().filter(|e| credited(e)) {
+            if let Some(tier) = patreon_pledge(e) {
+                if e.user.anonymous {
+                    continue;
+                }
+                let shown = e.user.shown().trim();
+                if shown.is_empty() {
+                    continue;
+                }
+                let i = match pledges.iter().position(|g| g.tier == tier) {
+                    Some(i) => i,
+                    None => {
+                        pledges.push(CreditGroup {
+                            group: Group::Patrons,
+                            heading: tier_heading(tier.as_deref()),
+                            tier,
+                            names: Vec::new(),
+                        });
+                        pledges.len() - 1
+                    }
+                };
+                add_name(&mut pledges[i].names, shown);
+                continue;
+            }
             let Some(group) = Group::of(e.kind) else {
                 continue;
             };
@@ -153,16 +262,17 @@ impl Credits {
                 }
             }
         }
-        let groups = Group::ALL
-            .iter()
-            .filter_map(|&g| {
+        let groups = pledges
+            .into_iter()
+            .chain(Group::ALL.iter().filter_map(|&g| {
                 let names = names.remove(&g)?;
                 Some(CreditGroup {
                     group: g,
+                    tier: None,
                     heading: g.heading().to_owned(),
                     names,
                 })
-            })
+            }))
             .collect();
         Credits {
             session: session.id,
@@ -175,6 +285,95 @@ impl Credits {
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
+
+    /// These credits with every patron on `roster` in: the roster's tiers first (dearest
+    /// first), each with the pledges made during the stream in that tier added after the
+    /// roster's names, then any tier only the stream's pledges have. A name already on the
+    /// roster isn't shown twice, whichever tier it's under there.
+    pub fn with_roster(mut self, roster: Option<&Roster>) -> Credits {
+        let Some(roster) = roster else {
+            return self;
+        };
+        let (pledges, rest): (Vec<CreditGroup>, Vec<CreditGroup>) = self
+            .groups
+            .into_iter()
+            .partition(|g| g.group == Group::Patrons);
+        let on_roster = |n: &str| {
+            roster
+                .tiers
+                .iter()
+                .any(|t| t.names.iter().any(|r| same_name(r, n)))
+        };
+        let mut patrons: Vec<CreditGroup> = roster
+            .tiers
+            .iter()
+            .map(|t| CreditGroup {
+                group: Group::Patrons,
+                tier: t.title.clone(),
+                heading: tier_heading(t.title.as_deref()),
+                names: t
+                    .names
+                    .iter()
+                    .map(|n| Name {
+                        platform: Platform::External,
+                        display: n.clone(),
+                        anonymous: false,
+                    })
+                    .collect(),
+            })
+            .collect();
+        for p in pledges {
+            let new: Vec<Name> = p
+                .names
+                .into_iter()
+                .filter(|n| !on_roster(&n.display))
+                .collect();
+            if new.is_empty() {
+                continue;
+            }
+            match patrons.iter_mut().find(|g| g.tier == p.tier) {
+                Some(g) => g.names.extend(new),
+                None => patrons.push(CreditGroup { names: new, ..p }),
+            }
+        }
+        patrons.retain(|g| !g.names.is_empty());
+        self.groups = patrons.into_iter().chain(rest).collect();
+        self
+    }
+}
+
+/// Two patron names are one person when they match ignoring case.
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Adds a patron's name to a tier's list unless it's there.
+fn add_name(list: &mut Vec<Name>, display: &str) {
+    if !list.iter().any(|n| same_name(&n.display, display)) {
+        list.push(Name {
+            platform: Platform::External,
+            display: display.to_owned(),
+            anonymous: false,
+        });
+    }
+}
+
+/// A new Patreon pledge from the relay (#434): its tier's title (`None` without one).
+fn patreon_pledge(e: &StreamEvent) -> Option<Option<String>> {
+    let pledge = e.platform == Platform::External
+        && e.kind == Kind::Member
+        && e.platform_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("patreon:"));
+    if !pledge {
+        return None;
+    }
+    Some(match &e.amount {
+        Some(crate::stream_events::Amount::Subs { tier, .. }) => {
+            tier.clone().filter(|t| !t.trim().is_empty())
+        }
+        _ => None,
+    })
 }
 
 /// Whether an event earns a name in the credits (see the module's rules).
@@ -254,6 +453,7 @@ mod tests {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: false,
             ack: false,
             hidden: false,
@@ -305,7 +505,8 @@ mod tests {
         assert!(c.live);
         assert_eq!(
             c.groups.iter().map(|g| g.group).collect::<Vec<_>>(),
-            Group::ALL.to_vec()
+            Group::ALL[1..].to_vec(),
+            "no patrons without a roster or a pledge"
         );
         assert_eq!(names(&c, Group::Gifts), ["Pat", "Sam"]);
         assert_eq!(names(&c, Group::Subs), ["Ana", "Bo", "Cy", "Di"]);
@@ -434,6 +635,147 @@ mod tests {
         s.open_session(3_000).unwrap();
         let next = s.credits().unwrap();
         assert!(next.live && next.is_empty());
+    }
+
+    fn pledge(pid: &str, name: &str, tier: Option<&str>) -> StreamEvent {
+        StreamEvent {
+            amount: Some(Amount::Subs {
+                count: 1,
+                tier: tier.map(str::to_owned),
+            }),
+            ..ev(
+                Platform::External,
+                Kind::Member,
+                &format!("patreon:create:{pid}"),
+                user(name),
+            )
+        }
+    }
+
+    fn roster() -> Roster {
+        Roster::from_patrons([
+            ("zed".to_owned(), Some("Bench Buddy".to_owned()), 500),
+            ("Amy".to_owned(), Some("Solder Sponsor".to_owned()), 2500),
+            ("  ".to_owned(), Some("Bench Buddy".to_owned()), 500),
+            ("Bea".to_owned(), Some("Bench Buddy".to_owned()), 500),
+            ("bea".to_owned(), Some("Bench Buddy".to_owned()), 500),
+            ("Cal".to_owned(), None, 300),
+        ])
+    }
+
+    fn patron_tiers(c: &Credits) -> Vec<(Option<String>, String, Vec<String>)> {
+        c.groups
+            .iter()
+            .filter(|g| g.group == Group::Patrons)
+            .map(|g| {
+                (
+                    g.tier.clone(),
+                    g.heading.clone(),
+                    g.names.iter().map(|n| n.display.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_roster_is_dearest_tier_first_alphabetical_and_without_blanks_or_repeats() {
+        let r = roster();
+        let titles: Vec<_> = r.tiers.iter().map(|t| t.title.as_deref()).collect();
+        assert_eq!(titles, [Some("Solder Sponsor"), Some("Bench Buddy"), None]);
+        assert_eq!(r.tiers[1].names, ["Bea", "zed"]);
+        assert_eq!(r.patrons(), 4);
+    }
+
+    #[test]
+    fn patrons_roll_first_by_tier_and_new_pledges_leave_the_subs() {
+        let d = TempDir::new();
+        let mut s = Store::open(&d.0).unwrap();
+        s.open_session(1_000).unwrap();
+        record_stream(&mut s);
+        // During the stream: one new patron in a roster tier, one already on the roster,
+        // one in a tier nobody else is in, and a Ko-fi membership that stays a member.
+        s.record(pledge("1", "Dot", Some("Bench Buddy"))).unwrap();
+        s.record(pledge("2", "AMY", Some("Solder Sponsor")))
+            .unwrap();
+        s.record(pledge("3", "Eli", Some("Scope Saver"))).unwrap();
+        s.record(ev(Platform::External, Kind::Member, "kofi:9", user("Kofi")))
+            .unwrap();
+
+        // Before the first roster fetch, the pledges alone, by tier.
+        let c = s.credits().unwrap();
+        assert_eq!(c.groups[0].group, Group::Patrons);
+        let tiers: Vec<_> = patron_tiers(&c).into_iter().map(|(_, _, n)| n).collect();
+        assert_eq!(tiers, [vec!["Dot"], vec!["AMY"], vec!["Eli"]]);
+        assert_eq!(names(&c, Group::Subs), ["Ana", "Bo", "Cy", "Di", "Kofi"]);
+
+        // With the roster: its tiers first, new names added, nobody twice.
+        assert!(s.set_patrons(Some(roster())));
+        assert!(
+            !s.set_patrons(Some(roster())),
+            "the same roster isn't a change"
+        );
+        let c = s.credits().unwrap();
+        assert_eq!(
+            patron_tiers(&c),
+            [
+                (
+                    Some("Solder Sponsor".into()),
+                    "Patreon — Solder Sponsor".into(),
+                    vec!["Amy".into()]
+                ),
+                (
+                    Some("Bench Buddy".into()),
+                    "Patreon — Bench Buddy".into(),
+                    vec!["Bea".into(), "zed".into(), "Dot".into()]
+                ),
+                (None, "Patrons".into(), vec!["Cal".into()]),
+                (
+                    Some("Scope Saver".into()),
+                    "Patreon — Scope Saver".into(),
+                    vec!["Eli".into()]
+                ),
+            ]
+        );
+        let order: Vec<Group> = c.groups.iter().map(|g| g.group).collect();
+        assert_eq!(order[4..], Group::ALL[1..]);
+
+        // After the stream ends, and before the next starts, the patrons still roll.
+        s.close_session(2_000).unwrap();
+        let ended = s.credits().unwrap();
+        assert!(!ended.live);
+        assert_eq!(patron_tiers(&ended), patron_tiers(&c));
+    }
+
+    #[test]
+    fn a_hidden_patron_or_a_test_pledge_is_never_credited() {
+        let d = TempDir::new();
+        let mut s = Store::open(&d.0).unwrap();
+        s.open_session(1_000).unwrap();
+        s.record(StreamEvent {
+            test: true,
+            ..pledge("1", "Tess", Some("Bench Buddy"))
+        })
+        .unwrap();
+        s.record(StreamEvent {
+            user: anon(),
+            ..pledge("2", "x", Some("Bench Buddy"))
+        })
+        .unwrap();
+        let c = s.credits().unwrap();
+        assert!(c.is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn before_any_stream_the_roster_alone_rolls() {
+        let d = TempDir::new();
+        let mut s = Store::open(&d.0).unwrap();
+        assert!(s.credits().is_none());
+        s.set_patrons(Some(roster()));
+        let c = s.credits().unwrap();
+        assert!(!c.live);
+        assert_eq!(patron_tiers(&c).len(), 3);
+        s.set_patrons(None);
+        assert!(s.credits().is_none());
     }
 
     #[test]

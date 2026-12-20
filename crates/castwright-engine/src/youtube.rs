@@ -692,6 +692,39 @@ impl Api {
         self.info(id)
     }
 
+    /// Writes `chapters` into the marked chapters block of video `id`'s description (#688):
+    /// the block that's there is replaced, or one goes at the end, and nothing else in the
+    /// description or the snippet changes ([`castwright_core::recap::set_block`]). One
+    /// `videos.list` (1 unit) and, unless the description already says exactly this, one
+    /// `videos.update` (50 units); refused without calling YouTube when the day's quota
+    /// hasn't that much left. Returns whether the description changed.
+    pub fn write_chapters(&self, id: &str, chapters: &str) -> Result<bool, String> {
+        const COST: u64 = 1 + 50;
+        if !self.quota_left(COST) {
+            return Err(format!(
+                "YouTube's daily quota hasn't the {COST} units writing chapters takes; try again after midnight Pacific"
+            ));
+        }
+        let v = self.get("videos", &[("part", "snippet"), ("id", id)])?;
+        let snippet = &v["items"][0]["snippet"];
+        if snippet.is_null() {
+            return Err(format!("video {id} not found (or it isn't this channel's)"));
+        }
+        let old = snippet["description"].as_str().unwrap_or_default();
+        let new = castwright_core::recap::set_block(old, Some(chapters))?;
+        if new == old {
+            return Ok(false);
+        }
+        let mut snippet = video_snippet(snippet, None, None);
+        snippet["description"] = json!(new);
+        self.put(
+            "videos",
+            &[("part", "snippet")],
+            json!({ "id": id, "snippet": snippet }),
+        )?;
+        Ok(true)
+    }
+
     /// Video categories as (id, name), filtered by `query` (`id`, or `regionCode`).
     fn categories(&self, query: &[(&str, &str)]) -> Result<Vec<(String, String)>, String> {
         let mut q = vec![("part", "snippet")];

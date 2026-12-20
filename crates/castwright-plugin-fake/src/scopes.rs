@@ -33,6 +33,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("plugin.action.result", "actions:provide"),
     ("plugins.invoke", "actions:invoke"),
     ("plugins.actions", "actions:invoke"),
+    ("points.get", "points:read"),
+    ("points.balances", "points:read"),
+    ("points.leaderboard", "events:read"),
+    ("points.spend", "points:spend"),
     ("program.switch", "scenes:switch"),
     ("stream-type.set", "scenes:switch"),
     ("edit.get", "scenes:edit"),
@@ -46,6 +50,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("stream-info.set", "stream-info:write"),
     ("audio.set", "audio:write"),
     ("audio.program.set", "audio:write"),
+    ("audio.guest.set", "audio:write"),
     ("audio.duck", "audio:duck"),
     ("audio.monitor.set", "audio:monitor"),
     ("audio.monitor.mode", "audio:monitor"),
@@ -65,6 +70,8 @@ pub const ADMIN: &[&str] = &[
     "stream-events.test",
     "stream-events.alerts",
     "stream-events.replay",
+    "stream-events.actions",
+    "stream-events.actions.test",
     "goals.set",
     "goals.reset",
     "goals.delete",
@@ -85,6 +92,10 @@ pub const ADMIN: &[&str] = &[
     "plugins.log",
     "providers.get",
     "providers.set",
+    "points.ledger",
+    "points.rollback",
+    "points.export",
+    "points.import",
 ];
 
 pub fn method(name: &str) -> Option<&'static str> {

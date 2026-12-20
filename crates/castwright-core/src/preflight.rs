@@ -21,6 +21,12 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::model::{AudioPolicy, Id, OutputKind, SourceKind};
 
+/// A PipeWire node that captures what an output plays (`@DEFAULT_MONITOR@`, `<sink>.monitor`)
+/// rather than a microphone.
+fn is_monitor(node: &str) -> bool {
+    node == "@DEFAULT_MONITOR@" || node.ends_with(".monitor")
+}
+
 /// `[preflight]` in the config.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreflightConfig {
@@ -189,11 +195,13 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
         match facts.source(src.id.as_str()) {
             // A live mic that sends exact zero: the device is up but nothing reaches it. A
             // real mic's noise floor is never exact zero; music files can be, so only inputs.
+            // A sink's monitor (desktop audio) is exact zero whenever nothing plays: not a mic.
             Some(SourceState::Live) => {
-                let input = matches!(
-                    src.kind,
-                    SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. }
-                );
+                let input = match &src.kind {
+                    SourceKind::PipewireAudio { node } => !is_monitor(node),
+                    SourceKind::AudioInput { .. } => true,
+                    _ => false,
+                };
                 if let (true, Some(limit), Some(quiet)) = (
                     input,
                     config.preflight.mic_silence(),
@@ -322,6 +330,30 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                     Ok(_) => {}
                 }
             }
+        }
+    }
+
+    // An encode never runs faster than the canvas draws (`at_most_canvas` in the media
+    // crate): a 60 fps encode of a 30 fps canvas would only repeat frames. Say so, or a
+    // config that asks for 60 streams at 30 with nothing to show for it (#636).
+    let canvas_fps = config.canvas.fps.max(1);
+    let mut capped = BTreeSet::new();
+    for o in &enabled {
+        if let Some(e) = config.encoders.iter().find(|e| e.id == o.encoder)
+            && e.fps > canvas_fps
+            && capped.insert(e.id.as_str())
+        {
+            add(
+                Severity::Warning,
+                Area::Encode,
+                e.id.as_str(),
+                format!(
+                    "Encoder {} asks for {} fps but the canvas runs at {canvas_fps}: it will encode at {canvas_fps}. Raise [canvas] fps for a real {}.",
+                    e.id.as_str(),
+                    e.fps,
+                    e.fps
+                ),
+            );
         }
     }
 
@@ -541,6 +573,22 @@ dir = "/rec"
     }
 
     #[test]
+    fn desktop_audio_going_quiet_is_not_a_dead_mic() {
+        let mut f = all_well();
+        f.silent = [("mic", Duration::from_secs(600))].into();
+        for node in ["@DEFAULT_MONITOR@", "alsa_output.usb-speakers.monitor"] {
+            let mut c = config();
+            let src = c
+                .sources
+                .iter_mut()
+                .find(|s| s.id.as_str() == "mic")
+                .unwrap();
+            src.kind = SourceKind::PipewireAudio { node: node.into() };
+            assert_eq!(check(&c, &Id::new("main"), &f).problems, vec![], "{node}");
+        }
+    }
+
+    #[test]
     fn mic_silence_waits_its_time_and_can_be_turned_off() {
         let mut f = all_well();
         f.silent = [("mic", Duration::from_secs(14))].into();
@@ -590,6 +638,43 @@ dir = "/rec"
             msgs,
             ["Twitch is in bandwidth-test mode: it streams to ingest but won't go on air."]
         );
+    }
+
+    #[test]
+    fn an_encoder_faster_than_the_canvas_warns_that_it_is_capped() {
+        // The bench's config: a 30 fps canvas, the stream encoder asking for 60.
+        let toml = CONFIG
+            .replace(
+                "program_scene = \"main\"",
+                "program_scene = \"main\"\n\n[canvas]\nwidth = 1920\nheight = 1080\nfps = 30",
+            )
+            .replace(
+                "fps = 30\nbitrate_kbps = 8000",
+                "fps = 60\nbitrate_kbps = 8000",
+            );
+        let config = crate::config::Config::from_toml(&toml).unwrap();
+        assert_eq!(config.canvas.fps, 30);
+        let r = check(&config, &Id::new("main"), &all_well());
+        assert_eq!(r.fatal().count(), 0);
+        assert_eq!(
+            r.problems,
+            [Problem {
+                severity: Severity::Warning,
+                area: Area::Encode,
+                subject: "x".into(),
+                message: "Encoder x asks for 60 fps but the canvas runs at 30: it will encode at 30. Raise [canvas] fps for a real 60.".into(),
+            }]
+        );
+        // An encoder no enabled output uses isn't going out: nothing to say.
+        let off = toml
+            .replace("kind = \"rtmp\"", "kind = \"rtmp\"\nenabled = false")
+            .replace(
+                "kind = \"recording\"",
+                "kind = \"recording\"\nenabled = false",
+            );
+        let config = crate::config::Config::from_toml(&off).unwrap();
+        let r = check(&config, &Id::new("main"), &all_well());
+        assert!(r.problems.iter().all(|p| p.area != Area::Encode), "{r:?}");
     }
 
     #[test]

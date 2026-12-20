@@ -21,6 +21,7 @@
 //! mat = [0.04, 0.03, 0.625, 0.62]  # left, top, right, bottom, as fractions of the frame
 //! interval_ms = 400
 //! hold = 3
+//! steady = 0.1                 # how much the looks backing a move may wobble (#634)
 //! hud = "benchhud"
 //!
 //! [auto_switch.apps]           # window class (or desktop file name) = scene id
@@ -31,7 +32,7 @@
 //!
 //! No `[auto_switch]` table: neither runs.
 //!
-//! The table is the arm detector (`source`, `mat`, `interval_ms`, `hold`). `scope_scene`,
+//! The table is the arm detector (`source`, `mat`, `interval_ms`, `hold`, `steady`). `scope_scene`,
 //! `overhead_scene`, `apps` and `hud` are the older way to say where to go, and are read as
 //! switch rules ([`crate::switch_rules`]); new configs can leave them out and put
 //! `arm-in`/`arm-parked`/`focus` rules on scenes instead.
@@ -49,6 +50,9 @@ pub const DEFAULT_MAT: [f64; 4] = [0.04, 0.03, 0.625, 0.62];
 /// switch takes about 1.2 s.
 const DEFAULT_INTERVAL_MS: u32 = 400;
 const DEFAULT_HOLD: u32 = 3;
+/// How far apart (share of the mat in white) the looks backing a move may be, the oldest
+/// aside: a real arm settles within about 0.04, a glitch jumps by 0.2 and more.
+pub const DEFAULT_STEADY: f64 = 0.1;
 const DEFAULT_HUD: &str = "benchhud";
 /// The quickest and slowest look.
 const INTERVAL_RANGE_MS: std::ops::RangeInclusive<u32> = 100..=60_000;
@@ -78,6 +82,11 @@ pub struct AutoSwitchConfig {
     /// Looks in a row that must agree before the arm counts as moved.
     #[serde(default = "default_hold", skip_serializing_if = "is_default_hold")]
     pub hold: u32,
+    /// The `hold` looks backing a move must agree in *how much* white too: after the oldest
+    /// (the arm may still be on its way), they spread by at most this (#634). A picture glitch
+    /// (a smear, a flicker) jumps around and doesn't switch; a real arm settles and does.
+    #[serde(default = "default_steady", skip_serializing_if = "is_default_steady")]
+    pub steady: f64,
     /// The window class that means "back to the cameras".
     #[serde(default = "default_hud", skip_serializing_if = "is_default_hud")]
     pub hud: String,
@@ -103,6 +112,12 @@ fn default_hold() -> u32 {
 }
 fn is_default_hold(v: &u32) -> bool {
     *v == DEFAULT_HOLD
+}
+fn default_steady() -> f64 {
+    DEFAULT_STEADY
+}
+fn is_default_steady(v: &f64) -> bool {
+    *v == DEFAULT_STEADY
 }
 fn default_hud() -> String {
     DEFAULT_HUD.into()
@@ -165,6 +180,12 @@ impl AutoSwitchConfig {
         }
         if self.hold == 0 {
             out.push("auto_switch.hold must be at least 1".into());
+        }
+        if !(self.steady > 0.0 && self.steady <= 1.0) {
+            out.push(format!(
+                "auto_switch.steady is {}; it must be above 0 and at most 1",
+                self.steady
+            ));
         }
         out
     }
@@ -271,6 +292,7 @@ overhead_scene = "nope"
 mat = [0.5, 0.1, 0.4, 0.5]
 interval_ms = 5
 hold = 0
+steady = 0
 [auto_switch.apps]
 burnwright = "chip"
 "#,
@@ -284,6 +306,7 @@ burnwright = "chip"
             "auto_switch.mat",
             "auto_switch.interval_ms is 5",
             "auto_switch.hold must be at least 1",
+            "auto_switch.steady is 0",
         ] {
             assert!(err.contains(want), "{want} in {err}");
         }

@@ -25,6 +25,7 @@ fn source(kind: SourceKind) -> Source {
         volume: 1.0,
         mute: false,
         offset_ms: 0,
+        video_delay_ms: 0,
         fallback: None,
         profiles: Vec::new(),
         extra: Default::default(),
@@ -286,5 +287,66 @@ fn a_hosted_audio_file_plays_into_the_mixers_channel() {
     assert!(
         loudest > 0.2,
         "the mixer's channel stayed quiet (peak {loudest})"
+    );
+}
+
+/// Start `unit`; how long its first frame takes to reach the mailbox, and how many different
+/// frames it shows in the second after that.
+fn first_frame_and_rate(mut unit: HostUnit) -> (Duration, usize) {
+    let started = Instant::now();
+    unit.start().unwrap();
+    let end = started + Duration::from_secs(15);
+    while frame_ptr(&unit).is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = started.elapsed();
+    assert!(frame_ptr(&unit).is_some(), "no frame in 15 s");
+    std::thread::sleep(Duration::from_millis(500));
+    // Count changes of frame, not distinct buffers: a freed copy's memory can come back.
+    let mut changes = 0;
+    let mut last = frame_ptr(&unit);
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end {
+        let now = frame_ptr(&unit);
+        if now != last {
+            changes += 1;
+            last = now;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    unit.stop();
+    (first, changes)
+}
+
+fn bars_delayed(ms: u32) -> HostUnit {
+    let mut s = source(SourceKind::TestPattern {
+        pattern: "smpte".into(),
+        width: 320,
+        height: 240,
+        fps: 30,
+    });
+    s.video_delay_ms = ms;
+    HostUnit::new(
+        s,
+        MediaCaps::default(),
+        engine(),
+        vec!["source-host".into()],
+    )
+}
+
+#[test]
+fn a_video_delay_shows_frames_that_much_later_at_full_rate() {
+    gst::init().unwrap();
+    let (plain, _) = first_frame_and_rate(bars());
+    let (late, rate) = first_frame_and_rate(bars_delayed(1000));
+    let extra = late.saturating_sub(plain);
+    assert!(
+        (Duration::from_millis(600)..Duration::from_millis(1600)).contains(&extra),
+        "1 s of delay added {extra:?} (first frame plain {plain:?}, delayed {late:?})"
+    );
+    // Held frames are copies, each a new buffer, and the host's ring never runs dry.
+    assert!(
+        rate >= 20,
+        "only {rate} frames shown in a second while delayed"
     );
 }

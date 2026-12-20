@@ -12,17 +12,21 @@ pub mod auto_switch;
 mod chat;
 mod credits;
 pub mod device_controls;
+mod event_actions;
 mod goals;
 pub mod import_obs;
+pub mod markers;
 pub mod obs;
 mod obs_edit;
 pub mod overlay_token;
 pub mod overlays;
 pub mod plugin_links;
 pub mod plugins;
+pub mod points;
 pub mod polls;
 mod preview;
 mod providers;
+mod recap;
 pub mod scene_still;
 pub mod scopes;
 pub mod shm;
@@ -129,6 +133,15 @@ pub trait StreamInfo: Send + Sync {
     /// stay. `"preset": "<id>"` fills in what the change leaves out from that preset. Returns
     /// what the platforms say afterwards. An error says which platform and why.
     fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String>;
+    /// Writes `chapters` (chapter lines already checked against YouTube's rules) into the
+    /// marked chapters block of YouTube video `video_id`'s description, replacing the block
+    /// that's there or adding one at the end, and leaving the rest of the description as it
+    /// is (#688, [`castwright_core::recap::set_block`]). Returns whether the description
+    /// changed. Only `recaps.post` calls it. Blocks.
+    fn write_vod_chapters(&self, video_id: &str, chapters: &str) -> Result<bool, String> {
+        let _ = (video_id, chapters);
+        Err("writing chapters to YouTube isn't available".into())
+    }
 }
 
 /// Stills from sources (obs-websocket's `GetSourceScreenshot`). The engine implements this over
@@ -264,7 +277,7 @@ pub trait Audio: Send + Sync {
     fn strips(&self) -> Vec<StripInfo>;
     /// Change a strip; `None` leaves a setting as it is. `Err` when there's no such strip.
     fn set(&self, source: &str, change: StripChange) -> Result<StripInfo, String>;
-    /// What a `pipewire-audio` source can capture, for the desks' pickers.
+    /// What a `pipewire-audio` or `app-audio` source can capture, for the desks' pickers.
     fn devices(&self) -> Vec<AudioDevice> {
         Vec::new()
     }
@@ -304,6 +317,36 @@ pub trait Audio: Send + Sync {
         let _ = change;
         Err("no program master section".into())
     }
+    /// The guest send (#484): its virtual mic, level and mute. `None` without `[audio.guest]`.
+    fn guest(&self) -> Option<GuestInfo> {
+        None
+    }
+    /// Change the guest send's master level or mute.
+    fn set_guest(&self, change: GuestChange) -> Result<GuestInfo, String> {
+        let _ = change;
+        Err("no guest send; add `[audio.guest]` to the show file".into())
+    }
+}
+
+/// The guest send: a mix-minus for a co-stream guest (#484). Which strips are in it is each
+/// strip's `sends.guest`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GuestInfo {
+    /// The PipeWire mic it plays into (`castwright-guest`); `null` where there's none (off
+    /// Linux).
+    pub device: Option<String>,
+    pub volume: f64,
+    pub mute: bool,
+    /// Peak of its mix, dBFS; `null` when silent.
+    pub peak_db: Option<f64>,
+}
+
+/// `audio.guest.set` / `POST /guest`: `None` leaves a setting as it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestChange {
+    pub volume: Option<f64>,
+    pub mute: Option<bool>,
 }
 
 /// Program's master section (#609): master gain → loudness control → true-peak limiter,
@@ -407,17 +450,19 @@ pub struct MonitorChange {
 
 /// `audio.monitor.mode` / `POST /audio/{source}/monitor`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MonitorModeChange {
     pub mode: castwright_core::audio::MonitorMode,
 }
 
-/// Something a `pipewire-audio` source can capture.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// Something a `pipewire-audio` source can capture, or an app an `app-audio` source can.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct AudioDevice {
-    /// `system` (whatever the default output plays), `input` or `output` (what one output
-    /// plays).
+    /// `system` (whatever the default output plays), `input`, `output` (what one output
+    /// plays) or `app` (one app's playback, #481).
     pub kind: &'static str,
-    /// The value for the source's `node`.
+    /// The value for a `pipewire-audio` source's `node`. Left out for apps.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub node: String,
     pub name: String,
     /// The system's default input or output right now.
@@ -425,6 +470,15 @@ pub struct AudioDevice {
     /// For System audio: the output it's following now, by name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub following: Option<String>,
+    /// For an app: the value for an `app-audio` source's `app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// For an app: its playback streams right now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streams: Option<usize>,
+    /// For an app: whether any of its streams is playing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playing: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -456,9 +510,33 @@ pub struct StripInfo {
     /// Everything trimmed from that channel to keep its delay down, ms (#615). `null` until
     /// the channel's seen.
     pub trimmed_ms: Option<f64>,
+    /// Its device's battery (#611), left out when nothing reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<StripBattery>,
+    /// Whether its input is there (#611): `ok`, `lost` (a wireless receiver whose transmitter
+    /// is gone) or `down` (unplugged, or failing some other way). An `app-audio` strip (#481)
+    /// is `ok` while its app plays and `idle` (running, silent) while it doesn't. Left out
+    /// for strips whose source isn't an input, and until the engine knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<&'static str>,
 }
 
+/// A strip's battery, from whatever reports it: UPower or BlueZ for a Bluetooth mic (#611).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StripBattery {
+    pub percent: u8,
+    /// `null` when the provider can't tell (BlueZ reports only a level).
+    pub charging: Option<bool>,
+    /// What read it: `upower` or `bluez`.
+    pub source: &'static str,
+    /// `ok`, `warning` (under 30%) or `critical` (under 15%).
+    pub level: &'static str,
+}
+
+/// A field it doesn't know is an error, not ignored: `{"change": {"volume": 0.05}}` used to
+/// answer as if it worked and change nothing (#635).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StripChange {
     pub volume: Option<f64>,
     pub mute: Option<bool>,
@@ -488,6 +566,7 @@ where
 
 /// `audio.duck` / `POST /audio/{source}/ducking`: on, off, or (absent) flip.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DuckChange {
     pub enabled: Option<bool>,
 }
@@ -582,6 +661,8 @@ pub(crate) struct AppState {
     /// Extra tokens with their own scopes ([`tokens`]).
     tokens: Arc<tokens::TokenStore>,
     stream_events: Option<stream_events::SharedStore>,
+    /// Post-stream recaps, beside the stream events ([`recap`]).
+    recaps: Option<recap::SharedRecaps>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     /// Twitch's own goals, as it last reported them (#279).
@@ -624,8 +705,19 @@ pub(crate) struct AppState {
     polls: polls::SharedPolls,
     /// Opens and closes polls on the platforms, once the engine hands it over.
     poll_platforms: polls::SharedPollPlatforms,
+    /// Stream markers ([`markers`], #687), on disk per stream; only with stream events.
+    markers: Option<markers::SharedMarkers>,
+    /// `[markers]` as the engine started, for an engine without an editable config.
+    markers_config: castwright_core::markers::MarkersConfig,
+    /// Asks Twitch for its own marker, once the engine hands it over.
+    marker_platforms: markers::SharedMarkerPlatforms,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
+    /// Viewer points ([`points`], #684).
+    points: Option<points::SharedPoints>,
+    /// Chat replies points sent, for tests to read.
+    #[cfg(test)]
+    points_said: Arc<std::sync::Mutex<Vec<castwright_core::points::Reply>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -766,6 +858,10 @@ pub struct Controls {
     pub alerts: castwright_core::alerts::AlertsConfig,
     /// Goals over the stream events (#224); only with `stream_events`.
     pub goals: Option<Arc<std::sync::Mutex<castwright_core::goals::Goals>>>,
+    /// Stream markers (#687); only with `stream_events`, whose sessions they belong to.
+    pub markers: Option<Arc<std::sync::Mutex<castwright_core::markers::Store>>>,
+    /// `[markers]`: `!clip` and its cooldown. The editable config's wins when there is one.
+    pub markers_config: castwright_core::markers::MarkersConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -776,6 +872,8 @@ pub struct Controls {
     pub obs_dirs: Option<Vec<std::path::PathBuf>>,
     /// The plugins the engine found, for `plugins.list` ([`plugins`]). None: an empty list.
     pub plugins: Option<SharedPlugins>,
+    /// Viewer points ([`points`], #684): balances, the ledger and the chat commands.
+    pub points: Option<points::SharedPoints>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -810,6 +908,12 @@ impl AppState {
     }
 
     fn switch(&self, req: SwitchRequest) -> Reply {
+        self.switch_as(req, false)
+    }
+
+    /// A switch; `auto` when the engine made it by itself (the auto switcher, a switch rule),
+    /// which the recap's timeline keeps apart ([`recap`]).
+    fn switch_as(&self, req: SwitchRequest, auto: bool) -> Reply {
         let p = self
             .program
             .as_ref()
@@ -824,7 +928,9 @@ impl AppState {
         p.switch(&req.scene, transition).map_err(|e| match e {
             SwitchError::UnknownScene(name) => ApiError::not_found(format!("no scene `{name}`")),
         })?;
-        let data = serde_json::json!({ "scene": p.current() });
+        let scene = p.current();
+        self.recap_scene(&scene, auto);
+        let data = serde_json::json!({ "scene": scene });
         self.emit("program.scene", data.clone());
         Ok(data)
     }
@@ -1052,6 +1158,12 @@ impl AppState {
             }
         }
         let was_recording = l.recording_since().is_some();
+        // The YouTube videos, read before the stop can clear them, for the recap.
+        let videos = if live {
+            Vec::new()
+        } else {
+            recap::youtube_videos(&l.details())
+        };
         let done = tokio::task::spawn_blocking(move || {
             l.set_live(live, end_broadcast)
                 .map(|()| live_json(l.as_ref()))
@@ -1059,7 +1171,11 @@ impl AppState {
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.recap_videos(&videos);
         self.stream_live_changed(live, end_broadcast);
+        if live {
+            self.recap_videos(&recap::youtube_videos(&data));
+        }
         self.emit("live", data.clone());
         // Going live records too, and going off air stops that recording: say so.
         if data["recording"].as_bool() != Some(was_recording) {
@@ -1124,6 +1240,7 @@ impl AppState {
             "strips": a.strips(),
             "buses": a.buses(),
             "monitor": a.monitor(),
+            "guest": a.guest(),
             "program": a.program(),
         }))
     }
@@ -1152,6 +1269,17 @@ impl AppState {
         let m = a.set_monitor(change).map_err(ApiError::not_found)?;
         let data = serde_json::to_value(m).unwrap_or_default();
         self.emit("audio.monitor", data.clone());
+        Ok(data)
+    }
+
+    fn set_guest(&self, change: GuestChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let g = a.set_guest(change).map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(g).unwrap_or_default();
+        self.emit("audio.guest", data.clone());
         Ok(data)
     }
 
@@ -1647,6 +1775,10 @@ impl Api {
                     controls.rotate_overlay_token,
                 ),
                 tokens: Arc::new(tokens::TokenStore::open(None)),
+                recaps: controls
+                    .stream_events
+                    .as_ref()
+                    .and_then(|s| recap::open(&s.lock().unwrap())),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
@@ -1682,7 +1814,13 @@ impl Api {
                 device_controls: Arc::default(),
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
+                markers: controls.markers,
+                markers_config: controls.markers_config,
+                marker_platforms: Arc::default(),
                 treats: None,
+                points: controls.points,
+                #[cfg(test)]
+                points_said: Arc::default(),
             },
         }
     }
@@ -1773,6 +1911,12 @@ impl Api {
         let _ = self.state.poll_platforms.set(p);
     }
 
+    /// Hands the API what asks the platforms for their own stream markers ([`markers`]).
+    /// Only the first call counts; without one, markers are only Castwright's.
+    pub fn set_marker_platforms(&self, p: Arc<dyn markers::MarkerPlatforms>) {
+        let _ = self.state.marker_platforms.set(p);
+    }
+
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
     /// YouTube's tally from the live chat. A `poll` event goes out when they moved.
     pub fn poll_update(&self, u: &castwright_core::polls::PollUpdate) {
@@ -1789,6 +1933,26 @@ impl Api {
             "chat.youtube.delete-user" => self.state.emit("chat.youtube.delete-user", data),
             "chat.youtube.feed" => self.state.emit("chat.youtube.feed", data),
             _ => {}
+        }
+    }
+
+    /// A mic alert from the engine (#611), as `audio.alert`: a battery to swap, an input lost
+    /// or back.
+    pub fn audio_alert(&self, data: serde_json::Value) {
+        self.state.emit("audio.alert", data);
+    }
+
+    /// A strip's battery or input changed (#611): `audio.strip` with the whole strip, as when
+    /// a fader moves. Nothing when there's no such strip.
+    pub fn audio_strip_changed(&self, source: &str) {
+        let strip = self
+            .state
+            .audio
+            .as_ref()
+            .and_then(|a| a.strips().into_iter().find(|s| s.source == source));
+        if let Some(s) = strip {
+            self.state
+                .emit("audio.strip", serde_json::to_value(s).unwrap_or_default());
         }
     }
 
@@ -1822,11 +1986,14 @@ impl Api {
             TransitionSpec::Fade { ms } => (TransitionKind::Fade, ms),
         };
         self.state
-            .switch(SwitchRequest {
-                scene: scene.to_string(),
-                transition: Some(kind),
-                duration_ms,
-            })
+            .switch_as(
+                SwitchRequest {
+                    scene: scene.to_string(),
+                    transition: Some(kind),
+                    duration_ms,
+                },
+                true,
+            )
             .map(|_| ())
     }
 
@@ -1886,11 +2053,30 @@ impl Api {
         self.state.record_with(e, false)
     }
 
+    /// The latest Patreon roster for the credits (#689): every active patron by tier, kept in
+    /// memory. A change goes out in `stream.totals`, which carries the credits. Without stream
+    /// events it's dropped.
+    pub fn set_patrons(&self, roster: Option<castwright_core::credits::Roster>) {
+        let Some(store) = &self.state.stream_events else {
+            return;
+        };
+        let changed = store.lock().unwrap().set_patrons(roster);
+        if changed {
+            self.state.send_totals();
+        }
+    }
+
     /// A platform's own goals changed (#279: Twitch's `channel.goal.*` and its seed from
     /// `GET /helix/goals`). They're kept in memory and shown read-only in `goals.get`, and a
     /// `goals` event goes out.
     pub fn platform_goals(&self, u: castwright_core::goals::PlatformGoalUpdate) {
         self.state.platform_goals_update(u);
+    }
+
+    /// Pays a minute of viewer points when one is due ([`points`], #684). The engine calls it
+    /// every few seconds; it pays only while live, and only once a minute.
+    pub fn points_tick(&self) {
+        self.state.points_tick();
     }
 
     /// Applies a moderator's removal from one of the engine's own platform clients: that
@@ -1972,6 +2158,14 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/guest",
+            post(
+                |State(s): State<AppState>, Json(change): Json<GuestChange>| async move {
+                    s.set_guest(change).map(Json)
+                },
+            ),
+        )
+        .route(
             "/audio/{source}/monitor",
             post(
                 |State(s): State<AppState>,
@@ -1984,6 +2178,10 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/audio/filters",
             get(|| async { Json(audio_filter_kinds()) }),
+        )
+        .route(
+            "/audio/devices",
+            get(|State(s): State<AppState>| async move { s.get_audio_devices().map(Json) }),
         )
         .route(
             "/audio/{source}/ducking",
@@ -2233,13 +2431,17 @@ fn native_router(state: AppState) -> Router {
         .merge(overlay_token::routes())
         .merge(goals::routes())
         .merge(polls::routes())
+        .merge(markers::routes())
+        .merge(points::routes())
         .merge(credits::routes())
+        .merge(recap::routes())
         .merge(treats::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())
         .merge(tokens::routes())
         .merge(plugins::routes())
         .merge(actions::routes())
+        .merge(event_actions::routes())
         .merge(chat::routes())
         .merge(providers::routes())
         .merge(auto_switch::routes())
@@ -2761,6 +2963,104 @@ name = "Overhead"
     }
 
     #[tokio::test]
+    async fn strips_show_battery_and_input_only_when_known() {
+        let strip = |battery, input| StripInfo {
+            source: "mic".into(),
+            volume: 1.0,
+            mute: false,
+            offset_ms: 0,
+            peak_db: None,
+            sends: Default::default(),
+            ducking: None,
+            ducked_db: 0.0,
+            filters: Vec::new(),
+            filters_off: Vec::new(),
+            filters_dropped: Vec::new(),
+            monitor: Default::default(),
+            buffered_ms: None,
+            trimmed_ms: None,
+            battery,
+            input,
+        };
+        let plain = serde_json::to_value(strip(None, None)).unwrap();
+        assert!(plain.get("battery").is_none() && plain.get("input").is_none());
+
+        let audio = Arc::new(FakeAudio(Mutex::new(vec![strip(
+            Some(StripBattery {
+                percent: 14,
+                charging: None,
+                source: "bluez",
+                level: "critical",
+            }),
+            Some("lost"),
+        )])));
+        let api = Api::new(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                audio: Some(audio),
+                ..Default::default()
+            },
+        );
+        let (_, json) = call(
+            api.router(),
+            Request::get("/audio").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            json["strips"][0]["battery"],
+            serde_json::json!({"percent": 14, "charging": null, "source": "bluez", "level": "critical"})
+        );
+        assert_eq!(json["strips"][0]["input"], "lost");
+
+        // The engine's announcements: the strip again, and the alert.
+        let mut rx = api.state.events.subscribe();
+        api.audio_strip_changed("mic");
+        api.audio_strip_changed("nope");
+        api.audio_alert(serde_json::json!({"source": "mic", "alert": "input-lost"}));
+        let e = rx.recv().await.unwrap();
+        assert_eq!(
+            (e.event, e.data["input"].clone()),
+            ("audio.strip", "lost".into())
+        );
+        let e = rx.recv().await.unwrap();
+        assert_eq!(
+            (e.event, e.data["alert"].clone()),
+            ("audio.alert", "input-lost".into())
+        );
+        assert!(rx.try_recv().is_err(), "no strip, no event");
+        assert_eq!(scopes::event("audio.alert"), Some(scopes::STATE_READ));
+    }
+
+    #[tokio::test]
+    async fn without_a_guest_send_its_settings_say_how_to_add_one() {
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    audio: Some(Arc::new(FakeAudio::default())),
+                    ..Default::default()
+                },
+            )
+        };
+        let (code, json) = call(app(), Request::get("/audio").body(Body::empty()).unwrap()).await;
+        assert_eq!(
+            (code, json["guest"].clone()),
+            (StatusCode::OK, serde_json::Value::Null)
+        );
+        let (code, json) = call(app(), post("/guest", serde_json::json!({"mute": true}))).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert!(
+            json["error"].as_str().unwrap().contains("[audio.guest]"),
+            "{json}"
+        );
+        let (code, _) = call(app(), post("/guest", serde_json::json!({"loud": true}))).await;
+        assert!(
+            code.is_client_error() && code != StatusCode::NOT_FOUND,
+            "{code}"
+        );
+    }
+
+    #[tokio::test]
     async fn audio_lists_and_changes_strips() {
         let audio = Arc::new(FakeAudio(Mutex::new(vec![StripInfo {
             source: "mic".into(),
@@ -2777,6 +3077,8 @@ name = "Overhead"
             monitor: Default::default(),
             buffered_ms: None,
             trimmed_ms: None,
+            battery: None,
+            input: None,
         }])));
         let app = || {
             router_with(
@@ -2869,6 +3171,14 @@ name = "Overhead"
         .await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(json["filters"][0]["type"], "noise-gate");
+        // The pickers' list over HTTP too (#481); the fake mixer has none.
+        let (code, json) = call(
+            app(),
+            Request::get("/audio/devices").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json, serde_json::json!({"devices": []}));
         let (_, json) = call(
             app(),
             post(

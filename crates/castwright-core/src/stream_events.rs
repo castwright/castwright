@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::credits::Credits;
+use crate::credits::{Credits, Roster};
 
 /// What the leaderboard shows for an anonymous gifter.
 pub const ANONYMOUS: &str = "Anonymous";
@@ -216,6 +216,15 @@ pub enum Amount {
     },
 }
 
+/// A channel-points reward, as the platform names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reward {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// One event, from either platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamEvent {
@@ -255,6 +264,9 @@ pub struct StreamEvent {
     /// from, once the store has found it. Set by the store only; see the module's rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gift_of: Option<u64>,
+    /// On a `redemption`: which channel-points reward it was (#683), so a rule can pick one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward: Option<Reward>,
     /// A fake event from `stream-events.test`: shown, never counted.
     #[serde(default, skip_serializing_if = "is_false")]
     pub test: bool,
@@ -315,6 +327,22 @@ impl StreamEvent {
                 "gift_platform_id",
                 self.gift_platform_id.as_deref().unwrap_or_default(),
                 MAX_PLATFORM_ID,
+            ),
+            (
+                "reward.id",
+                self.reward
+                    .as_ref()
+                    .and_then(|r| r.id.as_deref())
+                    .unwrap_or_default(),
+                MAX_PLATFORM_ID,
+            ),
+            (
+                "reward.title",
+                self.reward
+                    .as_ref()
+                    .and_then(|r| r.title.as_deref())
+                    .unwrap_or_default(),
+                MAX_NAME,
             ),
         ];
         if let Some(e) = names.iter().find_map(|(w, s, m)| too_long(w, s, *m)) {
@@ -1036,6 +1064,8 @@ pub struct Store {
     all_time: AllTime,
     /// The credits of the last session that ended, for an outro played after the end.
     last_credits: Option<Credits>,
+    /// Every active Patreon patron (#689), as the engine last fetched them. Memory only.
+    patrons: Option<Roster>,
     replay: Replay,
 }
 
@@ -1061,6 +1091,7 @@ impl Store {
             current: None,
             all_time: AllTime::default(),
             last_credits: None,
+            patrons: None,
             replay: Replay::default(),
         };
         let last = ids.last().copied();
@@ -1121,6 +1152,11 @@ impl Store {
             }
         }
         session
+    }
+
+    /// The folder the session files are in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// What the last [`Store::open`] found on disk.
@@ -1273,11 +1309,32 @@ impl Store {
 
     /// The credits (#226): the open session's, else the last ended one's, else none. Worked
     /// out from the events on disk, so a restart keeps them. See [`crate::credits`].
+    ///
+    /// The Patreon roster ([`Store::set_patrons`]) is merged in, so patrons roll after the end too.
     pub fn credits(&self) -> Option<Credits> {
-        match self.session() {
-            Some(s) => Some(Credits::of(s)),
-            None => self.last_credits.clone(),
+        let c = match self.session() {
+            Some(s) => Credits::of(s),
+            None => match (&self.last_credits, &self.patrons) {
+                (Some(c), _) => c.clone(),
+                // Before the first stream, the patrons alone.
+                (None, Some(_)) => Credits {
+                    session: 0,
+                    live: false,
+                    groups: Vec::new(),
+                },
+                (None, None) => return None,
+            },
+        };
+        Some(c.with_roster(self.patrons.as_ref()))
+    }
+
+    /// Keeps the latest Patreon roster for the credits (#689). Returns whether it changed.
+    pub fn set_patrons(&mut self, roster: Option<Roster>) -> bool {
+        if self.patrons == roster {
+            return false;
         }
+        self.patrons = roster;
+        true
     }
 }
 
@@ -1338,6 +1395,7 @@ mod tests {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: false,
             ack: false,
             hidden: false,

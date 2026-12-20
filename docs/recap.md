@@ -1,0 +1,112 @@
+# Stream recap and VOD chapters
+
+The stream's over and you want two things: who showed up, and chapters on the YouTube VOD so
+people can jump to the part where the cap blew. Castwright keeps a timeline while you're live
+and works both out when the stream ends. Nothing posts by itself — you look it over, fix what
+you like, and post when you're ready.
+
+Needs engine 0.1.102 or later.
+
+## What's in a recap
+
+Everything comes from what the engine already recorded. Nothing's invented.
+
+- **New followers**, **new subs and members** (resubs and milestones too — a gifted sub
+  credits the gifter, not the person who got it), **new Patreon patrons**.
+- **Gifters**, the stream's leaderboard, and **raiders** with how many viewers they brought.
+- **Bits**, and **tips by platform**: Super Chats and Stickers, donations, and money per
+  currency, never converted.
+- **Goals**, each as it stood when the stream ended, and whether it reached its target.
+
+Names follow the credits' rules: test events, refunds, events a moderator removed and gift
+recipients don't earn a name. Money a removed viewer sent still counts — it was real.
+
+**Top chatters aren't in it.** Chat is never written to disk, so there's nothing to count.
+Every recap says so under `not_recorded`.
+
+## Chapters
+
+Chapters come from the scenes you switched to and the [markers](markers.md) you dropped. YouTube
+only takes a description as chapters when the first is at `0:00`, there are at least three, and
+each is at least 10 seconds, so the list is built to those rules.
+
+- **A marker is a chapter**, at the moment you dropped it, titled with its note. When a marker
+  and a scene change land too close together, the marker wins.
+- **A scene you were on for less than `min_chapter_secs`** (60 by default) folds into the
+  chapter before it, so a quick hop to the BRB slate doesn't become a chapter.
+- **The auto switcher's flips don't make chapters** unless you ask for them — the scope arm
+  swinging in and out would bury everything else.
+
+```toml
+[recap]
+min_chapter_secs = 60          # 10 or more
+auto_switch_chapters = false   # true makes the auto switcher's flips chapters too
+```
+
+Chapter times count from the first go-live. If you stopped mid-stream and the YouTube broadcast
+carried on, the chapters after the gap can sit a little off the VOD.
+
+## Drafts
+
+Each recap comes with three drafts:
+
+- **YouTube** — the chapter lines for the VOD description.
+- **Twitch** — one chat message, 500 characters at most.
+- **Discord** — one message in Markdown, 2000 characters at most.
+
+Edit any of them and the edit sticks until you clear it. The Twitch and Discord drafts are text
+to copy — Castwright doesn't send them anywhere.
+
+## Posting the chapters
+
+Posting writes the YouTube draft into the VOD's description, inside a marked block:
+
+```text
+--- Chapters ---
+0:00 Intro
+4:12 Bench
+...
+--- End of chapters ---
+```
+
+An existing block is replaced; with none, it's added at the end. The rest of the description
+isn't touched. The draft is checked against YouTube's chapter rules first, and posting is
+refused while you're live.
+
+It costs 51 units of the YouTube API's daily quota per video. A block that hasn't changed isn't
+written again, and the answer's `changed` says which ones were.
+
+## The recap page
+
+`/overlays/recap` shows a stream's recap, read-only, with the overlay token
+(`castwright-engine overlay-token`). Options:
+
+| Option | Default | What it does |
+|---|---|---|
+| `session` | `0` | Which stream: its session id from `/recaps`. `0` is the newest. |
+| `drafts` | `off` | `on` shows the Twitch and Discord drafts too. |
+
+## Over the API
+
+```text
+recaps.list                      GET  /recaps                   events:read
+recaps.get {session}             GET  /recaps/{session}         events:read
+recaps.edit {session, youtube?, twitch?, discord?, clear?: [...]}
+                                 POST /recaps/{session}         admin
+recaps.post {session, video_id?} POST /recaps/{session}/post    admin
+event recap                                                     events:read
+```
+
+`recaps.list` is newest first, with the live stream on top. While live, `recaps.get` works the
+recap out fresh each time. `recaps.get` also says why YouTube wouldn't take the draft as
+chapters, if it wouldn't (`youtube_check`). `recaps.post` writes to each of the stream's
+YouTube videos, or just `video_id`. The `recap` event goes out when a recap is saved, edited
+or posted.
+
+Each stream's timeline is in `<stream events>/recaps/<session>.timeline.jsonl`, and its recap
+in `<session>.json` beside it, saved when the stream ends and before goals start over.
+
+## Not yet
+
+- A DJ tracklist as chapters (#685). The slot's there.
+- Recap and drafts in the booth.

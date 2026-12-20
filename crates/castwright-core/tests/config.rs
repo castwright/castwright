@@ -872,3 +872,132 @@ fn an_rtsp_camera_as_the_api_sends_it_holds_only_the_logins_reference() {
     );
     assert_eq!(v["credentials_ref"], "keyring:castwright/overhead");
 }
+
+const DELAYED: &str = r#"schema_version = 1
+
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "test-pattern"
+video_delay_ms = DELAY
+
+[[scene]]
+id = "main"
+name = "Main"
+  [[scene.items]]
+  source = "pixy"
+"#;
+
+#[test]
+fn a_video_delay_reads_stays_out_of_extra_and_round_trips() {
+    let c = castwright_core::Config::from_toml(&DELAYED.replace("DELAY", "130")).unwrap();
+    let s = c.source(&castwright_core::model::Id::new("pixy")).unwrap();
+    assert_eq!(s.video_delay_ms, 130);
+    assert!(s.extra.is_empty(), "{:?}", s.extra);
+    let again = castwright_core::Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(again, c);
+    // Unset isn't written out.
+    let plain =
+        castwright_core::Config::from_toml(&DELAYED.replace("video_delay_ms = DELAY\n", ""))
+            .unwrap();
+    assert!(!plain.to_toml().unwrap().contains("video_delay_ms"));
+}
+
+#[test]
+fn a_video_delay_past_the_cap_is_refused() {
+    let max = castwright_core::config::MAX_VIDEO_DELAY_MS;
+    assert!(
+        castwright_core::Config::from_toml(&DELAYED.replace("DELAY", &max.to_string())).is_ok()
+    );
+    match castwright_core::Config::from_toml(&DELAYED.replace("DELAY", &(max + 1).to_string())) {
+        Err(castwright_core::ConfigError::Invalid(p)) => assert_eq!(
+            p.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![format!(
+                "source `pixy` has video_delay_ms {}; it must be 0–{max}",
+                max + 1
+            )]
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_guest_send_checks_its_strips_and_refuses_to_capture_itself() {
+    let p = problems(
+        r#"schema_version = 1
+[[source]]
+id = "mic"
+name = "Mic"
+kind = "pipewire-audio"
+node = "alsa_input.usb-mic"
+
+[[source]]
+id = "loop"
+name = "Loop"
+kind = "pipewire-audio"
+node = "castwright-guest"
+
+[audio.guest]
+sends = { mic = "post", discord = "post" }
+"#,
+    );
+    let words: Vec<_> = p.iter().map(|p| p.to_string()).collect();
+    assert_eq!(words.len(), 2, "{words:?}");
+    assert!(
+        words.iter().any(|w| w.contains("no source `discord`")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|w| w.contains("`loop` captures the guest send")),
+        "{words:?}"
+    );
+}
+
+fn app_audio(app: &str) -> String {
+    format!(
+        "schema_version = 1\n[[source]]\nid = \"music\"\nname = \"Music\"\nkind = \"app-audio\"\napp = {app}\n"
+    )
+}
+
+#[test]
+fn an_app_audio_source_is_keyed_by_its_app() {
+    let c = Config::from_toml(&app_audio("\"spotify\"")).unwrap();
+    assert_eq!(
+        c.sources[0].kind,
+        SourceKind::AppAudio {
+            app: "spotify".into()
+        }
+    );
+    assert!(!c.sources[0].kind.has_video());
+}
+
+#[test]
+fn bad_app_audio_settings_are_problems() {
+    let why = |app: &str| match &problems(&app_audio(app))[..] {
+        [Problem::AppAudio { source, why }] if source == &id("music") => why.clone(),
+        p => panic!("{p:?}"),
+    };
+    assert!(why("\"\"").starts_with("its app is empty"));
+    assert!(why("\"  \"").starts_with("its app is empty"));
+    assert_eq!(
+        why("\" spotify\""),
+        "its app ` spotify` has spaces around it: use `spotify`"
+    );
+    assert_eq!(
+        why("\"spo\\ttify\""),
+        "its app has control characters in it"
+    );
+    let err = Config::from_toml(&app_audio("\"\""))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("source `music`: its app is empty"), "{err}");
+    // No `app` at all is a parse error, not a problem.
+    assert!(
+        Config::from_toml(
+            "schema_version = 1\n[[source]]\nid = \"m\"\nname = \"M\"\nkind = \"app-audio\"\n"
+        )
+        .is_err()
+    );
+}

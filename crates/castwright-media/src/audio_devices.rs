@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a `pipewire-audio` source can capture, for the desks' pickers: what the system is
-//! playing, every input and every output, read from `pw-dump`. On macOS, what an
+//! playing, every input and every output, read from `pw-dump`. And what an `app-audio` source
+//! can capture: every app with a playback stream (#481). On macOS, what an
 //! `audio-input` source can capture: CoreAudio's inputs, by unique ID (#358).
 
 use std::io::Read;
@@ -19,6 +20,8 @@ pub enum DeviceKind {
     Input,
     /// What one output plays (its monitor).
     Output,
+    /// One app's playback, for an `app-audio` source (#481).
+    App,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,12 +35,15 @@ pub struct AudioDevice {
     /// following, by name.
     pub default: bool,
     pub following: Option<String>,
+    /// For an app: the value for an `app-audio` source's `app` is in `node`; this says how
+    /// many streams it has and whether it's playing.
+    pub app: Option<crate::app_audio::App>,
 }
 
 /// How long `pw-dump` gets before the list comes back with System audio only.
 const PW_DUMP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// System audio first, then inputs, then outputs, each by name. Without PipeWire (or when
+/// System audio first, then inputs, then outputs, each by name, then apps. Without PipeWire (or when
 /// `pw-dump` fails) only System audio is listed, on Linux, and nothing elsewhere.
 pub fn list() -> Vec<AudioDevice> {
     #[cfg(all(feature = "gst", target_os = "macos"))]
@@ -52,7 +58,9 @@ pub fn list() -> Vec<AudioDevice> {
     }
 }
 
-fn pw_dump() -> Option<Value> {
+/// Everything PipeWire has, as `pw-dump` puts it; `None` without PipeWire or when it doesn't
+/// answer in time.
+pub fn pw_dump() -> Option<Value> {
     let mut child = Command::new("pw-dump")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -136,6 +144,10 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
         let Some(node) = p["node.name"].as_str() else {
             continue;
         };
+        // The guest send's own mic and sink (#484): captured, it would feed itself.
+        if node.starts_with(castwright_core::audio::GUEST_SOURCE_NODE) {
+            continue;
+        }
         let name = display_name(p, node);
         match p["media.class"].as_str() {
             Some(c) if c.starts_with("Audio/Source") => inputs.push(AudioDevice {
@@ -144,6 +156,7 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
                 name,
                 default: default_source.as_deref() == Some(node),
                 following: None,
+                app: None,
             }),
             Some(c) if c.starts_with("Audio/Sink") => outputs.push(AudioDevice {
                 kind: DeviceKind::Output,
@@ -151,6 +164,7 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
                 name,
                 default: default_sink.as_deref() == Some(node),
                 following: None,
+                app: None,
             }),
             _ => {}
         }
@@ -164,9 +178,22 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
         name: "System audio".to_string(),
         default: false,
         following,
+        app: None,
     }];
     all.extend(inputs);
     all.extend(outputs);
+    all.extend(
+        crate::app_audio::apps(dump)
+            .into_iter()
+            .map(|a| AudioDevice {
+                kind: DeviceKind::App,
+                node: a.app.clone(),
+                name: a.name.clone(),
+                default: false,
+                following: None,
+                app: Some(a),
+            }),
+    );
     all
 }
 
@@ -228,9 +255,11 @@ pub fn explain_missing(node: &str, inputs: &[String], usb: &[UsbDevice]) -> Opti
             .iter()
             .any(|d| d.vendor == "2ca3" && d.product.contains("Mic Rx"));
         return Some(if plugged {
-            "the DJI receiver is plugged in but has no audio input: it lost its transmitter. \
-             Once the TX is on, hold the receiver's button for 5 s"
-                .into()
+            format!(
+                "the DJI receiver is plugged in but has no audio input: {}. \
+                 Once the TX is on, hold the receiver's button for 5 s",
+                castwright_core::audio::LOST_TRANSMITTER
+            )
         } else {
             "the DJI receiver isn't plugged in".into()
         });
@@ -304,7 +333,12 @@ mod tests {
             node("Audio/Source", "tuner", "ClearClick"),
             node("Audio/Source/Virtual", "remap", "A remap"),
             node("Stream/Output/Audio", "firefox", "Firefox"),
+            {"type": "PipeWire:Interface:Node", "info": {"state": "running", "props": {
+                "media.class": "Stream/Output/Audio", "node.name": "spotify",
+                "application.name": "Spotify", "application.process.binary": "spotify"}}},
             node("Video/Source", "cam", "Camera"),
+            node("Audio/Source", "castwright-guest", "Castwright guest"),
+            node("Audio/Sink", "castwright-guest-send", "Castwright guest (send)"),
             {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink"}}},
             {"type": "PipeWire:Interface:Port", "info": {}}
         ])
@@ -326,7 +360,29 @@ mod tests {
                 (DeviceKind::Input, "mic", "DJI Mic"),
                 (DeviceKind::Output, "jack.monitor", "Analog out"),
                 (DeviceKind::Output, "hdmi.monitor", "LG TV"),
+                (DeviceKind::App, "spotify", "Spotify"),
             ]
+        );
+    }
+
+    #[test]
+    fn apps_come_last_keyed_for_an_app_audio_source() {
+        let l = from_dump(&dump());
+        let last = l.last().unwrap();
+        assert_eq!(
+            last.app,
+            Some(crate::app_audio::App {
+                app: "spotify".into(),
+                name: "Spotify".into(),
+                streams: 1,
+                playing: true,
+            })
+        );
+        assert!(!last.default && last.following.is_none());
+        assert!(
+            l.iter()
+                .filter(|d| d.kind != DeviceKind::App)
+                .all(|d| d.app.is_none())
         );
     }
 
@@ -351,6 +407,7 @@ mod tests {
                 DeviceKind::Output => {
                     crate::AudioTarget::Output(d.node.trim_end_matches(".monitor"))
                 }
+                DeviceKind::App => continue,
             };
             assert_eq!(crate::audio_target(&d.node), want, "{d:?}");
         }
@@ -414,6 +471,7 @@ mod coreaudio {
                     name: d.display_name().to_string(),
                     default: props.get::<bool>("is-default").unwrap_or(false),
                     following: None,
+                    app: None,
                 })
             })
             .collect();

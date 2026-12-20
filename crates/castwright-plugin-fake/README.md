@@ -35,7 +35,7 @@ It prints `CASTWRIGHT_API=…` and waits up to 10 s for the plugin to connect wi
 | health | the manifest's `health` path answers 2xx on the hello's `base_url` |
 | every call | it holds the scope (`granted`), the params fit the schema, `data.set` stays under `plugin.<id>.*`, and chat and Twitch/YouTube events come only from slots it holds (`providing`). A drop the engine would answer `accepted: false` is a warning; a call the engine would refuse is a failure |
 | forward-compat | an event it doesn't know, and a `plugin.providers` with an extra field, don't make it hang up |
-| actions | every action it offers answers `plugin.action` within 5 s, with a result or an error |
+| actions | every action it offers answers `plugin.action` within 5 s, with a result or an error. The first one is called a second time as an event rule calls it, with a `trigger` field, and has to answer that too |
 | connection | the socket stays open, and the process stays up, until shutdown |
 | expect | each `--expect <method>[=N]` was called at least N times |
 | shutdown | after `plugin.shutdown` it exits within `grace_ms` (2 s). A non-zero exit status is a warning |

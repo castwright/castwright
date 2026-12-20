@@ -26,7 +26,7 @@ use gstreamer_video as gst_video;
 
 use super::transport::{Channel, Memory, SharedMemory, Socket};
 use super::wire::{self, Header, Kind, MAX_MESSAGE, Message};
-use crate::frames::{FrameHook, FrameSource, Mailbox};
+use crate::frames::{DelayLine, FrameHook, FrameSource, Mailbox};
 use crate::window_capture::TokenStore;
 use crate::{Context, MediaCaps};
 
@@ -711,9 +711,21 @@ impl HostUnit {
                 }
             }
         };
+        let delay = match self.source.video_delay_ms {
+            0 => None,
+            ms => Some(
+                DelayLine::new(
+                    self.source.id.as_str(),
+                    self.mailbox.clone(),
+                    Duration::from_millis(u64::from(ms)),
+                )
+                .map_err(|e| format!("couldn't start the video delay: {e}"))?,
+            ),
+        };
         let reader = Reader {
             sock: sock.clone(),
             mailbox: self.mailbox.clone(),
+            delay,
             heard: self.heard.clone(),
             id: self.source.id.as_str().to_string(),
             tokens: self.tokens.clone(),
@@ -840,6 +852,8 @@ impl Drop for HostUnit {
 struct Reader {
     sock: Arc<Socket>,
     mailbox: Mailbox,
+    /// Holds each frame `video_delay_ms` before the mailbox sees it; `None` for no delay.
+    delay: Option<DelayLine>,
     heard: Arc<Mutex<Heard>>,
     id: String,
     tokens: Arc<dyn TokenStore>,
@@ -918,7 +932,18 @@ impl Reader {
             match (made, &caps) {
                 (Ok(buffer), Some(caps)) => {
                     let sample = gst::Sample::builder().buffer(&buffer).caps(caps).build();
-                    *self.mailbox.lock().unwrap() = Some(sample);
+                    match &self.delay {
+                        // Copied: the frame's slot goes back to the host when `sample` drops.
+                        Some(line) => {
+                            if let Err(e) = line.push(&sample)
+                                && !warned
+                            {
+                                eprintln!("source {}: couldn't delay a frame: {e}", self.id);
+                                warned = true;
+                            }
+                        }
+                        None => *self.mailbox.lock().unwrap() = Some(sample),
+                    }
                 }
                 // Dropping `buffer` (or never making it) releases the frame.
                 (Ok(_), None) => {}

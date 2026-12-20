@@ -316,20 +316,38 @@ async fn totals_are_coalesced_and_the_session_keys_follow_them() {
     let s = serve("totals").await;
     go_live(&s, true, true).await;
     let (mut ws, _) = connect(s.addr, &format!("token={TOKEN}")).await;
-    for n in 0..10 {
+    // The burst goes in all at once, so it spans as few throttle windows as the runner allows.
+    let started = std::time::Instant::now();
+    let posts = (0..10).map(|n| {
         let mut e = gift(1, "Max");
         e["platform_id"] = format!("burst-{n}").into();
-        let (code, _) = http(s.addr, "POST", "/stream-events", Some(e), TOKEN).await;
-        assert_eq!(code, 200);
+        http(s.addr, "POST", "/stream-events", Some(e), TOKEN)
+    });
+    for (code, body) in futures_util::future::join_all(posts).await {
+        assert_eq!(code, 200, "{body}");
     }
-    let frames = drain(&mut ws, Duration::from_millis(700)).await;
-    let totals: Vec<&Value> = frames
+    let is_totals = |v: &Value| v["event"] == "stream.totals";
+    let mut frames = drain(&mut ws, Duration::from_millis(700)).await;
+    // A slow runner: keep reading until the trailing one (all ten) is in.
+    while frames
         .iter()
-        .filter(|v| v["event"] == "stream.totals")
-        .collect();
+        .rfind(|v| is_totals(v))
+        .is_none_or(|v| v["data"]["totals"]["gifts"] != 10)
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no totals for all ten"
+        );
+        frames.extend(drain(&mut ws, Duration::from_millis(250)).await);
+    }
+    let elapsed = started.elapsed();
+    let totals: Vec<&Value> = frames.iter().filter(|v| is_totals(v)).collect();
+    // At most one per 250 ms throttle window over the time this actually took: four in the
+    // ~750 ms a quick runner needs, more only if the runner stretched the burst out.
+    let most = (elapsed.as_millis() / 250) as usize + 1;
     assert!(
-        !totals.is_empty() && totals.len() <= 4,
-        "{} stream.totals for 10 events",
+        !totals.is_empty() && totals.len() <= most,
+        "{} stream.totals for 10 events in {elapsed:?} (at most {most})",
         totals.len()
     );
     assert_eq!(totals.last().unwrap()["data"]["totals"]["gifts"], 10);
@@ -400,6 +418,7 @@ async fn the_engines_own_clients_keep_their_platform() {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: false,
             ack: false,
             hidden: false,

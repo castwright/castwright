@@ -14,6 +14,10 @@ use crate::model::{
 /// The longest fallback grace or fade, in seconds.
 pub const MAX_FALLBACK_S: f32 = 60.0;
 
+/// The longest a source's frames may be held (`video_delay_ms`): each held frame is a full
+/// copy, so this bounds the memory a typo can take.
+pub const MAX_VIDEO_DELAY_MS: u32 = 2000;
+
 /// The config schema this build writes and the newest it can read.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -76,6 +80,12 @@ pub struct Config {
     /// Per-strip audio settings ([`crate::audio`]): ducking.
     #[serde(default, skip_serializing_if = "crate::audio::AudioConfig::is_empty")]
     pub audio: crate::audio::AudioConfig,
+    /// Stream markers ([`crate::markers`], #687): `!clip` from chat and its cooldown.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::markers::MarkersConfig::is_empty"
+    )]
+    pub markers: crate::markers::MarkersConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -190,6 +200,11 @@ pub enum Problem {
         source: Id,
         why: String,
     },
+    /// An `app-audio` source's `app` won't match anything.
+    AppAudio {
+        source: Id,
+        why: String,
+    },
     UnknownProgramScene {
         scene: Id,
     },
@@ -207,6 +222,11 @@ pub enum Problem {
     FallbackBadColor {
         owner: String,
         color: String,
+    },
+    /// A source's `video_delay_ms` past [`MAX_VIDEO_DELAY_MS`].
+    VideoDelay {
+        source: Id,
+        ms: u32,
     },
     /// A negative, endless or absurdly long grace or fade.
     FallbackTiming {
@@ -336,6 +356,10 @@ impl fmt::Display for Problem {
                 f,
                 "{owner}'s fallback has colour `{color}`; use #rrggbb or #rrggbbaa"
             ),
+            Problem::VideoDelay { source, ms } => write!(
+                f,
+                "source `{source}` has video_delay_ms {ms}; it must be 0–{MAX_VIDEO_DELAY_MS}"
+            ),
             Problem::FallbackTiming { owner } => write!(
                 f,
                 "{owner}'s fallback `grace` and `fade` must be 0–{MAX_FALLBACK_S} seconds"
@@ -365,7 +389,9 @@ impl fmt::Display for Problem {
             Problem::InProfile { profile, problem } => {
                 write!(f, "in profile `{profile}`: {problem}")
             }
-            Problem::Rtsp { source, why } => write!(f, "source `{source}`: {why}"),
+            Problem::Rtsp { source, why } | Problem::AppAudio { source, why } => {
+                write!(f, "source `{source}`: {why}")
+            }
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -410,6 +436,7 @@ impl Config {
             switch: Vec::new(),
             buses: Vec::new(),
             audio: Default::default(),
+            markers: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -702,6 +729,17 @@ impl Config {
                 .into_iter()
                 .map(Problem::Audio),
         );
+        // The guest send's own mic, captured back into the mix, would feed itself.
+        for s in &self.sources {
+            if let crate::model::SourceKind::PipewireAudio { node } = &s.kind
+                && node.starts_with(crate::audio::GUEST_SOURCE_NODE)
+            {
+                problems.push(Problem::Audio(format!(
+                    "source `{}` captures the guest send (`{node}`); that would feed it back into the mix",
+                    s.id
+                )));
+            }
+        }
         if let Some(a) = &self.auto_switch {
             problems.extend(a.problems(self).into_iter().map(Problem::AutoSwitch));
         }
@@ -788,6 +826,14 @@ impl Config {
                 .map(Problem::Audio),
         );
 
+        for s in &self.sources {
+            if s.video_delay_ms > MAX_VIDEO_DELAY_MS {
+                problems.push(Problem::VideoDelay {
+                    source: s.id.clone(),
+                    ms: s.video_delay_ms,
+                });
+            }
+        }
         if self.canvas.compositor == crate::model::CompositorKind::Gl {
             problems.push(Problem::RemovedCompositor);
         }
@@ -893,6 +939,17 @@ impl Config {
                 && let Some(why) = crate::model::rtsp_problem(uri, credentials_ref.as_deref())
             {
                 problems.push(Problem::Rtsp {
+                    source: src.id.clone(),
+                    why,
+                });
+            }
+        }
+
+        for src in &self.sources {
+            if let crate::model::SourceKind::AppAudio { app } = &src.kind
+                && let Some(why) = crate::model::app_audio_problem(app)
+            {
+                problems.push(Problem::AppAudio {
                     source: src.id.clone(),
                     why,
                 });

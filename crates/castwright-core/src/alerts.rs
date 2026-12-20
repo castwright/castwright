@@ -45,6 +45,10 @@ pub struct AlertsConfig {
     /// no table is off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kinds: BTreeMap<Kind, KindConfig>,
+    /// `[[alerts.actions]]`: rules that fire a plugin's action for an event (#683), whether
+    /// or not its kind is on in the box. See [`crate::event_actions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<crate::event_actions::ActionRule>,
 }
 
 /// One kind's alert.
@@ -145,6 +149,7 @@ impl AlertsConfig {
                 }
             }
         }
+        out.extend(crate::event_actions::problems(&self.actions));
         out
     }
 }
@@ -342,6 +347,7 @@ mod tests {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
         }
     }
 

@@ -16,7 +16,19 @@
     "params": {
       "description": "Already checked against the action's params schema. {} when it takes none."
     },
-    "timeout_ms": { "type": "integer", "minimum": 1 }
+    "timeout_ms": { "type": "integer", "minimum": 1 },
+    "trigger": {
+      "description": "Only on a call an event rule fired (#683): which rule, and the stream event that matched it. Added within v1; a plugin that doesn't use it ignores it.",
+      "type": "object",
+      "required": ["rule", "kind", "platform", "test"],
+      "properties": {
+        "rule": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "kind": { "$ref": "stream-event.schema.json#/properties/kind" },
+        "platform": { "$ref": "stream-event.schema.json#/properties/platform" },
+        "event_id": { "description": "The engine's id for the event. Absent for a rule test, which records nothing.", "type": "integer", "minimum": 0 },
+        "test": { "description": "A test event: try the effect, count nothing.", "type": "boolean" }
+      }
+    }
   },
   "$defs": {
     "result": {

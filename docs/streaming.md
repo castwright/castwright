@@ -22,6 +22,9 @@ bitrate_kbps = 6000
   `width` and `height`, so a 1080p canvas can go out at 720p.
 - **An encode never runs faster than the canvas.** A 60 fps encode of a 30 fps canvas runs at
   30, since the extra frames would only be repeats. For 60 fps out, set `[canvas] fps = 60`.
+  Preflight warns when it happens — "Encoder stream asks for 60 fps but the canvas runs at
+  30: it will encode at 30" — once per encoder, never blocking the go-live. `GET /stats`
+  shows the real rate as `fps` on each encoder. Both need engine 0.1.94 or later.
 - **On an Intel Mac, preflight warns** when the encoders your enabled outputs use add up to
   more than the machine keeps up with: about 1080p60 through VideoToolbox, or 720p30 in
   software. It's a warning, not a refusal — a short show may still hold. There's no such
@@ -40,12 +43,30 @@ the same bad link. Now each destination queues up to **10 seconds** of stream:
 - **It reconnects only when the link is dead:** no acknowledgement from the server for 10 s
   past when one was due (15 s at most), a socket error, or a connect that sends nothing for
   5 s.
+- **A shared squeeze gets more patience.** When the uplink is too slow for both, one
+  destination's connection can take the whole link for seconds while it catches up its
+  backlog, and the other gets nothing. While another destination is congested but still
+  sending, a destination that's taking nothing gets **25 s** before it counts as dead — a
+  reconnect would only queue behind the same squeeze. A squeezed link takes bytes in
+  bursts, so the longer patience holds for 10 s after the other destination last looked
+  congested. With no congested destination beside it, a dead link still reconnects at 10 s.
+  Needs engine 0.1.92 or later; before that, the starved destination reconnected at 10 s.
+- **A catch-up leaves room for the others.** While one destination is starved, the rest
+  send at most 1.25× the stream's rate, so draining one backlog doesn't shut the other out.
+  Pacing holds for 5 s after the last sign of a starved destination. Also 0.1.92 or later.
 - **Each destination rides it out on its own.** Twitch struggling doesn't hold up YouTube.
 
 While a destination's backlog is over a second, it stays `live` but reads **congested**: in
 the engine's web UI, as `"congested": true` on the output in `GET /stats`, and as
 `"link": "congested"` on its unit in `GET /status`. Preflight, Stream Deck and the
 obs-websocket API all still treat it as up.
+
+The engine log says when a shared squeeze changes how it behaves:
+
+- `another destination is congested on the same uplink; waiting longer before calling this link dead`
+- `no other destination congested; back to the usual patience`
+- `another destination is starved; pacing this one's catch-up`
+- `no destination starved; pacing off`
 
 ## Adaptive bitrate
 
@@ -73,7 +94,10 @@ then back up once the link clears. It's on by default.
   3000 kbps uplink did exactly that. Set the floor to what your worst uplink can carry.
 - **Every output on that encoder gets the lower rate.** The encode is shared, so a
   recording made from the stream's encoder records what went out. Give the recording its
-  own encoder if it has to stay at full rate.
+  own encoder if it has to stay at full rate. Each encoder reads Program's audio through its
+  own channel, so streaming and recording on separate encoders don't take audio from each
+  other. Before engine 0.1.102 they did — each got about half, with
+  silence in the gaps — so on an older engine, record from the stream's encoder.
 
 Each change is logged with the old and new rate. `GET /stats` shows the rate an encoder is
 running at as `bitrate_kbps` on the encoder, below the configured one while it's stepped down.

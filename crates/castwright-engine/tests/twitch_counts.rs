@@ -220,6 +220,7 @@ fn event(kind: Kind) -> StreamEvent {
         gifted: false,
         gift_platform_id: None,
         gift_of: None,
+        reward: None,
         test: false,
         ack: false,
         hidden: false,

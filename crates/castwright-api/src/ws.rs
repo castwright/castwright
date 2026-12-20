@@ -23,7 +23,8 @@
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `audio.program.set` {gain_db?, loudness?, target_lufs?, max_boost_db?, gate_lufs?, speed_s?,
 //! limiter?: bool|null, ceiling_dbtp?} (Program's master section, #609; `audio.get` has it
-//! under `program` with its loudness),
+//! under `program` with its loudness), `audio.guest.set` {volume?, mute?} (the guest send,
+//! #484; `audio.get` has it under `guest`, and a strip joins or leaves it by `sends.guest`),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
 //! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
@@ -45,9 +46,14 @@
 //! [`crate::goals`]).
 //! `polls.get`, `polls.start` {question, options, duration_s} and `polls.end` {id?} (one
 //! poll on Twitch and YouTube at once; see [`crate::polls`]).
+//! `markers.get` {stream?} and `markers.add` {note?, source?} (stream markers for clips and
+//! VOD chapters; see [`crate::markers`]).
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
 //! [`crate::credits`]).
+//! `recaps.list`, `recaps.get` {session}, `recaps.edit` {session, youtube?, twitch?, discord?,
+//! clear?} and `recaps.post` {session, video_id?} (post-stream recaps and VOD chapters; only
+//! `recaps.post` writes to YouTube; see [`crate::recap`]).
 //! `import.obs.collections` (OBS's scene collections on the engine's machine),
 //! `import.obs.preview` {collection | path} (what an import would make, both modes) and
 //! `import.obs.apply` {collection | path, mode: replace | merge} (one undoable edit; see
@@ -59,7 +65,9 @@
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
 //! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
-//! `audio.strip` (whoever made the change, HTTP or WebSocket), `audio.program` (after
+//! `audio.strip` (whoever made the change, HTTP or WebSocket, or the engine when a strip's
+//! `battery` or `input` changes), `audio.alert` ({source, name, alert: battery-low |
+//! input-lost | input-back, level, message, battery?}: a mic to deal with, #611), `audio.program` (after
 //! `audio.program.set`), `status` every second
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
 //! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),
@@ -72,7 +80,9 @@
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
 //! would have added), `poll` ({poll}: the poll after any change, [`crate::polls`]),
-//! `credits` ({action: roll | stop, at_ms}: the credits cue),
+//! `credits` ({action: roll | stop, at_ms}: the credits cue), `recap` (a recap's listing,
+//! when it's saved, edited or posted), `marker` ({marker}: dropped, and again once Twitch
+//! answered),
 //! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
 //! an OBS import went in, beside its `scene.edited`), `overlay-token.rotated` (`{}`: the
 //! overlay token changed; fetch it again).
@@ -85,6 +95,11 @@
 //! scopes?}, `plugins.disable` {id}, `plugins.grant` {id, scopes}, `plugins.restart` {id}
 //! and `plugins.log` {id, lines?}; see [`crate::plugins`]. Event `plugin.state` ({id,
 //! state, reason?, since}: a plugin's state changed).
+//!
+//! `stream-events.actions` (the `[[alerts.actions]]` event rules, whether each can fire, and
+//! the running plugins' actions) and `stream-events.actions.test` {kind, …, rule?} (a fake
+//! event through the rules alone, waiting for each plugin's answer); see
+//! [`crate::event_actions`].
 //!
 //! `plugins.invoke` {plugin, action, params?} and `plugins.actions` (`actions:invoke`):
 //! call a running plugin's action and wait up to 5 s for its answer; the plugin's socket
@@ -116,8 +131,9 @@
 //! `scene.edited` needs `scenes:edit`; `data.changed` only for keys it may read (on air, or its own).
 //!
 //! **The overlay token** ([`crate::auth`]) is `events:read` + `data:read`: it may call
-//! `stream-events.get`, `goals.get`, `credits.get`, `data.get` and `data.watch` (on-air keys
-//! only), and it hears only `stream.*`, `goals*` and `credits` events, on-air `data.changed`
+//! `stream-events.get`, `goals.get`, `credits.get`, `recaps.list`, `recaps.get`, `data.get` and
+//! `data.watch` (on-air keys only), and it hears only `stream.*`, `goals*`, `credits` and
+//! `recap` events, on-air `data.changed`
 //! and `themes.active` (fetch `/themes/active.css` again). Viewers' message text is left out
 //! for any token but the API token unless it connected with `messages=1`. Rotating the
 //! overlay token closes every overlay connection; revoking or replacing an extra token closes
@@ -164,29 +180,30 @@ struct KeysParams {
 }
 
 #[derive(Deserialize)]
-struct StripParams {
-    source: String,
-    #[serde(flatten)]
-    change: StripChange,
-}
-
-#[derive(Deserialize)]
-struct MonitorModeParams {
-    source: String,
-    #[serde(flatten)]
-    change: crate::MonitorModeChange,
-}
-
-#[derive(Deserialize)]
-struct DuckParams {
-    source: String,
-    #[serde(flatten)]
-    change: crate::DuckChange,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct IdParams {
     pub(crate) id: String,
+}
+
+/// `{"source": …, <the change's fields>}`: the source, and the rest as a change that refuses
+/// fields it doesn't know. `#[serde(flatten)]` can't refuse them, so a nested or misspelled
+/// change used to be dropped without a word (#635).
+fn source_and<T: serde::de::DeserializeOwned>(
+    p: serde_json::Value,
+) -> Result<(String, T), ApiError> {
+    let bad = |e: String| ApiError::new(StatusCode::BAD_REQUEST, e);
+    let mut map = match p {
+        serde_json::Value::Object(m) => m,
+        serde_json::Value::Null => Default::default(),
+        _ => return Err(bad("params must be an object".into())),
+    };
+    let source = match map.remove("source") {
+        Some(serde_json::Value::String(s)) => s,
+        Some(_) => return Err(bad("source must be a string".into())),
+        None => return Err(bad("missing field `source`".into())),
+    };
+    let change =
+        serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| bad(e.to_string()))?;
+    Ok((source, change))
 }
 
 fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
@@ -264,17 +281,18 @@ impl AppState {
             "audio.devices" => self.get_audio_devices(),
             "audio.filters" => Ok(crate::audio_filter_kinds()),
             "audio.set" => {
-                let StripParams { source, change } = params(p)?;
+                let (source, change): (_, StripChange) = source_and(p)?;
                 self.set_strip(&source, change)
             }
             "audio.monitor.set" => self.set_monitor(params(p)?),
             "audio.program.set" => self.set_program_audio(params(p)?),
+            "audio.guest.set" => self.set_guest(params(p)?),
             "audio.monitor.mode" => {
-                let MonitorModeParams { source, change } = params(p)?;
+                let (source, change): (_, crate::MonitorModeChange) = source_and(p)?;
                 self.set_monitor_mode(&source, change)
             }
             "audio.duck" => {
-                let DuckParams { source, change } = params(p)?;
+                let (source, change): (_, crate::DuckChange) = source_and(p)?;
                 self.duck_strip(&source, change)
             }
             "themes.list" => Ok(self.themes()),
@@ -296,10 +314,22 @@ impl AppState {
             "stream-events.test" => self.stream_test(params(p)?),
             "stream-events.alerts" => self.alerts_control(params(p)?),
             "stream-events.replay" => self.alerts_replay(params(p)?),
+            "stream-events.actions" => self.event_actions_list(),
+            "stream-events.actions.test" => self.event_actions_test(params(p)?).await,
             "goals.get" => self.goals_get(),
             "polls.get" => self.polls_get(),
+            "points.get" => self.points_get(params(p)?),
+            "points.balances" => self.points_balances(params(p)?),
+            "points.leaderboard" => self.points_leaderboard(params(p)?),
+            "points.spend" => self.points_spend(params(p)?, role),
+            "points.ledger" => self.points_ledger(params(p)?),
+            "points.rollback" => self.points_rollback(params(p)?, role),
+            "points.export" => self.points_export(),
+            "points.import" => self.points_import(params(p)?, role),
             "polls.start" => self.polls_start(params(p)?).await,
             "polls.end" => self.polls_end(params(p)?).await,
+            "markers.get" => self.markers_get(params(p)?),
+            "markers.add" => self.markers_add(params(p)?, role).await,
             "import.obs.collections" => self.import_obs_collections().await,
             "import.obs.preview" => self.import_obs_preview(params(p)?).await,
             "import.obs.apply" => self.import_obs_apply(params(p)?).await,
@@ -309,6 +339,10 @@ impl AppState {
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
             "credits.get" => self.credits_get(),
             "credits.roll" => self.credits_roll(params(p)?),
+            "recaps.list" => self.recaps_list(),
+            "recaps.get" => self.recaps_get(params(p)?),
+            "recaps.edit" => self.recaps_edit(params(p)?),
+            "recaps.post" => self.recaps_post(params(p)?).await,
             "treats.menu.get" => self.treats_menu_get(),
             "treats.menu.set" => self.treats_menu_set(params(p)?),
             "tokens.list" => self.tokens_list(),
@@ -389,10 +423,14 @@ fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value
 /// answering pings, and its other calls answer meanwhile.
 fn slow_call(text: &str) -> bool {
     serde_json::from_str::<Call>(text).is_ok_and(|c| {
-        // Polls wait on Twitch and YouTube (#443).
+        // Polls wait on Twitch and YouTube (#443), a marker on Twitch (#687).
         matches!(
             c.method.as_str(),
-            "plugins.invoke" | "polls.start" | "polls.end"
+            "plugins.invoke"
+                | "polls.start"
+                | "polls.end"
+                | "stream-events.actions.test"
+                | "markers.add"
         )
     })
 }
@@ -581,15 +619,19 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                     "plugin.shutdown",
                     serde_json::json!({ "reason": reason.as_str(), "grace_ms": grace.as_millis() as u64 }),
                 ),
-                Some(crate::plugin_links::LinkCmd::Action { call_id, action, params, timeout }) => event(
-                    "plugin.action",
-                    serde_json::json!({
+                Some(crate::plugin_links::LinkCmd::Action { call_id, action, params, timeout, trigger }) => {
+                    let mut data = serde_json::json!({
                         "call_id": call_id,
                         "action": action,
                         "params": params,
                         "timeout_ms": timeout.as_millis() as u64,
-                    }),
-                ),
+                    });
+                    // Additive (#683): only a rule-fired call says what fired it.
+                    if let Some(t) = trigger {
+                        data["trigger"] = t;
+                    }
+                    event("plugin.action", data)
+                }
                 Some(crate::plugin_links::LinkCmd::Close) | None => {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
