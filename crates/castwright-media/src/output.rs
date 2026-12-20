@@ -26,6 +26,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
 use crate::pipeline::PipelineUnit;
+use crate::program_tap::ProgramTap;
 use crate::{MediaCaps, PROGRAM_AUDIO_CHANNEL};
 
 /// One encode's settings.
@@ -136,9 +137,12 @@ pub fn encoder_element(codec: Codec, caps: MediaCaps) -> &'static str {
     crate::elements::video_encoder(codec, caps).0
 }
 
-fn program_audio() -> String {
+/// Program's audio, AAC-encoded, from `tap`'s own channel. Before the encode starts there's no
+/// tap, and the description shows Program's base name.
+fn program_audio(tap: Option<&ProgramTap>) -> String {
+    let channel = tap.map_or(PROGRAM_AUDIO_CHANNEL, ProgramTap::channel);
     format!(
-        "interaudiosrc channel={PROGRAM_AUDIO_CHANNEL} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+        "interaudiosrc channel={channel} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
          ! {} bitrate=160000 ! aacparse ! queue max-size-time=1000000000",
         crate::elements::current().aac
     )
@@ -889,6 +893,8 @@ pub struct StreamEncoderUnit {
     adaptive: Option<BitrateControl>,
     /// What it encodes at now.
     kbps: u32,
+    /// Its own channel of Program's audio while it runs (#619).
+    audio: Option<ProgramTap>,
 }
 
 impl StreamEncoderUnit {
@@ -912,6 +918,7 @@ impl StreamEncoderUnit {
             queued: 0,
             adaptive: None,
             kbps: 0,
+            audio: None,
         }
         .at_target()
     }
@@ -1008,15 +1015,19 @@ impl StreamEncoderUnit {
                 },
                 self.caps
             ),
-            program_audio()
+            program_audio(self.audio.as_ref())
         )
     }
 }
 
 impl Unit for StreamEncoderUnit {
     fn start(&mut self) -> Result<(), String> {
+        self.audio = Some(ProgramTap::open());
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(3));
-        inner.start()?;
+        if let Err(e) = inner.start() {
+            self.audio = None;
+            return Err(e);
+        }
         let sink = inner
             .element("flv")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
@@ -1083,6 +1094,7 @@ impl Unit for StreamEncoderUnit {
             inner.stop();
             self.lag.restart();
         }
+        self.audio = None;
         self.queued = 0;
     }
 
@@ -1825,6 +1837,8 @@ pub struct RecordingUnit {
     window: Option<(u64, Instant)>,
     kbps: Option<f64>,
     disk_free: Option<u64>,
+    /// Its own channel of Program's audio while it runs its own encode (#619).
+    audio: Option<ProgramTap>,
 }
 
 /// A stream encoder's encoded video and audio, for recordings of it. The same hubs survive
@@ -1904,6 +1918,7 @@ impl RecordingUnit {
             window: None,
             kbps: None,
             disk_free: None,
+            audio: None,
         }
     }
 
@@ -1935,7 +1950,7 @@ impl RecordingUnit {
                 "{} ! {} ! {tap} ! queue ! mux.video {} ! mux.audio_0 {sink}",
                 program_video(),
                 video_encoder(spec, *caps),
-                program_audio(),
+                program_audio(self.audio.as_ref()),
             ),
             RecordFrom::Stream { codec, .. } => {
                 let parse = match codec {
@@ -1957,8 +1972,14 @@ impl Unit for RecordingUnit {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("recording folder {}: {e}", self.dir.display()))?;
         let started = time_stamp();
+        if matches!(self.from, RecordFrom::Encode { .. }) {
+            self.audio = Some(ProgramTap::open());
+        }
         let mut inner = PipelineUnit::new(self.description(&started), Duration::from_secs(5));
-        inner.start()?;
+        if let Err(e) = inner.start() {
+            self.audio = None;
+            return Err(e);
+        }
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         self.prefix = Some(format!("castwright-{started}-"));
         self.window = None;
@@ -2012,6 +2033,7 @@ impl Unit for RecordingUnit {
             inner.stop();
             self.lag.restart();
         }
+        self.audio = None;
         self.queued = 0;
     }
 
