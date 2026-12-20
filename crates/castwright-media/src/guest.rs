@@ -6,8 +6,8 @@
 //! the bus plays into) and an `Audio/Source` on the other (`castwright-guest`, "Castwright
 //! guest", the mic). That's PipeWire's own recipe for a virtual source, and both ends are
 //! ordinary devices to WirePlumber, so the bus's player links to the sink the way it links to
-//! headphones. The process lives as long as the mic: stopping it (or the engine dying) takes
-//! the mic away.
+//! headphones. The process lives as long as the mic: stopping the unit or the engine takes the
+//! mic away.
 //!
 //! PipeWire is reached through [`PipeWire`], so the logic here runs in tests with a stand-in.
 //! Linux only; elsewhere the guest bus mixes and meters but has nowhere to play.
@@ -129,7 +129,8 @@ impl VirtualMic for LoopbackMic {
         // same name would leave Discord and the player guessing.
         if !self.wait_for(|m| Ok(m.present()? == 0))? {
             return Err(format!(
-                "PipeWire already has a `{GUEST_SOURCE_NODE}` node; is another engine running a guest send?"
+                "PipeWire already has a `{GUEST_SOURCE_NODE}` node: another engine running a guest \
+                 send, or one left by an engine that was killed (`pkill -f {GUEST_SINK_NODE}` clears it)"
             ));
         }
         self.process = Some(self.pw.spawn("pw-loopback", &loopback_args())?);
@@ -200,18 +201,9 @@ impl PipeWire for SystemPipeWire {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Gone with the engine, even one that's killed: a mic left behind would feed Discord
-        // silence and block the next engine's.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // Not PR_SET_PDEATHSIG: that fires when the *thread* that started it ends, and the
+        // supervisor starts units from threads that come and go. The engine stopping (or the
+        // unit) kills it; one left by an engine that was killed is named in `create`'s error.
         cmd.spawn()
             .map(|c| Box::new(Child(c)) as Box<dyn Process>)
             .map_err(|e| format!("can't start {program}: {e}"))

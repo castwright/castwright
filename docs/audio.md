@@ -139,7 +139,9 @@ sends = { mic = "post", music = "post" }
 - **Off Linux there's no mic.** The bus still mixes and meters (watch its `peak_db`), it just
   plays nowhere.
 - One engine at a time: a second one with a guest send refuses to start its mic while the
-  first one's is there, rather than make two with the same name.
+  first one's is there, rather than make two with the same name. An engine that's killed
+  (`kill -9`, a crash) can leave its `pw-loopback` behind with the same effect;
+  `pkill -f castwright-guest-send` clears it.
 - No `[[bus]]` can take the id `guest`, and a `pipewire-audio` source can't capture
   `castwright-guest`.
 
