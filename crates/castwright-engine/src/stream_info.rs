@@ -726,6 +726,10 @@ impl Platforms {
 }
 
 impl castwright_api::StreamInfo for Platforms {
+    fn write_vod_chapters(&self, video_id: &str, chapters: &str) -> Result<bool, String> {
+        self.on_youtube(|s| s.api().write_chapters(video_id, chapters))
+    }
+
     fn get(&self) -> Value {
         let mut out = serde_json::Map::new();
         out.insert(
