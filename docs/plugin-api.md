@@ -216,9 +216,11 @@ PR.
 | `chat:read` | Reading the chat stream. |
 | `chat:feed:youtube` | Hearing the engine's own YouTube chat feed while it's live: `chat.youtube.*` events (section 8). |
 | `events:publish:twitch`, `events:publish:youtube`, `events:publish:external` | Publishing stream events for that platform. Twitch and YouTube also need the events slot (section 10). |
-| `events:read` | Reading stream events, totals, goals, polls and credits, the overlay pages, and the active theme's stylesheet. |
+| `events:read` | Reading stream events, totals, goals, polls and credits, the points leaderboard, the overlay pages, and the active theme's stylesheet. |
 | `actions:provide` | Offering actions and answering `plugin.action`. |
 | `actions:invoke` | Calling any running plugin's actions. |
+| `points:read` | Reading viewers' points balances (section 9). |
+| `points:spend` | Spending from a viewer's points (section 9). |
 | `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
@@ -246,9 +248,11 @@ read them. They stay in the keyring.
 | `chat:publish` | `chat.publish` |
 | `chat:read` | `chat.get` |
 | `events:publish:<platform>` | `stream-events.publish`, `stream-events.remove` (for the platform in the params) |
-| `events:read` | `stream-events.get`, `goals.get`, `polls.get`, `credits.get` |
+| `events:read` | `stream-events.get`, `goals.get`, `polls.get`, `credits.get`, `points.leaderboard` |
 | `actions:provide` | `plugin.action.result` |
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
+| `points:read` | `points.get`, `points.balances` |
+| `points:spend` | `points.spend` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
@@ -257,7 +261,7 @@ read them. They stay in the keyring.
 | `audio:duck` | `audio.duck` |
 | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `stream-events.actions`, `stream-events.actions.test`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `credits.roll`, `treats.menu.get`, `treats.menu.set`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
+| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `stream-events.actions`, `stream-events.actions.test`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `points.ledger`, `points.rollback`, `points.export`, `points.import`, `credits.roll`, `treats.menu.get`, `treats.menu.set`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
 
 `edit.get` is under `scenes:edit` and not `state:read` because the scene config is the whole
 config file. A plugin that wants the scene list reads `catalog.get` or `status.get`.
@@ -274,8 +278,10 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
 | `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
-| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /polls`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
+| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /polls`, `GET /points/leaderboard`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
+| `points:read` | `GET /points/balances`, `GET /points/balances/{platform}/{user_id}` |
+| `points:spend` | `POST /points/spend` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
@@ -285,7 +291,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `audio:monitor` | `POST /monitor`, `POST /audio/{source}/monitor` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
-| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `GET /stream-events/actions`, `POST /stream-events/actions/test`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, `POST /auto-switch/calibrate`, `POST /auto-switch/forget` |
+| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `GET /stream-events/actions`, `POST /stream-events/actions/test`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `GET /points/ledger`, `POST /points/rollback`, `GET /points/export`, `POST /points/import`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, `POST /auto-switch/calibrate`, `POST /auto-switch/forget` |
 
 obs-websocket is separate. It keeps its own password and stays on loopback by default.
 
@@ -605,7 +611,7 @@ Over HTTP it's `POST /plugins/{id}/actions/{action}`, with the params as the bod
 
 ### Calls from event rules
 
-A stream event can call an action too (#683). The person writes rules in the engine config,
+A stream event can call an action too (#683, engine 0.1.99 or later). The person writes rules in the engine config,
 `[[alerts.actions]]` (see [`alerts.md`](alerts.md)): a sub fires an emote effect, a raid a
 rain of the raider's emotes. The plugin hears the same `plugin.action`, checked against the
 same schema, plus one field, `trigger`, that says which rule fired and for what event:
@@ -934,6 +940,73 @@ hide one event. Clients hear `stream.removed` as they do today.
 }
 ```
 
+### Viewer points
+
+Viewers earn points on both platforms (#684): for each minute live while they're chatting,
+and as bonuses for follows, subs, cheers, Super Chats and raids, all set in the engine's
+`[points]` config. A **wallet** is one viewer on one platform, named by the platform's own
+user id, so a Twitch account and a YouTube account are two wallets. Every change is a
+ledger entry the streamer can audit and roll back.
+
+A plugin with `points:read` reads a balance:
+
+```json
+{ "id": 50, "method": "points.get", "params": { "platform": "twitch", "user_id": "41245072" } }
+```
+
+```json result=points.get
+{ "id": 50, "result": { "platform": "twitch", "user_id": "41245072", "name": "Solder_Fumes", "login": "solder_fumes", "balance": 1240 } }
+```
+
+With `points:spend` it spends:
+
+```json
+{
+  "id": 51,
+  "method": "points.spend",
+  "params": { "platform": "twitch", "user_id": "41245072", "amount": 300, "note": "party hat", "ref": "order-8812" }
+}
+```
+
+```json result=points.spend
+{
+  "id": 51,
+  "result": {
+    "balance": 940,
+    "entry": {
+      "id": 5521, "at_ms": 1797796800000,
+      "wallet": { "platform": "twitch", "user_id": "41245072" },
+      "delta": -300, "balance": 940, "reason": "spend", "by": "plugin:spritewright",
+      "key": "spend:plugin:spritewright:order-8812", "note": "party hat"
+    }
+  }
+}
+```
+
+- **A spend is atomic.** Short of points, it's refused with 409 and `data: {"balance": n}`,
+  and nothing changes.
+- **`ref` makes a retry safe.** A second spend with the same `ref` from the same plugin is
+  the first one again, `duplicate: true`, charged once. Use one per purchase.
+- A spend is a ledger entry with `reason: "spend"`, `by: "plugin:<id>"` and the `note`.
+  Over HTTP it's `POST /points/spend` with the params as the body.
+
+`points.leaderboard` {platform?, limit?} (`events:read`, `GET /points/leaderboard`) lists the
+wallets with points, most first, ten by default, for an overlay:
+
+```json
+{ "id": 52, "method": "points.leaderboard", "params": { "limit": 3 } }
+```
+
+```json result=points.leaderboard
+{ "id": 52, "result": { "leaderboard": [
+  { "platform": "youtube", "user_id": "UCx9b0zW2c4n6m8p0r2t4v6x", "name": "Flux Pen", "balance": 5200 },
+  { "platform": "twitch", "user_id": "41245072", "name": "Solder_Fumes", "login": "solder_fumes", "balance": 940 }
+] } }
+```
+
+The ledger, rollbacks, export and import are `admin` (the booth's): see
+[`crates/castwright-api/src/points.rs`](../crates/castwright-api/src/points.rs).
+
 ## 10. Providers
 
 The engine reads Twitch EventSub (#217) and YouTube's official API (#219). duplexchat sees
@@ -1103,6 +1176,7 @@ schemas and every event to its data schema, for code generators.
 | `chat-get.schema.json` | `chat.get` and its result |
 | `youtube-chat-feed.schema.json` | `chat.youtube.*` events |
 | `stream-event.schema.json` | `StreamEvent` (#214), and `Removal` under `$defs/removal` |
+| `points.schema.json` | `points.get`, `points.spend`, `points.leaderboard` and their results |
 | `publish-result.schema.json` | What `chat.publish`, `stream-events.publish` and `stream-events.remove` answer |
 | `error.schema.json` | The `error` of an error frame |
 

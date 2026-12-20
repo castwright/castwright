@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.99](https://github.com/castwright/castwright/compare/v0.1.98...v0.1.99) (2026-12-20)
+
+
+### Features
+
+* **engine:** mic battery and lost-input state on audio strips ([ba08a02](https://github.com/castwright/castwright/commit/ba08a02510703c0dd619928d4dbb963e49deaf1b))
+
 ## [0.1.98](https://github.com/castwright/castwright/compare/v0.1.97...v0.1.98) (2026-12-20)
 
 
