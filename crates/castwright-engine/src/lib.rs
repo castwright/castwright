@@ -14,6 +14,7 @@ pub mod missing_audio;
 pub mod mixer_save;
 pub mod obs_import;
 pub mod obs_password;
+pub mod patreon;
 pub mod plugin_supervisor;
 pub mod plugins;
 pub mod polls;

@@ -1891,6 +1891,19 @@ impl Api {
         self.state.record_with(e, false)
     }
 
+    /// The latest Patreon roster for the credits (#689): every active patron by tier, kept in
+    /// memory. A change goes out in `stream.totals`, which carries the credits. Without stream
+    /// events it's dropped.
+    pub fn set_patrons(&self, roster: Option<castwright_core::credits::Roster>) {
+        let Some(store) = &self.state.stream_events else {
+            return;
+        };
+        let changed = store.lock().unwrap().set_patrons(roster);
+        if changed {
+            self.state.send_totals();
+        }
+    }
+
     /// A platform's own goals changed (#279: Twitch's `channel.goal.*` and its seed from
     /// `GET /helix/goals`). They're kept in memory and shown read-only in `goals.get`, and a
     /// `goals` event goes out.

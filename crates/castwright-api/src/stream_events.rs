@@ -562,7 +562,7 @@ impl AppState {
     }
 
     /// `stream.totals`, and the `session.*` data keys to match.
-    fn send_totals(&self) {
+    pub(crate) fn send_totals(&self) {
         let Some(store) = &self.stream_events else {
             return;
         };

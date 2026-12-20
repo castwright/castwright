@@ -232,10 +232,10 @@ pub const PAGES: &[Page] = &[
     Page {
         name: "credits",
         title: "End-of-stream credits",
-        description: "A roll for the outro: this stream's gifters, subs and members, cheerers, \
-                      Super Chatters, tippers and raiders, grouped by kind, both platforms, \
-                      names only. After the stream ends it shows that stream's, until the next \
-                      one starts (#226).",
+        description: "A roll for the outro: every Patreon patron by tier, then this stream's \
+                      gifters, subs and members, cheerers, Super Chatters, tippers and raiders, \
+                      grouped by kind, both platforms, names only. After the stream ends it \
+                      shows that stream's, until the next one starts (#226, #689).",
         options: &[
             PageOption {
                 name: "speed",
@@ -249,10 +249,11 @@ pub const PAGES: &[Page] = &[
                 kind: OptionKind::Many {
                     choices: CREDIT_GROUPS,
                 },
-                default: "gifts,subs,cheers,super_chats,tips,raids",
+                default: "patrons,gifts,subs,cheers,super_chats,tips,raids",
                 label: "Groups",
-                help: "Which groups to roll, in this order: gifts, subs (subs and members), \
-                       cheers, super_chats (Super Chats and Stickers), tips, raids.",
+                help: "Which groups to roll, in this order: patrons (Patreon, one heading per \
+                       tier), gifts, subs (subs and members), cheers, super_chats (Super Chats \
+                       and Stickers), tips, raids.",
             },
             PageOption {
                 name: "end",
@@ -431,7 +432,15 @@ pub const PAGES: &[Page] = &[
 ];
 
 /// The credits page's groups, as `?kinds=` names them ([`castwright_core::credits::Group`]).
-const CREDIT_GROUPS: &[&str] = &["gifts", "subs", "cheers", "super_chats", "tips", "raids"];
+const CREDIT_GROUPS: &[&str] = &[
+    "patrons",
+    "gifts",
+    "subs",
+    "cheers",
+    "super_chats",
+    "tips",
+    "raids",
+];
 
 /// The ticker's slots, as `?kinds=` names them (the page's `SLOTS`).
 const TICKER_SLOTS: &[&str] = &[

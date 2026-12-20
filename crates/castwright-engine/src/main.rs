@@ -65,6 +65,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["streamelements-login", method] => return streamelements_login(Some(method)),
         ["streamlabs-login"] => return streamlabs_login(),
         ["relay-login"] => return relay_login(),
+        ["patreon-login"] => return patreon_login(),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
         ["auto-switch", "status"] => return auto_switch_cli("status", None),
@@ -81,7 +82,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | patreon-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -645,6 +646,49 @@ fn relay_login() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `castwright-engine patreon-login`: store a Patreon creator token (#689) as
+/// `<service>/patreon` in the keyring, for the credits' patron roster. Asks for the access
+/// token, then optionally the refresh token, client id and client secret (all from the client
+/// page at patreon.com/portal/registration/register-clients), each with echo off; from a pipe,
+/// one per line. Never prints any of them.
+fn patreon_login() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let tty = std::io::stdin().is_terminal();
+    let mut lines = std::io::stdin().lock().lines();
+    let mut ask = |prompt: &str| -> std::io::Result<String> {
+        if tty {
+            eprintln!("{prompt}");
+            rpassword_line()
+        } else {
+            Ok(lines.next().transpose()?.unwrap_or_default())
+        }
+    };
+    let access = ask("Paste the Creator's Access Token and press Enter (it won't be shown):")?;
+    let refresh = ask(
+        "To refresh it when it expires, paste the Creator's Refresh Token (or just press Enter to skip):",
+    )?;
+    let (id, secret) = if refresh.trim().is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            ask("Paste the Client ID:")?,
+            ask("Paste the Client Secret (it won't be shown):")?,
+        )
+    };
+    let c = castwright_engine::patreon::Credentials::new(&access, &refresh, &id, &secret)?;
+    castwright_engine::patreon::store(&c)?;
+    eprintln!(
+        "stored as {}{} — a running engine picks it up within a minute",
+        castwright_engine::secrets::sign_in_ref(castwright_engine::patreon::KEYRING_ACCOUNT),
+        if c.refreshable() {
+            " (refreshable)"
+        } else {
+            ""
+        },
+    );
+    Ok(())
+}
+
 /// Read one line from the terminal with echo off (Unix and Windows consoles).
 fn rpassword_line() -> std::io::Result<String> {
     rpassword::read_password()
@@ -894,6 +938,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::default();
     // The castwright-relay client (#243: Ko-fi), once started.
     let relay: Arc<std::sync::OnceLock<castwright_engine::relay::RelayClient>> = Arc::default();
+    // The Patreon roster reader (#689), once started (with the stream events store).
+    let patreon: Arc<std::sync::OnceLock<castwright_engine::patreon::PatreonRoster>> =
+        Arc::default();
     // The Twitch counts reader (#218): viewers, subs and followers into the data channel.
     let twitch_counts = castwright_engine::twitch_counts::TwitchCounts::new();
     {
@@ -903,6 +950,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let streamelements = streamelements.clone();
         let streamlabs = streamlabs.clone();
         let relay = relay.clone();
+        let patreon = patreon.clone();
         let twitch_counts = twitch_counts.clone();
         let accounts = accounts.clone();
 
@@ -991,6 +1039,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     None => {
                         castwright_engine::relay::off_json("stream events are off on this engine")
+                    }
+                };
+                // Every Patreon patron for the credits (#689).
+                report["platforms"]["patreon"] = match patreon.get() {
+                    Some(reader) => reader.status_json(),
+                    None if platforms.off() => castwright_engine::patreon::off_json(
+                        castwright_engine::secrets::PLATFORMS_OFF,
+                    ),
+                    None => {
+                        castwright_engine::patreon::off_json("stream events are off on this engine")
                     }
                 };
                 *status.lock().unwrap() = report;
@@ -1235,6 +1293,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
         );
         let _ = relay.set(client);
+    }
+    // Every active Patreon patron, by tier, for the credits (#689).
+    if events_on && !sign_ins.platforms_off {
+        let (cfg, problems) = castwright_engine::patreon::Config::from_extra(&config.extra);
+        for p in problems {
+            warn!("patreon: {p}");
+        }
+        let credits = api.clone();
+        let reader = castwright_engine::patreon::PatreonRoster::new();
+        reader.spawn(
+            cfg,
+            Arc::new(castwright_engine::patreon::stored),
+            Arc::new(castwright_engine::patreon::store),
+            Arc::new(move |roster| credits.set_patrons(Some(roster))),
+        );
+        let _ = patreon.set(reader);
     }
     // Counts don't need the events store; with EventSub they also follow its events.
     if !sign_ins.platforms_off {
