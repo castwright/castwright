@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.104](https://github.com/castwright/castwright/compare/v0.1.103...v0.1.104) (2026-12-20)
+
+
+### Bug Fixes
+
+* **bench:** list each app's browser pages in the A/B report and warn when they differ ([0304e67](https://github.com/castwright/castwright/commit/0304e67fe578117240ef7ae315798cbb2fc204a9))
+
 ## [0.1.103](https://github.com/castwright/castwright/compare/v0.1.102...v0.1.103) (2026-12-20)
 
 
