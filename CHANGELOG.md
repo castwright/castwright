@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.101](https://github.com/castwright/castwright/compare/v0.1.100...v0.1.101) (2026-12-20)
+
+
+### Features
+
+* **markers:** stream markers from the deck, the API and !clip, sent to Twitch too ([433ade0](https://github.com/castwright/castwright/commit/433ade04e84575d79e4a7cbf4916c2146562f129))
+
 ## [0.1.100](https://github.com/castwright/castwright/compare/v0.1.99...v0.1.100) (2026-12-20)
 
 
