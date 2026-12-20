@@ -190,6 +190,7 @@ fn donation(p: &Value, d: &Value, fallback_currency: &str, now: &str) -> Seen {
         gifted: false,
         gift_platform_id: None,
         gift_of: None,
+        reward: None,
         test,
         ack: false,
         hidden: false,

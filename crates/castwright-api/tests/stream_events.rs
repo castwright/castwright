@@ -418,6 +418,7 @@ async fn the_engines_own_clients_keep_their_platform() {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: false,
             ack: false,
             hidden: false,

@@ -12,6 +12,7 @@ pub mod auto_switch;
 mod chat;
 mod credits;
 pub mod device_controls;
+mod event_actions;
 mod goals;
 pub mod import_obs;
 pub mod obs;
@@ -2298,6 +2299,7 @@ fn native_router(state: AppState) -> Router {
         .merge(tokens::routes())
         .merge(plugins::routes())
         .merge(actions::routes())
+        .merge(event_actions::routes())
         .merge(chat::routes())
         .merge(providers::routes())
         .merge(auto_switch::routes())

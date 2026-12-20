@@ -53,6 +53,47 @@ The engine checks for new subscribers once a minute while live, through the same
 
 Each check costs one unit of the day's YouTube quota, about 60 an hour on top of the viewer counts.
 
+## Plugin effects
+
+The box is text and a sound. Anything showier, like an emote explosion on a sub, comes from a plugin that offers it as an action. A rule in `[[alerts.actions]]` says which events call which action, with what:
+
+```toml
+[[alerts.actions]]
+id = "sub-explosion"
+kind = "sub"
+plugin = "spritewright"
+action = "emotes.explode"
+params = { count = "{count}", tier = "{tier}" }
+
+[[alerts.actions]]
+id = "raid-rain"
+kind = "raid"
+platform = "twitch"
+min = 5                          # viewers, like [alerts.kinds.raid] min
+plugin = "spritewright"
+action = "emotes.rain"
+params = { channel = "{user_id}", login = "{user_login}", count = "{viewers}" }
+
+[[alerts.actions]]
+kind = "redemption"
+reward = "Confetti"              # the reward's title, or its id
+plugin = "spritewright"
+action = "preset"
+params = { name = "confetti", label = "{user} redeemed {reward}" }
+```
+
+A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it.
+
+- **Filters.** `kind` is required. `platform`, `min` (the kind's own unit, as above), `tier` (`"Tier 3"`, `"3"` and `"3000"` are the same), `gifted` and `reward` narrow it. Every filter given has to hold.
+- **Gifted subs.** A gift of 10 is one `gift` event plus a `sub` for each person who got one. A `sub` rule skips those by default, so a gift doesn't fire it eleven times. `gifted = true` makes a rule fire only on them.
+- **Params** are whatever the action takes, with the event's values in braces: `{user}`, `{user_id}`, `{user_login}`, `{amount}`, `{count}`, `{bits}`, `{money}`, `{micros}`, `{currency}`, `{viewers}`, `{tier}`, `{level}`, `{reward}`, `{reward_id}`, `{message}`, `{kind}`, `{platform}`, `{event_id}`, `{test}`. A value on its own (`"{count}"`) keeps its type, so the plugin gets a number. Inside longer text it's filled in as text. A value the event doesn't have leaves the field out, so the plugin's default applies. `{message}` is the viewer's own words, and a plugin only gets them if a rule asks.
+- **When the plugin isn't there.** A rule naming a plugin that's off, crashed or doesn't offer the action logs a warning and does nothing else. The stream doesn't notice.
+- **Turning one off** without deleting it: `enabled = false`.
+
+The engine checks the rules when it loads the config. A kind that isn't one, a filter that doesn't fit the kind (`reward` on a sub), a placeholder that isn't a value, or `params` that aren't a table is a config problem that names the rule.
+
+`stream-events.actions` (`GET /stream-events/actions`) lists the rules, whether each can fire right now and why not, and every running plugin's actions. `stream-events.actions.test` (`POST /stream-events/actions/test`) runs a made-up event through the rules alone, nothing recorded or alerted, and answers with what each plugin said. `{"kind": "raid", "user_id": "41245072", "amount": {"viewers": 12}}` tries the raid rule above, and `"rule": "raid-rain"` fires just that one, even while it's off. `stream-events.test` reaches the rules too, along with the box.
+
 ## Page options
 
 Add these to the overlay URL (`/overlays/alerts?token=…&look=plain`). The token comes from `castwright-engine overlay-token`; it reads stream events and on-air data, nothing else.
@@ -95,7 +136,7 @@ width = 480.0
 height = 360.0
 ```
 
-The plain look reads on a light mat, a dark microscope image and a white page alike. There's no emote-explosion effect, and there won't be — it covers the board.
+The plain look reads on a light mat, a dark microscope image and a white page alike. There's no emote-explosion effect in the box, and there won't be — it covers the board. A plugin can offer one (above), for scenes where that's fine.
 
 ## Moving from StreamElements alerts
 
@@ -107,4 +148,4 @@ The switch works one kind at a time, since every kind starts off. Leave the Stre
 4. **Place it** in the corner, in every scene that had the old alert box. Same corner as `position`, so the text hugs the edge.
 5. **Test each kind** with `stream-events.test`. StreamElements' emulate button works too: a test tip or purchase goes through the engine and plays the box without reaching any totals.
 
-What doesn't carry over: StreamElements' per-alert images, animations and emote effects. The native box is text and a sound per kind.
+What doesn't carry over: StreamElements' per-alert images, animations and emote effects. The native box is text and a sound per kind; effects come from plugins, through [plugin effects](#plugin-effects).

@@ -216,6 +216,15 @@ pub enum Amount {
     },
 }
 
+/// A channel-points reward, as the platform names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reward {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// One event, from either platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamEvent {
@@ -255,6 +264,9 @@ pub struct StreamEvent {
     /// from, once the store has found it. Set by the store only; see the module's rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gift_of: Option<u64>,
+    /// On a `redemption`: which channel-points reward it was (#683), so a rule can pick one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward: Option<Reward>,
     /// A fake event from `stream-events.test`: shown, never counted.
     #[serde(default, skip_serializing_if = "is_false")]
     pub test: bool,
@@ -315,6 +327,22 @@ impl StreamEvent {
                 "gift_platform_id",
                 self.gift_platform_id.as_deref().unwrap_or_default(),
                 MAX_PLATFORM_ID,
+            ),
+            (
+                "reward.id",
+                self.reward
+                    .as_ref()
+                    .and_then(|r| r.id.as_deref())
+                    .unwrap_or_default(),
+                MAX_PLATFORM_ID,
+            ),
+            (
+                "reward.title",
+                self.reward
+                    .as_ref()
+                    .and_then(|r| r.title.as_deref())
+                    .unwrap_or_default(),
+                MAX_NAME,
             ),
         ];
         if let Some(e) = names.iter().find_map(|(w, s, m)| too_long(w, s, *m)) {
@@ -1362,6 +1390,7 @@ mod tests {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: false,
             ack: false,
             hidden: false,
