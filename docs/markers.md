@@ -5,12 +5,13 @@ and you want to find it later. Drop a marker. Castwright saves the moment with t
 and Twitch gets one of its own too.
 
 Markers are the raw material for clips and VOD chapters after the stream. Cutting the clips
-isn't here yet; saving the moments is.
+isn't here yet; saving the moments is. Needs the engine release after 0.1.100.
 
 ## Dropping one
 
 - **A Stream Deck key.** The **Marker** key drops one with the note set on the key, if any.
-- **The booth**, or anything else with a token, over the API (below).
+- **Anything with a token**, over the API (below) — a script, a plugin. The booth has no
+  marker button yet.
 - **`!clip` in chat**, from the broadcaster, a moderator or a VIP, on Twitch or YouTube:
   `!clip` on its own, or `!clip the cap blew` with a note. Anyone else's `!clip` is ignored.
   It needs a chat plugin relaying that platform's chat ([duplexchat](https://github.com/castwright/duplexchat)).
@@ -62,7 +63,8 @@ Twitch's answer lands in the marker's `twitch`, and never fails the marker itsel
 | `off` | Platforms are off on this engine (`CASTWRIGHT_PLATFORMS=off`) |
 | `failed` | Twitch refused; `message` says why |
 
-Preflight warns when the Twitch sign-in can't make markers. YouTube has no marker API, so
+Preflight warns when the Twitch sign-in can't make markers, and `status.platforms.twitch.markers`
+says `ready` or `sign_in_again`. YouTube has no marker API, so
 YouTube markers are Castwright's only.
 
 ## Over the API
@@ -80,3 +82,11 @@ The `marker` event goes out when a marker is dropped and again when Twitch answe
 
 `markers:write` drops markers and does nothing else. The deck's Marker key on a scoped token
 also wants `state:read`, so it knows when it's on air.
+
+## Not yet
+
+- Cutting clips from the recording. That waits on recording while streaming (#619).
+- Vertical crops for short-form clips.
+- A page to review a stream's markers.
+- A marker button in the booth.
+- YouTube VOD chapters from markers (#688).
