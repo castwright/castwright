@@ -120,6 +120,21 @@ pub fn twitch_events(
     })
 }
 
+/// Preflight's word on Twitch stream markers (#687): a warning when the sign-in can't make
+/// them. Castwright's own markers still work; only Twitch's are missing.
+pub fn twitch_markers(
+    access: Option<Result<(), String>>,
+) -> Option<castwright_core::preflight::Problem> {
+    use castwright_core::preflight::{Area, Problem, Severity};
+    let message = access?.err()?;
+    Some(Problem {
+        severity: Severity::Warning,
+        area: Area::Platform,
+        subject: "twitch".into(),
+        message,
+    })
+}
+
 /// Preflight's word on how much encoding the outputs ask of this machine (#364): a warning
 /// when the encoders that enabled outputs use add up to more pixels a second than `budget`
 /// (`castwright_media::elements::Host::encode_budget`). Never fatal: it may still hold for a
@@ -259,6 +274,17 @@ mod tests {
             "{}",
             p.message
         );
+    }
+
+    #[test]
+    fn a_sign_in_without_the_marker_scope_is_a_warning() {
+        use castwright_core::preflight::Severity;
+        assert_eq!(twitch_markers(None), None, "not signed in: nothing to say");
+        assert_eq!(twitch_markers(Some(Ok(()))), None);
+        let p = twitch_markers(Some(Err("needs `channel:manage:broadcast`".into()))).unwrap();
+        assert_eq!(p.severity, Severity::Warning);
+        assert_eq!(p.subject, "twitch");
+        assert!(p.message.contains("channel:manage:broadcast"));
     }
 
     #[test]

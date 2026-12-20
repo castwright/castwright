@@ -45,6 +45,8 @@
 //! [`crate::goals`]).
 //! `polls.get`, `polls.start` {question, options, duration_s} and `polls.end` {id?} (one
 //! poll on Twitch and YouTube at once; see [`crate::polls`]).
+//! `markers.get` {stream?} and `markers.add` {note?, source?} (stream markers for clips and
+//! VOD chapters; see [`crate::markers`]).
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
 //! [`crate::credits`]).
@@ -74,7 +76,8 @@
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
 //! would have added), `poll` ({poll}: the poll after any change, [`crate::polls`]),
-//! `credits` ({action: roll | stop, at_ms}: the credits cue),
+//! `credits` ({action: roll | stop, at_ms}: the credits cue), `marker` ({marker}: dropped,
+//! and again once Twitch answered),
 //! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
 //! an OBS import went in, beside its `scene.edited`), `overlay-token.rotated` (`{}`: the
 //! overlay token changed; fetch it again).
@@ -318,6 +321,8 @@ impl AppState {
             "points.import" => self.points_import(params(p)?, role),
             "polls.start" => self.polls_start(params(p)?).await,
             "polls.end" => self.polls_end(params(p)?).await,
+            "markers.get" => self.markers_get(params(p)?),
+            "markers.add" => self.markers_add(params(p)?, role).await,
             "import.obs.collections" => self.import_obs_collections().await,
             "import.obs.preview" => self.import_obs_preview(params(p)?).await,
             "import.obs.apply" => self.import_obs_apply(params(p)?).await,
@@ -407,10 +412,14 @@ fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value
 /// answering pings, and its other calls answer meanwhile.
 fn slow_call(text: &str) -> bool {
     serde_json::from_str::<Call>(text).is_ok_and(|c| {
-        // Polls wait on Twitch and YouTube (#443).
+        // Polls wait on Twitch and YouTube (#443), a marker on Twitch (#687).
         matches!(
             c.method.as_str(),
-            "plugins.invoke" | "polls.start" | "polls.end" | "stream-events.actions.test"
+            "plugins.invoke"
+                | "polls.start"
+                | "polls.end"
+                | "stream-events.actions.test"
+                | "markers.add"
         )
     })
 }

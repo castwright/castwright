@@ -300,3 +300,44 @@ export function pluginAction(s: EngineState, plugin: string, action: string, lab
   if (v.error) return { bg: C.redDark, fg: C.text, lines: [name, clip(v.error)], border: C.red };
   return { bg: C.off, fg: C.text, lines: [name, clip(p.name)], border: C.blue };
 }
+
+export interface MarkerView {
+  /** A call is in flight. */
+  pending?: boolean;
+  /** Just dropped: its number in the stream and what Twitch said. */
+  done?: { id: number; twitch?: string };
+  /** A failure to show for a few seconds. */
+  error?: string;
+}
+
+/** Twitch's part of a marker, short enough for a key. */
+export function twitchWord(state: string | undefined): string {
+  switch (state) {
+    case undefined:
+      return "";
+    case "created":
+      return "+ TWITCH";
+    case "missing_scope":
+      return "TWITCH SIGN-IN";
+    case "not_live":
+      return "TWITCH OFF AIR";
+    case "not_signed_in":
+    case "off":
+      return "NO TWITCH";
+    default:
+      return "TWITCH FAILED";
+  }
+}
+
+/** The marker key (#687): drops a marker on air; says so, and whether Twitch got one too. */
+export function marker(s: EngineState, label?: string, v: MarkerView = {}): Face {
+  const name = clip(label || "MARKER");
+  if (s.conn !== "online") return notOnline(s, name);
+  if (v.pending) return { bg: C.grey, fg: C.text, lines: [name, "…"] };
+  if (v.error) return { bg: C.redDark, fg: C.text, lines: [name, clip(v.error)], border: C.red };
+  if (v.done) {
+    return { bg: C.green, fg: "#fff", lines: ["MARKED", `#${v.done.id}`, clip(twitchWord(v.done.twitch))].filter(Boolean) };
+  }
+  if (!s.live) return { bg: C.off, fg: C.dim, lines: [name, "OFF AIR"] };
+  return { bg: C.off, fg: C.text, lines: [name, "DROP"], border: C.blue };
+}

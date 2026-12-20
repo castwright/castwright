@@ -4,6 +4,7 @@
 //! broadcast the next go-live uses, through [`crate::youtube`]. A `[[preset]]` from the config
 //! fills in a change, with `{{key}}`s taken from the data channel's on-air keys only.
 
+use castwright_core::markers::TwitchResult;
 use castwright_core::polls::{Missing, Mode, Opened, PollSpec};
 use std::sync::{Arc, Mutex};
 
@@ -536,6 +537,12 @@ impl Platforms {
             "sign_in_again"
         });
         v["native_polls"] = json!(api.native_polls());
+        // Stream markers (#687).
+        v["markers"] = json!(if api.marker_access().is_ok() {
+            "ready"
+        } else {
+            "sign_in_again"
+        });
         v["signed_in"] = json!(true);
         v["account"] = json!(api.account());
         v["scopes"] = json!(api.scopes());
@@ -565,6 +572,15 @@ impl Platforms {
             return None;
         }
         self.twitch(|api| Ok(api.event_access().clone())).ok()
+    }
+
+    /// Whether the Twitch sign-in can make stream markers (#687), for preflight: `None` when
+    /// not signed in or Twitch can't be reached. Blocks.
+    pub fn check_twitch_markers(&self) -> Option<Result<(), String>> {
+        if self.off || !self.twitch_stored() {
+            return None;
+        }
+        self.twitch(|api| Ok(api.marker_access())).ok()
     }
 
     /// The signed-in Twitch channel's user id, for EventSub conditions. Blocks.
@@ -648,6 +664,41 @@ impl Platforms {
             }
         });
         r.unwrap_or_else(|e| Err(Missing::new("failed", e)))
+    }
+
+    /// A Twitch stream marker at this moment (#687), with `note` as its description. Never an
+    /// error: what Twitch said, or why it wasn't asked, is the answer. Blocks.
+    pub fn twitch_marker(&self, note: Option<&str>) -> TwitchResult {
+        use castwright_core::markers::TwitchState;
+        if self.off {
+            return TwitchResult::not(TwitchState::Off, crate::secrets::PLATFORMS_OFF);
+        }
+        if !self.twitch_stored() {
+            return TwitchResult::not(TwitchState::NotSignedIn, "not signed in to Twitch");
+        }
+        let r = self.twitch(|api| {
+            if let Err(e) = api.marker_access() {
+                return Ok(TwitchResult::not(TwitchState::MissingScope, e));
+            }
+            match api.create_marker(note) {
+                Ok((id, position)) => Ok(TwitchResult::created(id, position)),
+                Err(e) if e.contains("HTTP 401") && e.to_lowercase().contains("scope") => {
+                    Ok(TwitchResult::not(
+                        TwitchState::MissingScope,
+                        format!("Twitch stream markers need re-authorizing: {e}"),
+                    ))
+                }
+                // Not live, or the channel keeps no VODs.
+                Err(e) if e.contains("HTTP 404") => Ok(TwitchResult::not(
+                    TwitchState::NotLive,
+                    format!("Twitch has no live stream to mark (or VODs are off): {e}"),
+                )),
+                // A refused token: sign in again and try once more.
+                Err(e) if expired(&e) => Err(e),
+                Err(e) => Ok(TwitchResult::not(TwitchState::Failed, e)),
+            }
+        });
+        r.unwrap_or_else(|e| TwitchResult::not(TwitchState::Failed, e))
     }
 
     /// Ends Twitch poll `id` now; its final counts when Twitch gave them. Blocks.
@@ -824,6 +875,13 @@ impl castwright_api::StreamInfo for Platforms {
             .map_err(|e| format!("youtube: {e}"))?;
         }
         Ok(castwright_api::StreamInfo::get(self))
+    }
+}
+
+/// Stream markers on the platforms (#687): Twitch's own, over Helix.
+impl castwright_api::markers::MarkerPlatforms for Platforms {
+    fn twitch_marker(&self, note: Option<&str>) -> TwitchResult {
+        Platforms::twitch_marker(self, note)
     }
 }
 

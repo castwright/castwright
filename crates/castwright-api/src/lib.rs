@@ -15,6 +15,7 @@ pub mod device_controls;
 mod event_actions;
 mod goals;
 pub mod import_obs;
+pub mod markers;
 pub mod obs;
 mod obs_edit;
 pub mod overlay_token;
@@ -651,6 +652,12 @@ pub(crate) struct AppState {
     polls: polls::SharedPolls,
     /// Opens and closes polls on the platforms, once the engine hands it over.
     poll_platforms: polls::SharedPollPlatforms,
+    /// Stream markers ([`markers`], #687), on disk per stream; only with stream events.
+    markers: Option<markers::SharedMarkers>,
+    /// `[markers]` as the engine started, for an engine without an editable config.
+    markers_config: castwright_core::markers::MarkersConfig,
+    /// Asks Twitch for its own marker, once the engine hands it over.
+    marker_platforms: markers::SharedMarkerPlatforms,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
     /// Viewer points ([`points`], #684).
@@ -798,6 +805,10 @@ pub struct Controls {
     pub alerts: castwright_core::alerts::AlertsConfig,
     /// Goals over the stream events (#224); only with `stream_events`.
     pub goals: Option<Arc<std::sync::Mutex<castwright_core::goals::Goals>>>,
+    /// Stream markers (#687); only with `stream_events`, whose sessions they belong to.
+    pub markers: Option<Arc<std::sync::Mutex<castwright_core::markers::Store>>>,
+    /// `[markers]`: `!clip` and its cooldown. The editable config's wins when there is one.
+    pub markers_config: castwright_core::markers::MarkersConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -1716,6 +1727,9 @@ impl Api {
                 device_controls: Arc::default(),
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
+                markers: controls.markers,
+                markers_config: controls.markers_config,
+                marker_platforms: Arc::default(),
                 treats: None,
                 points: controls.points,
                 #[cfg(test)]
@@ -1808,6 +1822,12 @@ impl Api {
     /// call counts; without one, starting a poll is a 404.
     pub fn set_poll_platforms(&self, p: Arc<dyn polls::PollPlatforms>) {
         let _ = self.state.poll_platforms.set(p);
+    }
+
+    /// Hands the API what asks the platforms for their own stream markers ([`markers`]).
+    /// Only the first call counts; without one, markers are only Castwright's.
+    pub fn set_marker_platforms(&self, p: Arc<dyn markers::MarkerPlatforms>) {
+        let _ = self.state.marker_platforms.set(p);
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
@@ -2309,6 +2329,7 @@ fn native_router(state: AppState) -> Router {
         .merge(overlay_token::routes())
         .merge(goals::routes())
         .merge(polls::routes())
+        .merge(markers::routes())
         .merge(points::routes())
         .merge(credits::routes())
         .merge(treats::routes())

@@ -5,7 +5,7 @@
 //!
 //! | Scope | Allows |
 //! |---|---|
-//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching and camera controls: read only |
+//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
@@ -19,6 +19,7 @@
 //! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record` |
+//! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set`, `audio.program.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
@@ -56,6 +57,7 @@ const SCENES_SWITCH: &str = "scenes:switch";
 const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
 const RECORD: &str = "record:control";
+const MARKERS_WRITE: &str = "markers:write";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const AUDIO_DUCK: &str = "audio:duck";
@@ -85,6 +87,7 @@ pub const SCOPES: &[&str] = &[
     SCENES_EDIT,
     LIVE,
     RECORD,
+    MARKERS_WRITE,
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
     AUDIO_DUCK,
@@ -187,6 +190,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/polls", EVENTS_READ),
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
+    ("GET", "/markers", STATE_READ),
+    ("POST", "/markers", MARKERS_WRITE),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
     ("GET", "/treats/menu", ADMIN),
@@ -287,6 +292,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.get", EVENTS_READ),
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
+    ("markers.get", STATE_READ),
+    ("markers.add", MARKERS_WRITE),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
     ("treats.menu.get", ADMIN),
@@ -336,7 +343,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
         | "audio.alert" | "audio.monitor" | "audio.program" | "status" | "stats"
-        | "audio.meters" | "source.controls" => Some(STATE_READ),
+        | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
@@ -392,6 +399,7 @@ mod tests {
             include_str!("overlay_token.rs"),
             include_str!("goals.rs"),
             include_str!("polls.rs"),
+            include_str!("markers.rs"),
             include_str!("points.rs"),
             include_str!("credits.rs"),
             include_str!("treats.rs"),
@@ -610,6 +618,7 @@ mod tests {
             include_str!("overlay_token.rs"),
             include_str!("plugins.rs"),
             include_str!("polls.rs"),
+            include_str!("markers.rs"),
             include_str!("providers.rs"),
             include_str!("stats.rs"),
             include_str!("stream_events.rs"),
