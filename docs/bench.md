@@ -8,7 +8,7 @@ YouTube.
 Everything here goes through the on-air whitelist (`[data] on_air`). If a key can't go on a
 data-bound source, it can't go on the job card or into a chat reply either.
 
-Needs the engine release after 0.1.104. It's been tested in CI only — not yet on the bench or
+Needs engine 0.1.105 or later. It's been tested in CI only — not yet on the bench or
 in real chat.
 
 ## The job on the bench
