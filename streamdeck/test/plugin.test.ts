@@ -39,6 +39,7 @@ const keys: Record<string, { action: string; settings: Record<string, unknown> }
   skip: { action: "alerts", settings: { mode: "skip" } },
   viewers: { action: "data", settings: { key: "viewers.total", label: "Viewers" } },
   subs: { action: "data", settings: { key: "subs.twitch" } },
+  mark: { action: "marker", settings: { note: "cap blew", label: "Mark" } },
 };
 
 function text(svgUrl: string): string {
@@ -133,6 +134,7 @@ describe.skipIf(!existsSync(bundle))("the built plugin", () => {
     // viewers.* is null off air; subs.twitch has a value.
     await until(() => face("subs") === "1234 / subs.twitch", 3000, "subs value");
     expect(face("viewers")).toBe("— / Viewers");
+    expect(face("mark")).toBe("Mark / OFF AIR");
   });
 
   it("lights a scene key when pressed", async () => {
@@ -227,6 +229,20 @@ describe.skipIf(!existsSync(bundle))("the built plugin", () => {
     await until(() => face("viewers") === "40 / Twitch", 3000, "twitch viewers");
     engine.setData("subs.twitch", 1235);
     await until(() => face("subs") === "1235 / subs.twitch", 3000, "subs still watched");
+  });
+
+  it("a marker key drops one on air with its note, and says Twitch got one too", async () => {
+    await until(() => face("mark") === "Mark / DROP", 3000, "marker ready");
+    event("keyDown", "mark");
+    await until(() => face("mark") === "MARKED / #1 / + TWITCH", 3000, "marked");
+    const markers = engine.state.markers as { source: string; note?: string }[];
+    expect(markers).toEqual([expect.objectContaining({ source: "deck", note: "cap blew" })]);
+    // Twitch saying no is on the key, not a failed marker.
+    engine.state.twitchMarker = "missing_scope";
+    await until(() => face("mark") === "Mark / DROP", 5000, "marker ready again");
+    event("keyDown", "mark");
+    await until(() => face("mark") === "MARKED / #2 / TWITCH SIGN-IN", 3000, "marked without Twitch");
+    engine.state.twitchMarker = "created";
   });
 
   it("pulling the network shows offline on every key, never a stale live", async () => {

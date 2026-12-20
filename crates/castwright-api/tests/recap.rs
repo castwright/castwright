@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Post-stream recaps over the API (#688): a live recap worked out as it goes, the recap
 //! saved at the end and read back after a restart, draft edits, scene changes on the
-//! timeline (the auto switcher's marked), what the overlay token may do, and that the
+//! timeline (the auto switcher's marked), markers as chapters, what the overlay token may do, and that the
 //! chapters reach YouTube only through `recaps.post`, never by themselves. YouTube here is a
 //! fake `StreamInfo` that records what it was asked to write.
 
@@ -101,6 +101,9 @@ async fn serve(dir: &TempDir) -> Server {
             token: Some(TOKEN.into()),
             overlay_token: Some(OVERLAY.into()),
             stream_events: Some(Arc::new(Mutex::new(store))),
+            markers: Some(Arc::new(Mutex::new(
+                castwright_core::markers::Store::open(dir.0.join("events/markers")).unwrap(),
+            ))),
             ..Controls::default()
         },
     );
@@ -197,6 +200,13 @@ async fn a_stream_gets_a_recap_that_only_an_explicit_post_writes_to_youtube() {
         .switch_program_with("bench", castwright_core::switch_rules::TransitionSpec::Cut)
         .unwrap();
     record(&s, "twitch", "follow", "pat", "f1", Value::Null);
+    ok(
+        &s,
+        "POST",
+        "/markers",
+        Some(json!({"note": "Found the <bad> cap"})),
+    )
+    .await;
     record(&s, "twitch", "raid", "felix", "r1", json!({"viewers": 34}));
     record(
         &s,
@@ -217,6 +227,14 @@ async fn a_stream_gets_a_recap_that_only_an_explicit_post_writes_to_youtube() {
     assert_eq!(r["recap"]["summary"]["raiders"][0]["from"], "felix");
     assert_eq!(r["recap"]["not_recorded"], json!(["top_chatters"]));
     assert_eq!(r["recap"]["youtube_videos"], json!([VIDEO]));
+    // The marker (#687) is a chapter, outranking the scene changes around it.
+    let chapters = r["recap"]["chapters"].as_array().unwrap();
+    assert!(
+        chapters
+            .iter()
+            .any(|c| c["source"] == "marker" && c["title"] == "Found the bad cap"),
+        "{chapters:?}"
+    );
     let (code, v) = http(
         s.addr,
         "POST",

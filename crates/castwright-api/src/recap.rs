@@ -27,6 +27,10 @@
 //! `youtube_ok`, `youtube_videos`, `drafts` {youtube, twitch, discord}, `edits` (the same
 //! keys, only those edited), `posted` [{at_ms, video_id, changed}].
 //!
+//! Chapters come from the timeline's scene changes and the stream's markers ([`crate::markers`],
+//! #687): each marker at the time it was dropped, titled with its note. The DJ tracklist
+//! (#685) has a slot (`recap_tracks`) that's empty until there's a tracklist to read.
+//!
 //! When things happen:
 //! - **Go-live** starts the stream's timeline with the scene on program; every program switch
 //!   after that is added, marked `auto` when the auto switcher or a switch rule made it. The
@@ -50,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::StatusCode;
 use castwright_core::recap::{
     DISCORD_MAX, Edits, GoalResult, Inputs, Listing, MAX_DESCRIPTION, Mark, Point, Posted, Recap,
-    Recaps, Rules, TWITCH_MAX, parse_chapters,
+    Recaps, Rules, Source, TWITCH_MAX, parse_chapters,
 };
 use castwright_core::stream_events::{Session, Store};
 use serde::Deserialize;
@@ -159,13 +163,27 @@ impl AppState {
         }
     }
 
-    /// Stream markers (#687) as chapter points for the stream `session`, between `from_ms`
-    /// and `to_ms`. **The hook for markers**: empty until the marker store lands (#699);
-    /// then this reads that stream's markers and turns each into a
-    /// `Point { at_ms, title: label, source: Source::Marker }`. Nothing else changes.
+    /// Stream markers (#687) for the stream `session`, as chapter points: each at the wall
+    /// time it was dropped, titled with its note (or `Marker N` without one). A store that
+    /// can't be read costs the marker chapters, not the recap. Takes the markers' lock, so
+    /// it may run while the stream events are held (the markers never take them in the
+    /// other order).
     fn recap_markers(&self, session: u64, from_ms: u64, to_ms: u64) -> Vec<Point> {
-        let _ = (session, from_ms, to_ms);
-        Vec::new()
+        let Some(store) = &self.markers else {
+            return Vec::new();
+        };
+        let list = store.lock().unwrap().list(session).unwrap_or_default();
+        list.into_iter()
+            .filter(|m| (from_ms..=to_ms).contains(&m.at_ms))
+            .map(|m| Point {
+                at_ms: m.at_ms,
+                title: m
+                    .note
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| format!("Marker {}", m.id)),
+                source: Source::Marker,
+            })
+            .collect()
     }
 
     /// A DJ set's tracklist (#685) as chapter points (`Source::Track`): the slot for it, empty

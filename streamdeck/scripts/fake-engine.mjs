@@ -25,8 +25,9 @@ const METHOD_SCOPES = {
   "data.watch": "data:read",
   "plugins.invoke": "actions:invoke",
   "plugins.actions": "actions:invoke",
+  "markers.add": "markers:write",
 };
-const STATE_EVENTS = new Set(["status", "program.scene", "live", "record", "audio.strip", "preflight"]);
+const STATE_EVENTS = new Set(["status", "program.scene", "live", "record", "audio.strip", "preflight", "marker"]);
 
 export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs = 1000, scenes, tokens = {} } = {}) {
   const st = {
@@ -51,6 +52,9 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     session: null,
     events: [],
     nextId: 1,
+    // Stream markers (#687): this stream's, and what the fake Twitch says about each.
+    markers: [],
+    twitchMarker: "created",
     // The alert box (#223): no timers here; an alert stays on until skipped.
     alerts: { paused: false, waiting: [], current: null },
     // The data channel: key → value. `viewers.*` is null off air, like the engine's.
@@ -213,6 +217,7 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
           if (st.session === null) {
             st.session = st.liveSince;
             st.events = [];
+            st.markers = [];
           }
           if (!wasRecording) {
             st.recordingSince = now();
@@ -270,6 +275,25 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         if (!fits(a.params, params)) throw new Err(400, `params don't fit \`${p.action}\``);
         st.invoked.push({ plugin: p.plugin, action: p.action, params });
         return { result: a.id === "chat.send" ? { sent: 2 } : {} };
+      }
+      case "markers.add": {
+        if (st.session === null) throw new Err(409, "not live: markers belong to a stream");
+        if (typeof p.note === "string" && p.note.trim().length > 140) throw new Err(400, "a marker's note is at most 140 characters");
+        const at = Date.now();
+        const m = {
+          id: st.markers.length + 1,
+          stream: st.session * 1000,
+          offset_ms: at - st.session * 1000,
+          at_ms: at,
+          by: p.source === "deck" ? "deck" : "api",
+          source: p.source ?? "api",
+          ...(p.note?.trim() ? { note: p.note.trim() } : {}),
+        };
+        st.markers.push(m);
+        emit("marker", { marker: m });
+        m.twitch = st.twitchMarker === "created" ? { state: "created", id: `tw-${m.id}` } : { state: st.twitchMarker, message: "fake Twitch says no" };
+        emit("marker", { marker: m });
+        return { marker: m };
       }
       case "data.get":
         return dataValues(p.keys ?? []);
