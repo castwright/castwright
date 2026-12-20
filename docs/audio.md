@@ -117,7 +117,7 @@ with its device, level, mute and `peak_db`, and each strip's `monitor` mode.
 A guest on a call needs to hear you and the music, but never themselves coming back a beat
 late. That's a mix-minus, and `guest` is a built-in bus for it. It carries only the strips
 its `sends` name, with its own level and mute — Program doesn't move when you turn the guest
-down. Needs the engine release after 0.1.102. It's been tested against a stand-in for PipeWire,
+down. Needs engine 0.1.103 or later. It's been tested against a stand-in for PipeWire,
 not yet on a real Discord call.
 
 ```toml

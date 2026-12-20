@@ -127,6 +127,54 @@ pub const PAGES: &[Page] = &[
         html: include_str!("../ui/overlays/leaderboard.html"),
     },
     Page {
+        name: "points",
+        title: "Points leaderboard",
+        description: "The viewers with the most points (#684), Twitch and YouTube on one \
+                      board; someone who linked both accounts is one row. Needs [points] in \
+                      the config.",
+        options: &[
+            PageOption {
+                name: "limit",
+                kind: OptionKind::Int { min: 1, max: 20 },
+                default: "5",
+                label: "Rows",
+                help: "How many viewers to show.",
+            },
+            PageOption {
+                name: "platform",
+                kind: OptionKind::Choice {
+                    choices: &["both", "twitch", "youtube"],
+                },
+                default: "both",
+                label: "Platform",
+                help: "Both platforms, or one. A linked viewer counts on both.",
+            },
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "",
+                label: "Heading",
+                help: "The heading over the rows. Empty says \"Top\" and what [points] name \
+                       calls them.",
+            },
+            PageOption {
+                name: "badges",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Platform badges",
+                help: "A Twitch or YouTube badge on each row, both for a linked viewer.",
+            },
+            PageOption {
+                name: "every",
+                kind: OptionKind::Int { min: 2, max: 60 },
+                default: "5",
+                label: "Refresh",
+                help: "Seconds between looks at the balances.",
+            },
+        ],
+        html: include_str!("../ui/overlays/points.html"),
+    },
+    Page {
         name: "alerts",
         title: "Alert box",
         description: "Follows, subs, gifts, cheers, Super Chats, members and raids, one at a \
@@ -430,6 +478,38 @@ pub const PAGES: &[Page] = &[
         html: include_str!("../ui/overlays/poll.html"),
     },
     Page {
+        name: "job",
+        title: "On the bench",
+        description: "The repair job on the bench (#686): the device, the bench's one-line \
+                      fault and where it's at (diagnosing, waiting on parts, fixed, dead), \
+                      from benchhud's job card and the on-air `job.*` keys. Hidden when no \
+                      job is selected.",
+        options: &[
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "On the bench",
+                label: "Heading",
+                help: "The heading over the card. Empty hides it.",
+            },
+            PageOption {
+                name: "fault",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Fault",
+                help: "The bench's one-line fault (`job.fault`), when there is one.",
+            },
+            PageOption {
+                name: "board",
+                kind: OptionKind::Flag,
+                default: "off",
+                label: "Board number",
+                help: "The board's part number (`job.board_id`), when benchhud has one.",
+            },
+        ],
+        html: include_str!("../ui/overlays/job.html"),
+    },
+    Page {
         name: "recap",
         title: "Stream recap",
         description: "A read-only page, not an on-air overlay: one stream's new followers, \
@@ -484,6 +564,16 @@ const TICKER_SLOTS: &[&str] = &[
 /// The pages' shared and per-page files.
 const ASSETS: &[(&str, &str, &str)] = &[
     (
+        "job.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/job.js"),
+    ),
+    (
+        "job.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/job.css"),
+    ),
+    (
         "overlay.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/overlays/assets/overlay.js"),
@@ -502,6 +592,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "leaderboard.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/leaderboard.css"),
+    ),
+    (
+        "points.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/points.js"),
     ),
     (
         "alerts.js",
@@ -792,6 +887,27 @@ mod tests {
     }
 
     #[test]
+    fn points_leaderboard_options_are_checked() {
+        let p = page("points").unwrap();
+        assert!(
+            p.check(&q(&[
+                ("platform", "youtube"),
+                ("limit", "20"),
+                ("every", "2")
+            ]))
+            .is_ok()
+        );
+        assert!(p.check(&q(&[("platform", "kick")])).is_err());
+        assert!(p.check(&q(&[("every", "1")])).is_err());
+        assert!(p.check(&q(&[("limit", "21")])).is_err());
+        let js = ASSETS.iter().find(|(n, _, _)| *n == "points.js").unwrap().2;
+        for o in p.options {
+            assert!(js.contains(&format!("option(\"{}\"", o.name)), "{}", o.name);
+        }
+        assert!(js.contains("\"points.leaderboard\""));
+    }
+
+    #[test]
     fn credits_kinds_take_any_of_the_groups_and_only_those() {
         let p = page("credits").unwrap();
         assert!(p.check(&q(&[("kinds", "raids,gifts")])).is_ok());
@@ -932,6 +1048,23 @@ mod tests {
             "platforms",
         ] {
             assert!(js.contains(field), "poll.js reads {field}");
+        }
+        assert!(!js.contains("innerHTML"), "text only, never markup");
+    }
+
+    #[test]
+    fn the_job_card_reads_what_the_engine_sends() {
+        let p = page("job").unwrap();
+        assert!(p.check(&q(&[("fault", "off"), ("board", "on")])).is_ok());
+        assert!(p.check(&q(&[("fault", "maybe")])).is_err());
+        let js = ASSETS.iter().find(|(n, _, _)| *n == "job.js").unwrap().2;
+        // The method and event the API uses (see crate::bench), and the card's fields.
+        assert!(js.contains("call(\"bench.job\")") && js.contains("\"bench.job\"(d)"));
+        for field in ["device", "fault", "board_id", "status_label", "job.status"] {
+            assert!(js.contains(field), "job.js reads {field}");
+        }
+        for s in castwright_core::bench::JobStatus::ALL {
+            assert!(js.contains(s.as_str()), "job.js knows {}", s.as_str());
         }
         assert!(!js.contains("innerHTML"), "text only, never markup");
     }

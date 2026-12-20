@@ -71,6 +71,8 @@ impl AppState {
                         self.marker_chat(m);
                         // Viewer points: activity and commands (#684).
                         self.points_chat(m);
+                        // `!volts`, `!amps`, `!temp` on a bench stream (#686).
+                        self.bench_chat(m);
                     }
                     self.emit(e.name(), e.data());
                 }

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.105](https://github.com/castwright/castwright/compare/v0.1.104...v0.1.105) (2026-12-20)
+
+
+### Features
+
+* **bench:** repair job card and live meter commands for bench streams ([fbe12e7](https://github.com/castwright/castwright/commit/fbe12e7ecf4264c72bb9cac50c8a636457790ed0))
+* **bench:** repair job card and live meter commands for bench streams ([cb00649](https://github.com/castwright/castwright/commit/cb00649483d31514b9dd6de71c4c82120e0c51d8))
+
+## [0.1.104](https://github.com/castwright/castwright/compare/v0.1.103...v0.1.104) (2026-12-20)
+
+
+### Bug Fixes
+
+* **bench:** list each app's browser pages in the A/B report and warn when they differ ([0304e67](https://github.com/castwright/castwright/commit/0304e67fe578117240ef7ae315798cbb2fc204a9))
+
 ## [0.1.103](https://github.com/castwright/castwright/compare/v0.1.102...v0.1.103) (2026-12-20)
 
 

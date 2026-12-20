@@ -459,3 +459,159 @@ async fn an_engine_without_points_says_so() {
     assert_eq!(r["error"]["code"], 404, "{r}");
     api.points_tick();
 }
+
+/// The code in the last `!link` reply.
+fn last_code(api: &Api) -> String {
+    let (_, text) = said(api)
+        .into_iter()
+        .rev()
+        .find(|(_, t)| t.contains("type !link ") && !t.contains("confirm"))
+        .expect("a code reply");
+    text.split("!link ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_chat_link_answers_on_both_platforms_and_plugins_see_one_wallet() {
+    let r = rig(on());
+    seed(&r.api, "twitch", "Alice", 100);
+    seed(&r.api, "youtube", "AliceYT", 40);
+    say(&r.api, "twitch", "Alice", "!link", &[]).await;
+    let code = last_code(&r.api);
+    say(&r.api, "youtube", "AliceYT", &format!("!link {code}"), &[]).await;
+    say(&r.api, "twitch", "Alice", "!link confirm", &[]).await;
+    let out = said(&r.api);
+    let platforms: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+    // The code; the claim's answer and Twitch's prompt; the confirm on both sides.
+    assert_eq!(
+        platforms,
+        ["twitch", "youtube", "twitch", "twitch", "youtube"],
+        "{out:?}"
+    );
+    assert!(out[3].1.contains("One wallet, 140 points."), "{out:?}");
+
+    // A plugin reading or spending with the YouTube id gets the shared wallet.
+    let plugin = role("spritewright", &["points:read", "points:spend"]);
+    let got = rpc(
+        &r.api,
+        &plugin,
+        "points.get",
+        json!({"platform": "youtube", "user_id": "id-AliceYT"}),
+    )
+    .await;
+    assert_eq!(got["result"]["balance"], 140, "{got}");
+    assert_eq!(got["result"]["linked"]["user_id"], "id-Alice", "{got}");
+    let spent = rpc(
+        &r.api,
+        &plugin,
+        "points.spend",
+        json!({"platform": "youtube", "user_id": "id-AliceYT", "amount": 40}),
+    )
+    .await;
+    assert_eq!(spent["result"]["balance"], 100, "{spent}");
+    assert_eq!(spent["result"]["entry"]["wallet"]["platform"], "twitch");
+
+    // The overlay's board: one row, with the unit's name.
+    let board = rpc(
+        &r.api,
+        &Role::overlay(false),
+        "points.leaderboard",
+        json!({"platform": "youtube"}),
+    )
+    .await;
+    assert_eq!(board["result"]["name"], "points");
+    let rows = board["result"]["leaderboard"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{board}");
+    assert_eq!(rows[0]["user_id"], "id-Alice");
+    assert_eq!(rows[0]["linked"]["platform"], "youtube");
+}
+
+#[tokio::test]
+async fn linking_by_hand_is_admin_and_says_why_it_cant() {
+    let r = rig(on());
+    seed(&r.api, "twitch", "Alice", 10);
+    seed(&r.api, "youtube", "AliceYT", 5);
+    let pair = json!({
+        "a": {"platform": "youtube", "user_id": "id-AliceYT"},
+        "b": {"platform": "twitch", "user_id": "id-Alice"}
+    });
+    for who in [
+        role("spritewright", &["points:read", "points:spend"]),
+        Role::overlay(false),
+    ] {
+        for (m, p) in [
+            ("points.link", pair.clone()),
+            ("points.links", json!({})),
+            (
+                "points.unlink",
+                json!({"platform": "twitch", "user_id": "id-Alice"}),
+            ),
+        ] {
+            let got = rpc(&r.api, &who, m, p).await;
+            assert_eq!(got["error"]["code"], 403, "{m}: {got}");
+        }
+    }
+
+    let admin = Role::admin();
+    let linked = rpc(&r.api, &admin, "points.link", pair.clone()).await;
+    assert_eq!(linked["result"]["entries"][1]["balance"], 15, "{linked}");
+    assert_eq!(linked["result"]["entries"][0]["reason"], "link");
+    let again = rpc(&r.api, &admin, "points.link", pair).await;
+    assert_eq!(again["error"]["code"], 409, "{again}");
+
+    let app = r.api.router();
+    let res = app
+        .clone()
+        .oneshot(Request::get("/points/links").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let links: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(links["links"][0]["home"]["user_id"], "id-Alice", "{links}");
+    assert_eq!(links["links"][0]["other"]["user_id"], "id-AliceYT");
+
+    let unlink = |body: Value| {
+        Request::post("/points/unlink")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let res = app
+        .clone()
+        .oneshot(unlink(
+            json!({"platform": "youtube", "user_id": "id-AliceYT"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = app
+        .clone()
+        .oneshot(unlink(
+            json!({"platform": "youtube", "user_id": "id-AliceYT"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT, "not linked any more");
+    let p = r.api.state.points.as_ref().unwrap().lock().unwrap();
+    assert_eq!(
+        p.balance(&Wallet::new(
+            castwright_core::chat::Platform::Twitch,
+            "id-Alice"
+        )),
+        15
+    );
+    assert_eq!(
+        p.balance(&Wallet::new(
+            castwright_core::chat::Platform::Youtube,
+            "id-AliceYT"
+        )),
+        0
+    );
+}
