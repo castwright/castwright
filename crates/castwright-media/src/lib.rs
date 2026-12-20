@@ -14,6 +14,8 @@ pub mod browser;
 #[cfg(all(feature = "gst", unix))]
 pub mod browser_gpu;
 #[cfg(feature = "gst")]
+pub mod clips;
+#[cfg(feature = "gst")]
 pub mod compositor;
 pub mod drift;
 pub mod dynamics;
