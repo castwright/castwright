@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.102](https://github.com/castwright/castwright/compare/v0.1.101...v0.1.102) (2026-12-20)
+
+
+### Bug Fixes
+
+* **media:** give every Program reader its own audio channel ([3ceb453](https://github.com/castwright/castwright/commit/3ceb4530746d6d8e64fdf5f1375551187e58eb26))
+
 ## [0.1.101](https://github.com/castwright/castwright/compare/v0.1.100...v0.1.101) (2026-12-20)
 
 
