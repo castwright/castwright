@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::credits::Credits;
+use crate::credits::{Credits, Roster};
 
 /// What the leaderboard shows for an anonymous gifter.
 pub const ANONYMOUS: &str = "Anonymous";
@@ -1036,6 +1036,8 @@ pub struct Store {
     all_time: AllTime,
     /// The credits of the last session that ended, for an outro played after the end.
     last_credits: Option<Credits>,
+    /// Every active Patreon patron (#689), as the engine last fetched them. Memory only.
+    patrons: Option<Roster>,
     replay: Replay,
 }
 
@@ -1061,6 +1063,7 @@ impl Store {
             current: None,
             all_time: AllTime::default(),
             last_credits: None,
+            patrons: None,
             replay: Replay::default(),
         };
         let last = ids.last().copied();
@@ -1273,11 +1276,32 @@ impl Store {
 
     /// The credits (#226): the open session's, else the last ended one's, else none. Worked
     /// out from the events on disk, so a restart keeps them. See [`crate::credits`].
+    ///
+    /// The Patreon roster ([`Store::set_patrons`]) is merged in, so patrons roll after the end too.
     pub fn credits(&self) -> Option<Credits> {
-        match self.session() {
-            Some(s) => Some(Credits::of(s)),
-            None => self.last_credits.clone(),
+        let c = match self.session() {
+            Some(s) => Credits::of(s),
+            None => match (&self.last_credits, &self.patrons) {
+                (Some(c), _) => c.clone(),
+                // Before the first stream, the patrons alone.
+                (None, Some(_)) => Credits {
+                    session: 0,
+                    live: false,
+                    groups: Vec::new(),
+                },
+                (None, None) => return None,
+            },
+        };
+        Some(c.with_roster(self.patrons.as_ref()))
+    }
+
+    /// Keeps the latest Patreon roster for the credits (#689). Returns whether it changed.
+    pub fn set_patrons(&mut self, roster: Option<Roster>) -> bool {
+        if self.patrons == roster {
+            return false;
         }
+        self.patrons = roster;
+        true
     }
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// End-of-stream credits (#226): this stream's gifters, subs and members, cheerers, Super
-// Chatters, tippers and raiders, grouped by kind, both platforms, names only, rolling up the
-// screen for the outro. Options (checked by the engine, listed at GET /overlays): speed,
+// End-of-stream credits (#226): every Patreon patron by tier (#689), then this stream's
+// gifters, subs and members, cheerers, Super Chatters, tippers and raiders, grouped by kind,
+// both platforms, names only, rolling up the screen for the outro. Options (checked by the engine, listed at GET /overlays): speed,
 // kinds, end (stop | loop | clear), start (auto | command), title, badges.
 //
 // The engine works the credits out from the stream's events on disk and sends them in
@@ -17,9 +17,10 @@
 
 (function () {
   const { option, connect } = window.Castwright;
-  const GROUPS = ["gifts", "subs", "cheers", "super_chats", "tips", "raids"];
+  const GROUPS = ["patrons", "gifts", "subs", "cheers", "super_chats", "tips", "raids"];
   // Headings for groups that only test events have filled; the engine sends its own.
   const HEADINGS = {
+    patrons: "Patrons",
     gifts: "Gifted subs & memberships",
     subs: "Subs & members",
     cheers: "Cheers",
@@ -83,21 +84,25 @@
   }
 
   /// The groups to show, in the order `kinds` names them, test names after the real ones.
+  /// Patrons come as one group per Patreon tier (`tier`), in the engine's order.
   function groups() {
     const by = new Map();
     for (const g of (credits && credits.groups) || []) {
-      by.set(g.group, { group: g.group, heading: g.heading, names: g.names.slice() });
+      if (!by.has(g.group)) by.set(g.group, []);
+      by.get(g.group).push({ group: g.group, tier: g.tier, heading: g.heading, names: g.names.slice() });
     }
     for (const t of tests.values()) {
-      let g = by.get(t.group);
+      if (!by.has(t.group)) by.set(t.group, []);
+      const list = by.get(t.group);
+      let g = list.find((x) => !x.tier) || list[0];
       if (!g) {
         g = { group: t.group, heading: HEADINGS[t.group], names: [] };
-        by.set(t.group, g);
+        list.push(g);
       }
       const same = (n) => n.platform === t.platform && n.display.toLowerCase() === t.display.toLowerCase();
       if (!g.names.some(same)) g.names.push({ platform: t.platform, display: t.display, anonymous: t.anonymous, test: true });
     }
-    return kinds.map((k) => by.get(k)).filter((g) => g && g.names.length);
+    return kinds.flatMap((k) => by.get(k) || []).filter((g) => g.names.length);
   }
 
   function badge(platform) {
@@ -117,7 +122,7 @@
 
   function render() {
     const want = groups();
-    const sig = JSON.stringify(want.map((g) => [g.group, g.heading, g.names.map((n) => [n.platform, n.display])]));
+    const sig = JSON.stringify(want.map((g) => [g.group, g.tier, g.heading, g.names.map((n) => [n.platform, n.display])]));
     if (sig === shown) return;
     shown = sig;
     const frag = document.createDocumentFragment();

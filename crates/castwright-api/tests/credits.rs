@@ -337,6 +337,61 @@ async fn the_roll_cue_reaches_overlays_but_only_the_full_token_sends_it() {
 }
 
 #[tokio::test]
+async fn a_new_patreon_roster_reaches_the_pages_by_tier() {
+    let dir = TempDir::new("patrons");
+    let s = serve(&dir, false).await;
+    go_live(&s, true, false).await;
+    let (mut ws, _) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    record(&s, "twitch", "sub", "Ana", "t1", Value::Null);
+    let _ = next(&mut ws, |v| v["event"] == "stream.totals").await;
+
+    s.api
+        .set_patrons(Some(castwright_core::credits::Roster::from_patrons([
+            ("Bea".to_owned(), Some("Bench Buddy".to_owned()), 500),
+            ("Amy".to_owned(), Some("Solder Sponsor".to_owned()), 2500),
+        ])));
+    let totals = next(&mut ws, |v| v["event"] == "stream.totals").await;
+    let groups = totals["data"]["credits"]["groups"].clone();
+    let shown: Vec<(Value, Value, Value)> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["group"].clone(), g["tier"].clone(), g["heading"].clone()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                json!("patrons"),
+                json!("Solder Sponsor"),
+                json!("Patreon — Solder Sponsor")
+            ),
+            (
+                json!("patrons"),
+                json!("Bench Buddy"),
+                json!("Patreon — Bench Buddy")
+            ),
+            (json!("subs"), Value::Null, json!("Subs & members")),
+        ]
+    );
+    assert_eq!(credits(&s, OVERLAY).await["groups"], groups);
+
+    // The same roster again is no news.
+    s.api
+        .set_patrons(Some(castwright_core::credits::Roster::from_patrons([
+            ("Bea".to_owned(), Some("Bench Buddy".to_owned()), 500),
+            ("Amy".to_owned(), Some("Solder Sponsor".to_owned()), 2500),
+        ])));
+    record(&s, "twitch", "cheer", "Ed", "t2", json!({"bits": 100}));
+    let after = next(&mut ws, |v| v["event"] == "stream.totals").await;
+    assert_eq!(
+        after["data"]["credits"]["groups"].as_array().unwrap().len(),
+        4,
+        "{after}"
+    );
+}
+
+#[tokio::test]
 async fn the_credits_page_is_listed_and_served_like_the_others() {
     let dir = TempDir::new("page");
     let s = serve(&dir, false).await;
@@ -361,7 +416,15 @@ async fn the_credits_page_is_listed_and_served_like_the_others() {
     assert_eq!(opt("kinds")["type"], "many");
     assert_eq!(
         opt("kinds")["choices"],
-        json!(["gifts", "subs", "cheers", "super_chats", "tips", "raids"])
+        json!([
+            "patrons",
+            "gifts",
+            "subs",
+            "cheers",
+            "super_chats",
+            "tips",
+            "raids"
+        ])
     );
     assert_eq!(opt("end")["choices"], json!(["stop", "loop", "clear"]));
     assert_eq!(opt("start")["choices"], json!(["auto", "command"]));
