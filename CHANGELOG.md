@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.100](https://github.com/castwright/castwright/compare/v0.1.99...v0.1.100) (2026-12-20)
+
+
+### Features
+
+* **points:** viewer points across Twitch and YouTube ([33d8d5d](https://github.com/castwright/castwright/commit/33d8d5dc388e6b9cf4ce6d5cf8b58fe4886d43fd))
+
+
+### Bug Fixes
+
+* **media:** write JPEGs in full range so previews and stills aren't washed out ([c140fb9](https://github.com/castwright/castwright/commit/c140fb945528cd9d1206dd5124331c673c24a298))
+
 ## [0.1.99](https://github.com/castwright/castwright/compare/v0.1.98...v0.1.99) (2026-12-20)
 
 

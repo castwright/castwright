@@ -33,6 +33,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("plugin.action.result", "actions:provide"),
     ("plugins.invoke", "actions:invoke"),
     ("plugins.actions", "actions:invoke"),
+    ("points.get", "points:read"),
+    ("points.balances", "points:read"),
+    ("points.leaderboard", "events:read"),
+    ("points.spend", "points:spend"),
     ("program.switch", "scenes:switch"),
     ("stream-type.set", "scenes:switch"),
     ("edit.get", "scenes:edit"),
@@ -88,6 +92,10 @@ pub const ADMIN: &[&str] = &[
     "plugins.log",
     "providers.get",
     "providers.set",
+    "points.ledger",
+    "points.rollback",
+    "points.export",
+    "points.import",
 ];
 
 pub fn method(name: &str) -> Option<&'static str> {

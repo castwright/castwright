@@ -363,17 +363,27 @@ left out when nothing reports a battery.
 Batteries come from UPower and BlueZ over the system D-Bus, read every 30 seconds, so for now
 that's Bluetooth mics on Linux (`bluez_input.…` nodes). `charging` is `null` when only BlueZ
 knows the device. The DJI receiver isn't covered: it doesn't report a battery anywhere the OS
-can see.
+can see. Needs engine 0.1.99 or later.
 
 ## When a mic is lost
 
-Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. `lost` is the DJI receiver
-plugged in with its transmitter gone — usually a dead TX battery. `down` is any other way the
+Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. `lost` is a wireless
+receiver that's plugged in with its transmitter gone — on the DJI, usually a dead TX battery. `down` is any other way the
 input's missing, unplugged included. It holds through the retries below, so it doesn't flicker
 while the engine keeps trying.
 
 Going `lost` sends `audio.alert` with `"alert": "input-lost"`, and coming back sends
-`"input-back"`. Each change to `battery` or `input` also goes out as `audio.strip`.
+`"input-back"`. Each change to `battery` or `input` also goes out as `audio.strip`. Needs
+engine 0.1.99 or later.
+
+`audio.alert` is a WebSocket event under the `state:read` scope. It's for the booth and the
+deck, not a stream event: it never shows on stream. Each one carries `source`, `name`,
+`alert`, `level` (`critical`, or `ok` for `input-back`) and a ready-to-show `message`, like
+"Mic is lost: its receiver is plugged in but the transmitter is gone. Check the TX battery".
+A `battery-low` alert also carries the `battery` object.
+
+A mic that's open but sending exact zero is a different case: see
+[When a mic sends nothing](#when-a-mic-sends-nothing).
 
 ## When a mic won't open
 

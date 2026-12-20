@@ -15,12 +15,14 @@ pub mod device_controls;
 mod event_actions;
 mod goals;
 pub mod import_obs;
+pub mod markers;
 pub mod obs;
 mod obs_edit;
 pub mod overlay_token;
 pub mod overlays;
 pub mod plugin_links;
 pub mod plugins;
+pub mod points;
 pub mod polls;
 mod preview;
 mod providers;
@@ -680,8 +682,19 @@ pub(crate) struct AppState {
     polls: polls::SharedPolls,
     /// Opens and closes polls on the platforms, once the engine hands it over.
     poll_platforms: polls::SharedPollPlatforms,
+    /// Stream markers ([`markers`], #687), on disk per stream; only with stream events.
+    markers: Option<markers::SharedMarkers>,
+    /// `[markers]` as the engine started, for an engine without an editable config.
+    markers_config: castwright_core::markers::MarkersConfig,
+    /// Asks Twitch for its own marker, once the engine hands it over.
+    marker_platforms: markers::SharedMarkerPlatforms,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
+    /// Viewer points ([`points`], #684).
+    points: Option<points::SharedPoints>,
+    /// Chat replies points sent, for tests to read.
+    #[cfg(test)]
+    points_said: Arc<std::sync::Mutex<Vec<castwright_core::points::Reply>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -822,6 +835,10 @@ pub struct Controls {
     pub alerts: castwright_core::alerts::AlertsConfig,
     /// Goals over the stream events (#224); only with `stream_events`.
     pub goals: Option<Arc<std::sync::Mutex<castwright_core::goals::Goals>>>,
+    /// Stream markers (#687); only with `stream_events`, whose sessions they belong to.
+    pub markers: Option<Arc<std::sync::Mutex<castwright_core::markers::Store>>>,
+    /// `[markers]`: `!clip` and its cooldown. The editable config's wins when there is one.
+    pub markers_config: castwright_core::markers::MarkersConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -832,6 +849,8 @@ pub struct Controls {
     pub obs_dirs: Option<Vec<std::path::PathBuf>>,
     /// The plugins the engine found, for `plugins.list` ([`plugins`]). None: an empty list.
     pub plugins: Option<SharedPlugins>,
+    /// Viewer points ([`points`], #684): balances, the ledger and the chat commands.
+    pub points: Option<points::SharedPoints>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1750,7 +1769,13 @@ impl Api {
                 device_controls: Arc::default(),
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
+                markers: controls.markers,
+                markers_config: controls.markers_config,
+                marker_platforms: Arc::default(),
                 treats: None,
+                points: controls.points,
+                #[cfg(test)]
+                points_said: Arc::default(),
             },
         }
     }
@@ -1839,6 +1864,12 @@ impl Api {
     /// call counts; without one, starting a poll is a 404.
     pub fn set_poll_platforms(&self, p: Arc<dyn polls::PollPlatforms>) {
         let _ = self.state.poll_platforms.set(p);
+    }
+
+    /// Hands the API what asks the platforms for their own stream markers ([`markers`]).
+    /// Only the first call counts; without one, markers are only Castwright's.
+    pub fn set_marker_platforms(&self, p: Arc<dyn markers::MarkerPlatforms>) {
+        let _ = self.state.marker_platforms.set(p);
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
@@ -1992,6 +2023,12 @@ impl Api {
     /// `goals` event goes out.
     pub fn platform_goals(&self, u: castwright_core::goals::PlatformGoalUpdate) {
         self.state.platform_goals_update(u);
+    }
+
+    /// Pays a minute of viewer points when one is due ([`points`], #684). The engine calls it
+    /// every few seconds; it pays only while live, and only once a minute.
+    pub fn points_tick(&self) {
+        self.state.points_tick();
     }
 
     /// Applies a moderator's removal from one of the engine's own platform clients: that
@@ -2342,6 +2379,8 @@ fn native_router(state: AppState) -> Router {
         .merge(overlay_token::routes())
         .merge(goals::routes())
         .merge(polls::routes())
+        .merge(markers::routes())
+        .merge(points::routes())
         .merge(credits::routes())
         .merge(treats::routes())
         .merge(import_obs::routes())

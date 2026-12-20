@@ -5,19 +5,21 @@
 //!
 //! | Scope | Allows |
 //! |---|---|
-//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching and camera controls: read only |
+//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
-//! | `events:read` | read stream events, goals, polls, credits; overlay pages and the active theme's stylesheet |
+//! | `events:read` | read stream events, goals, polls, credits, the points leaderboard; overlay pages and the active theme's stylesheet |
+//! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
 //! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record` |
+//! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
@@ -55,6 +57,7 @@ const SCENES_SWITCH: &str = "scenes:switch";
 const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
 const RECORD: &str = "record:control";
+const MARKERS_WRITE: &str = "markers:write";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const AUDIO_DUCK: &str = "audio:duck";
@@ -62,6 +65,8 @@ const AUDIO_MONITOR: &str = "audio:monitor";
 const THEMES_WRITE: &str = "themes:write";
 const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
+const POINTS_READ: &str = "points:read";
+const POINTS_SPEND: &str = "points:spend";
 
 /// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
 pub const SCOPES: &[&str] = &[
@@ -74,12 +79,15 @@ pub const SCOPES: &[&str] = &[
     EVENTS_READ,
     ACTIONS_PROVIDE,
     ACTIONS_INVOKE,
+    POINTS_READ,
+    POINTS_SPEND,
     "sources:provide",
     "docks:provide",
     SCENES_SWITCH,
     SCENES_EDIT,
     LIVE,
     RECORD,
+    MARKERS_WRITE,
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
     AUDIO_DUCK,
@@ -172,9 +180,19 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/goals", ADMIN),
     ("POST", "/goals/{id}/reset", ADMIN),
     ("DELETE", "/goals/{id}", ADMIN),
+    ("GET", "/points/balances", POINTS_READ),
+    ("GET", "/points/balances/{platform}/{user_id}", POINTS_READ),
+    ("GET", "/points/leaderboard", EVENTS_READ),
+    ("POST", "/points/spend", POINTS_SPEND),
+    ("GET", "/points/ledger", ADMIN),
+    ("POST", "/points/rollback", ADMIN),
+    ("GET", "/points/export", ADMIN),
+    ("POST", "/points/import", ADMIN),
     ("GET", "/polls", EVENTS_READ),
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
+    ("GET", "/markers", STATE_READ),
+    ("POST", "/markers", MARKERS_WRITE),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
     ("GET", "/treats/menu", ADMIN),
@@ -265,9 +283,19 @@ pub const METHODS: &[(&str, &str)] = &[
     ("goals.set", ADMIN),
     ("goals.reset", ADMIN),
     ("goals.delete", ADMIN),
+    ("points.get", POINTS_READ),
+    ("points.balances", POINTS_READ),
+    ("points.leaderboard", EVENTS_READ),
+    ("points.spend", POINTS_SPEND),
+    ("points.ledger", ADMIN),
+    ("points.rollback", ADMIN),
+    ("points.export", ADMIN),
+    ("points.import", ADMIN),
     ("polls.get", EVENTS_READ),
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
+    ("markers.get", STATE_READ),
+    ("markers.add", MARKERS_WRITE),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
     ("treats.menu.get", ADMIN),
@@ -317,7 +345,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
         | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.program" | "status"
-        | "stats" | "audio.meters" | "source.controls" => Some(STATE_READ),
+        | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
@@ -373,6 +401,8 @@ mod tests {
             include_str!("overlay_token.rs"),
             include_str!("goals.rs"),
             include_str!("polls.rs"),
+            include_str!("markers.rs"),
+            include_str!("points.rs"),
             include_str!("credits.rs"),
             include_str!("treats.rs"),
             include_str!("import_obs.rs"),
@@ -590,6 +620,7 @@ mod tests {
             include_str!("overlay_token.rs"),
             include_str!("plugins.rs"),
             include_str!("polls.rs"),
+            include_str!("markers.rs"),
             include_str!("providers.rs"),
             include_str!("stats.rs"),
             include_str!("stream_events.rs"),

@@ -82,17 +82,18 @@ action = "preset"
 params = { name = "confetti", label = "{user} redeemed {reward}" }
 ```
 
-A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it.
+A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it. Needs engine 0.1.99 or later.
 
 - **Filters.** `kind` is required. `platform`, `min` (the kind's own unit, as above), `tier` (`"Tier 3"`, `"3"` and `"3000"` are the same), `gifted` and `reward` narrow it. Every filter given has to hold.
 - **Gifted subs.** A gift of 10 is one `gift` event plus a `sub` for each person who got one. A `sub` rule skips those by default, so a gift doesn't fire it eleven times. `gifted = true` makes a rule fire only on them.
 - **Params** are whatever the action takes, with the event's values in braces: `{user}`, `{user_id}`, `{user_login}`, `{amount}`, `{count}`, `{bits}`, `{money}`, `{micros}`, `{currency}`, `{viewers}`, `{tier}`, `{level}`, `{reward}`, `{reward_id}`, `{message}`, `{kind}`, `{platform}`, `{event_id}`, `{test}`. A value on its own (`"{count}"`) keeps its type, so the plugin gets a number. Inside longer text it's filled in as text. A value the event doesn't have leaves the field out, so the plugin's default applies. `{message}` is the viewer's own words, and a plugin only gets them if a rule asks.
 - **When the plugin isn't there.** A rule naming a plugin that's off, crashed or doesn't offer the action logs a warning and does nothing else. The stream doesn't notice.
+- **What never fires a rule:** hidden events, refunds and cancellations, and quiet ones that don't pop on the box either, like a Patreon pledge held from off air. Test events do fire, with `trigger.test` set, so a rule can be tried before it goes on air.
 - **Turning one off** without deleting it: `enabled = false`.
 
 The engine checks the rules when it loads the config. A kind that isn't one, a filter that doesn't fit the kind (`reward` on a sub), a placeholder that isn't a value, or `params` that aren't a table is a config problem that names the rule.
 
-`stream-events.actions` (`GET /stream-events/actions`) lists the rules, whether each can fire right now and why not, and every running plugin's actions. `stream-events.actions.test` (`POST /stream-events/actions/test`) runs a made-up event through the rules alone, nothing recorded or alerted, and answers with what each plugin said. `{"kind": "raid", "user_id": "41245072", "amount": {"viewers": 12}}` tries the raid rule above, and `"rule": "raid-rain"` fires just that one, even while it's off. `stream-events.test` reaches the rules too, along with the box.
+Both of these need the `admin` scope. `stream-events.actions` (`GET /stream-events/actions`) lists the rules, whether each can fire right now and why not, and every running plugin's actions. `stream-events.actions.test` (`POST /stream-events/actions/test`) runs a made-up event through the rules alone, nothing recorded or alerted, and answers with what each plugin said. `{"kind": "raid", "user_id": "41245072", "amount": {"viewers": 12}}` tries the raid rule above, and `"rule": "raid-rain"` fires just that one, even while it's off. `stream-events.test` reaches the rules too, along with the box.
 
 ## Page options
 
