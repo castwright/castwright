@@ -605,7 +605,7 @@ Over HTTP it's `POST /plugins/{id}/actions/{action}`, with the params as the bod
 
 ### Calls from event rules
 
-A stream event can call an action too (#683). The person writes rules in the engine config,
+A stream event can call an action too (#683, engine 0.1.98 or later). The person writes rules in the engine config,
 `[[alerts.actions]]` (see [`alerts.md`](alerts.md)): a sub fires an emote effect, a raid a
 rain of the raider's emotes. The plugin hears the same `plugin.action`, checked against the
 same schema, plus one field, `trigger`, that says which rule fired and for what event:
