@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.103](https://github.com/castwright/castwright/compare/v0.1.102...v0.1.103) (2026-12-20)
+
+
+### Features
+
+* **audio:** guest send for co-streams, a mix-minus into a PipeWire virtual mic ([a89f80d](https://github.com/castwright/castwright/commit/a89f80da309a21dad95cc9f692ef8919c2e76c8b))
+
+
+### Bug Fixes
+
+* **media:** start the guest mic without unsafe code or PR_SET_PDEATHSIG ([3a009d6](https://github.com/castwright/castwright/commit/3a009d6f7d73fd3149cb5408426f4bcccfc0e811))
+
 ## [0.1.102](https://github.com/castwright/castwright/compare/v0.1.101...v0.1.102) (2026-12-20)
 
 
