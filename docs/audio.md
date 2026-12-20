@@ -140,8 +140,8 @@ sends = { mic = "post", music = "post" }
   plays nowhere.
 - One engine at a time: a second one with a guest send refuses to start its mic while the
   first one's is there, rather than make two with the same name. An engine that's killed
-  (`kill -9`, a crash) can leave its `pw-loopback` behind with the same effect;
-  `pkill -f castwright-guest-send` clears it.
+  (`kill -9`, a crash) can leave its `pw-loopback` behind; the next engine stops that one
+  itself (its parent engine is gone) and makes the mic again.
 - No `[[bus]]` can take the id `guest`, and a `pipewire-audio` source can't capture
   `castwright-guest`.
 

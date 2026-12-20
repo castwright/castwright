@@ -34,6 +34,11 @@ pub trait PipeWire: Send {
     fn spawn(&mut self, program: &str, args: &[String]) -> Result<Box<dyn Process>, String>;
     /// Every node's `node.name` right now; `None` when PipeWire can't be asked.
     fn nodes(&mut self) -> Option<Vec<String>>;
+    /// Stop a guest mic left by an engine that was killed (its `pw-loopback` outlived it),
+    /// never one a running engine owns. Says what it stopped, if anything.
+    fn clear_orphans(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A virtual mic: made, watched and taken away.
@@ -124,13 +129,20 @@ impl LoopbackMic {
 impl VirtualMic for LoopbackMic {
     fn create(&mut self) -> Result<(), String> {
         self.remove();
+        // An engine that was killed (`kill -9`, a crash) leaves its `pw-loopback` running:
+        // stop that one, but never a mic another engine still owns.
+        if self.present()? > 0 {
+            for what in self.pw.clear_orphans() {
+                tracing::info!("guest send: stopped {what}, left by an engine that's gone");
+            }
+        }
         // One of ours that's just been stopped can take a moment to leave the graph. One
         // that stays belongs to someone else, most likely another engine: two mics with the
         // same name would leave Discord and the player guessing.
         if !self.wait_for(|m| Ok(m.present()? == 0))? {
             return Err(format!(
-                "PipeWire already has a `{GUEST_SOURCE_NODE}` node: another engine running a guest \
-                 send, or one left by an engine that was killed (`pkill -f {GUEST_SINK_NODE}` clears it)"
+                "PipeWire already has a `{GUEST_SOURCE_NODE}` node, and another running engine owns \
+                 it: only one engine can run a guest send"
             ));
         }
         self.process = Some(self.pw.spawn("pw-loopback", &loopback_args())?);
@@ -212,6 +224,84 @@ impl PipeWire for SystemPipeWire {
     fn nodes(&mut self) -> Option<Vec<String>> {
         Some(node_names(&crate::audio_devices::pw_dump()?))
     }
+
+    fn clear_orphans(&mut self) -> Vec<String> {
+        let Some(dump) = crate::audio_devices::pw_dump() else {
+            return Vec::new();
+        };
+        let mut stopped = Vec::new();
+        for pid in guest_pids(&dump) {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| parent_pid(&s))
+                .and_then(|pp| std::fs::read_to_string(format!("/proc/{pp}/comm")).ok());
+            if !orphaned_guest_loopback(&cmdline, parent.as_deref()) {
+                continue;
+            }
+            let ok = Command::new("kill")
+                .arg(pid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                stopped.push(format!("pw-loopback (pid {pid})"));
+            }
+        }
+        stopped
+    }
+}
+
+/// The process ids behind the guest mic's nodes in a `pw-dump` document
+/// (`application.process.id`).
+pub fn guest_pids(dump: &serde_json::Value) -> Vec<u32> {
+    let mut pids: Vec<u32> = dump
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|o| o["type"].as_str().is_some_and(|t| t.ends_with(":Node")))
+        .filter(|o| {
+            matches!(
+                o["info"]["props"]["node.name"].as_str(),
+                Some(GUEST_SINK_NODE | GUEST_SOURCE_NODE)
+            )
+        })
+        .filter_map(|o| {
+            let p = &o["info"]["props"]["application.process.id"];
+            p.as_u64()
+                .or_else(|| p.as_str()?.parse().ok())
+                .and_then(|p| u32::try_from(p).ok())
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The parent's pid from a `/proc/<pid>/stat` line: the field after the `(comm)`, which may
+/// itself hold spaces and parentheses.
+pub fn parent_pid(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether a process is a guest mic `pw-loopback` whose engine is gone: its command line is
+/// `pw-loopback` with the guest sink's name, and its parent (if any) isn't a Castwright engine.
+/// `comm` is cut to 15 characters, so the engine shows as `castwright-engi`.
+pub fn orphaned_guest_loopback(cmdline: &[u8], parent_comm: Option<&str>) -> bool {
+    let mut args = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty());
+    let is_loopback = args
+        .next()
+        .and_then(|a| std::str::from_utf8(a).ok())
+        .is_some_and(|a| a.rsplit('/').next() == Some("pw-loopback"));
+    let ours = args.any(|a| {
+        std::str::from_utf8(a).is_ok_and(|a| a.contains(&format!("node.name={GUEST_SINK_NODE} ")))
+    });
+    let engine_alive = parent_comm.is_some_and(|c| c.trim().starts_with("castwright-engi"));
+    is_loopback && ours && !engine_alive
 }
 
 /// Every node's `node.name` in a `pw-dump` document.
@@ -292,6 +382,9 @@ mod tests {
         alive: bool,
         killed: usize,
         reachable: bool,
+        /// The guest nodes already there belong to a dead engine's `pw-loopback`.
+        orphaned: bool,
+        cleared: usize,
     }
 
     #[derive(Clone)]
@@ -325,6 +418,17 @@ mod tests {
         fn nodes(&mut self) -> Option<Vec<String>> {
             let g = self.0.lock().unwrap();
             g.reachable.then(|| g.nodes.clone())
+        }
+        fn clear_orphans(&mut self) -> Vec<String> {
+            let mut g = self.0.lock().unwrap();
+            if !g.orphaned {
+                return Vec::new();
+            }
+            g.orphaned = false;
+            g.cleared += 1;
+            g.nodes
+                .retain(|n| n != GUEST_SINK_NODE && n != GUEST_SOURCE_NODE);
+            vec!["pw-loopback (pid 4242)".into()]
         }
     }
 
@@ -376,11 +480,66 @@ mod tests {
     }
 
     #[test]
+    fn a_mic_left_by_a_killed_engine_is_cleared_and_made_again() {
+        let (g, mut mic) = graph(true);
+        {
+            let mut g = g.lock().unwrap();
+            g.nodes.push(GUEST_SINK_NODE.into());
+            g.nodes.push(GUEST_SOURCE_NODE.into());
+            g.orphaned = true;
+        }
+        mic.create().unwrap();
+        assert!(mic.alive());
+        let (cleared, spawned) = {
+            let g = g.lock().unwrap();
+            (g.cleared, g.spawned.len())
+        };
+        assert_eq!(cleared, 1);
+        assert_eq!(spawned, 1, "one new mic");
+    }
+
+    #[test]
+    fn only_a_guest_loopback_whose_engine_is_gone_counts_as_left_behind() {
+        let ours: Vec<u8> = std::iter::once("/usr/bin/pw-loopback".to_string())
+            .chain(loopback_args())
+            .flat_map(|a| a.into_bytes().into_iter().chain([0]))
+            .collect();
+        // Reparented to systemd (or init): the engine's gone.
+        assert!(orphaned_guest_loopback(&ours, Some("systemd\n")));
+        assert!(orphaned_guest_loopback(&ours, None));
+        // A running engine owns it: leave it alone.
+        assert!(!orphaned_guest_loopback(&ours, Some("castwright-engi\n")));
+        // Someone's own pw-loopback, or not pw-loopback at all.
+        let other = b"pw-loopback\0--capture-props\0node.name=my-loop \0".to_vec();
+        assert!(!orphaned_guest_loopback(&other, Some("systemd")));
+        let not = b"/usr/bin/sleep\0node.name=castwright-guest-send \0".to_vec();
+        assert!(!orphaned_guest_loopback(&not, Some("systemd")));
+    }
+
+    #[test]
+    fn the_guest_pids_and_parent_come_from_pw_dump_and_proc() {
+        let dump = serde_json::json!([
+            {"type": "PipeWire:Interface:Node", "info": {"props": {
+                "node.name": GUEST_SINK_NODE, "application.process.id": 4242}}},
+            {"type": "PipeWire:Interface:Node", "info": {"props": {
+                "node.name": GUEST_SOURCE_NODE, "application.process.id": "4242"}}},
+            {"type": "PipeWire:Interface:Node", "info": {"props": {
+                "node.name": "alsa_output.usb-EarPods", "application.process.id": 900}}},
+            {"type": "PipeWire:Interface:Client", "info": {"props": {
+                "node.name": GUEST_SINK_NODE, "application.process.id": 1}}}
+        ]);
+        assert_eq!(guest_pids(&dump), [4242]);
+        assert_eq!(parent_pid("4242 (pw-loopback) S 1 4242 4242 0 -1"), Some(1));
+        assert_eq!(parent_pid("77 (a (weird) name) S 1234 77 77"), Some(1234));
+        assert_eq!(parent_pid("garbage"), None);
+    }
+
+    #[test]
     fn someone_elses_mic_or_no_pipewire_is_an_error_not_a_second_mic() {
         let (g, mut mic) = graph(true);
         g.lock().unwrap().nodes.push(GUEST_SOURCE_NODE.into());
         let e = mic.create().unwrap_err();
-        assert!(e.contains("another engine"), "{e}");
+        assert!(e.contains("another running engine owns"), "{e}");
         assert!(g.lock().unwrap().spawned.is_empty());
 
         let (g, mut mic) = graph(true);
