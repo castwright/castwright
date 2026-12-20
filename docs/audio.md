@@ -1,8 +1,55 @@
-# Audio: buses, headphones, the guest send, ducking, mic filters and program loudness
+# Audio: app strips, buses, headphones, the guest send, ducking, mic filters and program loudness
 
 Every source with audio gets a strip in the mixer. Program is the mix the encoders hear —
 every strip feeds it, after its fader. Everything on this page is optional, and all of it
 changes live, on air, through the API or a config edit.
+
+## One app as its own strip
+
+Music and a Discord call each want their own fader, mute and monitor mode — and Discord usually
+wants keeping out of the guest send. An `app-audio` source captures one app's playback and
+nothing else. It's Linux-only for now, and needs the engine release after 0.1.101:
+
+```toml
+[[source]]
+id = "music"
+name = "Music"
+kind = "app-audio"
+app = "spotify"
+```
+
+`app` matches the app's PipeWire name or its binary — the whole name, ignoring case, so
+`spot` won't find Spotify. An empty `app`, or one with spaces around it, is a config problem. `GET /audio/devices` (or
+`audio.devices` over the WebSocket) lists every app with a playback stream right now:
+
+```json
+{"kind": "app", "name": "Spotify", "default": false, "app": "spotify", "streams": 1, "playing": true}
+```
+
+Use its `app` as is. A few that aren't obvious: Discord's voice stream calls itself
+`WEBRTC VoiceEngine`, so it's listed under its binary, `discord`; Chrome is `chrome`.
+
+How it behaves:
+
+- **The app still plays where it did.** The strip listens in beside the app's normal output —
+  nothing's rerouted or muted, so your headphones still hear it.
+- **Every stream the app opens is in the strip, mixed** — a browser with music in one tab and a
+  video in another.
+- **Nothing else gets in.** The strip only ever takes the app's own streams, never the default
+  input or what the system's playing.
+- **It follows the app.** Quit and reopen it and the strip picks the new stream up within a
+  second. No config change, no restart.
+- **Not playing is silent, not broken.** With the app closed or paused the strip keeps running
+  at silence, and its `input` reads `idle`; playing, it's `ok`; `down` means the strip itself
+  failed. Each change goes out as `audio.strip`.
+
+The strip shows up in PipeWire tools (`pw-top`, `qpwgraph`) as `castwright-app.<source id>`, with
+a link from each of the app's streams. The engine makes those links with `pw-link`, checking
+once a second.
+
+This has been tested against recorded PipeWire graphs, not yet on a live desktop. If an app's
+strip stays `idle` while it plays, check its name in `GET /audio/devices` and the links in
+`qpwgraph`.
 
 ## Buses
 
@@ -79,8 +126,8 @@ mute = false
 sends = { mic = "post", music = "post" }
 ```
 
-- **A strip it doesn't name is left out.** That's the point: the guest's own strip (Discord,
-  captured per app) stays on Program and in your headphones and out of their send. New
+- **A strip it doesn't name is left out.** That's the point: the guest's own strip (an
+  [`app-audio`](#one-app-as-its-own-strip) source with `app = "discord"`) stays on Program and in your headphones and out of their send. New
   strips start out of it too, so adding a source never echoes anything back by surprise.
 - **On Linux it's a mic called "Castwright guest".** The engine starts a `pw-loopback` while
   `[audio.guest]` is there: a sink, `castwright-guest-send`, that the bus plays into, and a
@@ -104,9 +151,23 @@ sends = { mic = "post", music = "post" }
    Control** and **Automatically determine input sensitivity** (set the sensitivity slider
    all the way down instead). Your mic is already processed, and Discord's own processing
    chews up the music.
-3. Capture Discord's output with a per-app `pipewire-audio` source so the guest is on
+3. Capture Discord with an `app-audio` source (`app = "discord"`) so the guest is on
    Program, and give it a monitor mode if you want them in your headphones. Leave that strip
    out of `[audio.guest]`.
+
+   ```toml
+   [[source]]
+   id = "discord"
+   name = "Discord"
+   kind = "app-audio"
+   app = "discord"
+
+   [audio.monitor]
+   modes = { discord = "monitor-and-output" }
+
+   [audio.guest]
+   sends = { mic = "post", music = "post" }   # no discord
+   ```
 4. Check it: the guest bus's `peak_db` in `GET /audio` moves with your mic and the music
    and stays still when only the guest talks.
 
@@ -324,7 +385,8 @@ To see it: `GET /stats` has an `audio` section with `latency_ms` (from a source'
 arriving to the encoder taking it, for the slowest strip), `strip_buffered_ms` and
 `program_buffered_ms` (what's waiting in the strips' channels and in Program's — each encoder
 reads its own channel of Program, and this is the fullest one), and
-`strip_trimmed_ms` and `program_trimmed_ms` (everything trimmed since they started). Each strip
+`strip_trimmed_ms` (everything trimmed from the strips' channels together) and
+`program_trimmed_ms` (the most trimmed from any one of Program's channels) since they started. Each strip
 in `GET /audio` has its own `buffered_ms` and `trimmed_ms`. On a steady run, how fast the
 trimmed totals grow is the clock drift between the pipelines. The log says
 `trimmed X ms from <channel> in the last minute`, at most once a minute per channel.
@@ -368,7 +430,9 @@ can see. Needs engine 0.1.99 or later.
 
 ## When a mic is lost
 
-Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. `lost` is a wireless
+Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. An `app-audio` strip uses
+the same field with `idle` in place of `lost`: `ok`, `idle` or `down` (see
+[One app as its own strip](#one-app-as-its-own-strip)). `lost` is a wireless
 receiver that's plugged in with its transmitter gone — on the DJI, usually a dead TX battery. `down` is any other way the
 input's missing, unplugged included. It holds through the retries below, so it doesn't flicker
 while the engine keeps trying.

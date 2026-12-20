@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.4](https://github.com/castwright/castwright/compare/streamdeck-v0.1.3...streamdeck-v0.1.4) (2026-12-20)
+
+
+### Features
+
+* **markers:** stream markers from the deck, the API and !clip, sent to Twitch too ([433ade0](https://github.com/castwright/castwright/commit/433ade04e84575d79e4a7cbf4916c2146562f129))
+* **recap:** merge main and take VOD chapters from stream markers ([8fa7051](https://github.com/castwright/castwright/commit/8fa705148c3f835c17c2774b827cb64bbbfcc84a))
+* **streamdeck:** a Marker key ([0b0d9f1](https://github.com/castwright/castwright/commit/0b0d9f187026fd5bf00329133c8cfa1dab2581f6))
+
 ## [0.1.3](https://github.com/castwright/castwright/compare/streamdeck-v0.1.2...streamdeck-v0.1.3) (2026-12-10)
 
 

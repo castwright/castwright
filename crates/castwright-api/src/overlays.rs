@@ -429,6 +429,34 @@ pub const PAGES: &[Page] = &[
         ],
         html: include_str!("../ui/overlays/poll.html"),
     },
+    Page {
+        name: "recap",
+        title: "Stream recap",
+        description: "A read-only page, not an on-air overlay: one stream's new followers, \
+                      subs, gifters, raiders, tips, goals and VOD chapters, newest stream by \
+                      default (#688). Editing the drafts and posting the chapters are the \
+                      booth's.",
+        options: &[
+            PageOption {
+                name: "session",
+                kind: OptionKind::Int {
+                    min: 0,
+                    max: i64::MAX,
+                },
+                default: "0",
+                label: "Stream",
+                help: "The stream's id (its session in /recaps); 0 is the newest.",
+            },
+            PageOption {
+                name: "drafts",
+                kind: OptionKind::Flag,
+                default: "off",
+                label: "Drafts",
+                help: "Show the copy-ready Twitch and Discord text too.",
+            },
+        ],
+        html: include_str!("../ui/overlays/recap.html"),
+    },
 ];
 
 /// The credits page's groups, as `?kinds=` names them ([`castwright_core::credits::Group`]).
@@ -534,6 +562,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "poll.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/poll.css"),
+    ),
+    (
+        "recap.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/recap.js"),
+    ),
+    (
+        "recap.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/recap.css"),
     ),
 ];
 

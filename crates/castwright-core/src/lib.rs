@@ -33,6 +33,7 @@ pub mod preflight;
 pub mod presets;
 pub mod profiles;
 pub mod program_shm;
+pub mod recap;
 pub mod stream_events;
 pub mod stream_types;
 pub mod switch_rules;

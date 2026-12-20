@@ -200,6 +200,11 @@ pub enum Problem {
         source: Id,
         why: String,
     },
+    /// An `app-audio` source's `app` won't match anything.
+    AppAudio {
+        source: Id,
+        why: String,
+    },
     UnknownProgramScene {
         scene: Id,
     },
@@ -384,7 +389,9 @@ impl fmt::Display for Problem {
             Problem::InProfile { profile, problem } => {
                 write!(f, "in profile `{profile}`: {problem}")
             }
-            Problem::Rtsp { source, why } => write!(f, "source `{source}`: {why}"),
+            Problem::Rtsp { source, why } | Problem::AppAudio { source, why } => {
+                write!(f, "source `{source}`: {why}")
+            }
             Problem::BadColor { source, color } => {
                 write!(
                     f,
@@ -932,6 +939,17 @@ impl Config {
                 && let Some(why) = crate::model::rtsp_problem(uri, credentials_ref.as_deref())
             {
                 problems.push(Problem::Rtsp {
+                    source: src.id.clone(),
+                    why,
+                });
+            }
+        }
+
+        for src in &self.sources {
+            if let crate::model::SourceKind::AppAudio { app } = &src.kind
+                && let Some(why) = crate::model::app_audio_problem(app)
+            {
+                problems.push(Problem::AppAudio {
                     source: src.id.clone(),
                     why,
                 });

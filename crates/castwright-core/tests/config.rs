@@ -954,3 +954,50 @@ sends = { mic = "post", discord = "post" }
         "{words:?}"
     );
 }
+
+fn app_audio(app: &str) -> String {
+    format!(
+        "schema_version = 1\n[[source]]\nid = \"music\"\nname = \"Music\"\nkind = \"app-audio\"\napp = {app}\n"
+    )
+}
+
+#[test]
+fn an_app_audio_source_is_keyed_by_its_app() {
+    let c = Config::from_toml(&app_audio("\"spotify\"")).unwrap();
+    assert_eq!(
+        c.sources[0].kind,
+        SourceKind::AppAudio {
+            app: "spotify".into()
+        }
+    );
+    assert!(!c.sources[0].kind.has_video());
+}
+
+#[test]
+fn bad_app_audio_settings_are_problems() {
+    let why = |app: &str| match &problems(&app_audio(app))[..] {
+        [Problem::AppAudio { source, why }] if source == &id("music") => why.clone(),
+        p => panic!("{p:?}"),
+    };
+    assert!(why("\"\"").starts_with("its app is empty"));
+    assert!(why("\"  \"").starts_with("its app is empty"));
+    assert_eq!(
+        why("\" spotify\""),
+        "its app ` spotify` has spaces around it: use `spotify`"
+    );
+    assert_eq!(
+        why("\"spo\\ttify\""),
+        "its app has control characters in it"
+    );
+    let err = Config::from_toml(&app_audio("\"\""))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("source `music`: its app is empty"), "{err}");
+    // No `app` at all is a parse error, not a problem.
+    assert!(
+        Config::from_toml(
+            "schema_version = 1\n[[source]]\nid = \"m\"\nname = \"M\"\nkind = \"app-audio\"\n"
+        )
+        .is_err()
+    );
+}
