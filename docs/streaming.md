@@ -94,7 +94,10 @@ then back up once the link clears. It's on by default.
   3000 kbps uplink did exactly that. Set the floor to what your worst uplink can carry.
 - **Every output on that encoder gets the lower rate.** The encode is shared, so a
   recording made from the stream's encoder records what went out. Give the recording its
-  own encoder if it has to stay at full rate.
+  own encoder if it has to stay at full rate. Each encoder reads Program's audio through its
+  own channel, so streaming and recording on separate encoders don't take audio from each
+  other. Before the engine release after 0.1.101 they did — each got about half, with
+  silence in the gaps — so on an older engine, record from the stream's encoder.
 
 Each change is logged with the old and new rate. `GET /stats` shows the rate an encoder is
 running at as `bitrate_kbps` on the encoder, below the configured one while it's stepped down.

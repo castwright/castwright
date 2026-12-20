@@ -85,7 +85,7 @@ also wants `state:read`, so it knows when it's on air.
 
 ## Not yet
 
-- Cutting clips from the recording. That waits on recording while streaming (#619).
+- Cutting clips from the recording.
 - Vertical crops for short-form clips.
 - A page to review a stream's markers.
 - A marker button in the booth.
