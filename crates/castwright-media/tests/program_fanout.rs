@@ -38,13 +38,16 @@ const TAIL: Duration = Duration::from_millis(300);
 const WINDOW: usize = 240;
 /// A window quieter than this (-60 dBFS) is a hole: the tone is at -10 dBFS.
 const HOLE: f32 = 0.001;
-/// The holes a reader may have and still count as hearing all of Program. One reader alone,
-/// in a debug build with every core of an M-series Mac busy, has a few now and then: the mix
-/// falls behind for a moment and the reader plays silence (worst of 10 runs: 4 holes, 60 ms in
-/// 4.8 s, the longest 25 ms). Two readers splitting one channel have a hole every few periods:
-/// 160–200 of them, a fifth to a third of the audio.
-const MAX_HOLES: usize = 10;
-const MAX_HOLE_SHARE: f64 = 0.03;
+/// The holes a reader may have and still count as hearing all of Program. One reader alone
+/// has a few when the machine is starved and the mix falls behind for a moment, so the reader
+/// plays silence:
+/// - an M-series Mac with every core busy, debug build: up to 1 a second, 1.3 % of the audio;
+/// - GitHub's small macOS runner: about 4 a second, 5–7 %, the longest 45 ms.
+///
+/// Two readers splitting one channel take turns at it: a hole every 20–30 ms while both read,
+/// 24–38 a second and a fifth to a third of the audio. The limits sit between the two.
+const MAX_HOLES_PER_S: f64 = 10.0;
+const MAX_HOLE_SHARE: f64 = 0.12;
 
 /// One test at a time: the mixer's Program is one per process.
 static TURN: Mutex<()> = Mutex::new(());
@@ -226,7 +229,6 @@ fn decode(dir: &Path) -> Vec<f32> {
 }
 
 /// The holes in decoded stereo audio, past the start-up and before the tail.
-#[derive(Debug)]
 struct Holes {
     /// Seconds of audio looked at.
     checked_s: f64,
@@ -234,6 +236,8 @@ struct Holes {
     total_ms: f64,
     longest_ms: f64,
     count: usize,
+    /// When the first holes start, in seconds into what's checked.
+    at_s: Vec<f64>,
 }
 
 fn holes(samples: &[f32]) -> Holes {
@@ -250,12 +254,16 @@ fn holes(samples: &[f32]) -> Holes {
         .get(skip..windows.len().saturating_sub(tail))
         .unwrap_or_default();
     let (mut total, mut longest, mut run, mut count) = (0usize, 0usize, 0usize, 0usize);
-    for &peak in checked {
+    let mut at_s = Vec::new();
+    for (i, &peak) in checked.iter().enumerate() {
         if peak < HOLE {
             total += 1;
             run += 1;
             if run == 1 {
                 count += 1;
+                if at_s.len() < 12 {
+                    at_s.push((i as f64 * ms_per).round() / 1000.0);
+                }
             }
             longest = longest.max(run);
         } else {
@@ -267,25 +275,33 @@ fn holes(samples: &[f32]) -> Holes {
         total_ms: total as f64 * ms_per,
         longest_ms: longest as f64 * ms_per,
         count,
+        at_s,
     }
 }
 
-/// `what` carries the tone the whole time it ran: about `ran` of it, and no holes.
+/// `what` carries the tone the whole time it ran: about `ran` of it, and no more holes than a
+/// starved machine leaves.
 fn assert_continuous(what: &str, dir: &Path, ran: Duration) {
     let h = holes(&decode(dir));
-    eprintln!("{what}: {h:?}");
+    eprintln!(
+        "{what}: {} holes, {:.0} ms in all in {:.1} s, the first at {:?} s",
+        h.count, h.total_ms, h.checked_s, h.at_s
+    );
     let expected = ran.saturating_sub(START_UP + TAIL).as_secs_f64();
     assert!(
         h.checked_s > expected * 0.4,
         "{what}: only {:.1} s of audio in about {expected:.1} s",
         h.checked_s
     );
+    let per_s = h.count as f64 / h.checked_s;
     assert!(
-        h.count <= MAX_HOLES && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE,
-        "{what}: {} holes in the audio, {:.0} ms in all, the longest {:.0} ms",
+        per_s <= MAX_HOLES_PER_S && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE,
+        "{what}: {} holes in the audio ({per_s:.1} a second), {:.0} ms in all, the longest \
+         {:.0} ms, the first at {:?} s",
         h.count,
         h.total_ms,
-        h.longest_ms
+        h.longest_ms,
+        h.at_s
     );
 }
 
