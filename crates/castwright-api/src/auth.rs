@@ -12,7 +12,7 @@
 //!
 //! - **The API token** is `admin`: everything, exactly as before scopes.
 //! - **The overlay token** (#215) is `events:read` + `data:read`, for overlay pages and
-//!   browser sources. It reads stream events, goals, credits, on-air data and the active
+//!   browser sources. It reads stream events, goals, credits, recaps, on-air data and the active
 //!   theme's stylesheet (`GET /themes/active.css`, so overlay pages wear the streamer's look),
 //!   loads the overlay pages themselves, and watches events, data and theme changes over
 //!   `/ws`. So a leaked overlay URL can't switch scenes or go live, or fetch a token

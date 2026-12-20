@@ -106,8 +106,10 @@ impl AppState {
 
     /// `markers.get` / `GET /markers`.
     pub(crate) fn markers_get(&self, p: GetParams) -> Reply {
-        let store = self.marker_store()?.lock().unwrap();
+        // The stream events first, then the markers: the recap (#688) reads markers while it
+        // holds the stream events, so the other order could deadlock.
         let open = self.open_stream();
+        let store = self.marker_store()?.lock().unwrap();
         let streams = store.streams();
         let stream = p.stream.or(open).or_else(|| streams.last().copied());
         let list = match stream {

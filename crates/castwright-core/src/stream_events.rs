@@ -1154,6 +1154,11 @@ impl Store {
         session
     }
 
+    /// The folder the session files are in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// What the last [`Store::open`] found on disk.
     pub fn replay(&self) -> &Replay {
         &self.replay

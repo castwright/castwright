@@ -50,6 +50,9 @@
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
 //! [`crate::credits`]).
+//! `recaps.list`, `recaps.get` {session}, `recaps.edit` {session, youtube?, twitch?, discord?,
+//! clear?} and `recaps.post` {session, video_id?} (post-stream recaps and VOD chapters; only
+//! `recaps.post` writes to YouTube; see [`crate::recap`]).
 //! `import.obs.collections` (OBS's scene collections on the engine's machine),
 //! `import.obs.preview` {collection | path} (what an import would make, both modes) and
 //! `import.obs.apply` {collection | path, mode: replace | merge} (one undoable edit; see
@@ -76,8 +79,9 @@
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
 //! would have added), `poll` ({poll}: the poll after any change, [`crate::polls`]),
-//! `credits` ({action: roll | stop, at_ms}: the credits cue), `marker` ({marker}: dropped,
-//! and again once Twitch answered),
+//! `credits` ({action: roll | stop, at_ms}: the credits cue), `recap` (a recap's listing,
+//! when it's saved, edited or posted), `marker` ({marker}: dropped, and again once Twitch
+//! answered),
 //! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
 //! an OBS import went in, beside its `scene.edited`), `overlay-token.rotated` (`{}`: the
 //! overlay token changed; fetch it again).
@@ -126,8 +130,9 @@
 //! `scene.edited` needs `scenes:edit`; `data.changed` only for keys it may read (on air, or its own).
 //!
 //! **The overlay token** ([`crate::auth`]) is `events:read` + `data:read`: it may call
-//! `stream-events.get`, `goals.get`, `credits.get`, `data.get` and `data.watch` (on-air keys
-//! only), and it hears only `stream.*`, `goals*` and `credits` events, on-air `data.changed`
+//! `stream-events.get`, `goals.get`, `credits.get`, `recaps.list`, `recaps.get`, `data.get` and
+//! `data.watch` (on-air keys only), and it hears only `stream.*`, `goals*`, `credits` and
+//! `recap` events, on-air `data.changed`
 //! and `themes.active` (fetch `/themes/active.css` again). Viewers' message text is left out
 //! for any token but the API token unless it connected with `messages=1`. Rotating the
 //! overlay token closes every overlay connection; revoking or replacing an extra token closes
@@ -332,6 +337,10 @@ impl AppState {
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
             "credits.get" => self.credits_get(),
             "credits.roll" => self.credits_roll(params(p)?),
+            "recaps.list" => self.recaps_list(),
+            "recaps.get" => self.recaps_get(params(p)?),
+            "recaps.edit" => self.recaps_edit(params(p)?),
+            "recaps.post" => self.recaps_post(params(p)?).await,
             "treats.menu.get" => self.treats_menu_get(),
             "treats.menu.set" => self.treats_menu_set(params(p)?),
             "tokens.list" => self.tokens_list(),

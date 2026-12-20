@@ -1,0 +1,19 @@
+{"t":"open","at_ms":1765051200000}
+{"t":"event","id":1,"platform_id":"f1","at":"2026-12-06T20:00:10Z","platform":"twitch","kind":"follow","user":{"id":"u1","login":"pat","display":"Pat"}}
+{"t":"event","id":2,"platform_id":"f2","at":"2026-12-06T20:01:00Z","platform":"twitch","kind":"follow","user":{"id":"u2","login":"sam","display":"Sam"}}
+{"t":"event","id":3,"platform_id":"f1","at":"2026-12-06T20:01:05Z","platform":"twitch","kind":"follow","user":{"id":"u1","login":"pat","display":"Pat"}}
+{"t":"event","id":4,"platform_id":"s1","at":"2026-12-06T20:05:00Z","platform":"twitch","kind":"sub","user":{"id":"u1","login":"pat","display":"Pat"},"amount":{"count":1,"tier":"1000"}}
+{"t":"event","id":5,"platform_id":"g1","at":"2026-12-06T20:10:00Z","platform":"twitch","kind":"gift","user":{"id":"u3","login":"kai","display":"Kai"},"amount":{"count":3,"tier":"1000"}}
+{"t":"event","id":6,"platform_id":"gs1","at":"2026-12-06T20:10:01Z","platform":"twitch","kind":"sub","user":{"id":"u9","login":"lucky","display":"Lucky"},"amount":{"count":1,"tier":"1000"},"gifted":true}
+{"t":"event","id":7,"platform_id":"m1","at":"2026-12-06T20:12:00Z","platform":"youtube","kind":"member","user":{"id":"UCa","display":"Ana"},"amount":{"count":1,"tier":"Bench crew"}}
+{"t":"event","id":8,"platform_id":"c1","at":"2026-12-06T20:15:00Z","platform":"twitch","kind":"cheer","user":{"id":"u2","login":"sam","display":"Sam"},"amount":{"bits":500}}
+{"t":"event","id":9,"platform_id":"sc1","at":"2026-12-06T20:20:00Z","platform":"youtube","kind":"super_chat","user":{"id":"UCb","display":"Bo"},"amount":{"micros":5000000,"currency":"usd"},"usd_cents":500,"message":"for the caps"}
+{"t":"event","id":10,"platform_id":"sc2","at":"2026-12-06T20:21:00Z","platform":"youtube","kind":"super_chat","user":{"id":"UCc","display":"Troll"},"amount":{"micros":2000000,"currency":"USD"},"usd_cents":200}
+{"t":"remove","platform":"youtube","user":{"id":"UCc","display":"Troll"}}
+{"t":"event","id":11,"platform_id":"kofi:1","at":"2026-12-06T20:25:00Z","platform":"external","kind":"donation","user":{"display":"Dee"},"amount":{"micros":10000000,"currency":"CAD"}}
+{"t":"event","id":12,"platform_id":"kofi:2","at":"2026-12-06T20:26:00Z","platform":"external","kind":"donation","user":{"display":"Dee"},"amount":{"micros":10000000,"currency":"CAD"},"refund":true}
+{"t":"event","id":13,"platform_id":"patreon:1","at":"2026-12-06T20:30:00Z","platform":"external","kind":"member","user":{"display":"Lee"},"amount":{"count":1,"tier":"Solder"}}
+{"t":"event","id":14,"platform_id":"r1","at":"2026-12-06T20:40:00Z","platform":"twitch","kind":"raid","user":{"id":"u4","login":"fixitfelix","display":"FixItFelix"},"amount":{"viewers":34}}
+{"t":"event","id":15,"at":"2026-12-06T20:41:00Z","platform":"twitch","kind":"follow","user":{"display":"Tester"},"test":true}
+{"t":"event","id":16,"platform_id":"p1","at":"2026-12-06T20:42:00Z","platform":"external","kind":"purchase","user":{"display":"Merch"},"amount":{"micros":30000000,"currency":"USD"}}
+{"t":"event","id":17,"platform_id":"g2","at":"2026-12-06T20:50:00Z","platform":"youtube","kind":"member_gift","user":{"anonymous":true,"display":""},"amount":{"count":2}}

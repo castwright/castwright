@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The recap page: a plain read-only page, not an on-air overlay, so it scrolls and sits on a
+   background. A theme's own css may restyle any .cw-recap* class here. */
+html, body.cw-recap-page {
+  overflow: auto;
+  height: auto;
+}
+
+body.cw-recap-page {
+  background: var(--cw-overlay-bg);
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.cw-recap {
+  max-width: 46em;
+  margin: 0 auto;
+  padding: 1.5em 1em 3em;
+}
+
+.cw-recap-title {
+  margin: 0 0 0.2em;
+  font-size: 1.8em;
+}
+
+.cw-recap-when {
+  margin: 0 0 1.5em;
+  opacity: 0.75;
+}
+
+.cw-recap h2 {
+  margin: 1.4em 0 0.4em;
+  font-size: 1.1em;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-recap-summary dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35em 1em;
+  margin: 0;
+}
+
+.cw-recap-summary dt {
+  font-weight: 700;
+}
+
+.cw-recap-summary dd {
+  margin: 0;
+}
+
+.cw-recap pre {
+  margin: 0;
+  padding: 0.8em;
+  white-space: pre-wrap;
+  font-family: ui-monospace, monospace;
+  background: rgba(0, 0, 0, 0.35);
+  border-radius: 6px;
+}
+
+.cw-recap-notes {
+  margin: 0.5em 0 0;
+  padding-left: 1.2em;
+  opacity: 0.75;
+}

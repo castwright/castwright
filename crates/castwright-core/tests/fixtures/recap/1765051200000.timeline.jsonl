@@ -1,0 +1,10 @@
+{"t":"live","at_ms":1765051205000,"scene":"starting"}
+{"t":"video","at_ms":1765051206000,"id":"vod123"}
+{"t":"scene","at_ms":1765051290000,"scene":"bench"}
+{"t":"scene","at_ms":1765051500000,"scene":"overhead","auto":true}
+{"t":"scene","at_ms":1765051530000,"scene":"bench","auto":true}
+{"t":"scene","at_ms":1765052100000,"scene":"overhead"}
+{"t":"scene","at_ms":1765052120000,"scene":"bench"}
+{"t":"scene","at_ms":1765053300000,"scene":"scope"}
+{"t":"scene","at_ms":1765056000000,"scene":"outro"}
+{"t":"end","at_ms":1765056300000}
