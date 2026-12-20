@@ -313,7 +313,8 @@ To see it: `GET /stats` has an `audio` section with `latency_ms` (from a source'
 arriving to the encoder taking it, for the slowest strip), `strip_buffered_ms` and
 `program_buffered_ms` (what's waiting in the strips' channels and in Program's — each encoder
 reads its own channel of Program, and this is the fullest one), and
-`strip_trimmed_ms` and `program_trimmed_ms` (everything trimmed since they started). Each strip
+`strip_trimmed_ms` (everything trimmed from the strips' channels together) and
+`program_trimmed_ms` (the most trimmed from any one of Program's channels) since they started. Each strip
 in `GET /audio` has its own `buffered_ms` and `trimmed_ms`. On a steady run, how fast the
 trimmed totals grow is the clock drift between the pipelines. The log says
 `trimmed X ms from <channel> in the last minute`, at most once a minute per channel.
