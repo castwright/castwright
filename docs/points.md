@@ -5,7 +5,7 @@ by hanging out and chatting, and by following, subbing, cheering, Super Chatting
 Plugins spend them (cosmetics, emote effects, predictions later on). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
-Points are **off** until you turn them on.
+Points are **off** until you turn them on. They need the engine release after 0.1.99.
 
 ## Config
 
@@ -27,6 +27,7 @@ give = true                # whether !give works
 ```
 
 Every key is optional; the values above are the defaults. Set a bonus to `0` to turn it off.
+`chat_window_minutes` is at least 1.
 A Super Chat in another currency converts through `[goals.rates]`; one with no rate earns
 nothing rather than a guess.
 
@@ -96,3 +97,5 @@ The [plugin API](plugin-api.md#viewer-points) has the details.
 
 - Linking a Twitch and a YouTube account to one wallet.
 - A leaderboard overlay. The leaderboard call is there for it.
+- Plugins awarding points. They can read and spend, not add.
+- A live event when a balance changes. Poll `points.get` or the leaderboard for now.

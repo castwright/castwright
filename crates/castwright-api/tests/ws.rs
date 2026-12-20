@@ -183,6 +183,8 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         stream_events: None,
         alerts: Default::default(),
         goals: None,
+        markers: None,
+        markers_config: Default::default(),
         themes_dir: None,
         obs_probe: None,
         obs_dirs: None,

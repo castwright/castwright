@@ -28,6 +28,7 @@
       "4,0": { "action": "status", "name": "Engine status" },
       "0,1": { "action": "volume", "name": "Music mute", "settings": { "source": "music", "mode": "mute", "label": "Music" } },
       "1,1": { "action": "scene", "name": "Ending", "settings": { "scene": "ending", "label": "Ending" } },
+      "2,1": { "action": "marker", "name": "Marker", "settings": { "label": "Marker" } },
       "4,1": { "action": "record", "name": "Record" },
       "0,2": { "action": "golive", "name": "Go live / End", "settings": { "holdMs": 1000, "endBroadcast": true } }
     }

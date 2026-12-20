@@ -13,6 +13,10 @@
 //! polls" ([`Api::poll_access`]). Native polls need Affiliate or Partner; without, the poll
 //! counts chat votes instead ([`Api::native_polls`]).
 //!
+//! Stream markers (#687) use the stream info scope, [`MARKER_SCOPE`]: `POST
+//! /helix/streams/markers`. A sign-in without it keeps everything else; the marker says why
+//! Twitch has none ([`Api::marker_access`]).
+//!
 //! Signing in: `castwright-engine twitch-login <client-id>`, Twitch's device-code flow. The
 //! client is a "Public" application registered in the Twitch developer console, so there's no
 //! client secret to keep. Castwright prints a short code; whoever owns the channel enters it at
@@ -29,6 +33,9 @@ use std::time::{Duration, Instant};
 
 /// Set the channel's title, category, tags and language. Nothing else.
 const STREAM_INFO_SCOPE: &str = "channel:manage:broadcast";
+
+/// Stream markers (#687): Twitch files them under the same scope as stream info.
+pub const MARKER_SCOPE: &str = STREAM_INFO_SCOPE;
 
 /// Read-only scopes for stream events and counts (R19, #213): subs and gifts, bits, follows,
 /// redemptions, hype trains, goals, charity, and chat removals (to drop a banned user's
@@ -363,6 +370,45 @@ impl Api {
         } else {
             Err("Twitch needs re-authorizing for polls: sign in to Twitch again".into())
         }
+    }
+
+    /// Whether this sign-in can make stream markers: `Err` says how to fix it. When the scope
+    /// check failed at connect, it's let through, and making the marker answers.
+    pub fn marker_access(&self) -> Result<(), String> {
+        if self.scopes.is_empty() || self.scopes.iter().any(|s| s == MARKER_SCOPE) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Twitch stream markers need `{MARKER_SCOPE}`: sign in to Twitch again (`castwright-engine twitch-login`)"
+            ))
+        }
+    }
+
+    /// `POST /helix/streams/markers`: a marker at this moment of the live stream, with
+    /// `description` (at most 140 characters, already checked). Returns Twitch's id and where
+    /// it landed in the VOD, in seconds.
+    pub fn create_marker(
+        &self,
+        description: Option<&str>,
+    ) -> Result<(String, Option<u64>), String> {
+        let mut body = json!({ "user_id": self.broadcaster });
+        if let Some(d) = description {
+            body["description"] = json!(d);
+        }
+        let r = self
+            .agent
+            .post(format!("{}/streams/markers", self.endpoints.helix))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .send_json(&body);
+        let v = read_status(r, "stream marker")?;
+        let d = &v["data"][0];
+        let id = d["id"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| d["id"].as_u64().map(|n| n.to_string()))
+            .ok_or("Twitch stream marker: the answer had no marker id")?;
+        Ok((id, d["position_seconds"].as_u64()))
     }
 
     /// Whether the channel can run Twitch's own polls: Affiliates and Partners only.
