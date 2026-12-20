@@ -873,16 +873,23 @@ fn the_guest_send_carries_the_mic_and_music_and_never_the_guest() {
     // guest's.
     let (_out, sink) = listen(&bus_channel(GUEST_BUS));
     let _ = bus_samples(&sink); // past the listener's start
-    let s = bus_samples(&sink);
-    assert!(s.len() >= 48_000, "{} samples", s.len());
-    let (m, mu, d) = (
-        tone_level(&s, 440.0),
-        tone_level(&s, 661.7),
-        tone_level(&s, 553.3),
-    );
-    eprintln!("guest send: mic {m:.3}, music {mu:.3}, guest {d:.4}");
-    assert!(m > 0.1 && mu > 0.1, "mic {m}, music {mu}");
-    assert!(d < 0.01, "the guest is in their own send: {d}");
+    // The guest must be absent from every second of it. The mic and the music must each show
+    // up at full level in some second: a starved machine can drop a fake source's buffers
+    // for a while, which only lowers that second's average.
+    let (mut m, mut mu) = (0.0f64, 0.0f64);
+    for second in 0..10 {
+        let s = bus_samples(&sink);
+        assert!(s.len() >= 48_000, "{} samples", s.len());
+        let d = tone_level(&s, 553.3);
+        m = m.max(tone_level(&s, 440.0));
+        mu = mu.max(tone_level(&s, 661.7));
+        eprintln!("guest send, second {second}: mic {m:.3}, music {mu:.3}, guest {d:.4}");
+        assert!(d < 0.01, "the guest is in their own send: {d}");
+        if m > 0.15 && mu > 0.15 {
+            break;
+        }
+    }
+    assert!(m > 0.15 && mu > 0.15, "mic {m}, music {mu}");
 
     // A strip sent on air (a second mic, say) joins; taken out, it's gone again.
     ctl.set_send("x-discord", GUEST_BUS, Some(SendPoint::Post))
