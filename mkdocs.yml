@@ -86,6 +86,7 @@ nav:
       - Alerts: alerts.md
       - Polls: polls.md
       - Stream markers: markers.md
+      - Recap and VOD chapters: recap.md
       - Viewer points: points.md
   - Platforms:
       - YouTube output: youtube-output.md
