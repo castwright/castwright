@@ -218,8 +218,14 @@ fn jpeg(
         Some(q) => format!("jpegenc quality={}", q.min(100)),
         None => "jpegenc".into(),
     };
-    kept(sample, caps, ow, oh, "I420", jpegenc)
+    // Full-range BT.601, what JPEG (JFIF) decoders assume. Left alone, videoconvert keeps the
+    // program's limited range (or picks it for an RGB picture), and every preview and still
+    // came out with grey blacks and dull whites.
+    kept(sample, caps, ow, oh, JPEG_YUV, jpegenc)
 }
+
+/// The YUV a JPEG is made from: I420, full range, BT.601 (`range:matrix:transfer:primaries`).
+const JPEG_YUV: &str = "I420,colorimetry=1:4:0:0";
 
 /// `sample` through a kept `format` + `encoder` pipeline at `ow`×`oh`.
 fn kept(
@@ -432,6 +438,96 @@ mod tests {
             kept.iter()
                 .any(|((_, w, _, e), _)| *w == 640 && e == "jpegenc quality=61")
         );
+    }
+
+    /// A whole frame of one colour: limited-range NV12 (as the program tap sends it) or RGBA.
+    fn solid(format: &str, w: i32, h: i32, y_or_rgb: [u8; 3]) -> FrameSource {
+        gst::init().unwrap();
+        let (data, colorimetry) = if format == "NV12" {
+            let (wh, [y, u, v]) = ((w * h) as usize, y_or_rgb);
+            let mut d = vec![y; wh];
+            d.extend([u, v].repeat(wh / 4));
+            (d, "bt709")
+        } else {
+            let [r, g, b] = y_or_rgb;
+            ([r, g, b, 255].repeat((w * h) as usize), "sRGB")
+        };
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", format)
+            .field("width", w)
+            .field("height", h)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .field("colorimetry", colorimetry)
+            .build();
+        let sample = gst::Sample::builder()
+            .buffer(&gst::Buffer::from_mut_slice(data))
+            .caps(&caps)
+            .build();
+        FrameSource::Mailbox(Arc::new(Mutex::new(Some(sample))))
+    }
+
+    /// The middle pixel of a JPEG, decoded the way a browser or Qt would (as full range).
+    fn middle_rgb(jpg: &[u8]) -> [u8; 3] {
+        let p = gst::parse::launch(
+            "appsrc name=src caps=image/jpeg ! jpegdec ! videoconvert \
+             ! video/x-raw,format=RGB ! appsink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = p
+            .by_name("src")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let out = p
+            .by_name("out")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        src.push_buffer(gst::Buffer::from_slice(jpg.to_vec()))
+            .unwrap();
+        let _ = src.end_of_stream();
+        let sample = out
+            .try_pull_sample(gst::ClockTime::from_seconds(5))
+            .unwrap();
+        let s = sample.caps().unwrap().structure(0).unwrap().to_owned();
+        let (w, h) = (
+            s.get::<i32>("width").unwrap(),
+            s.get::<i32>("height").unwrap(),
+        );
+        let map = sample.buffer().unwrap().map_readable().unwrap();
+        let stride = (w as usize * 3).next_multiple_of(4);
+        let i = (h as usize / 2) * stride + (w as usize / 2) * 3;
+        let px = [map[i], map[i + 1], map[i + 2]];
+        drop(map);
+        p.set_state(gst::State::Null).unwrap();
+        px
+    }
+
+    #[test]
+    fn a_jpeg_keeps_true_black_and_white_from_the_program_and_from_rgb() {
+        let shot = Shot {
+            format: ImageFormat::Jpeg,
+            width: Some(160),
+            height: None,
+            quality: Some(95),
+        };
+        let near = |got: [u8; 3], want: u8| got.iter().all(|v| v.abs_diff(want) <= 3);
+        for (name, src, want) in [
+            ("program black", solid("NV12", 320, 180, [16, 128, 128]), 0),
+            (
+                "program white",
+                solid("NV12", 320, 180, [235, 128, 128]),
+                255,
+            ),
+            ("RGBA black", solid("RGBA", 320, 180, [0, 0, 0]), 0),
+            ("RGBA white", solid("RGBA", 320, 180, [255, 255, 255]), 255),
+        ] {
+            let got = middle_rgb(&screenshot(&src, shot).unwrap());
+            assert!(near(got, want), "{name}: {got:?}, not {want} (washed out?)");
+        }
     }
 
     #[test]
