@@ -229,3 +229,29 @@ describe("plugin action keys", () => {
     expect(f.bg).toBe(C.redDark);
   });
 });
+
+describe("marker key", () => {
+  it("is ready on air and says no off air", () => {
+    expect(faces.marker(online(), "Mark").lines).toEqual(["Mark", "DROP"]);
+    expect(faces.marker(online()).border).toBe(C.blue);
+    expect(faces.marker(offAir()).lines).toEqual(["MARKER", "OFF AIR"]);
+    expect(faces.marker(disconnected("offline"), "Mark").lines).toEqual(["Mark", "OFFLINE"]);
+  });
+
+  it("shows the marker it dropped and what Twitch said", () => {
+    const f = faces.marker(online(), undefined, { done: { id: 3, twitch: "created" } });
+    expect(f.lines).toEqual(["MARKED", "#3", "+ TWITCH"]);
+    expect(f.bg).toBe(C.green);
+    expect(faces.marker(online(), undefined, { done: { id: 4, twitch: "missing_scope" } }).lines[2]).toBe("TWITCH SIGN-IN");
+    expect(faces.marker(online(), undefined, { done: { id: 5 } }).lines).toEqual(["MARKED", "#5"]);
+    expect(faces.twitchWord("not_live")).toBe("TWITCH OFF AIR");
+    expect(faces.twitchWord("failed")).toBe("TWITCH FAILED");
+  });
+
+  it("shows a call in flight and a failure", () => {
+    expect(faces.marker(online(), "Mark", { pending: true }).lines).toEqual(["Mark", "…"]);
+    const f = faces.marker(online(), "Mark", { error: "OFF AIR" });
+    expect(f.lines).toEqual(["Mark", "OFF AIR"]);
+    expect(f.bg).toBe(C.redDark);
+  });
+});

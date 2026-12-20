@@ -568,3 +568,58 @@ export class PluginAction extends EngineAction<PluginActionSettings> {
     });
   }
 }
+
+type MarkerSettings = { note?: string; label?: string };
+
+const MARKER_SHOWN_MS = 3_000;
+
+/** A stream marker (#687): a moment to find later, for clips and VOD chapters. The engine keeps
+ * it with the stream and asks Twitch for one too; the key says whether Twitch did. On air only.
+ * Needs `markers:write`. */
+@action({ UUID: "com.castwright.streamdeck.marker" })
+export class Marker extends EngineAction<MarkerSettings> {
+  private view = new Map<string, faces.MarkerView>();
+
+  protected face(s: EngineState, settings: MarkerSettings, id: string): Face {
+    return faces.marker(s, settings.label, this.view.get(id));
+  }
+
+  protected override disappeared(id: string): void {
+    this.view.delete(id);
+  }
+
+  private show(id: string, v: faces.MarkerView, forMs?: number): void {
+    this.view.set(id, v);
+    this.draw(id);
+    if (forMs) {
+      setTimeout(() => {
+        if (this.view.get(id) === v) {
+          this.view.delete(id);
+          this.draw(id);
+        }
+      }, forMs);
+    }
+  }
+
+  override async onKeyDown(ev: KeyDownEvent<MarkerSettings>): Promise<void> {
+    const id = ev.action.id;
+    const s = this.engine.state;
+    if (s.conn !== "online" || !s.live) return void ev.action.showAlert();
+    if (this.view.get(id)?.pending) return;
+    const note = ev.payload.settings.note?.trim();
+    this.show(id, { pending: true });
+    try {
+      const r = (await this.engine.call("markers.add", { source: "deck", ...(note ? { note } : {}) })) as {
+        marker?: { id?: number; twitch?: { state?: string } };
+      };
+      this.show(id, { done: { id: r.marker?.id ?? 0, twitch: r.marker?.twitch?.state } }, MARKER_SHOWN_MS);
+      void ev.action.showOk().catch(() => {});
+    } catch (e) {
+      const code = e instanceof CallError ? e.code : 500;
+      streamDeck.logger.warn(`marker failed (${code}): ${(e as Error).message}`);
+      const why = code === 409 ? "OFF AIR" : code === 400 ? "NOTE TOO LONG" : code === 403 ? "NO SCOPE" : code === 404 ? "NO MARKERS" : `FAILED ${code}`;
+      this.show(id, { error: why }, MARKER_SHOWN_MS);
+      void ev.action.showAlert().catch(() => {});
+    }
+  }
+}
