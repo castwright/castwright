@@ -5,7 +5,7 @@ and you want to find it later. Drop a marker. Castwright saves the moment with t
 and Twitch gets one of its own too.
 
 Markers are the raw material for clips and VOD chapters after the stream. Cutting the clips
-isn't here yet; saving the moments is. Needs the engine release after 0.1.100.
+isn't here yet; saving the moments is. Needs engine 0.1.101 or later.
 
 ## Dropping one
 

@@ -96,7 +96,7 @@ then back up once the link clears. It's on by default.
   recording made from the stream's encoder records what went out. Give the recording its
   own encoder if it has to stay at full rate. Each encoder reads Program's audio through its
   own channel, so streaming and recording on separate encoders don't take audio from each
-  other. Before the engine release after 0.1.101 they did — each got about half, with
+  other. Before engine 0.1.102 they did — each got about half, with
   silence in the gaps — so on an older engine, record from the stream's encoder.
 
 Each change is logged with the old and new rate. `GET /stats` shows the rate an encoder is

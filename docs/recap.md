@@ -5,7 +5,7 @@ people can jump to the part where the cap blew. Castwright keeps a timeline whil
 and works both out when the stream ends. Nothing posts by itself — you look it over, fix what
 you like, and post when you're ready.
 
-Needs the engine release after 0.1.101.
+Needs engine 0.1.102 or later.
 
 ## What's in a recap
 
