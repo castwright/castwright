@@ -270,7 +270,13 @@ impl AppState {
     fn points_say(&self, r: Said) {
         #[cfg(test)]
         self.points_said.lock().unwrap().push(r.clone());
-        let plugin = self.with_providers(|p| p.get(r.platform.slot()).map(str::to_owned));
+        self.send_chat(r.platform, r.text);
+    }
+
+    /// Sends `text` to `platform`'s chat through its chat provider's `chat.send` action, the
+    /// path `plugins.invoke` takes. Nothing is sent when that slot is `off` or the engine's.
+    pub(crate) fn send_chat(&self, platform: Platform, text: String) {
+        let plugin = self.with_providers(|p| p.get(platform.slot()).map(str::to_owned));
         let Some(plugin) = plugin.filter(|v| {
             v != castwright_core::plugins::OFF && v != castwright_core::plugins::ENGINE
         }) else {
@@ -281,14 +287,14 @@ impl AppState {
         };
         let s = self.clone();
         rt.spawn(async move {
-            let params = json!({ "platform": r.platform.as_str(), "text": r.text });
+            let params = json!({ "platform": platform.as_str(), "text": text });
             let call = crate::actions::InvokeParams {
                 plugin: plugin.clone(),
                 action: "chat.send".into(),
                 params: Some(params),
             };
             if let Err(e) = s.plugins_invoke(call).await {
-                tracing::warn!(plugin = %plugin, "points: a chat reply wasn't sent: {}", e.message);
+                tracing::warn!(plugin = %plugin, "a chat reply wasn't sent: {}", e.message);
             }
         });
     }

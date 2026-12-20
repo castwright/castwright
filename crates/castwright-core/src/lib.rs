@@ -7,6 +7,7 @@
 pub mod alerts;
 pub mod audio;
 pub mod auto_switch;
+pub mod bench;
 #[cfg(unix)]
 pub mod browser_gpu;
 pub mod chat;

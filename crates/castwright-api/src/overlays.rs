@@ -430,6 +430,38 @@ pub const PAGES: &[Page] = &[
         html: include_str!("../ui/overlays/poll.html"),
     },
     Page {
+        name: "job",
+        title: "On the bench",
+        description: "The repair job on the bench (#686): the device, the bench's one-line \
+                      fault and where it's at (diagnosing, waiting on parts, fixed, dead), \
+                      from benchhud's job card and the on-air `job.*` keys. Hidden when no \
+                      job is selected.",
+        options: &[
+            PageOption {
+                name: "title",
+                kind: OptionKind::Text { max: 60 },
+                default: "On the bench",
+                label: "Heading",
+                help: "The heading over the card. Empty hides it.",
+            },
+            PageOption {
+                name: "fault",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Fault",
+                help: "The bench's one-line fault (`job.fault`), when there is one.",
+            },
+            PageOption {
+                name: "board",
+                kind: OptionKind::Flag,
+                default: "off",
+                label: "Board number",
+                help: "The board's part number (`job.board_id`), when benchhud has one.",
+            },
+        ],
+        html: include_str!("../ui/overlays/job.html"),
+    },
+    Page {
         name: "recap",
         title: "Stream recap",
         description: "A read-only page, not an on-air overlay: one stream's new followers, \
@@ -483,6 +515,16 @@ const TICKER_SLOTS: &[&str] = &[
 
 /// The pages' shared and per-page files.
 const ASSETS: &[(&str, &str, &str)] = &[
+    (
+        "job.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/job.js"),
+    ),
+    (
+        "job.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/job.css"),
+    ),
     (
         "overlay.js",
         "text/javascript; charset=utf-8",
@@ -932,6 +974,23 @@ mod tests {
             "platforms",
         ] {
             assert!(js.contains(field), "poll.js reads {field}");
+        }
+        assert!(!js.contains("innerHTML"), "text only, never markup");
+    }
+
+    #[test]
+    fn the_job_card_reads_what_the_engine_sends() {
+        let p = page("job").unwrap();
+        assert!(p.check(&q(&[("fault", "off"), ("board", "on")])).is_ok());
+        assert!(p.check(&q(&[("fault", "maybe")])).is_err());
+        let js = ASSETS.iter().find(|(n, _, _)| *n == "job.js").unwrap().2;
+        // The method and event the API uses (see crate::bench), and the card's fields.
+        assert!(js.contains("call(\"bench.job\")") && js.contains("\"bench.job\"(d)"));
+        for field in ["device", "fault", "board_id", "status_label", "job.status"] {
+            assert!(js.contains(field), "job.js reads {field}");
+        }
+        for s in castwright_core::bench::JobStatus::ALL {
+            assert!(js.contains(s.as_str()), "job.js knows {}", s.as_str());
         }
         assert!(!js.contains("innerHTML"), "text only, never markup");
     }

@@ -1,0 +1,7 @@
+{
+  "diagnosing": ["diagnosing", "open", "in_progress", "In Progress", "intake", "repairing", "awaiting_arrival"],
+  "waiting_on_parts": ["waiting_on_parts", "waiting on parts", "Waiting-On-Parts", "waiting", "awaiting_parts", "on_hold"],
+  "fixed": ["fixed", "FIXED", "done", "ready", "repaired"],
+  "dead": ["dead", "scrapped", "unrepairable"],
+  "none": ["quoted", "closed", "", "who knows"]
+}

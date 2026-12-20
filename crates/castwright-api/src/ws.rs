@@ -131,9 +131,9 @@
 //! `scene.edited` needs `scenes:edit`; `data.changed` only for keys it may read (on air, or its own).
 //!
 //! **The overlay token** ([`crate::auth`]) is `events:read` + `data:read`: it may call
-//! `stream-events.get`, `goals.get`, `credits.get`, `recaps.list`, `recaps.get`, `data.get` and
-//! `data.watch` (on-air keys only), and it hears only `stream.*`, `goals*`, `credits` and
-//! `recap` events, on-air `data.changed`
+//! `stream-events.get`, `goals.get`, `credits.get`, `recaps.list`, `recaps.get`, `data.get`,
+//! `data.watch` (on-air keys only) and `bench.job`, and it hears only `stream.*`, `goals*`,
+//! `credits` and `recap` events, on-air `data.changed`, `bench.job`
 //! and `themes.active` (fetch `/themes/active.css` again). Viewers' message text is left out
 //! for any token but the API token unless it connected with `messages=1`. Rotating the
 //! overlay token closes every overlay connection; revoking or replacing an extra token closes
@@ -318,6 +318,7 @@ impl AppState {
             "stream-events.actions.test" => self.event_actions_test(params(p)?).await,
             "goals.get" => self.goals_get(),
             "polls.get" => self.polls_get(),
+            "bench.job" => self.bench_job(),
             "points.get" => self.points_get(params(p)?),
             "points.balances" => self.points_balances(params(p)?),
             "points.leaderboard" => self.points_leaderboard(params(p)?),

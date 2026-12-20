@@ -1229,6 +1229,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             obs_dirs: None,
             plugins: Some(plugins.clone()),
             points,
+            bench: {
+                // Bench streams (#686): `!volts`, `!amps`, `!temp` and their title gate.
+                let (bench, problems) =
+                    castwright_core::bench::BenchConfig::from_config(&config.extra);
+                for p in problems {
+                    warn!("bench: {p}");
+                }
+                bench
+            },
         },
     )
     .with_tokens_file(tokens_path())

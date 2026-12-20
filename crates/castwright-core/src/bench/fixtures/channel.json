@@ -1,0 +1,21 @@
+{
+  "benchhud.meter": true,
+  "psu.voltage": "12.00 V",
+  "psu.current": "0.512 A",
+  "psu.power": "6.14 W",
+  "dmm.mode": "DCV",
+  "dmm.value": "3.301",
+  "dmm.unit": "V",
+  "thermal.board": "41.2 °C",
+  "thermal.cpu": 63.5,
+  "thermal.ambient": null,
+  "job.selected": true,
+  "job.id": 42,
+  "job.device": "iPhone 12",
+  "job.board_id": "820-02020",
+  "job.status": "in_progress",
+  "job.fault": "No power after a drop",
+  "job.customer": "Jo Bloggs",
+  "job.symptoms": "won't charge, dropped in the bath",
+  "viewers.total": 31
+}
