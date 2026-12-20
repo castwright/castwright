@@ -21,19 +21,21 @@ pub const MAX_VALUE: usize = 16 * 1024;
 /// Words that keep a key off air even if the whitelist names it.
 const NEVER_ON_AIR: &[&str] = &["customer", "serial", "symptoms"];
 
-/// What goes on air when the config doesn't say: the bench's meters, now playing, the job
-/// card's whitelisted fields (the same ones benchhud's own job card shows), this stream's
-/// totals and the sub counts. Viewer and follower counts aren't: they're for the desk unless
+/// What goes on air when the config doesn't say: the bench's meters and thermals, now playing,
+/// the job card's whitelisted fields (the same ones benchhud's own job card shows, plus the
+/// bench's own one-line `job.fault`, #686), this stream's totals and the sub counts. Viewer and follower counts aren't: they're for the desk unless
 /// `[data] on_air` names them.
 pub const DEFAULT_ON_AIR: &[&str] = &[
     "psu.*",
     "dmm.*",
+    "thermal.*",
     "nowplaying.*",
     "job.id",
     "job.device",
     "job.board_id",
     "job.status",
     "job.external_ref",
+    "job.fault",
     "session.*",
     "subs.*",
 ];
@@ -336,6 +338,8 @@ mod tests {
             "nowplaying.title",
             "job.device",
             "job.status",
+            "job.fault",
+            "thermal.board",
         ] {
             assert!(w.allows(on), "{on}");
         }

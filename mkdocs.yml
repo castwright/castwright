@@ -88,6 +88,7 @@ nav:
       - Stream markers: markers.md
       - Recap and VOD chapters: recap.md
       - Viewer points: points.md
+      - Bench streams: bench.md
   - Platforms:
       - YouTube output: youtube-output.md
       - YouTube sign-in: youtube-sign-in.md

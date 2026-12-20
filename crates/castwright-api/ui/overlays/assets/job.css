@@ -1,0 +1,60 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The job card. A theme's own css may restyle any .cw-job* class here. */
+.cw-job {
+  display: block;
+  width: 100%;
+  max-width: 28em;
+  box-sizing: border-box;
+  padding: 0.6em 0.8em 0.7em;
+  border-radius: 0.5em;
+  background: var(--cw-overlay-bg);
+}
+
+.cw-job-head {
+  display: flex;
+  align-items: baseline;
+  gap: 1em;
+  margin-bottom: 0.3em;
+}
+
+.cw-job-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-job-status {
+  flex: none;
+  padding: 0.1em 0.55em;
+  border-radius: 1em;
+  font-size: 0.75em;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.cw-job-device {
+  margin: 0;
+  font-size: 1.15em;
+  font-weight: 700;
+}
+
+.cw-job-board,
+.cw-job-fault {
+  margin: 0.15em 0 0;
+  opacity: 0.85;
+}
+
+.cw-job-board { font-variant-numeric: tabular-nums; font-size: 0.8em; }
+
+.cw-job-diagnosing .cw-job-status { background: #3d5afe; color: #fff; }
+.cw-job-waiting_on_parts .cw-job-status { background: #ffb300; color: #111; }
+.cw-job-fixed .cw-job-status { background: #2e7d32; color: #fff; }
+.cw-job-dead .cw-job-status { background: #c62828; color: #fff; }

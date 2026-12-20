@@ -7,7 +7,9 @@
 //!   `dmm.value`, `dmm.unit` (benchhud's own formatted strings, so they read as the dock does);
 //! - `/events/job` → `job.id`, `job.device`, `job.board_id`, `job.status`, `job.external_ref`
 //!   and `job.selected`: the job card's whitelisted fields, picked again here so a field
-//!   benchhud adds later doesn't arrive by accident;
+//!   benchhud adds later doesn't arrive by accident. `job.fault` (#686, the bench's one-line
+//!   fault) is taken when the payload has a `fault`; benchhud doesn't send one yet, so it's
+//!   usually set over the API, and cleared here when the selected job changes;
 //! - `/events/nowplaying` → `nowplaying.visible`, `.label`, `.title`, `.artist`, `.playing`
 //!   and `.art` (an absolute URL).
 //!
@@ -62,6 +64,9 @@ pub fn keys_for(topic: &str, payload: &Value, base: &str) -> Vec<(String, Value)
                     job.get(*f).cloned().unwrap_or(Value::Null),
                 );
             }
+            if let Some(fault) = job.get("fault") {
+                put("job.fault", fault.clone());
+            }
         }
         "nowplaying" => {
             let visible = payload["visible"].as_bool().unwrap_or(false);
@@ -88,6 +93,22 @@ pub fn keys_for(topic: &str, payload: &Value, base: &str) -> Vec<(String, Value)
         _ => {}
     }
     out
+}
+
+/// A job payload's keys, plus clearing `job.fault` when the job isn't the one `prev_id` named
+/// and the payload brought no fault of its own: a fault set over the API belongs to its job.
+pub fn job_keys(payload: &Value, prev_id: Option<&Value>) -> Vec<(String, Value)> {
+    let mut keys = keys_for("job", payload, "");
+    let id = keys
+        .iter()
+        .find(|(k, _)| k == "job.id")
+        .map(|(_, v)| v.clone())
+        .unwrap_or(Value::Null);
+    let has_fault = keys.iter().any(|(k, _)| k == "job.fault");
+    if !has_fault && (id.is_null() || prev_id != Some(&id)) {
+        keys.push(("job.fault".into(), Value::Null));
+    }
+    keys
 }
 
 /// Server-Sent Events, a line at a time: hands back each event's data once its blank line
@@ -188,7 +209,12 @@ fn read_feed(
         let Ok(payload) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
-        for (k, v) in keys_for(topic, &payload, base) {
+        let keys = if topic == "job" {
+            job_keys(&payload, store.get("job.id").map(|e| e.value).as_ref())
+        } else {
+            keys_for(topic, &payload, base)
+        };
+        for (k, v) in keys {
             if let Err(e) = store.set(&k, v, "benchhud") {
                 warn!(key = k, "benchhud value refused: {e}");
             }
@@ -267,6 +293,24 @@ mod tests {
         let none = keys_for("job", &json!({"job": null}), "");
         assert!(none.contains(&("job.selected".into(), json!(false))));
         assert!(none.contains(&("job.device".into(), Value::Null)));
+    }
+
+    #[test]
+    fn a_fault_belongs_to_its_job() {
+        let p = json!({"job": {"id": 42, "device": "iPhone 12", "status": "open"}});
+        // The same job again: a fault set over the API stays.
+        let keys = job_keys(&p, Some(&json!(42)));
+        assert!(!keys.iter().any(|(k, _)| k == "job.fault"), "{keys:?}");
+        // Another job, or none: it's cleared.
+        let keys = job_keys(&p, Some(&json!(41)));
+        assert!(keys.contains(&("job.fault".into(), Value::Null)));
+        let keys = job_keys(&json!({"job": null}), Some(&json!(42)));
+        assert!(keys.contains(&("job.fault".into(), Value::Null)));
+        // A fault benchhud sends is taken as it is.
+        let p = json!({"job": {"id": 43, "device": "Switch", "fault": "No HDMI"}});
+        let keys = job_keys(&p, Some(&json!(42)));
+        assert!(keys.contains(&("job.fault".into(), json!("No HDMI"))));
+        assert_eq!(keys.iter().filter(|(k, _)| k == "job.fault").count(), 1);
     }
 
     #[test]

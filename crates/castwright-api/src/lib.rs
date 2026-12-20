@@ -9,6 +9,7 @@ mod actions;
 mod alerts;
 mod auth;
 pub mod auto_switch;
+mod bench;
 mod chat;
 mod credits;
 pub mod device_controls;
@@ -718,6 +719,11 @@ pub(crate) struct AppState {
     /// Chat replies points sent, for tests to read.
     #[cfg(test)]
     points_said: Arc<std::sync::Mutex<Vec<castwright_core::points::Reply>>>,
+    /// Bench streams ([`bench`], #686): the meter commands and the stream's titles.
+    bench: bench::SharedBench,
+    /// Chat replies the meter commands sent, for tests to read.
+    #[cfg(test)]
+    bench_said: Arc<std::sync::Mutex<Vec<castwright_core::bench::Reply>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -874,6 +880,8 @@ pub struct Controls {
     pub plugins: Option<SharedPlugins>,
     /// Viewer points ([`points`], #684): balances, the ledger and the chat commands.
     pub points: Option<points::SharedPoints>,
+    /// `[bench]` (#686): the meter commands and their title gate.
+    pub bench: castwright_core::bench::BenchConfig,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1114,9 +1122,11 @@ impl AppState {
             .stream_info
             .clone()
             .ok_or_else(|| ApiError::not_found("no platform sign-ins"))?;
-        tokio::task::spawn_blocking(move || i.get())
+        let info = tokio::task::spawn_blocking(move || i.get())
             .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.note_titles(&info);
+        Ok(info)
     }
 
     /// Change the stream's title, category or tags; a refusal (a bad tag, an unknown category,
@@ -1131,6 +1141,7 @@ impl AppState {
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         self.emit("stream-info", after.clone());
+        self.note_titles(&after);
         // A title with a stream type's keyword picks that type (off air only).
         let mut after = after;
         if let Some(t) = self.follow_title(&after) {
@@ -1752,6 +1763,8 @@ impl Api {
                     data: data_json(key, entry),
                 });
             });
+            // The job card, announced when it changes (#686).
+            bench::watch_job(data, events.clone());
         }
         Self {
             state: AppState {
@@ -1821,6 +1834,12 @@ impl Api {
                 points: controls.points,
                 #[cfg(test)]
                 points_said: Arc::default(),
+                bench: Arc::new(bench::Bench {
+                    config: controls.bench,
+                    ..Default::default()
+                }),
+                #[cfg(test)]
+                bench_said: Arc::default(),
             },
         }
     }
@@ -2433,6 +2452,7 @@ fn native_router(state: AppState) -> Router {
         .merge(polls::routes())
         .merge(markers::routes())
         .merge(points::routes())
+        .merge(bench::routes())
         .merge(credits::routes())
         .merge(recap::routes())
         .merge(treats::routes())
