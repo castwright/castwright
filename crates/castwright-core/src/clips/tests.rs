@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Fixtures and tests for clips around markers (#687).
+
+use super::*;
+use crate::markers::Source;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "cw-clips-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Self(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Go-live at 1_700_000_000_000 ms.
+const LIVE: u64 = 1_700_000_000_000;
+const HOUR: u64 = 3_600_000;
+
+fn marker(id: u64, offset_ms: u64, note: Option<&str>) -> Marker {
+    Marker {
+        id,
+        stream: LIVE,
+        offset_ms,
+        at_ms: LIVE + offset_ms,
+        by: "deck".into(),
+        source: Source::Deck,
+        platform: None,
+        note: note.map(str::to_string),
+        twitch: None,
+    }
+}
+
+/// Probes from a table of file name → (duration, size); renders by writing the job's name
+/// into the output and remembering the job.
+#[derive(Default)]
+struct Fake {
+    files: BTreeMap<String, (u64, u32, u32)>,
+    jobs: RefCell<Vec<RenderJob>>,
+    fail_vertical: bool,
+}
+
+impl Renderer for Fake {
+    fn probe(&self, path: &Path) -> Result<Probe, String> {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let (duration_ms, width, height) = *self
+            .files
+            .get(name)
+            .ok_or_else(|| format!("can't read {name}"))?;
+        Ok(Probe {
+            duration_ms,
+            width,
+            height,
+        })
+    }
+
+    fn render(&self, job: &RenderJob) -> Result<(), String> {
+        if self.fail_vertical && job.vertical.is_some() {
+            return Err("no encoder".into());
+        }
+        std::fs::write(&job.out, b"clip").map_err(|e| e.to_string())?;
+        self.jobs.borrow_mut().push(job.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn config_reads_from_toml_with_defaults() {
+    let c: ClipsConfig = toml::from_str(
+        r#"
+        before_s = 20
+        after_s = 5
+        auto = false
+        [[vertical]]
+        scene = "bench"
+        regions = [{ x = 0, y = 0, w = 1280, h = 720 }, { x = 1280, y = 0, w = 640, h = 360 }]
+        [[vertical]]
+        regions = [{ x = 420, y = 0, w = 1080, h = 1080 }]
+        "#,
+    )
+    .unwrap();
+    assert_eq!((c.before_ms(), c.after_ms()), (20_000, 5_000));
+    assert!(!c.auto_enabled());
+    assert_eq!(c.layout_for(Some("bench")).unwrap().regions.len(), 2);
+    assert_eq!(c.layout_for(Some("other")).unwrap().regions.len(), 1);
+    assert_eq!(c.layout_for(None).unwrap().regions.len(), 1);
+
+    let d = ClipsConfig::default();
+    assert!(d.is_empty() && d.auto_enabled());
+    assert_eq!((d.before_ms(), d.after_ms()), (30_000, 15_000));
+    assert!(d.layout_for(Some("bench")).is_none());
+    // A typo in a region is an error, not a silent zero.
+    assert!(
+        toml::from_str::<ClipsConfig>("[[vertical]]\nregions = [{ x = 0, y = 0, w = 1, hh = 2 }]")
+            .is_err()
+    );
+}
+
+#[test]
+fn the_config_is_checked_against_the_canvas_and_scenes() {
+    let bench = Id::new("bench");
+    let scenes = [&bench];
+    let ok: ClipsConfig = toml::from_str(
+        "[[vertical]]\nscene = \"bench\"\nregions = [{ x = 0, y = 0, w = 1920, h = 1080 }]",
+    )
+    .unwrap();
+    assert!(ok.problems((1920, 1080), &scenes).is_empty());
+
+    let bad: ClipsConfig = toml::from_str(
+        r#"
+        before_s = 301
+        [[vertical]]
+        scene = "nope"
+        regions = [{ x = 1000, y = 0, w = 1000, h = 100 }, { x = 0, y = 0, w = 8, h = 8 }]
+        [[vertical]]
+        regions = []
+        [[vertical]]
+        regions = [{ x = 0, y = 0, w = 0, h = 100 }]
+        "#,
+    )
+    .unwrap();
+    let p = bad.problems((1920, 1080), &scenes);
+    let has = |s: &str| p.iter().any(|x| x.contains(s));
+    assert!(has("before_s is at most 300"), "{p:?}");
+    assert!(has("unknown scene `nope`"), "{p:?}");
+    assert!(has("runs off the 1920×1080 canvas"), "{p:?}");
+    assert!(has("smaller than 16×16"), "{p:?}");
+    assert!(has("needs 1 to 4 regions"), "{p:?}");
+    assert!(
+        has("only one [[clips.vertical]] may leave out `scene`"),
+        "{p:?}"
+    );
+    assert!(has("zero width or height"), "{p:?}");
+
+    let zero = ClipsConfig {
+        before_s: Some(0),
+        after_s: Some(0),
+        ..Default::default()
+    };
+    assert!(zero.problems((1920, 1080), &[])[0].contains("can't both be 0"));
+}
+
+#[test]
+fn the_config_section_is_validated_with_the_rest() {
+    let text = r#"
+schema_version = 1
+[canvas]
+width = 1280
+height = 720
+fps = 30
+[clips]
+after_s = 400
+"#;
+    let err = crate::config::Config::from_toml(text)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[clips] after_s is at most 300"), "{err}");
+}
+
+#[test]
+fn a_window_sits_around_the_marker_and_never_wraps() {
+    let w = Window::around(LIVE + 60_000, 30_000, 15_000);
+    assert_eq!((w.from_ms, w.to_ms), (LIVE + 30_000, LIVE + 75_000));
+    assert_eq!(w.len_ms(), 45_000);
+    assert_eq!(Window::around(10, 30_000, 5).from_ms, 0);
+}
+
+#[test]
+fn recording_names_are_recognised() {
+    assert_eq!(
+        parse_recording_name("castwright-20261220-193000-001.mkv"),
+        Some(("castwright-20261220-193000", 1))
+    );
+    assert_eq!(
+        parse_recording_name("castwright-20261220-193000-001.mp4"),
+        None
+    );
+    assert_eq!(
+        parse_recording_name("castwright-20261220-193000.json"),
+        None
+    );
+    assert_eq!(parse_recording_name("other-20261220-193000-001.mkv"), None);
+    assert_eq!(parse_recording_name("castwright-x-.mkv"), None);
+    assert_eq!(sidecar_name("castwright-1"), "castwright-1.json");
+}
+
+fn segs() -> Vec<Segment> {
+    // A recording that started 5 s after go-live, in two files, then a second recording
+    // later on.
+    let mut s = lay_out(
+        LIVE + 5_000,
+        &[("a-000.mkv".into(), HOUR), ("a-001.mkv".into(), 600_000)],
+    );
+    s.extend(lay_out(LIVE + 2 * HOUR, &[("b-000.mkv".into(), 60_000)]));
+    s
+}
+
+#[test]
+fn files_lie_end_to_end() {
+    let s = segs();
+    assert_eq!(s[1].start_ms, LIVE + 5_000 + HOUR);
+    assert_eq!(s[1].end_ms(), LIVE + 5_000 + HOUR + 600_000);
+}
+
+#[test]
+fn a_cut_comes_from_the_file_holding_the_marker() {
+    let s = segs();
+    let at = LIVE + 600_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.source, PathBuf::from("a-000.mkv"));
+    assert_eq!((c.in_ms, c.out_ms), (565_000, 610_000));
+    assert!(!c.clamped);
+
+    // Into the second file: its own clock.
+    let at = LIVE + 5_000 + HOUR + 60_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.source, PathBuf::from("a-001.mkv"));
+    assert_eq!((c.in_ms, c.out_ms), (30_000, 75_000));
+}
+
+#[test]
+fn a_window_past_a_files_edge_is_clamped() {
+    let s = segs();
+    // 10 s after go-live: the recording started at 5 s.
+    let at = LIVE + 10_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!((c.in_ms, c.out_ms), (0, 20_000));
+    assert!(c.clamped);
+    assert_eq!(c.covers.from_ms, LIVE + 5_000);
+
+    // Just before the split between the two files: the marker's file only.
+    let at = LIVE + 5_000 + HOUR - 2_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.source, PathBuf::from("a-000.mkv"));
+    assert_eq!(c.out_ms, HOUR);
+    assert!(c.clamped);
+}
+
+#[test]
+fn a_marker_outside_every_recording_takes_the_best_overlap_or_nothing() {
+    let s = segs();
+    // In the gap, but its window reaches into the second recording.
+    let at = LIVE + 2 * HOUR - 10_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.source, PathBuf::from("b-000.mkv"));
+    assert_eq!((c.in_ms, c.out_ms), (0, 5_000));
+    // Nothing near it.
+    let at = LIVE + 10 * HOUR;
+    assert!(locate(&s, Window::around(at, 30_000, 15_000), at).is_none());
+    // Less than a second of overlap isn't a clip.
+    let at = LIVE + 2 * HOUR - 14_500;
+    assert!(locate(&s, Window::around(at, 30_000, 15_000), at).is_none());
+}
+
+#[test]
+fn the_scene_comes_from_the_timeline() {
+    let marks = vec![
+        Mark::Live {
+            at_ms: LIVE,
+            scene: Some("intro".into()),
+        },
+        Mark::Scene {
+            at_ms: LIVE + 60_000,
+            scene: "bench".into(),
+            auto: true,
+        },
+        Mark::Off {
+            at_ms: LIVE + 120_000,
+        },
+        Mark::Live {
+            at_ms: LIVE + 180_000,
+            scene: None,
+        },
+        Mark::Scene {
+            at_ms: LIVE + 240_000,
+            scene: "scope".into(),
+            auto: false,
+        },
+    ];
+    assert_eq!(scene_at(&marks, LIVE - 1), None);
+    assert_eq!(scene_at(&marks, LIVE + 59_999).as_deref(), Some("intro"));
+    assert_eq!(scene_at(&marks, LIVE + 60_000).as_deref(), Some("bench"));
+    // A go-live without a scene keeps the last one.
+    assert_eq!(scene_at(&marks, LIVE + 200_000).as_deref(), Some("bench"));
+    assert_eq!(scene_at(&marks, LIVE + 999_000).as_deref(), Some("scope"));
+}
+
+fn region(x: u32, y: u32, w: u32, h: u32) -> Region {
+    Region { x, y, w, h }
+}
+
+#[test]
+fn two_regions_stack_into_the_vertical_frame_without_stretching() {
+    // The scope (left two thirds) on top, the face cam (top-right corner) below.
+    let p = place(
+        &[region(0, 0, 1280, 720), region(1280, 0, 640, 360)],
+        (1920, 1080),
+        (1920, 1080),
+        VERTICAL,
+    );
+    assert_eq!(p.len(), 2);
+    // Both are 16:9, so each gets half the height…
+    assert_eq!((p[0].out_y, p[0].out_h), (0, 960));
+    assert_eq!((p[1].out_y, p[1].out_h), (960, 960));
+    // …and each is cropped around its centre to its slot's 1080:960.
+    assert_eq!(
+        p[0].crop,
+        Rect {
+            x: 235,
+            y: 0,
+            w: 810,
+            h: 720
+        }
+    );
+    assert_eq!(
+        p[1].crop,
+        Rect {
+            x: 1397,
+            y: 0,
+            w: 406,
+            h: 360
+        }
+    );
+    for x in &p {
+        let slot = 1080.0 / f64::from(x.out_h);
+        let crop = f64::from(x.crop.w) / f64::from(x.crop.h);
+        assert!((slot - crop).abs() < 0.01, "{x:?}");
+    }
+}
+
+#[test]
+fn regions_scale_from_the_canvas_to_the_recordings_size() {
+    // Regions in a 1920×1080 canvas, recorded at 1280×720.
+    let p = place(
+        &[region(0, 0, 1920, 540), region(0, 540, 1920, 540)],
+        (1920, 1080),
+        (1280, 720),
+        VERTICAL,
+    );
+    assert_eq!(p[0].crop.y, 0);
+    assert_eq!(p[1].crop.y, 360);
+    assert!(
+        p.iter()
+            .all(|x| x.crop.h == 360 && x.crop.x + x.crop.w <= 1280)
+    );
+    assert_eq!(p[0].out_h + p[1].out_h, 1920);
+}
+
+#[test]
+fn slots_fill_the_output_exactly_and_stay_even() {
+    let p = place(
+        &[
+            region(0, 0, 1000, 333),
+            region(10, 10, 333, 1000),
+            region(0, 0, 777, 555),
+        ],
+        (1920, 1080),
+        (1920, 1080),
+        VERTICAL,
+    );
+    let total: u32 = p.iter().map(|x| x.out_h).sum();
+    assert_eq!(total, 1920);
+    let mut y = 0;
+    for x in &p {
+        assert_eq!(x.out_y, y);
+        y += x.out_h;
+        assert_eq!(x.crop.w % 2, 0);
+        assert_eq!(x.crop.h % 2, 0);
+        assert!(x.crop.x + x.crop.w <= 1920 && x.crop.y + x.crop.h <= 1080);
+    }
+    // A tall region (1000 high) takes the most room.
+    assert!(p[1].out_h > p[0].out_h && p[1].out_h > p[2].out_h);
+    // One region fills the frame.
+    let one = place(
+        &[region(420, 0, 1080, 1080)],
+        (1920, 1080),
+        (1920, 1080),
+        VERTICAL,
+    );
+    assert_eq!((one[0].out_y, one[0].out_h), (0, 1920));
+    assert_eq!(
+        one[0].crop,
+        Rect {
+            x: 656,
+            y: 0,
+            w: 608,
+            h: 1080
+        }
+    );
+    assert!(place(&[], (1920, 1080), (1920, 1080), VERTICAL).is_empty());
+}
+
+#[test]
+fn decisions_are_checked() {
+    let clip = Clip {
+        marker: 1,
+        at_ms: LIVE,
+        offset_ms: 0,
+        by: "deck".into(),
+        note: None,
+        scene: None,
+        covers: None,
+        marker_in_ms: None,
+        duration_ms: 45_000,
+        clamped: false,
+        file: Some("marker-1.mp4".into()),
+        vertical: None,
+        error: None,
+        decision: None,
+        cut_ms: 0,
+    };
+    let keep = decide(&clip, Action::Keep, None, None, 7).unwrap();
+    assert_eq!(
+        (keep.action, keep.in_ms, keep.at_ms),
+        (Action::Keep, None, 7)
+    );
+    assert!(decide(&clip, Action::Drop, Some(1), None, 7).is_err());
+    let t = decide(&clip, Action::Trim, Some(5_000), Some(20_000), 7).unwrap();
+    assert_eq!((t.in_ms, t.out_ms), (Some(5_000), Some(20_000)));
+    // Defaults to the clip's ends.
+    let t = decide(&clip, Action::Trim, Some(5_000), None, 7).unwrap();
+    assert_eq!(t.out_ms, Some(45_000));
+    assert!(decide(&clip, Action::Trim, Some(0), Some(46_000), 7).is_err());
+    assert!(decide(&clip, Action::Trim, Some(10_000), Some(10_500), 7).is_err());
+    assert!(decide(&clip, Action::Trim, Some(10_000), Some(5_000), 7).is_err());
+    let none = Clip { file: None, ..clip };
+    assert!(decide(&none, Action::Trim, None, None, 7).is_err());
+}
+
+/// A recording folder: `castwright-a` (sidecar, two files) and `castwright-b` (no sidecar).
+fn recording_fixture(dir: &Path, with_sidecar: bool) -> Fake {
+    let a0 = "castwright-20261220-190000-000.mkv";
+    let a1 = "castwright-20261220-190000-001.mkv";
+    for f in [a0, a1, "notes.txt", "castwright-20261220-190000-002.mp4"] {
+        std::fs::write(dir.join(f), b"").unwrap();
+    }
+    if with_sidecar {
+        std::fs::write(
+            dir.join("castwright-20261220-190000.json"),
+            serde_json::to_vec(&Sidecar {
+                started_ms: LIVE + 5_000,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let mut f = Fake::default();
+    f.files.insert(a0.into(), (HOUR, 1920, 1080));
+    f.files.insert(a1.into(), (600_000, 1920, 1080));
+    f
+}
+
+#[test]
+fn recordings_are_found_and_laid_on_wall_time() {
+    let d = TempDir::new();
+    let fake = recording_fixture(&d.0, true);
+    let span = Window::around(LIVE + 60_000, 30_000, 15_000);
+    let s = recordings(std::slice::from_ref(&d.0), span, &fake);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(s[0].start_ms, LIVE + 5_000);
+    assert_eq!(s[1].start_ms, LIVE + 5_000 + HOUR);
+    assert!(s[1].path.ends_with("castwright-20261220-190000-001.mkv"));
+    // A span after the recording was last written isn't probed at all.
+    let later = Window {
+        from_ms: u64::MAX - 10,
+        to_ms: u64::MAX,
+    };
+    assert!(recordings(std::slice::from_ref(&d.0), later, &fake).is_empty());
+    // A missing folder is no recordings.
+    assert!(recordings(&[d.0.join("nope")], span, &fake).is_empty());
+}
+
+#[test]
+fn a_recording_without_a_sidecar_starts_at_its_first_files_mtime_less_its_length() {
+    let d = TempDir::new();
+    let fake = recording_fixture(&d.0, false);
+    let mtime = mtime_ms(&d.0.join("castwright-20261220-190000-000.mkv")).unwrap();
+    let span = Window {
+        from_ms: 0,
+        to_ms: u64::MAX,
+    };
+    let s = recordings(std::slice::from_ref(&d.0), span, &fake);
+    assert_eq!(s[0].start_ms, mtime - HOUR);
+}
+
+fn inputs<'a>(
+    markers: &'a [Marker],
+    marks: &'a [Mark],
+    config: &'a ClipsConfig,
+    dirs: &'a [PathBuf],
+    store: &'a ClipStore,
+) -> CutInputs<'a> {
+    CutInputs {
+        stream: LIVE,
+        markers,
+        marks,
+        config,
+        canvas: (1920, 1080),
+        recording_dirs: dirs,
+        store,
+        only: None,
+        now_ms: LIVE + 9 * HOUR,
+    }
+}
+
+#[test]
+fn a_stream_is_cut_around_each_marker_with_verticals_by_scene() {
+    let d = TempDir::new();
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let fake = recording_fixture(&rec, true);
+    let store = ClipStore::new(d.0.join("clips"));
+    let markers = [
+        marker(1, 60_000, Some("first smoke")),
+        marker(2, 300_000, None),
+        marker(3, 9 * HOUR, Some("after the recording")),
+    ];
+    let marks = [
+        Mark::Live {
+            at_ms: LIVE,
+            scene: Some("intro".into()),
+        },
+        Mark::Scene {
+            at_ms: LIVE + 200_000,
+            scene: "bench".into(),
+            auto: false,
+        },
+    ];
+    let config: ClipsConfig = toml::from_str(
+        "[[vertical]]\nscene = \"bench\"\nregions = [{ x = 0, y = 0, w = 1280, h = 720 }, { x = 1280, y = 0, w = 640, h = 360 }]",
+    )
+    .unwrap();
+    let dirs = [rec.clone()];
+    let mut heard = Vec::new();
+    let clips = cut_stream(
+        &inputs(&markers, &marks, &config, &dirs, &store),
+        &fake,
+        &mut |c| heard.push(c.marker),
+    )
+    .unwrap();
+    assert_eq!(heard, [1, 2, 3]);
+    assert_eq!(clips.len(), 3);
+
+    let c1 = &clips[0];
+    assert_eq!(c1.scene.as_deref(), Some("intro"));
+    assert_eq!(c1.note.as_deref(), Some("first smoke"));
+    assert_eq!(c1.file.as_deref(), Some("marker-1.mp4"));
+    assert_eq!(c1.vertical, None, "intro has no layout");
+    assert_eq!(c1.duration_ms, 45_000);
+    assert_eq!(c1.marker_in_ms, Some(30_000));
+    assert!(c1.error.is_none());
+
+    let c2 = &clips[1];
+    assert_eq!(c2.scene.as_deref(), Some("bench"));
+    assert_eq!(c2.vertical.as_deref(), Some("marker-2-vertical.mp4"));
+
+    let c3 = &clips[2];
+    assert!(c3.file.is_none());
+    assert_eq!(c3.error.as_deref(), Some("no recording holds this moment"));
+
+    let jobs = fake.jobs.borrow();
+    assert_eq!(jobs.len(), 3, "two clips and one vertical");
+    // Marker 2 is 295 s into the file (the recording started 5 s in): 265..310 s.
+    let j = &jobs[1];
+    assert!(j.source.ends_with("castwright-20261220-190000-000.mkv"));
+    assert_eq!((j.in_ms, j.out_ms), (265_000, 310_000));
+    assert!(j.out.to_str().unwrap().ends_with("marker-2.mp4.part"));
+    let v = jobs[2].vertical.as_ref().unwrap();
+    assert_eq!(v.size, VERTICAL);
+    assert_eq!(v.placements.len(), 2);
+    drop(jobs);
+
+    // The files are in place under their own names, with the index beside them.
+    let sd = store.stream_dir(LIVE);
+    assert!(sd.join("marker-1.mp4").is_file());
+    assert!(sd.join("marker-2-vertical.mp4").is_file());
+    assert!(!sd.join("marker-1.mp4.part").exists());
+    assert_eq!(store.list(LIVE), clips);
+    assert_eq!(store.streams(), vec![LIVE]);
+}
+
+#[test]
+fn cutting_again_keeps_decisions_and_can_take_one_marker() {
+    let d = TempDir::new();
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let fake = recording_fixture(&rec, true);
+    let store = ClipStore::new(d.0.join("clips"));
+    let markers = [marker(1, 60_000, None), marker(2, 120_000, None)];
+    let config = ClipsConfig::default();
+    let dirs = [rec.clone()];
+    let mut clips = cut_stream(
+        &inputs(&markers, &[], &config, &dirs, &store),
+        &fake,
+        &mut |_| {},
+    )
+    .unwrap();
+    clips[0].decision = Some(decide(&clips[0], Action::Drop, None, None, 1).unwrap());
+    store.save(LIVE, &clips).unwrap();
+
+    let longer = ClipsConfig {
+        before_s: Some(10),
+        ..Default::default()
+    };
+    let again = cut_stream(
+        &CutInputs {
+            only: Some(1),
+            ..inputs(&markers, &[], &longer, &dirs, &store)
+        },
+        &fake,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[0].duration_ms, 25_000, "re-cut with the new window");
+    assert_eq!(again[0].decision.as_ref().unwrap().action, Action::Drop);
+    assert_eq!(again[1], clips[1], "marker 2 untouched");
+    assert_eq!(fake.jobs.borrow().len(), 3);
+}
+
+#[test]
+fn a_failed_vertical_keeps_the_clip_and_says_why() {
+    let d = TempDir::new();
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let mut fake = recording_fixture(&rec, true);
+    fake.fail_vertical = true;
+    let store = ClipStore::new(d.0.join("clips"));
+    let markers = [marker(1, 60_000, None)];
+    let config: ClipsConfig =
+        toml::from_str("[[vertical]]\nregions = [{ x = 0, y = 0, w = 608, h = 1080 }]").unwrap();
+    let dirs = [rec.clone()];
+    let clips = cut_stream(
+        &inputs(&markers, &[], &config, &dirs, &store),
+        &fake,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(clips[0].file.as_deref(), Some("marker-1.mp4"));
+    assert_eq!(clips[0].vertical, None);
+    assert!(clips[0].error.as_deref().unwrap().contains("no encoder"));
+    assert!(
+        !store
+            .stream_dir(LIVE)
+            .join("marker-1-vertical.mp4.part")
+            .exists()
+    );
+}
+
+#[test]
+fn only_indexed_clip_files_are_served() {
+    let d = TempDir::new();
+    let store = ClipStore::new(&d.0);
+    assert!(store.list(LIVE).is_empty());
+    let clip = Clip {
+        marker: 1,
+        at_ms: LIVE,
+        offset_ms: 0,
+        by: "deck".into(),
+        note: None,
+        scene: None,
+        covers: None,
+        marker_in_ms: None,
+        duration_ms: 1,
+        clamped: false,
+        file: Some("marker-1.mp4".into()),
+        vertical: Some("marker-1-vertical.mp4".into()),
+        error: None,
+        decision: None,
+        cut_ms: 0,
+    };
+    store.save(LIVE, &[clip]).unwrap();
+    assert!(store.file(LIVE, "marker-1.mp4").is_some());
+    assert!(store.file(LIVE, "marker-1-vertical.mp4").is_some());
+    assert!(store.file(LIVE, "clips.json").is_none());
+    assert!(store.file(LIVE, "../secret").is_none());
+    assert!(store.file(LIVE + 1, "marker-1.mp4").is_none());
+    // A torn index reads as empty, not an error.
+    std::fs::write(store.stream_dir(LIVE).join(INDEX), b"{\"stream\":").unwrap();
+    assert!(store.list(LIVE).is_empty());
+}
