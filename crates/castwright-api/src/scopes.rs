@@ -6,7 +6,7 @@
 //! | Scope | Allows |
 //! |---|---|
 //! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
-//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*` |
+//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686) |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
@@ -143,6 +143,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/data", DATA_READ),
     ("POST", "/data", DATA_WRITE_OWN),
     ("GET", "/data/{key}", DATA_READ),
+    ("GET", "/bench/job", DATA_READ),
     ("GET", "/stream-events", EVENTS_READ),
     ("POST", "/stream-events", PER_PLATFORM),
     ("GET", "/stream-events/totals", EVENTS_READ),
@@ -189,6 +190,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/points/rollback", ADMIN),
     ("GET", "/points/export", ADMIN),
     ("POST", "/points/import", ADMIN),
+    ("GET", "/points/links", ADMIN),
+    ("POST", "/points/link", ADMIN),
+    ("POST", "/points/unlink", ADMIN),
     ("GET", "/polls", EVENTS_READ),
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
@@ -264,6 +268,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("data.get", DATA_READ),
     ("data.set", DATA_WRITE_OWN),
     ("data.watch", DATA_READ),
+    ("bench.job", DATA_READ),
     ("audio.get", STATE_READ),
     ("audio.devices", STATE_READ),
     ("audio.filters", STATE_READ),
@@ -300,6 +305,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("points.rollback", ADMIN),
     ("points.export", ADMIN),
     ("points.import", ADMIN),
+    ("points.links", ADMIN),
+    ("points.link", ADMIN),
+    ("points.unlink", ADMIN),
     ("polls.get", EVENTS_READ),
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
@@ -372,7 +380,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "chat.youtube.delete-user"
         | "chat.youtube.feed" => Some(CHAT_FEED_YOUTUBE),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
-        "data.changed" => Some(DATA_READ),
+        "data.changed" | "bench.job" => Some(DATA_READ),
         _ => None,
     }
 }
@@ -422,6 +430,7 @@ mod tests {
             include_str!("markers.rs"),
             include_str!("clips.rs"),
             include_str!("points.rs"),
+            include_str!("bench.rs"),
             include_str!("credits.rs"),
             include_str!("recap.rs"),
             include_str!("treats.rs"),

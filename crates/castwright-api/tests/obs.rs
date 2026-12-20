@@ -176,6 +176,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             obs_dirs: None,
             plugins: None,
             points: None,
+            bench: Default::default(),
             overlay_token: None,
             rotate_overlay_token: None,
             stream_events: None,

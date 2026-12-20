@@ -22,6 +22,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("scene.still", "state:read"),
     ("data.get", "data:read"),
     ("data.watch", "data:read"),
+    ("bench.job", "data:read"),
     ("data.set", "data:write:own"),
     ("chat.publish", "chat:publish"),
     ("chat.get", "chat:read"),
@@ -96,6 +97,9 @@ pub const ADMIN: &[&str] = &[
     "points.rollback",
     "points.export",
     "points.import",
+    "points.links",
+    "points.link",
+    "points.unlink",
 ];
 
 pub fn method(name: &str) -> Option<&'static str> {
