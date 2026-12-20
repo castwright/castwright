@@ -715,6 +715,17 @@ impl Config {
                 .into_iter()
                 .map(Problem::Audio),
         );
+        // The guest send's own mic, captured back into the mix, would feed itself.
+        for s in &self.sources {
+            if let crate::model::SourceKind::PipewireAudio { node } = &s.kind
+                && node.starts_with(crate::audio::GUEST_SOURCE_NODE)
+            {
+                problems.push(Problem::Audio(format!(
+                    "source `{}` captures the guest send (`{node}`); that would feed it back into the mix",
+                    s.id
+                )));
+            }
+        }
         if let Some(a) = &self.auto_switch {
             problems.extend(a.problems(self).into_iter().map(Problem::AutoSwitch));
         }

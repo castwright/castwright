@@ -10,12 +10,14 @@
 //! Where each setting lives:
 //!
 //! - strip volume, mute and sync offset: `volume`, `mute` and `offset_ms` on its `[[source]]`
-//! - sends: `sends` on the `[[bus]]` (the monitor's are its modes)
+//! - sends: `sends` on the `[[bus]]` (the monitor's are its modes, the guest send's are in
+//!   `[audio.guest]`)
 //! - monitor mode: `[audio.monitor] modes`
 //! - ducking: `[audio.ducking.<source>]`, or just its `enabled`
 //! - filters: `[audio.filters]` and `[audio.filters_off]`
 //! - the monitor bus: `device`, `volume` and `mute` in `[audio.monitor]`
 //! - Program's master section (#609): `[audio.program]`
+//! - the guest send (#484): `volume` and `mute` in `[audio.guest]`, only where it's written
 //!
 //! A setting at its default isn't added to a file that doesn't have it; one already written
 //! is set in place, comment and all.
@@ -25,7 +27,9 @@ use std::path::Path;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::Config;
-use crate::audio::{AudioFilter, Ducking, MONITOR_BUS, MonitorMode, ProgramAudio, SendPoint};
+use crate::audio::{
+    AudioFilter, Ducking, GUEST_BUS, MONITOR_BUS, MonitorMode, ProgramAudio, SendPoint,
+};
 use crate::model::Id;
 
 /// One mixer setting changed at runtime.
@@ -75,6 +79,9 @@ pub enum Patch {
     MonitorDevice(Option<String>),
     MonitorVolume(f64),
     MonitorMute(bool),
+    /// The guest send's master level and mute.
+    GuestVolume(f64),
+    GuestMute(bool),
     /// Program's master section, whole: gain, loudness and the limiter.
     Program(ProgramAudio),
 }
@@ -96,6 +103,8 @@ impl Patch {
             Patch::MonitorDevice(_)
             | Patch::MonitorVolume(_)
             | Patch::MonitorMute(_)
+            | Patch::GuestVolume(_)
+            | Patch::GuestMute(_)
             | Patch::Program(_) => (d, "", ""),
         }
     }
@@ -115,6 +124,7 @@ impl Patch {
             Patch::MonitorDevice(_) | Patch::MonitorVolume(_) | Patch::MonitorMute(_) => {
                 "the monitor".into()
             }
+            Patch::GuestVolume(_) | Patch::GuestMute(_) => "the guest send".into(),
             Patch::Program(_) => "Program's master section".into(),
         }
     }
@@ -152,13 +162,22 @@ pub fn apply(config: &mut Config, patches: &[Patch]) {
                 }
             }
             Patch::Send { bus, source, point } => {
-                if let Some(b) = config.buses.iter_mut().find(|b| b.id.as_str() == bus) {
+                let sends = if bus == GUEST_BUS {
+                    audio.guest.as_mut().map(|g| &mut g.sends)
+                } else {
+                    config
+                        .buses
+                        .iter_mut()
+                        .find(|b| b.id.as_str() == bus)
+                        .map(|b| &mut b.sends)
+                };
+                if let Some(sends) = sends {
                     match point {
                         Some(p) => {
-                            b.sends.insert(Id::new(source.as_str()), *p);
+                            sends.insert(Id::new(source.as_str()), *p);
                         }
                         None => {
-                            b.sends.remove(&Id::new(source.as_str()));
+                            sends.remove(&Id::new(source.as_str()));
                         }
                     }
                 }
@@ -192,6 +211,16 @@ pub fn apply(config: &mut Config, patches: &[Patch]) {
             Patch::MonitorDevice(d) => audio.monitor.device = d.clone(),
             Patch::MonitorVolume(v) => audio.monitor.volume = *v,
             Patch::MonitorMute(m) => audio.monitor.mute = *m,
+            Patch::GuestVolume(v) => {
+                if let Some(g) = &mut audio.guest {
+                    g.volume = *v;
+                }
+            }
+            Patch::GuestMute(m) => {
+                if let Some(g) = &mut audio.guest {
+                    g.mute = *m;
+                }
+            }
             Patch::Program(p) => audio.program = p.clone(),
         }
     }
@@ -272,7 +301,12 @@ fn patch_doc(doc: &mut DocumentMut, p: &Patch) -> Result<bool, PatchError> {
             if bus == MONITOR_BUS {
                 return Ok(true);
             }
-            let Some(t) = entry(root, "bus", bus) else {
+            let t = if bus == GUEST_BUS {
+                at(root, &["audio", "guest"], Create::No)
+            } else {
+                entry(root, "bus", bus).map(|t| t as &mut dyn TableLike)
+            };
+            let Some(t) = t else {
                 return Ok(false);
             };
             match point {
@@ -348,6 +382,12 @@ fn patch_doc(doc: &mut DocumentMut, p: &Patch) -> Result<bool, PatchError> {
             monitor_scalar(root, "mute", (*m).into(), !m);
             Ok(true)
         }
+        Patch::GuestVolume(v) => Ok(at(root, &["audio", "guest"], Create::No)
+            .map(|t| set_scalar(t, "volume", (*v).into(), (v - 1.0).abs() < 1e-9))
+            .is_some()),
+        Patch::GuestMute(m) => Ok(at(root, &["audio", "guest"], Create::No)
+            .map(|t| set_scalar(t, "mute", (*m).into(), !m))
+            .is_some()),
         Patch::Program(p) => {
             program(root, p);
             Ok(true)
@@ -842,5 +882,41 @@ amount_db = 12 # how far it drops
         coalesce(&mut pending, Patch::MonitorMute(true));
         coalesce(&mut pending, vol(0.4));
         assert_eq!(pending, vec![Patch::MonitorMute(true), vol(0.4)]);
+    }
+
+    #[test]
+    fn the_guest_sends_level_and_mute_land_in_its_table() {
+        let show =
+            format!("{SHOW}\n[audio.guest]\n# Discord hears this.\nsends = {{ mic = \"post\" }}\n");
+        let patches = [
+            Patch::Send {
+                bus: GUEST_BUS.into(),
+                source: "system".into(),
+                point: Some(SendPoint::Post),
+            },
+            Patch::Send {
+                bus: GUEST_BUS.into(),
+                source: "mic".into(),
+                point: None,
+            },
+            Patch::GuestVolume(0.6),
+            Patch::GuestMute(true),
+        ];
+        let p = patch_text(&show, &patches).unwrap();
+        assert!(p.missed.is_empty(), "{:?}", p.missed);
+        let mut want = Config::from_toml(&show).unwrap();
+        apply(&mut want, &patches);
+        let got = Config::from_toml(&p.text).unwrap();
+        assert_eq!(got, want);
+        let g = got.audio.guest.unwrap();
+        assert_eq!((g.volume, g.mute), (0.6, true));
+        assert_eq!(
+            g.sends.keys().map(Id::as_str).collect::<Vec<_>>(),
+            ["system"]
+        );
+        assert!(p.text.contains("# Discord hears this."), "{}", p.text);
+        // Nothing for a show file without a guest send: it isn't made up.
+        let p = patch_text(SHOW, &[Patch::GuestVolume(0.5)]).unwrap();
+        assert_eq!((p.text.as_str(), p.missed.len()), (SHOW, 1));
     }
 }

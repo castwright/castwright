@@ -920,3 +920,37 @@ fn a_video_delay_past_the_cap_is_refused() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_guest_send_checks_its_strips_and_refuses_to_capture_itself() {
+    let p = problems(
+        r#"schema_version = 1
+[[source]]
+id = "mic"
+name = "Mic"
+kind = "pipewire-audio"
+node = "alsa_input.usb-mic"
+
+[[source]]
+id = "loop"
+name = "Loop"
+kind = "pipewire-audio"
+node = "castwright-guest"
+
+[audio.guest]
+sends = { mic = "post", discord = "post" }
+"#,
+    );
+    let words: Vec<_> = p.iter().map(|p| p.to_string()).collect();
+    assert_eq!(words.len(), 2, "{words:?}");
+    assert!(
+        words.iter().any(|w| w.contains("no source `discord`")),
+        "{words:?}"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|w| w.contains("`loop` captures the guest send")),
+        "{words:?}"
+    );
+}

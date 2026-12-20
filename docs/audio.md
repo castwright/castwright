@@ -1,4 +1,4 @@
-# Audio: buses, headphones, ducking, mic filters and program loudness
+# Audio: buses, headphones, the guest send, ducking, mic filters and program loudness
 
 Every source with audio gets a strip in the mixer. Program is the mix the encoders hear —
 every strip feeds it, after its fader. Everything on this page is optional, and all of it
@@ -64,6 +64,58 @@ Over the API: `audio.monitor.set` / `POST /monitor` `{device?, volume?, mute?}`
 (`device: null` plays nowhere), and `audio.monitor.mode` / `POST /audio/{source}/monitor`
 `{mode}`. Both need the `audio:monitor` scope. `audio.get` / `GET /audio` returns `monitor`
 with its device, level, mute and `peak_db`, and each strip's `monitor` mode.
+
+## Guest send (co-streams over Discord)
+
+A guest on a call needs to hear you and the music, but never themselves coming back a beat
+late. That's a mix-minus, and `guest` is a built-in bus for it. It carries only the strips
+its `sends` name, with its own level and mute — Program doesn't move when you turn the guest
+down.
+
+```toml
+[audio.guest]
+volume = 1.0     # master level, linear, 0–4
+mute = false
+sends = { mic = "post", music = "post" }
+```
+
+- **A strip it doesn't name is left out.** That's the point: the guest's own strip (Discord,
+  captured per app) stays on Program and in your headphones and out of their send. New
+  strips start out of it too, so adding a source never echoes anything back by surprise.
+- **On Linux it's a mic called "Castwright guest".** The engine starts a `pw-loopback` while
+  `[audio.guest]` is there: a sink, `castwright-guest-send`, that the bus plays into, and a
+  source, `castwright-guest`, that Discord picks as its input. Take the table out (or stop the
+  engine) and both go away. Neither shows up in Castwright's own device pickers — captured
+  back into the mix, it would feed itself.
+- **It runs as its own unit, `bus:guest`.** Discord quitting, the guest dropping off or
+  `pw-loopback` dying fails and retries that unit only; Program carries on.
+- **Off Linux there's no mic.** The bus still mixes and meters (watch its `peak_db`), it just
+  plays nowhere.
+- One engine at a time: a second one with a guest send refuses to start its mic while the
+  first one's is there, rather than make two with the same name.
+- No `[[bus]]` can take the id `guest`, and a `pipewire-audio` source can't capture
+  `castwright-guest`.
+
+### Setting up a co-stream
+
+1. Add `[audio.guest]` with the strips the guest should hear — your mic and the music.
+2. In Discord, **Settings → Voice & Video**: set **Input Device** to **Castwright guest**.
+   Turn off Discord's **Noise Suppression**, **Echo Cancellation**, **Automatic Gain
+   Control** and **Automatically determine input sensitivity** (set the sensitivity slider
+   all the way down instead). Your mic is already processed, and Discord's own processing
+   chews up the music.
+3. Capture Discord's output with a per-app `pipewire-audio` source so the guest is on
+   Program, and give it a monitor mode if you want them in your headphones. Leave that strip
+   out of `[audio.guest]`.
+4. Check it: the guest bus's `peak_db` in `GET /audio` moves with your mic and the music
+   and stays still when only the guest talks.
+
+Over the API: `audio.guest.set` / `POST /guest` `{volume?, mute?}` (scope `audio:write`).
+`audio.get` / `GET /audio` returns `guest` with its device (`castwright-guest`, or `null` off
+Linux), level, mute and `peak_db` — `null` when there's no `[audio.guest]`. A strip joins or
+leaves it like any bus, with `audio.set` / `POST /audio/{source}` `{"sends": {"guest":
+"post"}}` or `{"sends": {"guest": null}}`. Level, mute and sends are saved back to
+`[audio.guest]`.
 
 ## Ducking
 
@@ -200,8 +252,8 @@ later; an older engine forgets mixer changes when it restarts.
   stay as they are, including a hand edit made while the engine ran.
 - **Where they land:** a strip's level, mute and sync offset are `volume`, `mute` and
   `offset_ms` on its `[[source]]`; sends go in the `[[bus]]`'s `sends`; monitor modes,
-  ducking, filters, the monitor's device, level and mute, and Program's master section go in
-  `[audio]` as above.
+  ducking, filters, the monitor's device, level and mute, the guest send's level, mute and
+  sends, and Program's master section go in `[audio]` as above.
 - The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one
   warning in the log, and the mixer carries on — the changes just won't survive a restart.
 

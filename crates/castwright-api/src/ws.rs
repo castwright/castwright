@@ -23,7 +23,8 @@
 //! (what a `pipewire-audio` source can capture: System audio, inputs, outputs),
 //! `audio.program.set` {gain_db?, loudness?, target_lufs?, max_boost_db?, gate_lufs?, speed_s?,
 //! limiter?: bool|null, ceiling_dbtp?} (Program's master section, #609; `audio.get` has it
-//! under `program` with its loudness),
+//! under `program` with its loudness), `audio.guest.set` {volume?, mute?} (the guest send,
+//! #484; `audio.get` has it under `guest`, and a strip joins or leaves it by `sends.guest`),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
 //! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
@@ -277,6 +278,7 @@ impl AppState {
             }
             "audio.monitor.set" => self.set_monitor(params(p)?),
             "audio.program.set" => self.set_program_audio(params(p)?),
+            "audio.guest.set" => self.set_guest(params(p)?),
             "audio.monitor.mode" => {
                 let (source, change): (_, crate::MonitorModeChange) = source_and(p)?;
                 self.set_monitor_mode(&source, change)

@@ -46,6 +46,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("stream-info.set", "stream-info:write"),
     ("audio.set", "audio:write"),
     ("audio.program.set", "audio:write"),
+    ("audio.guest.set", "audio:write"),
     ("audio.duck", "audio:duck"),
     ("audio.monitor.set", "audio:monitor"),
     ("audio.monitor.mode", "audio:monitor"),

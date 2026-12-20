@@ -810,6 +810,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             sup.add("mixer", unit, now);
             sync_bus_outputs(&mut sup, &Config::new(), &config, now);
+            sync_guest_output(&mut sup, &Config::new(), &config, now);
             set_monitor_output(
                 &mut sup,
                 &monitor_device,
@@ -2354,7 +2355,18 @@ impl Editor {
         };
         let running: Vec<_> = self.mix.status().into_iter().map(|s| s.strip).collect();
         let strips_changed = strip_ids(&strips) != strip_ids(&running);
-        let bus_ids = |c: &Config| c.buses.iter().map(|b| b.id.clone()).collect::<Vec<_>>();
+        let bus_ids = |c: &Config| {
+            let guest = c
+                .audio
+                .guest
+                .is_some()
+                .then(|| castwright_core::model::Id::new(castwright_media::guest::GUEST_BUS));
+            c.buses
+                .iter()
+                .map(|b| b.id.clone())
+                .chain(guest)
+                .collect::<Vec<_>>()
+        };
         let buses_changed = bus_ids(&old) != bus_ids(next);
         let mut sup = self.supervisor.lock().unwrap();
         let now = Instant::now();
@@ -2386,6 +2398,19 @@ impl Editor {
         // Buses play to their devices on their own, so one coming or going never touches
         // the mix.
         sync_bus_outputs(&mut sup, &old, next, now);
+        sync_guest_output(&mut sup, &old, next, now);
+        // The guest send's level and mute, from a hand edit; its strips stay the operator's,
+        // like every bus's sends.
+        if let (Some(o), Some(n)) = (&old.audio.guest, &next.audio.guest)
+            && (o.volume, o.mute) != (n.volume, n.mute)
+            && let Err(e) = self.mix.set_bus(
+                castwright_media::guest::GUEST_BUS,
+                Some(n.volume),
+                Some(n.mute),
+            )
+        {
+            warn!("audio mixer: {e}");
+        }
         // Program's master section changes in place, between two buffers.
         if old.audio.program != next.audio.program {
             self.mix.set_program(next.audio.program.clone());
@@ -2700,6 +2725,39 @@ fn mixer_unit(
         fn program(&self) -> Option<castwright_api::ProgramInfo> {
             Some(program_info(self.0.program()))
         }
+        fn guest(&self) -> Option<castwright_api::GuestInfo> {
+            use castwright_media::guest::{GUEST_BUS, GUEST_SOURCE_NODE};
+            let b = self.0.buses().into_iter().find(|b| b.id == GUEST_BUS)?;
+            Some(castwright_api::GuestInfo {
+                device: cfg!(target_os = "linux").then(|| GUEST_SOURCE_NODE.to_string()),
+                volume: b.volume,
+                mute: b.mute,
+                peak_db: b
+                    .peak_db
+                    .is_finite()
+                    .then_some((b.peak_db * 10.0).round() / 10.0),
+            })
+        }
+        fn set_guest(
+            &self,
+            c: castwright_api::GuestChange,
+        ) -> Result<castwright_api::GuestInfo, String> {
+            use castwright_media::guest::GUEST_BUS;
+            if self.guest().is_none() {
+                return Err("no guest send; add `[audio.guest]` to the show file".into());
+            }
+            self.0.set_bus(GUEST_BUS, c.volume, c.mute)?;
+            let g = self.guest().ok_or("no guest send")?;
+            let mut keep = Vec::new();
+            if c.volume.is_some() {
+                keep.push(Patch::GuestVolume(g.volume));
+            }
+            if c.mute.is_some() {
+                keep.push(Patch::GuestMute(g.mute));
+            }
+            self.keep(keep);
+            Ok(g)
+        }
         fn set_program(
             &self,
             c: castwright_api::ProgramChange,
@@ -2728,7 +2786,10 @@ fn mixer_unit(
             self.0
                 .buses()
                 .into_iter()
-                .filter(|b| b.id != castwright_media::mixer::MONITOR_BUS)
+                .filter(|b| {
+                    b.id != castwright_media::mixer::MONITOR_BUS
+                        && b.id != castwright_media::guest::GUEST_BUS
+                })
                 .map(|b| {
                     let bus = config.buses.iter().find(|c| c.id.as_str() == b.id);
                     castwright_api::BusInfo {
@@ -2915,12 +2976,24 @@ fn mixer_unit(
     )
 }
 
-/// The mixer's view of the config's buses, with the built-in monitor last.
+/// The mixer's view of the config's buses, with the built-in guest send (when there is one)
+/// and monitor last.
 #[cfg(media)]
 fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
     use castwright_core::audio::MonitorMode;
+    use castwright_media::guest::GUEST_BUS;
     use castwright_media::mixer::{BusSpec, MONITOR_BUS, SendPoint};
     let monitor = &config.audio.monitor;
+    let guest = config.audio.guest.as_ref().map(|g| BusSpec {
+        id: GUEST_BUS.into(),
+        sends: g
+            .sends
+            .iter()
+            .map(|(source, point)| (source.as_str().into(), *point))
+            .collect(),
+        volume: g.volume,
+        mute: g.mute,
+    });
     config
         .buses
         .iter()
@@ -2934,6 +3007,7 @@ fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
             volume: 1.0,
             mute: false,
         })
+        .chain(guest)
         .chain(std::iter::once(BusSpec {
             id: MONITOR_BUS.into(),
             sends: monitor
@@ -3050,6 +3124,43 @@ fn sync_bus_outputs(sup: &mut Supervisor, old: &Config, next: &Config, now: Inst
     }
 }
 
+/// Start or stop the guest send's unit, `bus:guest` (#484): its PipeWire mic and the player
+/// that feeds it, as `[audio.guest]` comes or goes. Linux only; elsewhere the guest bus mixes
+/// and meters with nowhere to play. Run on its own, so Discord or the mic going away never
+/// touches the mix.
+#[cfg(media)]
+fn sync_guest_output(sup: &mut Supervisor, old: &Config, next: &Config, now: Instant) {
+    use castwright_media::guest::{GUEST_BUS, GUEST_SINK_NODE, GUEST_SOURCE_NAME, GuestUnit};
+    if !cfg!(target_os = "linux") {
+        if old.audio.guest.is_none() && next.audio.guest.is_some() {
+            info!("guest send mixing; no virtual mic off Linux");
+        }
+        return;
+    }
+    let unit = bus_output_unit(&castwright_core::model::Id::new(GUEST_BUS));
+    match (old.audio.guest.is_some(), next.audio.guest.is_some()) {
+        (false, true) => {
+            sup.add(
+                unit,
+                Box::new(GuestUnit::new(
+                    Box::new(castwright_media::guest::LoopbackMic::system()),
+                    Box::new(castwright_media::mixer::bus_output(
+                        GUEST_BUS,
+                        GUEST_SINK_NODE,
+                    )),
+                )),
+                now,
+            );
+            info!(mic = GUEST_SOURCE_NAME, "guest send started");
+        }
+        (true, false) => {
+            sup.remove(&unit);
+            info!("guest send stopped");
+        }
+        _ => {}
+    }
+}
+
 /// A strip for every source whose audio is used: mics, music, audio-only files.
 #[cfg(media)]
 fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
@@ -3072,6 +3183,9 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
                 if let Some(point) = b.sends.get(&s.id) {
                     strip = strip.with_send(b.id.as_str(), *point);
                 }
+            }
+            if let Some(point) = config.audio.guest.as_ref().and_then(|g| g.sends.get(&s.id)) {
+                strip = strip.with_send(castwright_media::guest::GUEST_BUS, *point);
             }
             if let Some(d) = config.audio.ducking.get(&s.id) {
                 strip = strip.with_ducking(d.clone());

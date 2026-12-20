@@ -786,3 +786,233 @@ fn buses_coming_and_going_never_take_the_mix_out_of_playing() {
     );
     mixer.stop();
 }
+
+/// How much of `freq` Hz is in the left channel of interleaved stereo at 48 kHz: the
+/// amplitude a sine at that pitch would have (Goertzel).
+fn tone_level(samples: &[f32], freq: f64) -> f64 {
+    let left: Vec<f64> = samples.iter().step_by(2).map(|&s| f64::from(s)).collect();
+    let w = 2.0 * std::f64::consts::PI * freq / 48_000.0;
+    let (mut s1, mut s2) = (0.0, 0.0);
+    for x in &left {
+        let s0 = x + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+    2.0 * power.sqrt() / left.len() as f64
+}
+
+/// About a second of what a bus's channel carries, as a bus output would hear it.
+fn bus_samples(sink: &gstreamer_app::AppSink) -> Vec<f32> {
+    let mut out = Vec::new();
+    while out.len() < 2 * 48_000 {
+        let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(5)) else {
+            break;
+        };
+        let b = s.buffer().unwrap().map_readable().unwrap();
+        out.extend(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
+    }
+    out
+}
+
+#[test]
+fn the_guest_send_carries_the_mic_and_music_and_never_the_guest() {
+    use castwright_media::guest::GUEST_BUS;
+    let _turn = program_turn();
+    let Some(mic) = fake_source_at("x-mic", 0.2, 440.0) else {
+        return;
+    };
+    let Some(music) = fake_source_at("x-music", 0.2, 661.7) else {
+        return;
+    };
+    // The guest on Discord, loud: anything of it in their send is an echo.
+    let Some(discord) = fake_source_at("x-discord", 0.5, 553.3) else {
+        return;
+    };
+    let _sources = [Stops(mic), Stops(music), Stops(discord)];
+    let ctl = Arc::new(
+        MixerControl::new(vec![
+            Strip::new("x-mic"),
+            Strip::new("x-music"),
+            Strip::new("x-discord").with_monitor_mode(MonitorMode::MonitorAndOutput),
+        ])
+        .with_buses(vec![
+            BusSpec::new(GUEST_BUS)
+                .with_send("x-mic", SendPoint::Post)
+                .with_send("x-music", SendPoint::Post),
+            BusSpec::new(MONITOR_BUS),
+        ]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+    let from = program.lock().unwrap().len();
+    let guest = || bus_peak(&ctl, GUEST_BUS);
+
+    // The meters: mic and music line up past either alone (-14 dBFS); the guest's 0.5 would
+    // take it near -6.
+    assert!(wait(|| guest() > -12.0), "mic + music: {:?}", ctl.buses());
+    assert!(
+        holds(Duration::from_secs(1), || guest() < -6.5),
+        "no guest in their own send: {:?}",
+        ctl.buses()
+    );
+    // Program and the headphones have the guest.
+    assert!(
+        wait(|| program_peak_since(&program, from) > 0.6),
+        "Program carries the guest: {}",
+        program_peak_since(&program, from)
+    );
+    assert!(
+        wait(|| bus_peak(&ctl, MONITOR_BUS) > -7.0),
+        "so do the headphones: {:?}",
+        ctl.buses()
+    );
+
+    // The samples, as Discord would get them: the mic's pitch and the music's, none of the
+    // guest's.
+    let (_out, sink) = listen(&bus_channel(GUEST_BUS));
+    let _ = bus_samples(&sink); // past the listener's start
+    let s = bus_samples(&sink);
+    assert!(s.len() >= 48_000, "{} samples", s.len());
+    let (m, mu, d) = (
+        tone_level(&s, 440.0),
+        tone_level(&s, 661.7),
+        tone_level(&s, 553.3),
+    );
+    eprintln!("guest send: mic {m:.3}, music {mu:.3}, guest {d:.4}");
+    assert!(m > 0.1 && mu > 0.1, "mic {m}, music {mu}");
+    assert!(d < 0.01, "the guest is in their own send: {d}");
+
+    // A strip sent on air (a second mic, say) joins; taken out, it's gone again.
+    ctl.set_send("x-discord", GUEST_BUS, Some(SendPoint::Post))
+        .unwrap();
+    assert!(wait(|| guest() > -6.0), "sent: {:?}", ctl.buses());
+    ctl.set_send("x-discord", GUEST_BUS, None).unwrap();
+    assert!(wait(|| guest() < -6.5), "{:?}", ctl.buses());
+    assert!(
+        holds(Duration::from_secs(1), || guest() < -6.5),
+        "and stays out: {:?}",
+        ctl.buses()
+    );
+    mixer.stop();
+}
+
+#[test]
+fn the_guest_sends_level_and_mute_leave_program_alone() {
+    use castwright_media::guest::GUEST_BUS;
+    let _turn = program_turn();
+    let Some(mic) = fake_source("y-mic", 0.5) else {
+        return;
+    };
+    let _mic = Stops(mic);
+    let ctl = Arc::new(
+        MixerControl::new(vec![Strip::new("y-mic")]).with_buses(vec![
+            BusSpec::new(GUEST_BUS).with_send("y-mic", SendPoint::Post),
+        ]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+    let guest = || bus_peak(&ctl, GUEST_BUS);
+    assert!(wait(|| (guest() - -6.0).abs() < 1.0), "{:?}", ctl.buses());
+    let from = program.lock().unwrap().len();
+
+    // A quarter: 12 dB down. Program stays where it was.
+    let b = ctl.set_bus(GUEST_BUS, Some(0.25), None).unwrap();
+    assert_eq!((b.volume, b.mute), (0.25, false));
+    assert!(wait(|| (guest() - -18.0).abs() < 1.0), "{:?}", ctl.buses());
+    ctl.set_bus(GUEST_BUS, None, Some(true)).unwrap();
+    assert!(wait(|| guest() == f64::NEG_INFINITY), "{:?}", ctl.buses());
+    assert!(
+        holds(Duration::from_millis(500), || guest() == f64::NEG_INFINITY),
+        "{:?}",
+        ctl.buses()
+    );
+    assert_kept_playing_above(&program, from, "guest send muted", 0.45);
+    let hi = program_peak_since(&program, from);
+    assert!(hi < 0.55, "Program untouched by the guest's level: {hi}");
+
+    // Back on, at the level it was left at.
+    ctl.set_bus(GUEST_BUS, None, Some(false)).unwrap();
+    assert!(wait(|| (guest() - -18.0).abs() < 1.0), "{:?}", ctl.buses());
+    mixer.stop();
+}
+
+/// A virtual mic that's there until the test says it's gone.
+#[derive(Clone, Default)]
+struct FakeMic(Arc<std::sync::atomic::AtomicBool>);
+
+impl castwright_media::guest::VirtualMic for FakeMic {
+    fn create(&mut self) -> Result<(), String> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn alive(&mut self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn remove(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn the_guest_unit_failing_never_touches_program() {
+    use castwright_media::guest::{GUEST_BUS, GuestUnit};
+    use castwright_media::pipeline::PipelineUnit;
+    let _turn = program_turn();
+    let Some(mic) = fake_source("z-mic", 0.5) else {
+        return;
+    };
+    let _mic = Stops(mic);
+    let ctl = Arc::new(
+        MixerControl::new(vec![Strip::new("z-mic")]).with_buses(vec![
+            BusSpec::new(GUEST_BUS).with_send("z-mic", SendPoint::Post),
+        ]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+    assert!(wait(|| peak(&ctl, "z-mic") > -7.0), "{:?}", ctl.status());
+    sleep(Duration::from_millis(300));
+    let from = program.lock().unwrap().len();
+
+    // The guest's unit as the engine runs it, with a sink that stands in for PipeWire's.
+    let mic = FakeMic::default();
+    let player = || {
+        Box::new(PipelineUnit::new(
+            format!(
+                "interaudiosrc channel={} ! audioconvert ! identity name=cw-tap silent=true ! fakesink async=false",
+                bus_channel(GUEST_BUS)
+            ),
+            Duration::from_secs(2),
+        ))
+    };
+    for round in 0..5 {
+        let mut unit = GuestUnit::new(Box::new(mic.clone()), player());
+        unit.start().unwrap();
+        assert!(
+            wait(|| matches!(unit.health(), UnitHealth::Live { .. })),
+            "round {round}: {:?}",
+            unit.health()
+        );
+        // Discord quits, or pw-loopback is killed: the unit fails, and is stopped and
+        // started again, as the supervisor does.
+        mic.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(unit.health(), UnitHealth::Failed(_)));
+        unit.stop();
+    }
+    sleep(Duration::from_millis(500));
+    assert_program_kept_playing(&program, from, "guest unit failing");
+    assert!(
+        wait(|| bus_peak(&ctl, GUEST_BUS) > -7.0),
+        "the guest bus still mixes: {:?}",
+        ctl.buses()
+    );
+    assert!(
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
+        "{:?}",
+        mixer.health()
+    );
+    mixer.stop();
+}
