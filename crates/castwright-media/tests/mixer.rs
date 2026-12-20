@@ -11,7 +11,7 @@ use castwright_media::mixer::{
     AudioFilter, BusSpec, Ducking, MONITOR_BUS, MixerControl, MixerUnit, MonitorMode, SendPoint,
     Strip,
 };
-use castwright_media::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel, bus_channel};
+use castwright_media::{MIX_CAPS, audio_channel, bus_channel};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -39,7 +39,7 @@ fn fake_source_at(id: &str, volume: f64, freq: f64) -> Option<gst::Pipeline> {
     Some(p)
 }
 
-/// Every mixer sends Program on the same channel, so tests that listen to it take turns.
+/// Program's readers find the one running mixer, so tests that run one take turns.
 static PROGRAM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn program_turn() -> std::sync::MutexGuard<'static, ()> {
@@ -103,9 +103,11 @@ fn strips_meter_mute_and_survive_a_dead_source() {
     let mut mixer = MixerUnit::new(ctl.clone());
     mixer.start().unwrap();
 
-    // Listen to the finished mix on the program channel.
+    // Listen to the finished mix on a channel of its own, as an encoder does.
+    let tap = castwright_media::program_tap::ProgramTap::open();
     let out = gst::parse::launch(&format!(
-        "interaudiosrc channel={PROGRAM_AUDIO_CHANNEL} ! {MIX_CAPS} ! appsink name=out max-buffers=4 drop=true sync=false"
+        "interaudiosrc channel={} ! {MIX_CAPS} ! appsink name=out max-buffers=4 drop=true sync=false",
+        tap.channel()
     ))
     .unwrap()
     .downcast::<gst::Pipeline>()

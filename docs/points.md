@@ -5,7 +5,7 @@ by hanging out and chatting, and by following, subbing, cheering, Super Chatting
 Plugins spend them (cosmetics, emote effects, predictions later on). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
-Points are **off** until you turn them on. They need the engine release after 0.1.99.
+Points are **off** until you turn them on. Needs engine 0.1.100 or later.
 
 ## Config
 

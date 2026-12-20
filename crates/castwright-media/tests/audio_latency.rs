@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use castwright_core::unit::Unit;
 use castwright_media::inter_audio;
 use castwright_media::mixer::{MixerControl, MixerUnit, Strip};
-use castwright_media::{MIX_CAPS, PROGRAM_AUDIO_CHANNEL, audio_channel};
+use castwright_media::{MIX_CAPS, audio_channel};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -353,7 +353,8 @@ fn through_the_mixer_the_encoder_hears_the_mic_within_150_ms_and_after_a_hitch()
         });
     // The encoder starts 3 s into the mix.
     sleep(Duration::from_secs(3));
-    let (enc, heard) = reader(PROGRAM_AUDIO_CHANNEL, t0, Arc::default(), true);
+    let tap = castwright_media::program_tap::ProgramTap::open();
+    let (enc, heard) = reader(tap.channel(), t0, Arc::default(), true);
     let run = Run {
         writer: mic,
         reader: enc,
@@ -370,7 +371,7 @@ fn through_the_mixer_the_encoder_hears_the_mic_within_150_ms_and_after_a_hitch()
                 eprintln!(
                     "{what}: {last:?} after {:?}, Program {:?}",
                     t.elapsed(),
-                    inter_audio::standing(PROGRAM_AUDIO_CHANNEL)
+                    inter_audio::standing(tap.channel())
                 );
                 return;
             }
@@ -385,7 +386,7 @@ fn through_the_mixer_the_encoder_hears_the_mic_within_150_ms_and_after_a_hitch()
         panic!(
             "{what}: the encoder hears the mic {last:?} ms late; strip {:?}, Program {:?}, mix latency {:?} ({mix})",
             inter_audio::standing(&audio_channel("lat-mic")),
-            inter_audio::standing(PROGRAM_AUDIO_CHANNEL),
+            inter_audio::standing(tap.channel()),
             q.result()
         );
     };

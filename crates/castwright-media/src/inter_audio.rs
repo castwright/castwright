@@ -131,8 +131,9 @@ pub struct Fill {
     /// The least the channel held after a read, in this window.
     low: u64,
     /// What each reader (by id) has read in this window. The window is a second of the
-    /// busiest reader's: a channel with two readers (Program, read by a stream's encoder and a
-    /// recording's) still closes it once a second, and a reader that went away doesn't stop it.
+    /// busiest reader's: a channel read twice still closes it once a second, and a reader that
+    /// went away doesn't stop it. (Two readers split a channel's audio between them, so Program
+    /// gives each reader its own, #619.)
     reads: Vec<(usize, u64)>,
     /// The least it held over the last whole window: its standing delay.
     standing: Option<u64>,
@@ -380,12 +381,13 @@ mod watch {
     /// `audiomixer`:
     /// - `strip_audio_ms`: the most any strip's channel holds (its standing delay);
     /// - `mix_latency_ms`: how long the mix waits for its strips;
-    /// - `program_audio_ms`: what Program's channel to the encoders holds;
+    /// - `program_audio_ms`: what Program's channels to the encoders hold, the fullest one's
+    ///   (each reader has its own, [`crate::program_tap`]);
     /// - `audio_latency_ms`: from a source's audio arriving to the encoder taking it, the
     ///   slowest strip's: both channels, the mix and a period read on each side;
     /// - `strip_trimmed_ms`, `program_trimmed_ms`: everything trimmed from the strips'
-    ///   channels (together) and Program's since they started — how fast that grows on a
-    ///   steady run is the clock drift between the pipelines.
+    ///   channels (together) and the most from any one of Program's since it started — how
+    ///   fast that grows on a steady run is the clock drift between the pipelines.
     pub fn metrics(
         strips: impl IntoIterator<Item = String>,
         mix: Option<&gst::Element>,
@@ -398,8 +400,9 @@ mod watch {
         let strip = names.iter().filter_map(|n| standing(n)).max();
         let strip_trimmed: Option<Duration> =
             names.iter().filter_map(|n| trimmed(n)).reduce(|a, b| a + b);
-        let program = standing(crate::PROGRAM_AUDIO_CHANNEL);
-        let program_trimmed = trimmed(crate::PROGRAM_AUDIO_CHANNEL);
+        let taps = crate::program_tap::channels();
+        let program = taps.iter().filter_map(|n| standing(n)).max();
+        let program_trimmed = taps.iter().filter_map(|n| trimmed(n)).max();
         let mix = mix.and_then(|m| {
             let mut q = gst::query::Latency::new();
             (m.static_pad("src")?.query(&mut q) && q.result().0).then(|| q.result().1)
