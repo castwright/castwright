@@ -38,6 +38,13 @@ const TAIL: Duration = Duration::from_millis(300);
 const WINDOW: usize = 240;
 /// A window quieter than this (-60 dBFS) is a hole: the tone is at -10 dBFS.
 const HOLE: f32 = 0.001;
+/// The holes a reader may have and still count as hearing all of Program. One reader alone,
+/// in a debug build with every core of an M-series Mac busy, has a few now and then: the mix
+/// falls behind for a moment and the reader plays silence (worst of 10 runs: 4 holes, 60 ms in
+/// 4.8 s, the longest 25 ms). Two readers splitting one channel have a hole every few periods:
+/// 160–200 of them, a fifth to a third of the audio.
+const MAX_HOLES: usize = 10;
+const MAX_HOLE_SHARE: f64 = 0.03;
 
 /// One test at a time: the mixer's Program is one per process.
 static TURN: Mutex<()> = Mutex::new(());
@@ -269,14 +276,16 @@ fn assert_continuous(what: &str, dir: &Path, ran: Duration) {
     eprintln!("{what}: {h:?}");
     let expected = ran.saturating_sub(START_UP + TAIL).as_secs_f64();
     assert!(
-        h.checked_s > expected * 0.6,
+        h.checked_s > expected * 0.4,
         "{what}: only {:.1} s of audio in about {expected:.1} s",
         h.checked_s
     );
-    assert_eq!(
-        h.count, 0,
+    assert!(
+        h.count <= MAX_HOLES && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE,
         "{what}: {} holes in the audio, {:.0} ms in all, the longest {:.0} ms",
-        h.count, h.total_ms, h.longest_ms
+        h.count,
+        h.total_ms,
+        h.longest_ms
     );
 }
 
