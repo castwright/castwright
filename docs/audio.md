@@ -8,7 +8,7 @@ changes live, on air, through the API or a config edit.
 
 Music and a Discord call each want their own fader, mute and monitor mode — and Discord usually
 wants keeping out of the guest send. An `app-audio` source captures one app's playback and
-nothing else, on Linux (macOS comes with Phase 3):
+nothing else. It's Linux-only for now, and needs the engine release after 0.1.101:
 
 ```toml
 [[source]]
@@ -18,7 +18,8 @@ kind = "app-audio"
 app = "spotify"
 ```
 
-`app` matches the app's PipeWire name or its binary, ignoring case. `GET /audio/devices` (or
+`app` matches the app's PipeWire name or its binary — the whole name, ignoring case, so
+`spot` won't find Spotify. An empty `app`, or one with spaces around it, is a config problem. `GET /audio/devices` (or
 `audio.devices` over the WebSocket) lists every app with a playback stream right now:
 
 ```json
@@ -43,7 +44,12 @@ How it behaves:
   failed. Each change goes out as `audio.strip`.
 
 The strip shows up in PipeWire tools (`pw-top`, `qpwgraph`) as `castwright-app.<source id>`, with
-a link from each of the app's streams.
+a link from each of the app's streams. The engine makes those links with `pw-link`, checking
+once a second.
+
+This has been tested against recorded PipeWire graphs, not yet on a live desktop. If an app's
+strip stays `idle` while it plays, check its name in `GET /audio/devices` and the links in
+`qpwgraph`.
 
 ## Buses
 
