@@ -62,6 +62,7 @@ impl castwright_api::Audio for FakeAudio {
                 name: "System audio".into(),
                 default: false,
                 following: Some("LG TV".into()),
+                ..Default::default()
             },
             castwright_api::AudioDevice {
                 kind: "input",
@@ -69,6 +70,15 @@ impl castwright_api::Audio for FakeAudio {
                 name: "DJI Mic".into(),
                 default: true,
                 following: None,
+                ..Default::default()
+            },
+            castwright_api::AudioDevice {
+                kind: "app",
+                name: "Spotify".into(),
+                app: Some("spotify".into()),
+                streams: Some(1),
+                playing: Some(false),
+                ..Default::default()
             },
         ]
     }
@@ -281,7 +291,9 @@ async fn requests_get_replies_and_changes_reach_every_client() {
         json!([
             {"kind": "system", "node": "@DEFAULT_MONITOR@", "name": "System audio",
              "default": false, "following": "LG TV"},
-            {"kind": "input", "node": "mic", "name": "DJI Mic", "default": true}
+            {"kind": "input", "node": "mic", "name": "DJI Mic", "default": true},
+            {"kind": "app", "name": "Spotify", "default": false, "app": "spotify",
+             "streams": 1, "playing": false}
         ])
     );
     next(&mut a, |v| {

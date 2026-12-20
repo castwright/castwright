@@ -1,8 +1,49 @@
-# Audio: buses, headphones, ducking, mic filters and program loudness
+# Audio: app strips, buses, headphones, ducking, mic filters and program loudness
 
 Every source with audio gets a strip in the mixer. Program is the mix the encoders hear —
 every strip feeds it, after its fader. Everything on this page is optional, and all of it
 changes live, on air, through the API or a config edit.
+
+## One app as its own strip
+
+Music and a Discord call each want their own fader, mute and monitor mode — and Discord usually
+wants keeping out of the guest send. An `app-audio` source captures one app's playback and
+nothing else, on Linux (macOS comes with Phase 3):
+
+```toml
+[[source]]
+id = "music"
+name = "Music"
+kind = "app-audio"
+app = "spotify"
+```
+
+`app` matches the app's PipeWire name or its binary, ignoring case. `GET /audio/devices` (or
+`audio.devices` over the WebSocket) lists every app with a playback stream right now:
+
+```json
+{"kind": "app", "name": "Spotify", "default": false, "app": "spotify", "streams": 1, "playing": true}
+```
+
+Use its `app` as is. A few that aren't obvious: Discord's voice stream calls itself
+`WEBRTC VoiceEngine`, so it's listed under its binary, `discord`; Chrome is `chrome`.
+
+How it behaves:
+
+- **The app still plays where it did.** The strip listens in beside the app's normal output —
+  nothing's rerouted or muted, so your headphones still hear it.
+- **Every stream the app opens is in the strip, mixed** — a browser with music in one tab and a
+  video in another.
+- **Nothing else gets in.** The strip only ever takes the app's own streams, never the default
+  input or what the system's playing.
+- **It follows the app.** Quit and reopen it and the strip picks the new stream up within a
+  second. No config change, no restart.
+- **Not playing is silent, not broken.** With the app closed or paused the strip keeps running
+  at silence, and its `input` reads `idle`; playing, it's `ok`; `down` means the strip itself
+  failed. Each change goes out as `audio.strip`.
+
+The strip shows up in PipeWire tools (`pw-top`, `qpwgraph`) as `castwright-app.<source id>`, with
+a link from each of the app's streams.
 
 ## Buses
 
@@ -316,7 +357,9 @@ can see. Needs engine 0.1.99 or later.
 
 ## When a mic is lost
 
-Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. `lost` is a wireless
+Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. An `app-audio` strip uses
+the same field with `idle` in place of `lost`: `ok`, `idle` or `down` (see
+[One app as its own strip](#one-app-as-its-own-strip)). `lost` is a wireless
 receiver that's plugged in with its transmitter gone — on the DJI, usually a dead TX battery. `down` is any other way the
 input's missing, unplugged included. It holds through the retries below, so it doesn't flicker
 while the engine keeps trying.

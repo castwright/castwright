@@ -277,7 +277,7 @@ pub trait Audio: Send + Sync {
     fn strips(&self) -> Vec<StripInfo>;
     /// Change a strip; `None` leaves a setting as it is. `Err` when there's no such strip.
     fn set(&self, source: &str, change: StripChange) -> Result<StripInfo, String>;
-    /// What a `pipewire-audio` source can capture, for the desks' pickers.
+    /// What a `pipewire-audio` or `app-audio` source can capture, for the desks' pickers.
     fn devices(&self) -> Vec<AudioDevice> {
         Vec::new()
     }
@@ -425,13 +425,14 @@ pub struct MonitorModeChange {
     pub mode: castwright_core::audio::MonitorMode,
 }
 
-/// Something a `pipewire-audio` source can capture.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// Something a `pipewire-audio` source can capture, or an app an `app-audio` source can.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct AudioDevice {
-    /// `system` (whatever the default output plays), `input` or `output` (what one output
-    /// plays).
+    /// `system` (whatever the default output plays), `input`, `output` (what one output
+    /// plays) or `app` (one app's playback, #481).
     pub kind: &'static str,
-    /// The value for the source's `node`.
+    /// The value for a `pipewire-audio` source's `node`. Left out for apps.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub node: String,
     pub name: String,
     /// The system's default input or output right now.
@@ -439,6 +440,15 @@ pub struct AudioDevice {
     /// For System audio: the output it's following now, by name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub following: Option<String>,
+    /// For an app: the value for an `app-audio` source's `app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// For an app: its playback streams right now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streams: Option<usize>,
+    /// For an app: whether any of its streams is playing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playing: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -474,8 +484,9 @@ pub struct StripInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery: Option<StripBattery>,
     /// Whether its input is there (#611): `ok`, `lost` (a wireless receiver whose transmitter
-    /// is gone) or `down` (unplugged, or failing some other way). Left out for strips whose
-    /// source isn't an input, and until the engine knows.
+    /// is gone) or `down` (unplugged, or failing some other way). An `app-audio` strip (#481)
+    /// is `ok` while its app plays and `idle` (running, silent) while it doesn't. Left out
+    /// for strips whose source isn't an input, and until the engine knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<&'static str>,
 }
@@ -2119,6 +2130,10 @@ fn native_router(state: AppState) -> Router {
             get(|| async { Json(audio_filter_kinds()) }),
         )
         .route(
+            "/audio/devices",
+            get(|State(s): State<AppState>| async move { s.get_audio_devices().map(Json) }),
+        )
+        .route(
             "/audio/{source}/ducking",
             post(
                 |State(s): State<AppState>,
@@ -3077,6 +3092,14 @@ name = "Overhead"
         .await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(json["filters"][0]["type"], "noise-gate");
+        // The pickers' list over HTTP too (#481); the fake mixer has none.
+        let (code, json) = call(
+            app(),
+            Request::get("/audio/devices").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(json, serde_json::json!({"devices": []}));
         let (_, json) = call(
             app(),
             post(
