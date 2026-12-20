@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clips</title>
+<link rel="stylesheet" href="assets/overlay.css">
+<link rel="stylesheet" href="assets/clips.css">
+<script src="assets/overlay.js" defer></script>
+<script src="assets/clips.js" defer></script>
+</head>
+<body class="cw-overlay cw-clips-page">
+<main class="cw-clips">
+  <h1 class="cw-clips-title">Clips</h1>
+  <div class="cw-clips-bar">
+    <label>Stream <select class="cw-clips-stream"></select></label>
+    <button type="button" class="cw-clips-cut-all">Cut this stream again</button>
+  </div>
+  <p class="cw-clips-status" role="status"></p>
+  <p class="cw-clips-empty" hidden>No clips yet: they're cut from the recording when a stream with markers ends.</p>
+  <ol class="cw-clips-list"></ol>
+</main>
+<template class="cw-clip-template">
+  <li class="cw-clip">
+    <header class="cw-clip-head">
+      <h2 class="cw-clip-name"></h2>
+      <span class="cw-clip-decision"></span>
+    </header>
+    <p class="cw-clip-meta"></p>
+    <p class="cw-clip-error" hidden></p>
+    <div class="cw-clip-videos">
+      <figure class="cw-clip-flat" hidden>
+        <video controls preload="metadata"></video>
+        <figcaption>As recorded</figcaption>
+      </figure>
+      <figure class="cw-clip-vertical" hidden>
+        <video controls preload="metadata"></video>
+        <figcaption>Vertical</figcaption>
+      </figure>
+    </div>
+    <div class="cw-clip-actions">
+      <button type="button" class="cw-clip-keep">Keep</button>
+      <button type="button" class="cw-clip-drop">Drop</button>
+      <span class="cw-clip-trim">
+        <label>In <input type="number" class="cw-clip-in" min="0" step="0.1"> s</label>
+        <button type="button" class="cw-clip-in-here" title="In point at the playhead">⇤ here</button>
+        <label>Out <input type="number" class="cw-clip-out" min="0" step="0.1"> s</label>
+        <button type="button" class="cw-clip-out-here" title="Out point at the playhead">here ⇥</button>
+        <button type="button" class="cw-clip-play-trim">Play trim</button>
+        <button type="button" class="cw-clip-save-trim">Trim</button>
+      </span>
+      <button type="button" class="cw-clip-recut">Cut again</button>
+    </div>
+  </li>
+</template>
+</body>
+</html>

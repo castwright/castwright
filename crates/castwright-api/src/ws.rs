@@ -48,6 +48,9 @@
 //! poll on Twitch and YouTube at once; see [`crate::polls`]).
 //! `markers.get` {stream?} and `markers.add` {note?, source?} (stream markers for clips and
 //! VOD chapters; see [`crate::markers`]).
+//! `clips.list` {stream?}, `clips.cut` {stream?, marker?} and `clips.decide` {stream, marker,
+//! action, in_ms?, out_ms?} (clips around the markers, cut after the stream; see
+//! [`crate::clips`]).
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
 //! [`crate::credits`]).
@@ -330,6 +333,9 @@ impl AppState {
             "polls.end" => self.polls_end(params(p)?).await,
             "markers.get" => self.markers_get(params(p)?),
             "markers.add" => self.markers_add(params(p)?, role).await,
+            "clips.list" => self.clips_list(params(p)?),
+            "clips.cut" => self.clips_cut(params(p)?),
+            "clips.decide" => self.clips_decide(params(p)?),
             "import.obs.collections" => self.import_obs_collections().await,
             "import.obs.preview" => self.import_obs_preview(params(p)?).await,
             "import.obs.apply" => self.import_obs_apply(params(p)?).await,

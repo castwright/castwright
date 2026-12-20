@@ -183,6 +183,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             goals: None,
             markers: None,
             markers_config: Default::default(),
+            clips_config: Default::default(),
             catalog: Catalog {
                 plugin_sources: Vec::new(),
                 scenes: vec![
