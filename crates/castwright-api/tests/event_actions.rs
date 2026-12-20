@@ -59,6 +59,34 @@ impl Live for FakeLive {
     }
 }
 
+/// The config document, as the engine edits it (no running sources to bring in line).
+struct Editing(Mutex<castwright_core::edit::Document>);
+impl castwright_api::Editor for Editing {
+    fn state(&self) -> castwright_api::EditState {
+        let d = self.0.lock().unwrap();
+        castwright_api::EditState {
+            seq: d.seq(),
+            can_undo: d.can_undo(),
+            can_redo: d.can_redo(),
+        }
+    }
+    fn config(&self) -> castwright_core::Config {
+        self.0.lock().unwrap().config().clone()
+    }
+    fn apply(
+        &self,
+        op: castwright_core::edit::Op,
+    ) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().apply(op).map_err(|e| e.to_string())
+    }
+    fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().undo().map_err(|e| e.to_string())
+    }
+    fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().redo().map_err(|e| e.to_string())
+    }
+}
+
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(name: &str) -> Self {
@@ -85,7 +113,7 @@ fn copy_plugin(from: &Path, to: &Path) {
 }
 
 struct Engine {
-    _tmp: TempDir,
+    tmp: TempDir,
     addr: std::net::SocketAddr,
     _registry: SharedPlugins,
 }
@@ -113,6 +141,12 @@ async fn engine(name: &str) -> Engine {
     assert!(alerts.problems().is_empty(), "{:?}", alerts.problems());
     std::fs::create_dir_all(tmp.0.join("events")).unwrap();
     let store = Store::open(tmp.0.join("events")).unwrap();
+    // The config file the rules live in: the bench fixture with them added.
+    let file = tmp.0.join("castwright.toml");
+    let bench = include_str!("../../castwright-core/tests/fixtures/bench.toml");
+    std::fs::write(&file, format!("{bench}\n{RULES}")).unwrap();
+    let doc = castwright_core::edit::Document::open(&file).unwrap();
+    assert_eq!(doc.config().alerts.actions, alerts.actions);
 
     let (api, problems) = Api::new(
         Arc::new(|| json!({"units": {}})),
@@ -122,6 +156,7 @@ async fn engine(name: &str) -> Engine {
             plugins: Some(registry.clone()),
             stream_events: Some(Arc::new(Mutex::new(store))),
             alerts,
+            editor: Some(Arc::new(Editing(Mutex::new(doc)))),
             ..Controls::default()
         },
     )
@@ -132,7 +167,7 @@ async fn engine(name: &str) -> Engine {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Engine {
-        _tmp: tmp,
+        tmp,
         addr,
         _registry: registry,
     }
@@ -465,4 +500,109 @@ async fn the_test_endpoint_fires_rules_alone() {
     )
     .await;
     assert_eq!(r["error"]["code"], 404, "{r}");
+}
+
+#[tokio::test]
+async fn the_rule_editor_saves_rules_and_they_fire() {
+    let e = engine("set").await;
+    let mut p = plugin(e.addr).await;
+    let mut desk = open(e.addr, TOKEN).await;
+
+    // A bad rule: 400, every problem named, nothing changed.
+    let (code, r) = call(
+        e.addr,
+        "PUT",
+        "/stream-events/actions",
+        TOKEN,
+        Some(json!({ "rules": [
+            { "kind": "subb", "plugin": "echo", "action": "echo" },
+            { "kind": "follow", "min": 3, "plugin": "echo", "action": "echo",
+              "params": { "text": "{nope}", "x": null } },
+        ] })),
+    )
+    .await;
+    assert_eq!(code, 400, "{r}");
+    let err = r["error"].as_str().unwrap();
+    assert!(err.contains("alerts.actions[0].kind `subb`"), "{err}");
+    assert!(
+        err.contains("alerts.actions[1].min: a follow has no amount"),
+        "{err}"
+    );
+    assert!(err.contains("`{nope}`"), "{err}");
+    assert!(err.contains("can't hold null"), "{err}");
+    let (_, r) = call(e.addr, "GET", "/stream-events/actions", TOKEN, None).await;
+    assert_eq!(r["rules"].as_array().unwrap().len(), 4);
+
+    // One good rule replaces them all: saved to the file, and live for the next event.
+    let r = rpc(
+        &mut desk,
+        1,
+        "stream-events.actions.set",
+        json!({ "rules": [
+            { "id": "follow-echo", "kind": "follow", "plugin": "echo", "action": "echo",
+              "params": { "text": "welcome {user}" } },
+        ] }),
+    )
+    .await;
+    let res = &r["result"];
+    assert_eq!(res["rules"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(res["rules"][0]["id"], "follow-echo");
+    assert_eq!(res["rules"][0]["ready"], true);
+    assert_eq!(res["change"]["op"]["op"], "set-event-actions");
+    assert_eq!(res["state"]["can_undo"], true);
+    let saved = std::fs::read_to_string(e.tmp.0.join("castwright.toml")).unwrap();
+    assert!(saved.contains("follow-echo"), "{saved}");
+    assert!(!saved.contains("raid-echo"), "{saved}");
+
+    let r = rpc(
+        &mut desk,
+        2,
+        "stream-events.test",
+        json!({ "kind": "follow", "user": "Flux Pen" }),
+    )
+    .await;
+    assert!(r["result"].is_object(), "{r}");
+    let c = next(&mut p, |v| v["event"] == "plugin.action").await;
+    assert_eq!(c["data"]["params"]["text"], "welcome Flux Pen");
+    assert_eq!(c["data"]["trigger"]["rule"], "follow-echo");
+    answer(&mut p, 5, &c).await;
+
+    // Undo, from the shared history, brings the old rules back.
+    let r = rpc(&mut desk, 3, "edit.undo", json!({})).await;
+    assert!(r["result"].is_object(), "{r}");
+    let r = rpc(&mut desk, 4, "stream-events.actions", json!({})).await;
+    assert_eq!(r["result"]["rules"][0]["id"], "raid-echo", "{r}");
+
+    // `scenes:edit` can't reach them through edit.apply, and can't call set at all.
+    let (code, t) = call(
+        e.addr,
+        "POST",
+        "/tokens",
+        TOKEN,
+        Some(json!({ "id": "editor", "scopes": ["scenes:edit"] })),
+    )
+    .await;
+    assert_eq!(code, 200, "{t}");
+    let t = t["token"].as_str().unwrap();
+    let (code, r) = call(
+        e.addr,
+        "POST",
+        "/edit",
+        t,
+        Some(json!({ "op": "batch", "ops": [{ "op": "set-event-actions", "rules": [] }] })),
+    )
+    .await;
+    assert_eq!(code, 403, "{r}");
+    let (code, _) = call(
+        e.addr,
+        "PUT",
+        "/stream-events/actions",
+        t,
+        Some(json!({ "rules": [] })),
+    )
+    .await;
+    assert_eq!(code, 403);
+    let (_, r) = call(e.addr, "GET", "/stream-events/actions", TOKEN, None).await;
+    assert_eq!(r["rules"].as_array().unwrap().len(), 4);
+    drop(p.close(None).await);
 }

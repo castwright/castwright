@@ -993,6 +993,10 @@ impl AppState {
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        // Any change, an undo of a rule edit included, may have moved the event rules.
+        if let Ok(e) = self.editor() {
+            *self.alerts.rules.write().unwrap() = e.config().alerts.actions;
+        }
         self.emit("scene.edited", done.clone());
         // Any change of profile, undo and redo included, is announced as a switch.
         if let Ok(after) = self.get_profiles()
@@ -1005,6 +1009,18 @@ impl AppState {
             }
         }
         Ok(done)
+    }
+
+    /// `edit.apply` / `POST /edit`: what a `scenes:edit` token may send. The event rules fire
+    /// plugin actions, so they change only through `stream-events.actions.set` (`admin`).
+    async fn edit_scenes(&self, op: castwright_core::edit::Op) -> Reply {
+        if op.admin_only() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "the event rules change through stream-events.actions.set, which needs admin",
+            ));
+        }
+        self.edit(Edit::Apply(Box::new(op))).await
     }
 
     /// The rig profiles in the config and which is active.
@@ -2232,7 +2248,7 @@ fn native_router(state: AppState) -> Router {
             "/edit",
             get(|State(s): State<AppState>| async move { s.get_edit().map(Json) }).post(
                 |State(s): State<AppState>, Json(op): Json<castwright_core::edit::Op>| async move {
-                    s.edit(Edit::Apply(Box::new(op))).await.map(Json)
+                    s.edit_scenes(op).await.map(Json)
                 },
             ),
         )
