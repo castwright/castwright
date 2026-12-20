@@ -1098,6 +1098,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Arc::new(std::sync::Mutex::new(goals))
     });
+    // Viewer points (#684) keep their ledger beside the stream events that pay them. The
+    // store opens whether `[points]` is on or not, so balances can be exported or imported
+    // before it's turned on; off, nothing earns and no command answers.
+    let points = stream_events_dir().filter(|_| events_on).and_then(|dir| {
+        let (cfg, problems) = castwright_core::points::PointsConfig::from_config(&config.extra);
+        for p in problems {
+            warn!("points: {p}");
+        }
+        // `[goals.rates]` turn other currencies' Super Chats into dollars; goals warn about it.
+        let (rates, _) = castwright_core::goals::Rates::from_config(&config.extra);
+        let path = castwright_core::points::ledger_path(&dir);
+        match castwright_core::points::Points::open(&path, cfg, rates) {
+            Ok(p) => {
+                let r = p.replay();
+                info!(ledger = %path.display(), on = p.enabled(), entries = r.entries, wallets = r.wallets, skipped_lines = r.skipped_lines, "points");
+                Some(Arc::new(std::sync::Mutex::new(p)))
+            }
+            Err(e) => {
+                warn!("points are off: {e}");
+                None
+            }
+        }
+    });
+    let points_on = points.as_ref().is_some_and(|p| p.lock().unwrap().enabled());
     let events_platforms = platforms.clone();
     let counts_platforms = platforms.clone();
     let poll_platforms = platforms.clone();
@@ -1168,6 +1192,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
             obs_dirs: None,
             plugins: Some(plugins.clone()),
+            points,
         },
     )
     .with_tokens_file(tokens_path())
@@ -1181,6 +1206,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("plugins: {p}");
     }
     let _ = events_api.set(api.clone());
+    // Watch points: a minute's pay is due once a minute while live; checking every few
+    // seconds keeps it close to the minute.
+    if points_on {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                every.tick().await;
+                api.points_tick();
+            }
+        });
+    }
     // Polls (#443): opened and closed on Twitch and YouTube from here; their counts come
     // back through EventSub, the YouTube live chat reader and the relayed chat.
     {

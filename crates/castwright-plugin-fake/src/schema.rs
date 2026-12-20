@@ -33,6 +33,7 @@ pub const FILES: &[(&str, &str)] = embed!(
     "plugin-state.schema.json",
     "plugins-admin.schema.json",
     "plugins-invoke.schema.json",
+    "points.schema.json",
     "publish-result.schema.json",
     "scope.schema.json",
     "stream-event.schema.json",

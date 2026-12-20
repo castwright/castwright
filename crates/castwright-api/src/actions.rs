@@ -116,10 +116,10 @@ pub(crate) fn offered(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InvokeParams {
-    plugin: String,
-    action: String,
+    pub(crate) plugin: String,
+    pub(crate) action: String,
     #[serde(default)]
-    params: Option<serde_json::Value>,
+    pub(crate) params: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
