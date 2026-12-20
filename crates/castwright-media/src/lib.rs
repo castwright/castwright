@@ -30,6 +30,8 @@ pub mod output;
 #[cfg(feature = "gst")]
 pub mod pipeline;
 pub mod pixy_hid;
+#[cfg(feature = "gst")]
+pub mod program_tap;
 pub mod rtsp;
 #[cfg(feature = "gst")]
 pub mod scene_still;
@@ -209,7 +211,9 @@ pub fn audio_channel(source_id: &str) -> String {
     format!("cw-audio-{source_id}")
 }
 
-/// The channel the finished mix goes out on, for the encoders.
+/// What the finished mix's channels are named from. Each reader gets its own,
+/// `cw-program-audio-<n>`, from a `program_tap::ProgramTap`: two readers on one channel would
+/// split the audio between them (#619).
 pub const PROGRAM_AUDIO_CHANNEL: &str = "cw-program-audio";
 
 /// The channel a mix bus (#479) goes out on, for its output device.
