@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Viewer points through the API (#684): chat and stream events in, replies out, the calls and
+//! their scopes. Local fakes only: nothing here reaches a platform.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use castwright_core::goals::Rates;
+use castwright_core::plugins::{Providers, Registry};
+use castwright_core::points::{Points, PointsConfig, Wallet};
+use castwright_core::stream_events::{self as ev, StreamEvent};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::auth::Role;
+use crate::scopes::Scopes;
+use crate::{Api, Controls, Live};
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "cw-api-points-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        Self(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Always on air.
+struct OnAir;
+
+impl Live for OnAir {
+    fn live_since(&self) -> Option<SystemTime> {
+        Some(SystemTime::UNIX_EPOCH)
+    }
+    fn set_live(&self, _: bool, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct Rig {
+    api: Api,
+    _dir: TempDir,
+}
+
+fn rig(config: PointsConfig) -> Rig {
+    let dir = TempDir::new();
+    let points = Points::open(
+        castwright_core::points::ledger_path(&dir.0),
+        config,
+        Rates::default(),
+    )
+    .unwrap();
+    let mut store = ev::Store::open(dir.0.join("events")).unwrap();
+    store.open_session(1_000).unwrap();
+    let api = Api::new(
+        Arc::new(|| json!({})),
+        Controls {
+            plugins: Some(Arc::new(Mutex::new(Registry::new(
+                None,
+                Default::default(),
+                Providers::default(),
+            )))),
+            live: Some(Arc::new(OnAir)),
+            stream_events: Some(Arc::new(Mutex::new(store))),
+            points: Some(Arc::new(Mutex::new(points))),
+            ..Default::default()
+        },
+    );
+    Rig { api, _dir: dir }
+}
+
+fn on() -> PointsConfig {
+    PointsConfig {
+        enabled: true,
+        ..PointsConfig::default()
+    }
+}
+
+fn role(id: &str, scopes: &[&str]) -> Role {
+    Role::token(
+        crate::tokens::Found {
+            id: id.into(),
+            hash: "h".into(),
+            scopes: Scopes::of(scopes.iter().copied()),
+        },
+        false,
+    )
+}
+
+async fn rpc(api: &Api, role: &Role, method: &str, params: Value) -> Value {
+    api.state
+        .handle(
+            &json!({"id": 1, "method": method, "params": params}).to_string(),
+            true,
+            role,
+        )
+        .await
+}
+
+async fn say(api: &Api, platform: &str, user: &str, text: &str, roles: &[&str]) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let line = json!({
+        "id": format!("m{}", N.fetch_add(1, Ordering::Relaxed)), "at": "2026-12-20T20:00:00Z",
+        "platform": platform, "channel": "c",
+        "user": {"id": format!("id-{user}"), "display": user, "login": user.to_lowercase(),
+                 "roles": roles},
+        "parts": [{"type": "text", "text": text}], "kind": "chat"
+    });
+    let dx = role("duplexchat", &["chat:publish"]);
+    let r = rpc(
+        api,
+        &dx,
+        "chat.publish",
+        json!({"event": "chat.message", "data": line}),
+    )
+    .await;
+    assert_eq!(r["result"]["accepted"], true, "{r}");
+}
+
+fn said(api: &Api) -> Vec<(String, String)> {
+    api.state
+        .points_said
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.platform.as_str().to_owned(), r.text.clone()))
+        .collect()
+}
+
+fn seed(api: &Api, platform: &str, user: &str, n: u64) {
+    let x = serde_json::from_value(json!({"balances": [
+        {"platform": platform, "user_id": format!("id-{user}"), "name": user,
+         "login": user.to_lowercase(), "balance": n}
+    ]}))
+    .unwrap();
+    api.state
+        .points
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .import(x, "test", 0)
+        .unwrap();
+}
+
+fn follow(pid: &str, user: &str) -> StreamEvent {
+    StreamEvent {
+        id: 0,
+        platform_id: Some(pid.into()),
+        at: "2026-12-20T20:00:00Z".into(),
+        platform: ev::Platform::Twitch,
+        kind: ev::Kind::Follow,
+        user: ev::User {
+            id: Some(format!("id-{user}")),
+            login: Some(user.to_lowercase()),
+            display: user.into(),
+            anonymous: false,
+        },
+        amount: None,
+        usd_cents: None,
+        message: None,
+        gifter_total: None,
+        gifted: false,
+        gift_platform_id: None,
+        gift_of: None,
+        reward: None,
+        test: false,
+        ack: false,
+        hidden: false,
+        message_removed: false,
+        refund: false,
+    }
+}
+
+#[tokio::test]
+async fn chat_commands_answer_on_the_platform_they_came_from() {
+    let r = rig(on());
+    seed(&r.api, "twitch", "Alice", 1500);
+    say(&r.api, "twitch", "Alice", "!points", &[]).await;
+    say(&r.api, "youtube", "Yuki", "!points", &[]).await;
+    say(&r.api, "twitch", "Bob", "just chatting", &[]).await;
+    assert_eq!(
+        said(&r.api),
+        [
+            ("twitch".into(), "@Alice has 1,500 points.".into()),
+            ("youtube".into(), "@Yuki has 0 points.".into()),
+        ]
+    );
+    // Alice is on her cooldown now; Carol isn't.
+    seed(&r.api, "twitch", "Carol", 800);
+    say(&r.api, "twitch", "Alice", "!give bob 500", &[]).await;
+    say(&r.api, "twitch", "Carol", "!give bob 500", &[]).await;
+    assert_eq!(said(&r.api)[2].1, "@Carol gave 500 points to @Bob.");
+    assert_eq!(said(&r.api).len(), 3);
+    let bob = rpc(
+        &r.api,
+        &Role::admin(),
+        "points.get",
+        json!({"platform": "twitch", "user_id": "id-Bob"}),
+    )
+    .await;
+    assert_eq!(bob["result"]["balance"], 500, "{bob}");
+    assert_eq!(bob["result"]["name"], "Bob");
+}
+
+#[tokio::test]
+async fn off_means_chat_goes_by_untouched() {
+    let r = rig(PointsConfig::default());
+    say(&r.api, "twitch", "Alice", "!points", &[]).await;
+    assert!(said(&r.api).is_empty());
+}
+
+#[tokio::test]
+async fn stream_events_pay_their_bonus_once() {
+    let r = rig(on());
+    let got = r.api.record_stream_event(follow("f-1", "Fen")).unwrap();
+    assert!(got.get("event").is_some(), "{got}");
+    // EventSub redelivers it: the store says duplicate, and nothing more is paid.
+    let again = r.api.record_stream_event(follow("f-1", "Fen")).unwrap();
+    assert_eq!(again["duplicate"], true);
+    // The store forgot it (a new session), but the ledger didn't.
+    {
+        let mut store = r.api.state.stream_events.as_ref().unwrap().lock().unwrap();
+        store.close_session(2_000).unwrap();
+        store.open_session(3_000).unwrap();
+    }
+    r.api.record_stream_event(follow("f-1", "Fen")).unwrap();
+    let fen = rpc(
+        &r.api,
+        &Role::admin(),
+        "points.get",
+        json!({"platform": "twitch", "user_id": "id-Fen"}),
+    )
+    .await;
+    assert_eq!(fen["result"]["balance"], 50, "{fen}");
+    // A test event never pays.
+    let t = rpc(
+        &r.api,
+        &Role::admin(),
+        "stream-events.test",
+        json!({"kind": "raid", "platform": "twitch"}),
+    )
+    .await;
+    assert!(t["result"].is_object(), "{t}");
+    let ledger = rpc(&r.api, &Role::admin(), "points.ledger", json!({})).await;
+    assert_eq!(ledger["result"]["entries"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_tick_pays_chatters_while_live() {
+    let r = rig(on());
+    say(&r.api, "twitch", "Alice", "hello", &[]).await;
+    let points = r.api.state.points.as_ref().unwrap().clone();
+    // The API's tick uses the clock; drive the store's own minute by hand.
+    let now = super::now_ms();
+    points.lock().unwrap().tick(now, true).unwrap();
+    assert_eq!(points.lock().unwrap().tick(now + 60_000, true).unwrap(), 1);
+    r.api.points_tick();
+    assert_eq!(
+        points.lock().unwrap().balance(&Wallet::new(
+            castwright_core::chat::Platform::Twitch,
+            "id-Alice"
+        )),
+        10
+    );
+}
+
+#[tokio::test]
+async fn plugins_spend_with_their_scope_and_never_overdraw() {
+    let r = rig(on());
+    seed(&r.api, "youtube", "Yuki", 100);
+    let shop = role("spritewright", &["points:read", "points:spend"]);
+    let reader = role("viewer-panel", &["points:read"]);
+    let spend = |amount: u64, r#ref: &str| {
+        json!({"platform": "youtube", "user_id": "id-Yuki", "amount": amount,
+               "note": "party hat", "ref": r#ref})
+    };
+    let got = rpc(&r.api, &shop, "points.spend", spend(60, "o-1")).await;
+    assert_eq!(got["result"]["balance"], 40, "{got}");
+    assert_eq!(got["result"]["entry"]["by"], "token:spritewright");
+    assert_eq!(got["result"]["entry"]["reason"], "spend");
+    // A retry after a timeout: the same ref, charged once.
+    let again = rpc(&r.api, &shop, "points.spend", spend(60, "o-1")).await;
+    assert_eq!(again["result"]["duplicate"], true, "{again}");
+    assert_eq!(again["result"]["balance"], 40);
+    let short = rpc(&r.api, &shop, "points.spend", spend(60, "o-2")).await;
+    assert_eq!(short["error"]["code"], 409, "{short}");
+    assert_eq!(short["error"]["data"]["balance"], 40);
+    let bad = rpc(&r.api, &shop, "points.spend", spend(0, "o-3")).await;
+    assert_eq!(bad["error"]["code"], 400, "{bad}");
+
+    let no = rpc(&r.api, &reader, "points.spend", spend(1, "o-4")).await;
+    assert_eq!(no["error"]["code"], 403, "{no}");
+    let yes = rpc(
+        &r.api,
+        &reader,
+        "points.get",
+        json!({"platform": "youtube", "user_id": "id-Yuki"}),
+    )
+    .await;
+    assert_eq!(yes["result"]["balance"], 40, "{yes}");
+    for m in [
+        "points.ledger",
+        "points.rollback",
+        "points.export",
+        "points.import",
+    ] {
+        let r = rpc(&r.api, &shop, m, json!({})).await;
+        assert_eq!(r["error"]["code"], 403, "{m}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn the_overlay_token_reads_the_leaderboard_and_nothing_else() {
+    let r = rig(on());
+    seed(&r.api, "twitch", "Alice", 30);
+    seed(&r.api, "youtube", "Yuki", 50);
+    let overlay = Role::overlay(false);
+    let board = rpc(&r.api, &overlay, "points.leaderboard", json!({"limit": 1})).await;
+    assert_eq!(board["result"]["leaderboard"][0]["name"], "Yuki", "{board}");
+    assert_eq!(board["result"]["leaderboard"].as_array().unwrap().len(), 1);
+    let tw = rpc(
+        &r.api,
+        &overlay,
+        "points.leaderboard",
+        json!({"platform": "twitch"}),
+    )
+    .await;
+    assert_eq!(tw["result"]["leaderboard"][0]["name"], "Alice", "{tw}");
+    for m in ["points.get", "points.balances", "points.spend"] {
+        let got = rpc(&r.api, &overlay, m, json!({})).await;
+        assert_eq!(got["error"]["code"], 403, "{m}: {got}");
+    }
+}
+
+#[tokio::test]
+async fn rollback_ledger_and_export_import_over_http() {
+    let r = rig(on());
+    seed(&r.api, "twitch", "Alice", 100);
+    say(
+        &r.api,
+        "twitch",
+        "Mod",
+        "!addpoints alice 25",
+        &["moderator"],
+    )
+    .await;
+    let app = r.api.router();
+    let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+    let post = |uri: &str, body: Value| {
+        Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let json_of = |res: axum::response::Response| async move {
+        let status = res.status();
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+
+    let (status, ledger) = json_of(
+        app.clone()
+            .oneshot(get("/points/ledger?platform=twitch&user_id=id-Alice"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ledger}");
+    let entries = ledger["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["reason"], "add");
+    assert_eq!(entries[1]["by"], "chat:twitch:id-Mod");
+    let add = entries[1]["id"].as_u64().unwrap();
+
+    let (status, back) = json_of(
+        app.clone()
+            .oneshot(post("/points/rollback", json!({"id": add})))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert_eq!(back["entries"][0]["delta"], -25);
+    assert_eq!(back["entries"][0]["by"], "api");
+    let (status, _) = json_of(
+        app.clone()
+            .oneshot(post("/points/rollback", json!({"id": add})))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, alice) = json_of(
+        app.clone()
+            .oneshot(get("/points/balances/twitch/id-Alice"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((status, &alice["balance"]), (StatusCode::OK, &json!(100)));
+
+    let (_, export) = json_of(app.clone().oneshot(get("/points/export")).await.unwrap()).await;
+    assert_eq!(export["version"], 1);
+    assert_eq!(export["ledger"].as_array().unwrap().len(), 3);
+
+    let other = rig(on());
+    let app2 = other.api.router();
+    let (status, imported) = json_of(
+        app2.clone()
+            .oneshot(post("/points/import", export.clone()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["mode"], "replace");
+    let (_, export2) = json_of(app2.clone().oneshot(get("/points/export")).await.unwrap()).await;
+    assert_eq!(export2, export);
+    let (_, board) = json_of(
+        app2.clone()
+            .oneshot(get("/points/leaderboard?limit=5"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(board["leaderboard"][0]["balance"], 100, "{board}");
+}
+
+#[tokio::test]
+async fn an_engine_without_points_says_so() {
+    let api = Api::new(Arc::new(|| json!({})), Controls::default());
+    let r = rpc(
+        &api,
+        &Role::admin(),
+        "points.get",
+        json!({"platform": "twitch", "user_id": "x"}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 404, "{r}");
+    api.points_tick();
+}

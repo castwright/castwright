@@ -21,6 +21,7 @@ pub mod overlay_token;
 pub mod overlays;
 pub mod plugin_links;
 pub mod plugins;
+pub mod points;
 pub mod polls;
 mod preview;
 mod providers;
@@ -664,6 +665,11 @@ pub(crate) struct AppState {
     poll_platforms: polls::SharedPollPlatforms,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
+    /// Viewer points ([`points`], #684).
+    points: Option<points::SharedPoints>,
+    /// Chat replies points sent, for tests to read.
+    #[cfg(test)]
+    points_said: Arc<std::sync::Mutex<Vec<castwright_core::points::Reply>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -814,6 +820,8 @@ pub struct Controls {
     pub obs_dirs: Option<Vec<std::path::PathBuf>>,
     /// The plugins the engine found, for `plugins.list` ([`plugins`]). None: an empty list.
     pub plugins: Option<SharedPlugins>,
+    /// Viewer points ([`points`], #684): balances, the ledger and the chat commands.
+    pub points: Option<points::SharedPoints>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1743,6 +1751,9 @@ impl Api {
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
                 treats: None,
+                points: controls.points,
+                #[cfg(test)]
+                points_said: Arc::default(),
             },
         }
     }
@@ -1987,6 +1998,12 @@ impl Api {
     /// `goals` event goes out.
     pub fn platform_goals(&self, u: castwright_core::goals::PlatformGoalUpdate) {
         self.state.platform_goals_update(u);
+    }
+
+    /// Pays a minute of viewer points when one is due ([`points`], #684). The engine calls it
+    /// every few seconds; it pays only while live, and only once a minute.
+    pub fn points_tick(&self) {
+        self.state.points_tick();
     }
 
     /// Applies a moderator's removal from one of the engine's own platform clients: that
@@ -2329,6 +2346,7 @@ fn native_router(state: AppState) -> Router {
         .merge(overlay_token::routes())
         .merge(goals::routes())
         .merge(polls::routes())
+        .merge(points::routes())
         .merge(credits::routes())
         .merge(recap::routes())
         .merge(treats::routes())

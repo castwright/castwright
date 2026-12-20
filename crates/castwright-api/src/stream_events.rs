@@ -463,6 +463,8 @@ impl AppState {
                     self.goals_test(&e);
                 } else {
                     self.totals_changed();
+                    // Its viewer points bonus, once (#684).
+                    self.points_event(&e);
                 }
                 if alert {
                     self.alert_event(&e);
