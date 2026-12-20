@@ -54,6 +54,8 @@ pub const SCOPES: &[&str] = &[
     "events:read",
     "actions:provide",
     "actions:invoke",
+    "points:read",
+    "points:spend",
     "sources:provide",
     "docks:provide",
     "scenes:switch",

@@ -25,6 +25,7 @@ pub mod model;
 pub mod paths;
 pub mod plugin_url;
 pub mod plugins;
+pub mod points;
 pub mod polls;
 pub mod preflight;
 pub mod presets;
