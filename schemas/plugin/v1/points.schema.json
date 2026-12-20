@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/points.schema.json",
+  "title": "Viewer points: points.get, points.spend and points.leaderboard",
+  "description": "A wallet is one viewer on one platform: the platform and its own user id (a Twitch user id, a YouTube channel id). The root is points.get's params; the rest are under $defs.",
+  "$ref": "#/$defs/wallet",
+  "$defs": {
+    "platform": { "enum": ["twitch", "youtube"] },
+    "wallet": {
+      "type": "object",
+      "required": ["platform", "user_id"],
+      "additionalProperties": false,
+      "properties": {
+        "platform": { "$ref": "#/$defs/platform" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 100 }
+      }
+    },
+    "row": {
+      "description": "One wallet and its balance: points.get's result, and a leaderboard row.",
+      "type": "object",
+      "required": ["platform", "user_id", "balance"],
+      "properties": {
+        "platform": { "$ref": "#/$defs/platform" },
+        "user_id": { "type": "string" },
+        "name": { "description": "The last display name seen.", "type": "string" },
+        "login": { "type": "string" },
+        "balance": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "spend": {
+      "description": "points.spend's params. Refused with 409 (data: {balance}) when the balance is short; nothing changes then.",
+      "type": "object",
+      "required": ["platform", "user_id", "amount"],
+      "additionalProperties": false,
+      "properties": {
+        "platform": { "$ref": "#/$defs/platform" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "amount": { "type": "integer", "minimum": 1, "maximum": 1000000000000 },
+        "note": { "description": "Kept in the ledger entry.", "type": "string", "maxLength": 200 },
+        "ref": {
+          "description": "The plugin's own id for this spend. A second spend with the same ref answers the first one again (duplicate: true) and charges nothing.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      }
+    },
+    "entry": {
+      "description": "One ledger entry.",
+      "type": "object",
+      "required": ["id", "at_ms", "wallet", "delta", "balance", "reason", "by"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "at_ms": { "type": "integer", "minimum": 0 },
+        "wallet": { "$ref": "#/$defs/wallet" },
+        "delta": { "type": "integer" },
+        "balance": { "type": "integer", "minimum": 0 },
+        "reason": {
+          "description": "An open list.",
+          "type": "string",
+          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "rollback", "import"]
+        },
+        "by": { "description": "engine, api, plugin:<id>, token:<id> or chat:<platform>:<user id>.", "type": "string" },
+        "key": { "type": "string" },
+        "note": { "type": "string" },
+        "group": { "type": "integer" },
+        "undoes": { "type": "integer" }
+      }
+    },
+    "spend-result": {
+      "type": "object",
+      "required": ["balance", "entry"],
+      "properties": {
+        "balance": { "type": "integer", "minimum": 0 },
+        "entry": { "$ref": "#/$defs/entry" },
+        "duplicate": { "type": "boolean" }
+      }
+    },
+    "leaderboard": {
+      "description": "points.leaderboard's params.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "platform": { "$ref": "#/$defs/platform" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 10 }
+      }
+    },
+    "leaderboard-result": {
+      "type": "object",
+      "required": ["leaderboard"],
+      "properties": {
+        "leaderboard": {
+          "description": "Wallets with points, most first.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/row" }
+        }
+      }
+    }
+  }
+}

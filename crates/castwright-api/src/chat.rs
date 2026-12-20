@@ -69,6 +69,8 @@ impl AppState {
                         self.poll_chat(m);
                         // `!clip` from a mod or VIP (#687).
                         self.marker_chat(m);
+                        // Viewer points: activity and commands (#684).
+                        self.points_chat(m);
                     }
                     self.emit(e.name(), e.data());
                 }

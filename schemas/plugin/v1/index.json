@@ -29,6 +29,18 @@
       "params": "stream-event.schema.json#/$defs/removal",
       "result": "publish-result.schema.json"
     },
+    "points.get": {
+      "params": "points.schema.json",
+      "result": "points.schema.json#/$defs/row"
+    },
+    "points.spend": {
+      "params": "points.schema.json#/$defs/spend",
+      "result": "points.schema.json#/$defs/spend-result"
+    },
+    "points.leaderboard": {
+      "params": "points.schema.json#/$defs/leaderboard",
+      "result": "points.schema.json#/$defs/leaderboard-result"
+    },
     "plugins.invoke": {
       "params": "plugins-invoke.schema.json",
       "result": "plugins-invoke.schema.json#/$defs/result"
