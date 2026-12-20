@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.97](https://github.com/castwright/castwright/compare/v0.1.96...v0.1.97) (2026-12-20)
+
+
+### Features
+
+* **credits:** roll every active Patreon patron by tier ([cd05d62](https://github.com/castwright/castwright/commit/cd05d62fd74e4cc7549dbcc08c12c8154af89824))
+* **credits:** roll every active Patreon patron by tier ([64c15bd](https://github.com/castwright/castwright/commit/64c15bd082b69dad9935187d1a86e52e69c0f84a))
+
 ## [0.1.96](https://github.com/castwright/castwright/compare/v0.1.95...v0.1.96) (2026-12-19)
 
 
