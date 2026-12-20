@@ -766,6 +766,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = DATA.set(data.clone());
     let supervisor = Arc::new(Mutex::new(Supervisor::new(Backoff::default())));
+    // Mic batteries and lost inputs on the strips (#611).
+    #[cfg(media)]
+    let mics = Arc::new(castwright_engine::mic_watch::MicWatch::default());
     #[allow(unused_mut)] // only the Linux build has a program compositor and mixer yet
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
     #[allow(unused_mut)] // set with the program compositor, on Linux
@@ -803,6 +806,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     doc: doc.clone(),
                     current: current.clone(),
                 }),
+                mics.clone(),
             );
             sup.add("mixer", unit, now);
             sync_bus_outputs(&mut sup, &Config::new(), &config, now);
@@ -903,6 +907,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(media)]
     let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
     #[cfg(media)]
+    let battery_config = current.clone();
+    #[cfg(media)]
     let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
         doc,
         current,
@@ -953,6 +959,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let patreon = patreon.clone();
         let twitch_counts = twitch_counts.clone();
         let accounts = accounts.clone();
+        #[cfg(media)]
+        let (mics, events_api) = (mics.clone(), events_api.clone());
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -975,6 +983,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 #[cfg(not(media))]
                 drop(transitions);
+                // A mic lost or back (#611), once the API is there to say so.
+                #[cfg(media)]
+                if let Some(api) = events_api.get() {
+                    let config = fallback_config.read().unwrap().clone();
+                    let found = castwright_engine::mic_watch::mic_sources(&config);
+                    castwright_engine::mic_watch::announce(api, mics.see_units(&found, &units));
+                }
                 // Sources that aren't live: the compositor shows their fallbacks.
                 #[cfg(media)]
                 if let Some(control) = &fallback_control {
@@ -1215,6 +1230,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 every.tick().await;
                 api.points_tick();
+            }
+        });
+    }
+    // Mic batteries (#611): read every 30 s, onto the strips, with an alert to swap one.
+    #[cfg(media)]
+    {
+        let (api, mics) = (api.clone(), mics.clone());
+        tokio::spawn(async move {
+            let provider = castwright_engine::mic_watch::system_provider();
+            let mut every = tokio::time::interval(castwright_engine::mic_watch::EVERY);
+            loop {
+                every.tick().await;
+                let config = battery_config.read().unwrap().clone();
+                let found = castwright_engine::mic_watch::mic_sources(&config);
+                let notices = mics.read_batteries(provider.as_ref(), &found).await;
+                castwright_engine::mic_watch::announce(&api, notices);
             }
         });
     }
@@ -2599,6 +2630,7 @@ fn mixer_unit(
     supervisor: Arc<Mutex<Supervisor>>,
     monitor_device: MonitorDevice,
     persist: Option<Persist>,
+    mics: Arc<castwright_engine::mic_watch::MicWatch>,
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
@@ -2614,6 +2646,8 @@ fn mixer_unit(
         Arc<Mutex<Supervisor>>,
         MonitorDevice,
         Option<Persist>,
+        /// Batteries and lost inputs on the strips (#611).
+        Arc<castwright_engine::mic_watch::MicWatch>,
     );
     impl Mixer {
         /// Keep runtime changes: in the show file, and in the engine's copies of it.
@@ -2631,7 +2665,16 @@ fn mixer_unit(
     }
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
-            self.0.status().into_iter().map(info).collect()
+            self.0
+                .status()
+                .into_iter()
+                .map(info)
+                .map(|mut s| {
+                    s.battery = self.5.battery(&s.source);
+                    s.input = self.5.input(&s.source);
+                    s
+                })
+                .collect()
         }
         fn duck(
             &self,
@@ -2859,6 +2902,8 @@ fn mixer_unit(
         castwright_api::StripInfo {
             buffered_ms,
             trimmed_ms,
+            battery: None,
+            input: None,
             source: s.strip.source,
             volume: s.strip.volume,
             mute: s.strip.mute,
@@ -2901,6 +2946,7 @@ fn mixer_unit(
             supervisor,
             monitor_device,
             persist,
+            mics,
         )),
         control,
     )

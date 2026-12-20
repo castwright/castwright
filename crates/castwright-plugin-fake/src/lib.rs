@@ -18,7 +18,9 @@
 //!    `stream-events.remove`, `data.set`) is checked for scope, schema and slot.
 //! 6. **forward-compat**: an event it can't know and a `plugin.providers` with an extra
 //!    field don't upset it (spec §13).
-//! 7. **actions**: each action it offers is called once and must answer within 5 s.
+//! 7. **actions**: each action it offers is called once and must answer within 5 s. The first
+//!    one is called again the way an event rule calls it (#683), with a `trigger` field a
+//!    plugin may not know about, and has to answer that too.
 //! 8. **expect**: the publications the caller asked for (`--expect`) happened.
 //! 9. **shutdown**: `plugin.shutdown`, and a managed plugin exits within `grace_ms`.
 //!
@@ -381,7 +383,13 @@ impl Fake {
 
         // actions
         for (n, action) in hello.actions.iter().enumerate() {
-            self.call_action(n, action).await;
+            self.call_action(n, action, None).await;
+        }
+        if let Some(first) = hello.actions.first() {
+            let trigger = json!({ "rule": "fake-rule", "kind": "sub", "platform": "twitch",
+                                  "event_id": 1, "test": true });
+            self.call_action(hello.actions.len(), first, Some(trigger))
+                .await;
         }
         for a in &s.manifest.actions {
             if !hello.actions.contains(&a.id) {
@@ -471,7 +479,8 @@ impl Fake {
         }
     }
 
-    async fn call_action(&self, n: usize, action: &str) {
+    /// Calls `action` once. `trigger`: called as an event rule would call it (#683).
+    async fn call_action(&self, n: usize, action: &str, trigger: Option<Value>) {
         let s = &self.shared;
         let step = "actions";
         let schema = format!("action:{action}");
@@ -501,17 +510,22 @@ impl Fake {
         let (tx, rx) = oneshot::channel();
         s.pending.lock().unwrap().insert(call_id.clone(), tx);
         let timeout_ms = ACTION_TIMEOUT.as_millis() as u64;
-        s.send_event(
-            "plugin.action",
-            json!({ "call_id": call_id, "action": action, "params": params, "timeout_ms": timeout_ms }),
-        );
+        let mut data = json!({ "call_id": call_id, "action": action, "params": params, "timeout_ms": timeout_ms });
+        let how = match trigger {
+            Some(t) => {
+                data["trigger"] = t;
+                " (fired by an event rule)"
+            }
+            None => "",
+        };
+        s.send_event("plugin.action", data);
         match tokio::time::timeout(ACTION_TIMEOUT, rx).await {
             Ok(Ok(answer)) => {
                 if let Some(e) = answer.get("error") {
                     s.pass(
                         step,
                         format!(
-                            "`{action}` answered an error {} ({})",
+                            "`{action}`{how} answered an error {} ({})",
                             e["code"],
                             e["message"].as_str().unwrap_or_default()
                         ),
@@ -519,7 +533,10 @@ impl Fake {
                 } else {
                     s.pass(
                         step,
-                        format!("`{action}` answered {:.200}", answer["result"].to_string()),
+                        format!(
+                            "`{action}`{how} answered {:.200}",
+                            answer["result"].to_string()
+                        ),
                     );
                 }
             }
@@ -527,7 +544,7 @@ impl Fake {
                 s.pending.lock().unwrap().remove(&call_id);
                 s.fail(
                     step,
-                    format!("`{action}` got no plugin.action.result within {timeout_ms} ms"),
+                    format!("`{action}`{how} got no plugin.action.result within {timeout_ms} ms"),
                 );
             }
         }

@@ -295,6 +295,34 @@ mic_silence_s = 30   # how long before it warns; the default is 15, 0 turns it o
   `<sink>.monitor` node is exact zero whenever nothing plays. Needs engine 0.1.95 or later;
   an older engine warns about it too.
 
+## Mic batteries
+
+A strip whose device reports a battery shows it in `GET /audio` and `audio.get`:
+
+```json
+"battery": {"percent": 42, "charging": false, "source": "upower", "level": "ok"}
+```
+
+`level` is `warning` under 30% and `critical` under 15%. Dropping under 15% sends one
+`audio.alert` (`"alert": "battery-low"`) to swap or charge it. It won't fire again until the
+battery's back to 20% or charging, so a level that wobbles around 15% doesn't nag. The field's
+left out when nothing reports a battery.
+
+Batteries come from UPower and BlueZ over the system D-Bus, read every 30 seconds, so for now
+that's Bluetooth mics on Linux (`bluez_input.…` nodes). `charging` is `null` when only BlueZ
+knows the device. The DJI receiver isn't covered: it doesn't report a battery anywhere the OS
+can see.
+
+## When a mic is lost
+
+Every `pipewire-audio` strip has `input`: `ok`, `lost` or `down`. `lost` is the DJI receiver
+plugged in with its transmitter gone — usually a dead TX battery. `down` is any other way the
+input's missing, unplugged included. It holds through the retries below, so it doesn't flicker
+while the engine keeps trying.
+
+Going `lost` sends `audio.alert` with `"alert": "input-lost"`, and coming back sends
+`"input-back"`. Each change to `battery` or `input` also goes out as `audio.strip`.
+
 ## When a mic won't open
 
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless

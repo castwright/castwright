@@ -26,6 +26,12 @@ use crate::auth::Role;
 use crate::plugin_links::OfferedAction;
 use crate::{ApiError, AppState, Reply};
 
+/// A call on its way: its id, and where its answer will arrive.
+pub(crate) type Call = (
+    String,
+    tokio::sync::oneshot::Receiver<crate::plugin_links::CallAnswer>,
+);
+
 /// How long `plugins.invoke` waits for the plugin.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -158,14 +164,29 @@ impl AppState {
             action,
             params,
         } = p;
+        let params = params.unwrap_or_else(|| serde_json::json!({}));
+        let call = self.action_send(&plugin, &action, params, None)?;
+        self.action_wait(&plugin, &action, call).await
+    }
+
+    /// Checks a call and sends it down the plugin's socket: what `plugins.invoke` and the
+    /// event rules (#683) share. 404: no such plugin, or it doesn't offer `action` right now.
+    /// 503: it isn't running. 400: `params` don't fit the action's schema.
+    pub(crate) fn action_send(
+        &self,
+        plugin: &str,
+        action: &str,
+        params: serde_json::Value,
+        trigger: Option<serde_json::Value>,
+    ) -> Result<Call, ApiError> {
         let known = self
             .plugins
             .as_ref()
-            .is_some_and(|r| r.lock().unwrap().get(&plugin).is_some());
+            .is_some_and(|r| r.lock().unwrap().get(plugin).is_some());
         if !known {
             return Err(ApiError::not_found(format!("no plugin `{plugin}`")));
         }
-        let Some(c) = self.links.connected(&plugin) else {
+        let Some(c) = self.links.connected(plugin) else {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("`{plugin}` isn't running"),
@@ -176,7 +197,6 @@ impl AppState {
                 "`{plugin}` doesn't offer `{action}` right now"
             )));
         };
-        let params = params.unwrap_or_else(|| serde_json::json!({}));
         if let Some(schema) = &a.params {
             check(schema, Some(&params)).map_err(|e| {
                 ApiError::new(
@@ -185,12 +205,20 @@ impl AppState {
                 )
             })?;
         }
-        let Some((call_id, rx)) = self.links.call(&plugin, &action, params, TIMEOUT) else {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("`{plugin}` isn't running"),
-            ));
-        };
+        self.links
+            .call(plugin, action, params, TIMEOUT, trigger)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("`{plugin}` isn't running"),
+                )
+            })
+    }
+
+    /// Waits up to [`TIMEOUT`] for a sent call's answer. 504: none in time, or the plugin hung
+    /// up mid-call; a late answer is dropped.
+    pub(crate) async fn action_wait(&self, plugin: &str, action: &str, call: Call) -> Reply {
+        let (call_id, rx) = call;
         match tokio::time::timeout(TIMEOUT, rx).await {
             Ok(Ok(Ok(result))) => Ok(serde_json::json!({ "result": result })),
             Ok(Ok(Err(e))) => Err(e),

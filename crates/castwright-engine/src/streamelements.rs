@@ -250,6 +250,7 @@ pub fn to_event(name: &str, p: &Value, fallback_currency: &str, now: &str) -> Se
         gifted: false,
         gift_platform_id: None,
         gift_of: None,
+        reward: None,
         test,
         ack: false,
         hidden: false,

@@ -72,7 +72,7 @@ pub(crate) struct Throttle {
     pending: bool,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -163,7 +163,7 @@ pub(crate) struct TestParams {
 }
 
 /// A sensible amount for a test event of `kind`.
-fn test_amount(kind: Kind) -> Option<Amount> {
+pub(crate) fn test_amount(kind: Kind) -> Option<Amount> {
     use Kind::*;
     Some(match kind {
         Cheer => Amount::Bits { bits: 100 },
@@ -316,6 +316,7 @@ impl AppState {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: true,
             ack: false,
             hidden: false,
@@ -467,6 +468,7 @@ impl AppState {
                 }
                 if alert {
                     self.alert_event(&e);
+                    self.event_actions(&e);
                 }
                 Ok(json!({ "event": event_json(&e, &Role::admin()) }))
             }
