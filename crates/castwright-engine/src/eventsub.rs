@@ -37,7 +37,8 @@ use std::time::{Duration, Instant};
 use castwright_core::goals::{MAX_LABEL, MAX_PLATFORM_GOAL_ID, PlatformGoal, PlatformGoalUpdate};
 use castwright_core::polls::{PollUpdate, Side};
 use castwright_core::stream_events::{
-    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, StreamEvent, User,
+    Amount, Kind, MAX_MESSAGE, MAX_NAME, MAX_PLATFORM_ID, Platform, Removal, Reward, StreamEvent,
+    User,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -251,6 +252,7 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
         gifted: false,
         gift_platform_id: None,
         gift_of: None,
+        reward: None,
         test: false,
         ack: false,
         hidden: false,
@@ -323,6 +325,13 @@ pub fn to_event(sub_type: &str, message_id: &str, at: &str, e: &Value) -> Option
             ev.kind = Kind::Redemption;
             ev.user = user(e, "user", false);
             ev.message = message(&e["user_input"]);
+            // Which reward, so an event rule can pick one (#683).
+            let field = |k: &str| e["reward"][k].as_str().map(|s| clip(s, 100));
+            let reward = Reward {
+                id: field("id"),
+                title: field("title"),
+            };
+            ev.reward = (reward != Reward::default()).then_some(reward);
         }
         "channel.hype_train.begin" | "channel.hype_train.end" => {
             ev.kind = Kind::HypeTrain;
@@ -1211,11 +1220,18 @@ mod tests {
         let e = map(
             "channel.channel_points_custom_reward_redemption.add",
             json!({"user_id": "6", "user_login": "a", "user_name": "A",
-                   "user_input": "Test Input From CLI", "reward": {"title": "Hydrate"}}),
+                   "user_input": "Test Input From CLI",
+                   "reward": {"id": "92af127c-7326-4483-a52b-b0da0be61c01", "title": "Hydrate"}}),
         )
         .unwrap();
         assert_eq!(e.kind, Kind::Redemption);
         assert_eq!(e.message.as_deref(), Some("Test Input From CLI"));
+        let reward = e.reward.unwrap();
+        assert_eq!(
+            reward.id.as_deref(),
+            Some("92af127c-7326-4483-a52b-b0da0be61c01")
+        );
+        assert_eq!(reward.title.as_deref(), Some("Hydrate"));
 
         // v2, from the docs.
         let e = map(

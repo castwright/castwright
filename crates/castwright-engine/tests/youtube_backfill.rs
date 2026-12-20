@@ -194,6 +194,7 @@ async fn backfilled_super_chats_count_once_and_test_events_never() {
             gifted: false,
             gift_platform_id: None,
             gift_of: None,
+            reward: None,
             test: true,
             ack: false,
             hidden: false,
