@@ -40,6 +40,18 @@
 //! modes = { music = "monitor-and-output", alerts = "monitor-and-output" }
 //! ```
 //!
+//! The guest send (#484) is a built-in bus for co-streams: a mix-minus for a guest on Discord.
+//! It carries only the strips its `sends` name — the mic and the music, say — never the guest's
+//! own strip, so they don't hear themselves back on a delay. It has its own level and mute.
+//! On Linux the engine plays it into a PipeWire virtual mic, "Castwright guest", made while the
+//! bus is set up and removed when it goes; elsewhere it mixes and meters but plays nowhere.
+//!
+//! ```toml
+//! [audio.guest]
+//! volume = 1.0
+//! sends = { mic = "post", music = "post" }
+//! ```
+//!
 //! Mic processing (#482) is an ordered filter chain on a strip, off unless set: the noise
 //! gate closes the mic between sentences, noise suppression (RNNoise) takes out fans. It sits
 //! before the strip's volume, so meters, sends and ducking triggers all hear it processed.
@@ -77,6 +89,18 @@ pub const PROGRAM_BUS: &str = "program";
 /// The built-in bus for headphones (#480), set up in `[audio.monitor]`. No `[[bus]]` may take
 /// its id either.
 pub const MONITOR_BUS: &str = "monitor";
+
+/// The built-in guest send (#484), set up in `[audio.guest]`. No `[[bus]]` may take its id.
+pub const GUEST_BUS: &str = "guest";
+
+/// The PipeWire node a guest's call app (Discord) picks as its mic: the guest send's output.
+pub const GUEST_SOURCE_NODE: &str = "castwright-guest";
+
+/// The PipeWire sink the engine plays the guest send into; its loopback is the mic above.
+pub const GUEST_SINK_NODE: &str = "castwright-guest-send";
+
+/// What people see for [`GUEST_SOURCE_NODE`] in Discord's input list.
+pub const GUEST_SOURCE_NAME: &str = "Castwright guest";
 
 /// The words a `pipewire-audio` source's failure carries when a wireless receiver is plugged
 /// in but its transmitter is gone (castwright#611): the engine shows that strip's input as
@@ -142,6 +166,9 @@ pub struct AudioConfig {
     /// Program's master section: gain, loudness and the limiter.
     #[serde(default, skip_serializing_if = "ProgramAudio::is_default")]
     pub program: ProgramAudio,
+    /// The guest send (#484). None: there's no guest bus and no virtual mic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -176,6 +203,30 @@ impl Default for Monitor {
 impl Monitor {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// The guest send: a mix-minus for a co-stream guest (#484). Which strips are in it, how loud,
+/// and mute. A strip it doesn't name is left out — the guest's own strip above all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Guest {
+    /// Master level, linear, 0 – 4.
+    #[serde(default = "unit")]
+    pub volume: f64,
+    #[serde(default)]
+    pub mute: bool,
+    /// Which strips feed it, by source id, and where on the strip they're taken.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sends: BTreeMap<Id, SendPoint>,
+}
+
+impl Default for Guest {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            mute: false,
+            sends: BTreeMap::new(),
+        }
     }
 }
 
@@ -291,6 +342,7 @@ impl AudioConfig {
             && self.filters_off.is_empty()
             && self.monitor.is_default()
             && self.program.is_default()
+            && self.guest.is_none()
             && self.extra.is_empty()
     }
 }
@@ -559,6 +611,16 @@ pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
     {
         out.push("audio.monitor has an empty device; leave `device` out to play nowhere".into());
     }
+    if let Some(g) = &audio.guest {
+        for strip in g.sends.keys() {
+            if !sources.contains(&strip) {
+                out.push(format!("audio.guest.sends: there's no source `{strip}`"));
+            }
+        }
+        if !(0.0..=4.0).contains(&g.volume) {
+            out.push("audio.guest.volume is 0 to 4".into());
+        }
+    }
     for (strip, chain) in audio.filters.iter().chain(&audio.filters_off) {
         if !sources.contains(&strip) {
             out.push(format!(
@@ -610,7 +672,7 @@ pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
 pub fn problems(buses: &[Bus]) -> Vec<String> {
     let mut out = Vec::new();
     for b in buses {
-        if b.id.as_str() == PROGRAM_BUS || b.id.as_str() == MONITOR_BUS {
+        if [PROGRAM_BUS, MONITOR_BUS, GUEST_BUS].contains(&b.id.as_str()) {
             out.push(format!(
                 "bus `{}` is built in; give the `[[bus]]` another id",
                 b.id
@@ -769,5 +831,29 @@ sends = { music = "post", alerts = "pre" }
         let p = problems(&[b]);
         assert_eq!(p.len(), 2, "{p:?}");
         assert!(problems(&[Bus::new("phones", "Headphones")]).is_empty());
+    }
+
+    #[test]
+    fn the_guest_send_reads_with_defaults_and_names_its_problems() {
+        let a: AudioConfig = toml::from_str(
+            "[guest]\nsends = { mic = \"post\", music = \"pre\", ghost = \"post\" }\n",
+        )
+        .unwrap();
+        let g = a.guest.as_ref().unwrap();
+        assert_eq!((g.volume, g.mute), (1.0, false));
+        assert_eq!(g.sends[&Id::new("music")], SendPoint::Pre);
+        assert!(!a.is_empty());
+        let (mic, music, discord) = (Id::new("mic"), Id::new("music"), Id::new("discord"));
+        let p = audio_problems(&a, &[&mic, &music, &discord]);
+        assert_eq!(p, ["audio.guest.sends: there's no source `ghost`"]);
+        let back: AudioConfig = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+
+        // An empty table is still a guest send, with nothing in it yet.
+        let empty: AudioConfig = toml::from_str("[guest]\n").unwrap();
+        assert_eq!(empty.guest, Some(Guest::default()));
+        let loud: AudioConfig = toml::from_str("[guest]\nvolume = 5\n").unwrap();
+        assert_eq!(audio_problems(&loud, &[]), ["audio.guest.volume is 0 to 4"]);
+        assert_eq!(problems(&[Bus::new(GUEST_BUS, "Guest")]).len(), 1);
     }
 }

@@ -259,7 +259,7 @@ read them. They stay in the keyring.
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
 | `markers:write` | `markers.add` |
 | `stream-info:write` | `stream-info.set` |
-| `audio:write` | `audio.set`, `audio.program.set` |
+| `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
 | `audio:duck` | `audio.duck` |
 | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
@@ -290,7 +290,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `record:control` | `POST /record` |
 | `markers:write` | `POST /markers` |
 | `stream-info:write` | `POST /stream-info` |
-| `audio:write` | `POST /audio/{source}`, `POST /program/audio` |
+| `audio:write` | `POST /audio/{source}`, `POST /program/audio`, `POST /guest` |
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `audio:monitor` | `POST /monitor`, `POST /audio/{source}/monitor` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |

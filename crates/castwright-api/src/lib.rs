@@ -317,6 +317,36 @@ pub trait Audio: Send + Sync {
         let _ = change;
         Err("no program master section".into())
     }
+    /// The guest send (#484): its virtual mic, level and mute. `None` without `[audio.guest]`.
+    fn guest(&self) -> Option<GuestInfo> {
+        None
+    }
+    /// Change the guest send's master level or mute.
+    fn set_guest(&self, change: GuestChange) -> Result<GuestInfo, String> {
+        let _ = change;
+        Err("no guest send; add `[audio.guest]` to the show file".into())
+    }
+}
+
+/// The guest send: a mix-minus for a co-stream guest (#484). Which strips are in it is each
+/// strip's `sends.guest`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GuestInfo {
+    /// The PipeWire mic it plays into (`castwright-guest`); `null` where there's none (off
+    /// Linux).
+    pub device: Option<String>,
+    pub volume: f64,
+    pub mute: bool,
+    /// Peak of its mix, dBFS; `null` when silent.
+    pub peak_db: Option<f64>,
+}
+
+/// `audio.guest.set` / `POST /guest`: `None` leaves a setting as it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestChange {
+    pub volume: Option<f64>,
+    pub mute: Option<bool>,
 }
 
 /// Program's master section (#609): master gain → loudness control → true-peak limiter,
@@ -1210,6 +1240,7 @@ impl AppState {
             "strips": a.strips(),
             "buses": a.buses(),
             "monitor": a.monitor(),
+            "guest": a.guest(),
             "program": a.program(),
         }))
     }
@@ -1238,6 +1269,17 @@ impl AppState {
         let m = a.set_monitor(change).map_err(ApiError::not_found)?;
         let data = serde_json::to_value(m).unwrap_or_default();
         self.emit("audio.monitor", data.clone());
+        Ok(data)
+    }
+
+    fn set_guest(&self, change: GuestChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let g = a.set_guest(change).map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(g).unwrap_or_default();
+        self.emit("audio.guest", data.clone());
         Ok(data)
     }
 
@@ -2116,6 +2158,14 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/guest",
+            post(
+                |State(s): State<AppState>, Json(change): Json<GuestChange>| async move {
+                    s.set_guest(change).map(Json)
+                },
+            ),
+        )
+        .route(
             "/audio/{source}/monitor",
             post(
                 |State(s): State<AppState>,
@@ -2979,6 +3029,35 @@ name = "Overhead"
         );
         assert!(rx.try_recv().is_err(), "no strip, no event");
         assert_eq!(scopes::event("audio.alert"), Some(scopes::STATE_READ));
+    }
+
+    #[tokio::test]
+    async fn without_a_guest_send_its_settings_say_how_to_add_one() {
+        let app = || {
+            router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    audio: Some(Arc::new(FakeAudio::default())),
+                    ..Default::default()
+                },
+            )
+        };
+        let (code, json) = call(app(), Request::get("/audio").body(Body::empty()).unwrap()).await;
+        assert_eq!(
+            (code, json["guest"].clone()),
+            (StatusCode::OK, serde_json::Value::Null)
+        );
+        let (code, json) = call(app(), post("/guest", serde_json::json!({"mute": true}))).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert!(
+            json["error"].as_str().unwrap().contains("[audio.guest]"),
+            "{json}"
+        );
+        let (code, _) = call(app(), post("/guest", serde_json::json!({"loud": true}))).await;
+        assert!(
+            code.is_client_error() && code != StatusCode::NOT_FOUND,
+            "{code}"
+        );
     }
 
     #[tokio::test]

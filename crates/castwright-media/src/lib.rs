@@ -20,6 +20,7 @@ pub mod dynamics;
 pub mod elements;
 #[cfg(feature = "gst")]
 pub mod frames;
+pub mod guest;
 pub mod host;
 pub mod inter_audio;
 #[cfg(feature = "gst")]

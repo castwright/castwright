@@ -144,6 +144,10 @@ pub fn from_dump(dump: &Value) -> Vec<AudioDevice> {
         let Some(node) = p["node.name"].as_str() else {
             continue;
         };
+        // The guest send's own mic and sink (#484): captured, it would feed itself.
+        if node.starts_with(castwright_core::audio::GUEST_SOURCE_NODE) {
+            continue;
+        }
         let name = display_name(p, node);
         match p["media.class"].as_str() {
             Some(c) if c.starts_with("Audio/Source") => inputs.push(AudioDevice {
@@ -333,6 +337,8 @@ mod tests {
                 "media.class": "Stream/Output/Audio", "node.name": "spotify",
                 "application.name": "Spotify", "application.process.binary": "spotify"}}},
             node("Video/Source", "cam", "Camera"),
+            node("Audio/Source", "castwright-guest", "Castwright guest"),
+            node("Audio/Sink", "castwright-guest-send", "Castwright guest (send)"),
             {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink"}}},
             {"type": "PipeWire:Interface:Port", "info": {}}
         ])
