@@ -41,6 +41,13 @@ pub const DEFAULT_AFTER_S: u32 = 15;
 /// The most either side may be, in seconds.
 pub const MAX_SIDE_S: u32 = 300;
 
+/// Seconds between a stream's end and its clips being cut, unless `[clips] auto_delay_s`
+/// says otherwise.
+pub const DEFAULT_AUTO_DELAY_S: u32 = 120;
+
+/// The longest `auto_delay_s`, in seconds.
+pub const MAX_AUTO_DELAY_S: u32 = 3600;
+
 /// The vertical clip's size: 9:16 at 1080 wide, what Shorts, Reels and TikTok take.
 pub const VERTICAL: (u32, u32) = (1080, 1920);
 
@@ -65,6 +72,11 @@ pub struct ClipsConfig {
     /// Whether clips are cut by themselves when a stream ends. Default on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<bool>,
+    /// Seconds to wait after a stream ends before cutting by itself (default
+    /// [`DEFAULT_AUTO_DELAY_S`]): a restart or a dropped stream that comes back inside it
+    /// skips the cut, and the next stream end cuts what's still missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_delay_s: Option<u32>,
     /// Where clips go: one folder per stream inside. Default: `clips` in the first recording
     /// output's folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +126,10 @@ impl ClipsConfig {
         self.auto.unwrap_or(true)
     }
 
+    pub fn auto_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.auto_delay_s.unwrap_or(DEFAULT_AUTO_DELAY_S)))
+    }
+
     /// The layout for `scene`: its own, else the one without a scene.
     pub fn layout_for(&self, scene: Option<&str>) -> Option<&VerticalLayout> {
         scene
@@ -133,6 +149,11 @@ impl ClipsConfig {
             if v.is_some_and(|v| v > MAX_SIDE_S) {
                 out.push(format!("[clips] {key} is at most {MAX_SIDE_S} seconds"));
             }
+        }
+        if self.auto_delay_s.is_some_and(|d| d > MAX_AUTO_DELAY_S) {
+            out.push(format!(
+                "[clips] auto_delay_s is at most {MAX_AUTO_DELAY_S} seconds"
+            ));
         }
         if self.before_ms() + self.after_ms() < MIN_CLIP_MS {
             out.push("[clips] before_s and after_s can't both be 0".into());
@@ -461,7 +482,9 @@ pub struct Vertical {
 /// Reads and renders video. Blocks.
 pub trait Renderer {
     fn probe(&self, path: &Path) -> Result<Probe, String>;
-    fn render(&self, job: &RenderJob) -> Result<(), String>;
+    /// Renders `job`, checking `stop` as it goes: once it says true, the render gives up
+    /// promptly with an error (the stream went live, say).
+    fn render(&self, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String>;
 }
 
 // ---------- clips and decisions ----------
@@ -754,25 +777,63 @@ pub struct CutInputs<'a> {
     pub canvas: (u32, u32),
     pub recording_dirs: &'a [PathBuf],
     pub store: &'a ClipStore,
-    /// Only this marker; `None` for all of them.
-    pub only: Option<u64>,
+    pub which: Which,
     pub now_ms: u64,
 }
 
+/// Which of a stream's markers to cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    /// Every one, again if already cut.
+    All,
+    /// Just this marker.
+    One(u64),
+    /// The ones without a clip in the index yet: what a stopped or skipped cut left.
+    Missing,
+}
+
+/// What [`cut_stream`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutOutcome {
+    /// The stream's index as it now stands.
+    pub clips: Vec<Clip>,
+    /// Clips cut (or cut again) this time.
+    pub cut: usize,
+    /// `stop` said so before every wanted clip was done. The clip it was on is left as it
+    /// was (its half-rendered files removed); the ones before it are saved.
+    pub stopped: bool,
+}
+
 /// Cuts a clip (and a vertical one, when the scene has a layout) around each of the stream's
-/// markers, saves the index after each, and returns it. A clip already in the index is cut
-/// again and keeps its decision. `progress` hears each clip as it's done.
+/// markers that `which` picks, saves the index after each, and returns it. A clip already in
+/// the index is cut again and keeps its decision. `progress` hears each clip as it's done.
+/// `stop` is checked before each clip and during each render: once it's true the cut ends
+/// with `stopped`, and the index holds only whole clips.
 pub fn cut_stream(
     i: &CutInputs<'_>,
     r: &dyn Renderer,
+    stop: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(&Clip),
-) -> Result<Vec<Clip>, ClipError> {
+) -> Result<CutOutcome, ClipError> {
     let mut clips = i.store.list(i.stream);
     let wanted: Vec<&Marker> = i
         .markers
         .iter()
-        .filter(|m| i.only.is_none_or(|id| m.id == id))
+        .filter(|m| match i.which {
+            Which::All => true,
+            Which::One(id) => m.id == id,
+            Which::Missing => !clips.iter().any(|c| c.marker == m.id),
+        })
         .collect();
+    let mut outcome = CutOutcome {
+        clips: Vec::new(),
+        cut: 0,
+        stopped: false,
+    };
+    if wanted.is_empty() {
+        outcome.clips = clips;
+        return Ok(outcome);
+    }
     let (before, after) = (i.config.before_ms(), i.config.after_ms());
     let span = Window {
         from_ms: wanted
@@ -786,16 +847,19 @@ pub fn cut_stream(
             .max()
             .unwrap_or(0),
     };
-    let segments = if wanted.is_empty() {
-        Vec::new()
-    } else {
-        recordings(i.recording_dirs, span, r)
-    };
+    let segments = recordings(i.recording_dirs, span, r);
     let dir = i.store.stream_dir(i.stream);
     std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     for m in wanted {
+        if stop() {
+            outcome.stopped = true;
+            break;
+        }
         let previous = clips.iter().position(|c| c.marker == m.id);
-        let clip = cut_one(i, m, &segments, &dir, r);
+        let Some(clip) = cut_one(i, m, &segments, &dir, r, stop) else {
+            outcome.stopped = true;
+            break;
+        };
         let clip = Clip {
             decision: previous.and_then(|p| clips[p].decision.clone()),
             ..clip
@@ -806,18 +870,22 @@ pub fn cut_stream(
         }
         clips.sort_by_key(|c| c.marker);
         i.store.save(i.stream, &clips)?;
+        outcome.cut += 1;
         progress(&clip);
     }
-    Ok(clips)
+    outcome.clips = clips;
+    Ok(outcome)
 }
 
+/// One marker's clip. `None` when `stop` cut it short: nothing of it is left on disk.
 fn cut_one(
     i: &CutInputs<'_>,
     m: &Marker,
     segments: &[Segment],
     dir: &Path,
     r: &dyn Renderer,
-) -> Clip {
+    stop: &dyn Fn() -> bool,
+) -> Option<Clip> {
     let scene = scene_at(i.marks, m.at_ms);
     let mut clip = Clip {
         marker: m.id,
@@ -839,7 +907,7 @@ fn cut_one(
     let window = Window::around(m.at_ms, i.config.before_ms(), i.config.after_ms());
     let Some(cut) = locate(segments, window, m.at_ms) else {
         clip.error = Some("no recording holds this moment".into());
-        return clip;
+        return Some(clip);
     };
     clip.covers = Some(cut.covers);
     clip.clamped = cut.clamped;
@@ -850,54 +918,66 @@ fn cut_one(
         source: cut.source.clone(),
         in_ms: cut.in_ms,
         out_ms: cut.out_ms,
-        out: dir.join(out),
+        out: dir.join(part_name(out)),
         vertical,
     };
-    match render_to(r, &job(&name, None)) {
+    // Both render into `.part` files and only take their names once both are done, so a
+    // stop between them leaves the clip as it was.
+    let flat = job(&name, None);
+    if let Err(e) = render_part(r, &flat, stop) {
+        if stop() {
+            return None;
+        }
+        clip.error = Some(format!("the clip didn't render: {e}"));
+        return Some(clip);
+    }
+    let mut vertical_part = None;
+    if let Some(layout) = i.config.layout_for(scene.as_deref()) {
+        match r.probe(&cut.source) {
+            Err(e) => clip.error = Some(format!("the vertical clip didn't render: {e}")),
+            Ok(p) => {
+                let v = job(
+                    &vname,
+                    Some(Vertical {
+                        size: VERTICAL,
+                        placements: place(&layout.regions, i.canvas, (p.width, p.height), VERTICAL),
+                    }),
+                );
+                match render_part(r, &v, stop) {
+                    Ok(()) => vertical_part = Some(v.out),
+                    Err(_) if stop() => {
+                        let _ = std::fs::remove_file(&flat.out);
+                        return None;
+                    }
+                    Err(e) => clip.error = Some(format!("the vertical clip didn't render: {e}")),
+                }
+            }
+        }
+    }
+    let settle = |part: &Path, name: &str| std::fs::rename(part, dir.join(name));
+    match settle(&flat.out, &name) {
         Ok(()) => clip.file = Some(name),
-        Err(e) => {
-            clip.error = Some(format!("the clip didn't render: {e}"));
-            return clip;
+        Err(e) => clip.error = Some(format!("the clip didn't save: {e}")),
+    }
+    if let Some(part) = vertical_part {
+        match settle(&part, &vname) {
+            Ok(()) => clip.vertical = Some(vname),
+            Err(e) => clip.error = Some(format!("the vertical clip didn't save: {e}")),
         }
     }
-    let Some(layout) = i.config.layout_for(scene.as_deref()) else {
-        return clip;
-    };
-    let source = match r.probe(&cut.source) {
-        Ok(p) => (p.width, p.height),
-        Err(e) => {
-            clip.error = Some(format!("the vertical clip didn't render: {e}"));
-            return clip;
-        }
-    };
-    let placements = place(&layout.regions, i.canvas, source, VERTICAL);
-    let vertical = Vertical {
-        size: VERTICAL,
-        placements,
-    };
-    match render_to(r, &job(&vname, Some(vertical))) {
-        Ok(()) => clip.vertical = Some(vname),
-        Err(e) => clip.error = Some(format!("the vertical clip didn't render: {e}")),
-    }
-    clip
+    Some(clip)
 }
 
-/// Renders into `<out>.part` and moves it into place, so a half-written clip never has the
-/// clip's name.
-fn render_to(r: &dyn Renderer, job: &RenderJob) -> Result<(), String> {
-    let mut part = job.out.clone().into_os_string();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let _ = std::fs::remove_file(&part);
-    let staged = RenderJob {
-        out: part.clone(),
-        ..job.clone()
-    };
-    if let Err(e) = r.render(&staged) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
-    std::fs::rename(&part, &job.out).map_err(|e| e.to_string())
+fn part_name(name: &str) -> String {
+    format!("{name}.part")
+}
+
+/// Renders `job` (whose `out` is a `.part`), removing the part on failure.
+fn render_part(r: &dyn Renderer, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    let _ = std::fs::remove_file(&job.out);
+    r.render(job, stop).inspect_err(|_| {
+        let _ = std::fs::remove_file(&job.out);
+    })
 }
 
 #[cfg(test)]

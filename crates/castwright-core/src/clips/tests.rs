@@ -53,6 +53,10 @@ struct Fake {
     files: BTreeMap<String, (u64, u32, u32)>,
     jobs: RefCell<Vec<RenderJob>>,
     fail_vertical: bool,
+    /// Renders that start stop the cut once this many have finished: the render sees `stop`
+    /// turn true mid-way, as the stream going live would.
+    live_after: Option<usize>,
+    stop_now: std::cell::Cell<bool>,
 }
 
 impl Renderer for Fake {
@@ -69,7 +73,15 @@ impl Renderer for Fake {
         })
     }
 
-    fn render(&self, job: &RenderJob) -> Result<(), String> {
+    fn render(&self, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String> {
+        // Half a file, then the stream goes live.
+        std::fs::write(&job.out, b"cl").map_err(|e| e.to_string())?;
+        if self.live_after == Some(self.jobs.borrow().len()) {
+            self.stop_now.set(true);
+        }
+        if stop() {
+            return Err("stopped".into());
+        }
         if self.fail_vertical && job.vertical.is_some() {
             return Err("no encoder".into());
         }
@@ -513,7 +525,7 @@ fn inputs<'a>(
         canvas: (1920, 1080),
         recording_dirs: dirs,
         store,
-        only: None,
+        which: Which::All,
         now_ms: LIVE + 9 * HOUR,
     }
 }
@@ -547,12 +559,16 @@ fn a_stream_is_cut_around_each_marker_with_verticals_by_scene() {
     .unwrap();
     let dirs = [rec.clone()];
     let mut heard = Vec::new();
-    let clips = cut_stream(
+    let out = cut_stream(
         &inputs(&markers, &marks, &config, &dirs, &store),
         &fake,
+        &|| false,
         &mut |c| heard.push(c.marker),
     )
     .unwrap();
+    assert!(!out.stopped);
+    assert_eq!(out.cut, 3);
+    let clips = out.clips;
     assert_eq!(heard, [1, 2, 3]);
     assert_eq!(clips.len(), 3);
 
@@ -607,9 +623,11 @@ fn cutting_again_keeps_decisions_and_can_take_one_marker() {
     let mut clips = cut_stream(
         &inputs(&markers, &[], &config, &dirs, &store),
         &fake,
+        &|| false,
         &mut |_| {},
     )
-    .unwrap();
+    .unwrap()
+    .clips;
     clips[0].decision = Some(decide(&clips[0], Action::Drop, None, None, 1).unwrap());
     store.save(LIVE, &clips).unwrap();
 
@@ -619,13 +637,15 @@ fn cutting_again_keeps_decisions_and_can_take_one_marker() {
     };
     let again = cut_stream(
         &CutInputs {
-            only: Some(1),
+            which: Which::One(1),
             ..inputs(&markers, &[], &longer, &dirs, &store)
         },
         &fake,
+        &|| false,
         &mut |_| {},
     )
-    .unwrap();
+    .unwrap()
+    .clips;
     assert_eq!(again.len(), 2);
     assert_eq!(again[0].duration_ms, 25_000, "re-cut with the new window");
     assert_eq!(again[0].decision.as_ref().unwrap().action, Action::Drop);
@@ -648,9 +668,11 @@ fn a_failed_vertical_keeps_the_clip_and_says_why() {
     let clips = cut_stream(
         &inputs(&markers, &[], &config, &dirs, &store),
         &fake,
+        &|| false,
         &mut |_| {},
     )
-    .unwrap();
+    .unwrap()
+    .clips;
     assert_eq!(clips[0].file.as_deref(), Some("marker-1.mp4"));
     assert_eq!(clips[0].vertical, None);
     assert!(clips[0].error.as_deref().unwrap().contains("no encoder"));
@@ -693,4 +715,143 @@ fn only_indexed_clip_files_are_served() {
     // A torn index reads as empty, not an error.
     std::fs::write(store.stream_dir(LIVE).join(INDEX), b"{\"stream\":").unwrap();
     assert!(store.list(LIVE).is_empty());
+}
+
+#[test]
+fn auto_delay_has_a_default_and_a_limit() {
+    let d = ClipsConfig::default();
+    assert_eq!(d.auto_delay(), std::time::Duration::from_secs(120));
+    let c: ClipsConfig = toml::from_str("auto_delay_s = 0").unwrap();
+    assert_eq!(c.auto_delay(), std::time::Duration::ZERO);
+    assert!(c.problems((1920, 1080), &[]).is_empty());
+    let long = ClipsConfig {
+        auto_delay_s: Some(3601),
+        ..Default::default()
+    };
+    assert!(long.problems((1920, 1080), &[])[0].contains("auto_delay_s is at most 3600"));
+}
+
+fn three_markers() -> [Marker; 3] {
+    [
+        marker(1, 60_000, None),
+        marker(2, 120_000, None),
+        marker(3, 180_000, None),
+    ]
+}
+
+#[test]
+fn a_stop_between_clips_keeps_the_finished_ones() {
+    let d = TempDir::new();
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let fake = recording_fixture(&rec, true);
+    let store = ClipStore::new(d.0.join("clips"));
+    let markers = three_markers();
+    let config = ClipsConfig::default();
+    let dirs = [rec.clone()];
+    let done = std::cell::Cell::new(0);
+    let out = cut_stream(
+        &inputs(&markers, &[], &config, &dirs, &store),
+        &fake,
+        &|| done.get() >= 1,
+        &mut |_| done.set(done.get() + 1),
+    )
+    .unwrap();
+    assert!(out.stopped);
+    assert_eq!(out.cut, 1);
+    assert_eq!(
+        store.list(LIVE).len(),
+        1,
+        "only the finished clip is indexed"
+    );
+    assert_eq!(
+        fake.jobs.borrow().len(),
+        1,
+        "nothing started after the stop"
+    );
+
+    // What's missing gets cut next time, and only that.
+    let out = cut_stream(
+        &CutInputs {
+            which: Which::Missing,
+            ..inputs(&markers, &[], &config, &dirs, &store)
+        },
+        &fake,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((out.cut, out.stopped, out.clips.len()), (2, false, 3));
+    assert_eq!(fake.jobs.borrow().len(), 3);
+    // Nothing missing: nothing cut, nothing probed.
+    let out = cut_stream(
+        &CutInputs {
+            which: Which::Missing,
+            ..inputs(&markers, &[], &config, &dirs, &store)
+        },
+        &fake,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((out.cut, out.clips.len()), (0, 3));
+}
+
+#[test]
+fn a_stop_mid_clip_removes_its_parts_and_leaves_its_old_clip_alone() {
+    let d = TempDir::new();
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let mut fake = recording_fixture(&rec, true);
+    let store = ClipStore::new(d.0.join("clips"));
+    let markers = three_markers();
+    // Every scene has a vertical layout: two renders per clip.
+    let config: ClipsConfig =
+        toml::from_str("[[vertical]]\nregions = [{ x = 0, y = 0, w = 608, h = 1080 }]").unwrap();
+    let dirs = [rec.clone()];
+    let mut first = cut_stream(
+        &inputs(&markers, &[], &config, &dirs, &store),
+        &fake,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .clips;
+    first[1].decision = Some(decide(&first[1], Action::Keep, None, None, 1).unwrap());
+    store.save(LIVE, &first).unwrap();
+    fake.jobs.borrow_mut().clear();
+
+    // Cut again; the stream goes live during marker 2's vertical render (the 4th render:
+    // 1 flat, 1 vertical, 2 flat, then 2 vertical).
+    fake.live_after = Some(3);
+    let longer = ClipsConfig {
+        before_s: Some(10),
+        ..config.clone()
+    };
+    let out = cut_stream(
+        &inputs(&markers, &[], &longer, &dirs, &store),
+        &fake,
+        &|| fake.stop_now.get(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(out.stopped);
+    assert_eq!(out.cut, 1);
+    let now = store.list(LIVE);
+    assert_eq!(now[0].duration_ms, 25_000, "marker 1 re-cut");
+    assert_eq!(now[1], first[1], "marker 2 as it was, decision and all");
+    assert_eq!(now[2], first[2]);
+    let sd = store.stream_dir(LIVE);
+    let parts: Vec<_> = std::fs::read_dir(&sd)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(parts.is_empty(), "{parts:?}");
+    // Marker 2's finished files are still the old ones, whole.
+    assert_eq!(std::fs::read(sd.join("marker-2.mp4")).unwrap(), b"clip");
+    assert_eq!(
+        std::fs::read(sd.join("marker-2-vertical.mp4")).unwrap(),
+        b"clip"
+    );
 }

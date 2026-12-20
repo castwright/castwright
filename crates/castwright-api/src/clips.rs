@@ -17,7 +17,8 @@
 //! ← {"clip": <clip>}                  400 for a trim that doesn't fit the clip
 //! GET /clips/<stream>/<file>          the clip file (video/mp4), with byte ranges
 //! event clips: {"stream", "clip"} as each clip is cut or decided, then
-//!              {"stream", "done": true, "count", "error"?} when a cut ends
+//!              {"stream", "done": true, "count", "error"?} when a stream's cut ends, with
+//!              "paused": true, "reason": "live" when going live stopped it
 //!
 //! <clip> = {"marker", "at_ms", "offset_ms", "by", "note"?, "scene"?,
 //!           "covers"?: {"from_ms", "to_ms"}, "marker_in_ms"?, "duration_ms", "clamped"?,
@@ -26,9 +27,12 @@
 //! ```
 //!
 //! When things happen:
-//! - **The end of a stream** (an end that ends the broadcast) cuts its markers' clips in the
-//!   background, unless `[clips] auto = false`. The recording stopped with the stream, so
-//!   its file is whole by then.
+//! - **The end of a stream** (an end that ends the broadcast) waits `[clips] auto_delay_s`
+//!   (default 120), then cuts every marker still without a clip, in the background, unless
+//!   `[clips] auto = false`. Going live inside the wait skips it; the next end catches up.
+//! - **Going live stops a running cut at once**, between clips or mid-render: the clip it was
+//!   on is dropped (its `.part` files removed), the finished ones stay in the index. Going
+//!   live through the API stops it, and so does the engine reporting live by itself.
 //! - **`clips.cut`** cuts again on demand, a whole stream or one marker, keeping the review
 //!   decisions. It's refused while live: the cut encodes, and the stream's encode comes first.
 //! - **Nothing uploads.** `clips.decide` saves keep, trim (new in/out points, from the clip's
@@ -39,12 +43,13 @@
 //! page); cutting and deciding need `admin`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use castwright_core::clips::{
-    Action, Clip, ClipStore, ClipsConfig, CutInputs, Renderer, cut_stream, decide,
+    Action, Clip, ClipStore, ClipsConfig, CutInputs, Renderer, Which, cut_stream, decide,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -61,7 +66,19 @@ pub trait ClipCutter: Renderer + Send + Sync {
 }
 
 pub(crate) type SharedClipCutter = Arc<OnceLock<Arc<dyn ClipCutter>>>;
-pub(crate) type ClipsBusy = Arc<Mutex<Option<u64>>>;
+
+/// The cut in progress, and what stops it.
+#[derive(Default)]
+pub(crate) struct Run {
+    /// The stream being cut right now, if any: one cut at a time.
+    busy: Mutex<Option<u64>>,
+    /// Set when the stream goes live: the running cut stops at once.
+    stop: AtomicBool,
+    /// Bumped on every go-live, so a cut waiting out `auto_delay_s` knows to skip.
+    went_live: AtomicU64,
+}
+
+pub(crate) type ClipsRun = Arc<Run>;
 
 /// The most a clip file response carries at once; a browser asks for the rest by range.
 const CHUNK: u64 = 256 * 1024;
@@ -144,7 +161,7 @@ impl AppState {
             "stream": stream,
             "streams": streams,
             "clips": clips,
-            "cutting": *self.clips_busy.lock().unwrap(),
+            "cutting": *self.clips_run.busy.lock().unwrap(),
             "live": self.is_live(),
         }))
     }
@@ -182,34 +199,75 @@ impl AppState {
                 None => format!("stream {stream} has no markers"),
             }));
         }
-        self.start_cut(stream, p.marker)?;
+        let which = p.marker.map_or(Which::All, Which::One);
+        self.start_cut(vec![(stream, which)])?;
         Ok(json!({ "cutting": stream, "markers": count }))
     }
 
-    /// Cuts `stream`'s clips (only `marker`'s, if given) on a blocking thread. One at a time.
-    fn start_cut(&self, stream: u64, marker: Option<u64>) -> Result<(), ApiError> {
+    /// Whether a running cut must stop: the stream went (or is) live.
+    fn clips_should_stop(&self) -> bool {
+        self.clips_run.stop.load(Ordering::SeqCst) || self.is_live()
+    }
+
+    /// Going live: a running cut stops at once, and a cut waiting after the last stream's
+    /// end is skipped.
+    pub(crate) fn clips_going_live(&self) {
+        self.clips_run.went_live.fetch_add(1, Ordering::SeqCst);
+        self.clips_run.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Cuts each `(stream, which)` in turn on a blocking thread. One cut at a time; refused
+    /// while live.
+    fn start_cut(&self, jobs: Vec<(u64, Which)>) -> Result<(), ApiError> {
+        let Some(&(first, _)) = jobs.first() else {
+            return Ok(());
+        };
         let cutter = self.clip_cutter()?;
         let store = self.clip_store()?;
         {
-            let mut busy = self.clips_busy.lock().unwrap();
+            let mut busy = self.clips_run.busy.lock().unwrap();
             if let Some(s) = *busy {
                 return Err(conflict(format!("stream {s}'s clips are being cut")));
             }
-            *busy = Some(stream);
+            if self.is_live() {
+                return Err(conflict(
+                    "live: clips are cut after the stream, so the stream's encode has the machine",
+                ));
+            }
+            *busy = Some(first);
+            self.clips_run.stop.store(false, Ordering::SeqCst);
         }
         let s = self.clone();
         let job = move || {
-            let result = s.cut_now(stream, marker, cutter.as_ref(), &store);
-            *s.clips_busy.lock().unwrap() = None;
-            let mut done = json!({ "stream": stream, "done": true });
-            match result {
-                Ok(n) => done["count"] = json!(n),
-                Err(e) => {
-                    tracing::warn!("clips: stream {stream}: {e}");
-                    done["error"] = json!(e);
+            for (stream, which) in jobs {
+                *s.clips_run.busy.lock().unwrap() = Some(stream);
+                let result = s.cut_now(stream, which, cutter.as_ref(), &store);
+                let mut done = json!({ "stream": stream, "done": true });
+                let mut paused = false;
+                match result {
+                    Ok((n, stopped)) => {
+                        done["count"] = json!(n);
+                        if stopped {
+                            paused = true;
+                            tracing::info!(
+                                "clips: stream {stream}: paused for the stream after {n} clip(s); \
+                                 the rest are cut after the next stream ends"
+                            );
+                            done["paused"] = json!(true);
+                            done["reason"] = json!("live");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("clips: stream {stream}: {e}");
+                        done["error"] = json!(e);
+                    }
+                }
+                s.emit("clips", done);
+                if paused {
+                    break;
                 }
             }
-            s.emit("clips", done);
+            *s.clips_run.busy.lock().unwrap() = None;
         };
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
@@ -222,15 +280,16 @@ impl AppState {
         Ok(())
     }
 
-    /// The cut itself. Takes the markers' and the recaps' locks one after the other, never
-    /// together, and holds neither while rendering.
+    /// The cut itself: how many clips it cut, and whether going live stopped it. Takes the
+    /// markers' and the recaps' locks one after the other, never together, and holds neither
+    /// while rendering.
     fn cut_now(
         &self,
         stream: u64,
-        marker: Option<u64>,
+        which: Which,
         cutter: &dyn ClipCutter,
         store: &ClipStore,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         let markers = match &self.markers {
             Some(m) => m.lock().unwrap().list(stream).map_err(|e| e.to_string())?,
             None => Vec::new(),
@@ -250,40 +309,87 @@ impl AppState {
             canvas: cutter.canvas(),
             recording_dirs: &dirs,
             store,
-            only: marker,
+            which,
             now_ms: now_ms(),
         };
-        let mut n = 0;
-        cut_stream(&inputs, cutter, &mut |c: &Clip| {
-            n += 1;
-            self.emit("clips", json!({ "stream": stream, "clip": c }));
-        })
+        let out = cut_stream(
+            &inputs,
+            cutter,
+            &|| self.clips_should_stop(),
+            &mut |c: &Clip| {
+                self.emit("clips", json!({ "stream": stream, "clip": c }));
+            },
+        )
         .map_err(|e| e.to_string())?;
-        Ok(n)
+        Ok((out.cut, out.stopped))
     }
 
-    /// A stream ended (its broadcast too): cut its clips, unless `[clips] auto` is off, the
-    /// engine can't, or it has no markers.
+    /// Streams with markers that have no clip yet, oldest first.
+    fn streams_missing_clips(&self, store: &ClipStore) -> Vec<u64> {
+        let Some(markers) = &self.markers else {
+            return Vec::new();
+        };
+        let m = markers.lock().unwrap();
+        m.streams()
+            .into_iter()
+            .filter(|&s| {
+                let have = store.list(s);
+                m.list(s)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|x| !have.iter().any(|c| c.marker == x.id))
+            })
+            .collect()
+    }
+
+    /// A stream ended (its broadcast too): once `[clips] auto_delay_s` has passed with no
+    /// go-live, cut every marker still without a clip, this stream's and any an earlier stop
+    /// or skip left. Nothing when `[clips] auto` is off or the engine can't cut.
     pub(crate) fn clips_after_stream(&self, stream: u64) {
-        if !self.clips_config().auto_enabled() || self.clip_cutter.get().is_none() {
+        let config = self.clips_config();
+        if !config.auto_enabled() || self.clip_cutter.get().is_none() {
             return;
         }
-        let has_markers = self
-            .markers
-            .as_ref()
-            .is_some_and(|m| m.lock().unwrap().list(stream).is_ok_and(|l| !l.is_empty()));
-        if !has_markers {
-            return;
-        }
-        if let Err(e) = self.start_cut(stream, None) {
-            tracing::warn!("clips: not cut after the stream: {}", e.message);
+        let went_live = self.clips_run.went_live.load(Ordering::SeqCst);
+        let s = self.clone();
+        let later = move || {
+            if s.clips_run.went_live.load(Ordering::SeqCst) != went_live || s.is_live() {
+                tracing::info!(
+                    "clips: stream {stream}: live again within auto_delay_s; cut after the next end"
+                );
+                return;
+            }
+            let Ok(store) = s.clip_store() else { return };
+            let jobs: Vec<(u64, Which)> = s
+                .streams_missing_clips(&store)
+                .into_iter()
+                .map(|id| (id, Which::Missing))
+                .collect();
+            if let Err(e) = s.start_cut(jobs) {
+                tracing::warn!("clips: not cut after the stream: {}", e.message);
+            }
+        };
+        let delay = config.auto_delay();
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    later();
+                });
+            }
+            Err(_) => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    later();
+                });
+            }
         }
     }
 
     /// `clips.decide` / `POST /clips/decide`.
     pub(crate) fn clips_decide(&self, p: DecideParams) -> Reply {
         let store = self.clip_store()?;
-        if *self.clips_busy.lock().unwrap() == Some(p.stream) {
+        if *self.clips_run.busy.lock().unwrap() == Some(p.stream) {
             return Err(conflict(
                 "this stream's clips are being cut; decide once they're done",
             ));

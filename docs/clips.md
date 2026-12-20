@@ -10,13 +10,19 @@ Needs a recording output (`[[output]]` with `kind = "recording"`) and stream mar
 
 ## When clips get cut
 
-- **When a stream ends** — an end that ends the broadcast, not a stop that keeps it. The
-  recording stops with the stream, so its file is whole by then. The cut runs in the
-  background; the booth and the review page hear a `clips` event per clip.
+- **When a stream ends** — an end that ends the broadcast, not a stop that keeps it — after
+  `auto_delay_s` (two minutes by default). A quick restart, a dropped stream that comes
+  back, or the next stream starting inside that window skips the cut; the next stream end
+  cuts everything still missing, from every stream. The cut runs in the background; the
+  booth and the review page hear a `clips` event per clip.
 - **On demand**, with `clips.cut` (below) — a whole stream again, or one marker. Re-cutting
   keeps the review decisions.
 
-Never while live. The cut encodes, and the stream's encode gets the machine.
+Never while live. The cut decodes and encodes, and the stream's encode gets the machine. If
+the stream goes live while a cut is running, the cut stops at once — mid-clip if it has to.
+The clips already finished stay; the one it was on is thrown away, half-written files and
+all, and gets cut after the next stream ends. The `clips` event says
+`"paused": true, "reason": "live"`.
 
 ## What a clip is
 
@@ -75,6 +81,7 @@ VA (`vah264enc`) on Linux with the encode block, VideoToolbox on a Mac, `x264enc
 before_s = 30      # seconds before each marker (default 30, at most 300)
 after_s = 15       # seconds after it (default 15, at most 300)
 auto = true        # cut when a stream ends; false cuts only on demand
+auto_delay_s = 120 # wait this long after the end first (default 120, at most 3600)
 # dir = "/path"    # where clips go; default `clips/` in the first recording output's folder
 
 [[clips.vertical]]
@@ -134,7 +141,8 @@ event clips                                                              events:
 - `clips.decide` takes `action` `keep`, `drop` or `trim`. A trim's `in_ms` and `out_ms` are
   from the clip's start, at least a second apart, inside the clip.
 - The `clips` event carries `{stream, clip}` for each clip cut or decided, and
-  `{stream, done: true, count, error?}` when a cut ends.
+  `{stream, done: true, count, error?}` when a stream's cut ends — with `paused: true` and
+  `reason: "live"` when going live stopped it.
 
 A clip in the list:
 

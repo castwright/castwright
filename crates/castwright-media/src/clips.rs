@@ -50,8 +50,8 @@ impl Renderer for GstRenderer {
         probe(path)
     }
 
-    fn render(&self, job: &RenderJob) -> Result<(), String> {
-        render(job, self.caps)
+    fn render(&self, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String> {
+        render(job, self.caps, stop)
     }
 }
 
@@ -313,14 +313,24 @@ fn pump(sink: gst_app::AppSink, src: gst_app::AppSrc) -> std::thread::JoinHandle
     })
 }
 
+/// What a render stopped by `stop` says.
+pub const STOPPED: &str = "stopped: the stream comes first";
+
 /// Cuts `job.in_ms..job.out_ms` of `job.source` into `job.out` (MP4), vertical when the job
-/// says so. Blocks until the file is written. On failure the output may be left half
-/// written; [`castwright_core::clips`] renders into a `.part` and removes it.
-pub fn render(job: &RenderJob, caps: MediaCaps) -> Result<(), String> {
+/// says so. Blocks until the file is written. `stop` is checked every 100 ms: once it's true
+/// both pipelines are torn down and the render fails with [`STOPPED`]. On failure the output
+/// may be left half written; [`castwright_core::clips`] renders into a `.part` and removes it.
+pub fn render(job: &RenderJob, caps: MediaCaps, stop: &dyn Fn() -> bool) -> Result<(), String> {
     if job.out_ms <= job.in_ms {
         return Err("the cut is empty".into());
     }
+    if stop() {
+        return Err(STOPPED.into());
+    }
     let d = open(&job.source)?;
+    if stop() {
+        return Err(STOPPED.into());
+    }
     let video = d
         .video
         .clone()
@@ -379,6 +389,9 @@ pub fn render(job: &RenderJob, caps: MediaCaps) -> Result<(), String> {
     let ebus = encode.0.bus().ok_or("no bus")?;
     let dbus = d.pipeline.0.bus().ok_or("no bus")?;
     let result = loop {
+        if stop() {
+            break Err(STOPPED.to_string());
+        }
         if let Some(m) = dbus.pop_filtered(&[gst::MessageType::Error])
             && let Some(e) = error_of(&m)
         {

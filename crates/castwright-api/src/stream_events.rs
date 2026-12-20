@@ -497,6 +497,10 @@ impl AppState {
 
     /// Opens the session at go-live, and closes it at an end that ends the broadcast.
     pub(crate) fn stream_live_changed(&self, live: bool, end_broadcast: bool) {
+        // Going live stops a clip cut at once: the stream's encode comes first (#687).
+        if live {
+            self.clips_going_live();
+        }
         let Some(store) = &self.stream_events else {
             return;
         };

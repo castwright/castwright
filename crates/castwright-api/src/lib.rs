@@ -716,8 +716,8 @@ pub(crate) struct AppState {
     clip_cutter: clips::SharedClipCutter,
     /// `[clips]` as the engine started, for an engine without an editable config.
     clips_config: castwright_core::clips::ClipsConfig,
-    /// The stream being cut right now, if any: one cut at a time.
-    clips_busy: clips::ClipsBusy,
+    /// The cut running now, and what stops it when the stream goes live.
+    clips_run: clips::ClipsRun,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
     /// Viewer points ([`points`], #684).
@@ -1828,7 +1828,7 @@ impl Api {
                 marker_platforms: Arc::default(),
                 clip_cutter: Arc::default(),
                 clips_config: controls.clips_config,
-                clips_busy: Arc::default(),
+                clips_run: Arc::default(),
                 treats: None,
                 points: controls.points,
                 #[cfg(test)]

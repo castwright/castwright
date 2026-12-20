@@ -109,6 +109,7 @@ fn a_cut_is_exact_and_starts_at_zero() {
             vertical: None,
         },
         MediaCaps::default(),
+        &|| false,
     )
     .unwrap();
     let c = probe(&out).unwrap();
@@ -152,6 +153,7 @@ fn a_vertical_cut_stacks_the_regions() {
             vertical: Some(Vertical { size, placements }),
         },
         MediaCaps::default(),
+        &|| false,
     )
     .unwrap();
     let c = probe(&out).unwrap();
@@ -205,13 +207,15 @@ fn a_stream_is_cut_end_to_end_from_its_markers() {
             canvas: (1920, 1080),
             recording_dirs: std::slice::from_ref(&rec_dir),
             store: &store,
-            only: None,
+            which: clips::Which::All,
             now_ms: live + 10_000,
         },
         &r,
+        &|| false,
         &mut |_| {},
     )
-    .unwrap();
+    .unwrap()
+    .clips;
     assert_eq!(got.len(), 1);
     assert!(got[0].error.is_none(), "{:?}", got[0].error);
     assert_eq!(got[0].duration_ms, 3_000);
@@ -245,8 +249,40 @@ fn a_cut_with_this_machines_encoder() {
             vertical: None,
         },
         caps,
+        &|| false,
     )
     .unwrap();
     let c = probe(&out).unwrap();
     assert!((2_800..=3_200).contains(&c.duration_ms), "{c:?}");
+}
+
+/// The stream going live stops a render mid-way: it gives up promptly instead of finishing.
+#[test]
+fn a_render_stops_when_told() {
+    if !ready() {
+        return;
+    }
+    let d = TempDir::new("stop");
+    let rec = d.0.join("castwright-20261220-190000-000.mkv");
+    assert!(make_recording(&rec));
+    let job = RenderJob {
+        source: rec,
+        in_ms: 0,
+        out_ms: 6_000,
+        out: d.0.join("stopped.mp4"),
+        vertical: None,
+    };
+    // Told before it starts.
+    let e = render(&job, MediaCaps::default(), &|| true).unwrap_err();
+    assert_eq!(e, castwright_media::clips::STOPPED);
+    // Told mid-way, after the pipelines are running.
+    let started = std::time::Instant::now();
+    let calls = std::cell::Cell::new(0);
+    let e = render(&job, MediaCaps::default(), &|| {
+        calls.set(calls.get() + 1);
+        calls.get() > 2
+    })
+    .unwrap_err();
+    assert_eq!(e, castwright_media::clips::STOPPED);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

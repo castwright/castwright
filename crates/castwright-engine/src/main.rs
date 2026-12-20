@@ -3351,8 +3351,12 @@ impl castwright_core::clips::Renderer for ClipMedia {
         castwright_media::clips::probe(path)
     }
 
-    fn render(&self, job: &castwright_core::clips::RenderJob) -> Result<(), String> {
-        castwright_media::clips::render(job, media_context().caps)
+    fn render(
+        &self,
+        job: &castwright_core::clips::RenderJob,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        castwright_media::clips::render(job, media_context().caps, stop)
     }
 }
 
