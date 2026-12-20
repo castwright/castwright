@@ -184,6 +184,56 @@ impl Heard {
     }
 }
 
+/// A change in whether a camera is on mDNS, worth one log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// First heard.
+    Joined,
+    /// Heard again after leaving, gone this long.
+    Returned(Duration),
+    /// Said goodbye, or its records ran out.
+    Left,
+}
+
+/// When each camera was heard and left, collapsing mdns-sd's repeats into transitions.
+///
+/// mdns-sd sends a `ServiceRemoved` for every goodbye or expired PTR record it sees (on each
+/// interface, from each packet and from its cache sweeps), not once per departure: one Mevo
+/// produced ~1,500 a minute (#605). Only the first removal after a camera was heard counts;
+/// the rest, and removals for a camera never heard, change nothing.
+#[derive(Debug, Default)]
+struct Presences(HashMap<String, Heard>);
+
+impl Presences {
+    /// `instance` resolved at `now`.
+    fn resolved(&mut self, instance: &str, now: Instant) -> Option<Presence> {
+        let before = self.0.insert(
+            instance.into(),
+            Heard {
+                at: now,
+                left: None,
+            },
+        );
+        match before {
+            None => Some(Presence::Joined),
+            Some(Heard { left: Some(t), .. }) => {
+                Some(Presence::Returned(now.saturating_duration_since(t)))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// mdns-sd reported `instance` removed at `now`.
+    fn removed(&mut self, instance: &str, now: Instant) -> Option<Presence> {
+        let h = self.0.get_mut(instance)?;
+        if h.left.is_some() {
+            return None;
+        }
+        h.left = Some(now);
+        Some(Presence::Left)
+    }
+}
+
 fn human(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -193,10 +243,22 @@ fn human(d: Duration) -> String {
     }
 }
 
+/// One line per real transition; repeats were filtered out by [`Presences`].
+fn log_presence(instance: &str, change: Option<Presence>) {
+    match change {
+        Some(Presence::Joined) => tracing::info!(camera = instance, "mevo on mDNS"),
+        Some(Presence::Returned(gone)) => {
+            tracing::info!(camera = instance, gone = %human(gone), "mevo back on mDNS")
+        }
+        Some(Presence::Left) => tracing::info!(camera = instance, "mevo left mDNS"),
+        None => {}
+    }
+}
+
 /// Every Mevo on the LAN, as last announced.
 pub struct Watcher {
     cameras: Arc<Mutex<HashMap<String, Status>>>,
-    heard: Arc<Mutex<HashMap<String, Heard>>>,
+    heard: Arc<Mutex<Presences>>,
     _daemon: Option<ServiceDaemon>,
 }
 
@@ -207,7 +269,7 @@ impl Watcher {
         let daemon = ServiceDaemon::new().map_err(|e| format!("mDNS: {e}"))?;
         let rx = daemon.browse(SERVICE).map_err(|e| format!("mDNS: {e}"))?;
         let cameras: Arc<Mutex<HashMap<String, Status>>> = Arc::default();
-        let heard: Arc<Mutex<HashMap<String, Heard>>> = Arc::default();
+        let heard: Arc<Mutex<Presences>> = Arc::default();
         let seen = cameras.clone();
         let heard_in = heard.clone();
         let resolver = daemon.clone();
@@ -217,10 +279,8 @@ impl Watcher {
                 while let Ok(ev) = rx.recv() {
                     if let ServiceEvent::ServiceRemoved(_, fullname) = &ev {
                         let instance = fullname.trim_end_matches(SERVICE).trim_end_matches('.');
-                        if let Some(h) = heard_in.lock().unwrap().get_mut(instance) {
-                            h.left = Some(Instant::now());
-                        }
-                        tracing::info!(camera = instance, "mevo left mDNS");
+                        let change = heard_in.lock().unwrap().removed(instance, Instant::now());
+                        log_presence(instance, change);
                     }
                     if let ServiceEvent::ServiceResolved(info) = ev {
                         let instance = info
@@ -243,13 +303,8 @@ impl Watcher {
                         addresses.sort();
                         addresses.dedup();
                         let has_v4 = addresses.iter().any(IpAddr::is_ipv4);
-                        heard_in.lock().unwrap().insert(
-                            instance.clone(),
-                            Heard {
-                                at: Instant::now(),
-                                left: None,
-                            },
-                        );
+                        let change = heard_in.lock().unwrap().resolved(&instance, Instant::now());
+                        log_presence(&instance, change);
                         let status = Status::from_txt(&instance, addresses, txt);
                         let old = seen
                             .lock()
@@ -290,13 +345,13 @@ impl Watcher {
 
     /// Records when a camera was heard, by hand (tests).
     pub fn insert_heard(&self, instance: &str, h: Heard) {
-        self.heard.lock().unwrap().insert(instance.into(), h);
+        self.heard.lock().unwrap().0.insert(instance.into(), h);
     }
 
     /// The camera at `host`'s last announcement and when it was heard, for a drop-out report.
     pub fn last_heard(&self, host: &str) -> Option<(Status, Option<Heard>)> {
         let s = self.at(host)?;
-        let h = self.heard.lock().unwrap().get(&s.instance).copied();
+        let h = self.heard.lock().unwrap().0.get(&s.instance).copied();
         Some((s, h))
     }
 
@@ -382,5 +437,73 @@ mod tests {
         w.insert_heard("mevo-255GY", h);
         assert_eq!(w.last_heard("192.168.7.33").unwrap().1, Some(h));
         assert!(w.last_heard("192.168.7.34").is_none());
+    }
+
+    #[test]
+    fn repeated_removals_are_one_departure() {
+        let t0 = Instant::now();
+        let mut p = Presences::default();
+        assert_eq!(p.resolved("mevo-255GY", t0), Some(Presence::Joined));
+        let left = t0 + Duration::from_secs(5);
+        assert_eq!(p.removed("mevo-255GY", left), Some(Presence::Left));
+        // Every goodbye or expiry record after that, per interface and per packet (#605).
+        for i in 1..=1500 {
+            let later = left + Duration::from_millis(i * 40);
+            assert_eq!(p.removed("mevo-255GY", later), None);
+        }
+        // The first one's time stands, for the drop-out report.
+        assert_eq!(p.0["mevo-255GY"].left, Some(left));
+    }
+
+    #[test]
+    fn removal_of_a_camera_never_heard_changes_nothing() {
+        let mut p = Presences::default();
+        assert_eq!(p.removed("mevo-255GY", Instant::now()), None);
+        assert!(p.0.is_empty());
+    }
+
+    #[test]
+    fn leave_return_leave_is_three_transitions() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut p = Presences::default();
+        let events = [
+            (true, 0),
+            (true, 1), // re-announcements while present
+            (true, 2),
+            (false, 10),
+            (false, 10),
+            (false, 11),
+            (true, 40),
+            (true, 41),
+            (false, 50),
+            (false, 50),
+        ];
+        let got: Vec<_> = events
+            .iter()
+            .filter_map(|&(resolved, s)| {
+                if resolved {
+                    p.resolved("mevo-255GY", at(s))
+                } else {
+                    p.removed("mevo-255GY", at(s))
+                }
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Presence::Joined,
+                Presence::Left,
+                Presence::Returned(Duration::from_secs(30)),
+                Presence::Left,
+            ]
+        );
+        assert_eq!(
+            p.0["mevo-255GY"],
+            Heard {
+                at: at(41),
+                left: Some(at(50))
+            }
+        );
     }
 }

@@ -142,6 +142,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/stream-events/alerts", STATE_READ),
     ("POST", "/stream-events/alerts", ADMIN),
     ("POST", "/stream-events/replay", ADMIN),
+    ("GET", "/stream-events/actions", ADMIN),
+    ("POST", "/stream-events/actions/test", ADMIN),
     ("GET", "/profiles", STATE_READ),
     ("POST", "/profiles/switch", ADMIN),
     ("GET", "/profiles/{profile}/layout", STATE_READ),
@@ -260,6 +262,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("stream-events.test", ADMIN),
     ("stream-events.alerts", ADMIN),
     ("stream-events.replay", ADMIN),
+    ("stream-events.actions", ADMIN),
+    ("stream-events.actions.test", ADMIN),
     ("goals.get", EVENTS_READ),
     ("goals.set", ADMIN),
     ("goals.reset", ADMIN),
@@ -317,8 +321,8 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
-        | "audio.monitor" | "audio.program" | "status" | "stats" | "audio.meters"
-        | "source.controls" | "marker" => Some(STATE_READ),
+        | "audio.alert" | "audio.monitor" | "audio.program" | "status" | "stats"
+        | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "credits" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
@@ -382,6 +386,7 @@ mod tests {
             include_str!("tokens.rs"),
             include_str!("plugins.rs"),
             include_str!("actions.rs"),
+            include_str!("event_actions.rs"),
             include_str!("chat.rs"),
             include_str!("providers.rs"),
             include_str!("auto_switch.rs"),

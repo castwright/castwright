@@ -65,6 +65,8 @@ pub const ADMIN: &[&str] = &[
     "stream-events.test",
     "stream-events.alerts",
     "stream-events.replay",
+    "stream-events.actions",
+    "stream-events.actions.test",
     "goals.set",
     "goals.reset",
     "goals.delete",

@@ -12,6 +12,7 @@ pub mod auto_switch;
 mod chat;
 mod credits;
 pub mod device_controls;
+mod event_actions;
 mod goals;
 pub mod import_obs;
 pub mod markers;
@@ -458,6 +459,26 @@ pub struct StripInfo {
     /// Everything trimmed from that channel to keep its delay down, ms (#615). `null` until
     /// the channel's seen.
     pub trimmed_ms: Option<f64>,
+    /// Its device's battery (#611), left out when nothing reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<StripBattery>,
+    /// Whether its input is there (#611): `ok`, `lost` (a wireless receiver whose transmitter
+    /// is gone) or `down` (unplugged, or failing some other way). Left out for strips whose
+    /// source isn't an input, and until the engine knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<&'static str>,
+}
+
+/// A strip's battery, from whatever reports it: UPower or BlueZ for a Bluetooth mic (#611).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StripBattery {
+    pub percent: u8,
+    /// `null` when the provider can't tell (BlueZ reports only a level).
+    pub charging: Option<bool>,
+    /// What read it: `upower` or `bluez`.
+    pub source: &'static str,
+    /// `ok`, `warning` (under 30%) or `critical` (under 15%).
+    pub level: &'static str,
 }
 
 /// A field it doesn't know is an error, not ignored: `{"change": {"volume": 0.05}}` used to
@@ -1817,6 +1838,26 @@ impl Api {
         }
     }
 
+    /// A mic alert from the engine (#611), as `audio.alert`: a battery to swap, an input lost
+    /// or back.
+    pub fn audio_alert(&self, data: serde_json::Value) {
+        self.state.emit("audio.alert", data);
+    }
+
+    /// A strip's battery or input changed (#611): `audio.strip` with the whole strip, as when
+    /// a fader moves. Nothing when there's no such strip.
+    pub fn audio_strip_changed(&self, source: &str) {
+        let strip = self
+            .state
+            .audio
+            .as_ref()
+            .and_then(|a| a.strips().into_iter().find(|s| s.source == source));
+        if let Some(s) = strip {
+            self.state
+                .emit("audio.strip", serde_json::to_value(s).unwrap_or_default());
+        }
+    }
+
     /// The scene on program, if there's a program.
     pub fn program_scene(&self) -> Option<String> {
         self.state.program.as_ref().map(|p| p.current())
@@ -2279,6 +2320,7 @@ fn native_router(state: AppState) -> Router {
         .merge(tokens::routes())
         .merge(plugins::routes())
         .merge(actions::routes())
+        .merge(event_actions::routes())
         .merge(chat::routes())
         .merge(providers::routes())
         .merge(auto_switch::routes())
@@ -2800,6 +2842,75 @@ name = "Overhead"
     }
 
     #[tokio::test]
+    async fn strips_show_battery_and_input_only_when_known() {
+        let strip = |battery, input| StripInfo {
+            source: "mic".into(),
+            volume: 1.0,
+            mute: false,
+            offset_ms: 0,
+            peak_db: None,
+            sends: Default::default(),
+            ducking: None,
+            ducked_db: 0.0,
+            filters: Vec::new(),
+            filters_off: Vec::new(),
+            filters_dropped: Vec::new(),
+            monitor: Default::default(),
+            buffered_ms: None,
+            trimmed_ms: None,
+            battery,
+            input,
+        };
+        let plain = serde_json::to_value(strip(None, None)).unwrap();
+        assert!(plain.get("battery").is_none() && plain.get("input").is_none());
+
+        let audio = Arc::new(FakeAudio(Mutex::new(vec![strip(
+            Some(StripBattery {
+                percent: 14,
+                charging: None,
+                source: "bluez",
+                level: "critical",
+            }),
+            Some("lost"),
+        )])));
+        let api = Api::new(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                audio: Some(audio),
+                ..Default::default()
+            },
+        );
+        let (_, json) = call(
+            api.router(),
+            Request::get("/audio").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            json["strips"][0]["battery"],
+            serde_json::json!({"percent": 14, "charging": null, "source": "bluez", "level": "critical"})
+        );
+        assert_eq!(json["strips"][0]["input"], "lost");
+
+        // The engine's announcements: the strip again, and the alert.
+        let mut rx = api.state.events.subscribe();
+        api.audio_strip_changed("mic");
+        api.audio_strip_changed("nope");
+        api.audio_alert(serde_json::json!({"source": "mic", "alert": "input-lost"}));
+        let e = rx.recv().await.unwrap();
+        assert_eq!(
+            (e.event, e.data["input"].clone()),
+            ("audio.strip", "lost".into())
+        );
+        let e = rx.recv().await.unwrap();
+        assert_eq!(
+            (e.event, e.data["alert"].clone()),
+            ("audio.alert", "input-lost".into())
+        );
+        assert!(rx.try_recv().is_err(), "no strip, no event");
+        assert_eq!(scopes::event("audio.alert"), Some(scopes::STATE_READ));
+    }
+
+    #[tokio::test]
     async fn audio_lists_and_changes_strips() {
         let audio = Arc::new(FakeAudio(Mutex::new(vec![StripInfo {
             source: "mic".into(),
@@ -2816,6 +2927,8 @@ name = "Overhead"
             monitor: Default::default(),
             buffered_ms: None,
             trimmed_ms: None,
+            battery: None,
+            input: None,
         }])));
         let app = || {
             router_with(

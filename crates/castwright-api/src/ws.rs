@@ -61,7 +61,9 @@
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
 //! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
-//! `audio.strip` (whoever made the change, HTTP or WebSocket), `audio.program` (after
+//! `audio.strip` (whoever made the change, HTTP or WebSocket, or the engine when a strip's
+//! `battery` or `input` changes), `audio.alert` ({source, name, alert: battery-low |
+//! input-lost | input-back, level, message, battery?}: a mic to deal with, #611), `audio.program` (after
 //! `audio.program.set`), `status` every second
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
 //! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),
@@ -88,6 +90,11 @@
 //! scopes?}, `plugins.disable` {id}, `plugins.grant` {id, scopes}, `plugins.restart` {id}
 //! and `plugins.log` {id, lines?}; see [`crate::plugins`]. Event `plugin.state` ({id,
 //! state, reason?, since}: a plugin's state changed).
+//!
+//! `stream-events.actions` (the `[[alerts.actions]]` event rules, whether each can fire, and
+//! the running plugins' actions) and `stream-events.actions.test` {kind, …, rule?} (a fake
+//! event through the rules alone, waiting for each plugin's answer); see
+//! [`crate::event_actions`].
 //!
 //! `plugins.invoke` {plugin, action, params?} and `plugins.actions` (`actions:invoke`):
 //! call a running plugin's action and wait up to 5 s for its answer; the plugin's socket
@@ -300,6 +307,8 @@ impl AppState {
             "stream-events.test" => self.stream_test(params(p)?),
             "stream-events.alerts" => self.alerts_control(params(p)?),
             "stream-events.replay" => self.alerts_replay(params(p)?),
+            "stream-events.actions" => self.event_actions_list(),
+            "stream-events.actions.test" => self.event_actions_test(params(p)?).await,
             "goals.get" => self.goals_get(),
             "polls.get" => self.polls_get(),
             "polls.start" => self.polls_start(params(p)?).await,
@@ -398,7 +407,11 @@ fn slow_call(text: &str) -> bool {
         // Polls wait on Twitch and YouTube (#443), a marker on Twitch (#687).
         matches!(
             c.method.as_str(),
-            "plugins.invoke" | "polls.start" | "polls.end" | "markers.add"
+            "plugins.invoke"
+                | "polls.start"
+                | "polls.end"
+                | "stream-events.actions.test"
+                | "markers.add"
         )
     })
 }
@@ -587,15 +600,19 @@ async fn session(mut socket: WebSocket, s: AppState, local: bool, role: Role) {
                     "plugin.shutdown",
                     serde_json::json!({ "reason": reason.as_str(), "grace_ms": grace.as_millis() as u64 }),
                 ),
-                Some(crate::plugin_links::LinkCmd::Action { call_id, action, params, timeout }) => event(
-                    "plugin.action",
-                    serde_json::json!({
+                Some(crate::plugin_links::LinkCmd::Action { call_id, action, params, timeout, trigger }) => {
+                    let mut data = serde_json::json!({
                         "call_id": call_id,
                         "action": action,
                         "params": params,
                         "timeout_ms": timeout.as_millis() as u64,
-                    }),
-                ),
+                    });
+                    // Additive (#683): only a rule-fired call says what fired it.
+                    if let Some(t) = trigger {
+                        data["trigger"] = t;
+                    }
+                    event("plugin.action", data)
+                }
                 Some(crate::plugin_links::LinkCmd::Close) | None => {
                     let _ = socket.send(Message::Close(None)).await;
                     break;

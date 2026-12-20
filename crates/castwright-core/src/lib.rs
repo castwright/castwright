@@ -15,6 +15,7 @@ pub mod credits;
 pub mod data;
 pub mod device_controls;
 pub mod edit;
+pub mod event_actions;
 pub mod frame_shm;
 pub mod goals;
 pub mod import_obs;

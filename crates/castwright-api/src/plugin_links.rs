@@ -117,12 +117,14 @@ pub(crate) enum LinkCmd {
         grace: Duration,
     },
     Close,
-    /// Sends `plugin.action {call_id, action, params, timeout_ms}` (#236).
+    /// Sends `plugin.action {call_id, action, params, timeout_ms, trigger?}` (#236). `trigger`
+    /// is set when an event rule fired the call (#683).
     Action {
         call_id: String,
         action: String,
         params: serde_json::Value,
         timeout: Duration,
+        trigger: Option<serde_json::Value>,
     },
 }
 
@@ -222,13 +224,15 @@ impl PluginLinks {
     }
 
     /// Sends `action` down the plugin's socket as a new call and hands back where its answer
-    /// will arrive, with the call's id. `None`: the plugin isn't connected.
+    /// will arrive, with the call's id. `None`: the plugin isn't connected. `trigger`: the
+    /// event rule that fired it, if one did (#683).
     pub(crate) fn call(
         &self,
         id: &str,
         action: &str,
         params: serde_json::Value,
         timeout: Duration,
+        trigger: Option<serde_json::Value>,
     ) -> Option<(String, tokio::sync::oneshot::Receiver<CallAnswer>)> {
         let mut inner = self.lock();
         inner.next_call += 1;
@@ -241,6 +245,7 @@ impl PluginLinks {
                 action: action.to_string(),
                 params,
                 timeout,
+                trigger,
             })
             .ok()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
