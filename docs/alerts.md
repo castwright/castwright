@@ -82,7 +82,7 @@ action = "preset"
 params = { name = "confetti", label = "{user} redeemed {reward}" }
 ```
 
-A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it. Needs engine 0.1.98 or later.
+A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it. Needs engine 0.1.99 or later.
 
 - **Filters.** `kind` is required. `platform`, `min` (the kind's own unit, as above), `tier` (`"Tier 3"`, `"3"` and `"3000"` are the same), `gifted` and `reward` narrow it. Every filter given has to hold.
 - **Gifted subs.** A gift of 10 is one `gift` event plus a `sub` for each person who got one. A `sub` rule skips those by default, so a gift doesn't fire it eleven times. `gifted = true` makes a rule fire only on them.
