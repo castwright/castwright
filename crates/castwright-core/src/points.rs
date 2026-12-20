@@ -91,6 +91,12 @@ pub enum Reason {
     Rollback,
     /// A balance from an import.
     Import,
+    /// Points staked on a prediction (#686).
+    Bet,
+    /// A prediction's winnings: the stake back and a share of the other side's.
+    Payout,
+    /// A prediction's stake given back: cancelled, or nobody called it.
+    Refund,
 }
 
 /// One change to one wallet.
@@ -1030,6 +1036,87 @@ impl Points {
             entry,
             duplicate: false,
         })
+    }
+
+    // ---- predictions ------------------------------------------------------------------
+
+    /// Whether an entry carries `key`.
+    pub fn has_key(&self, key: &str) -> bool {
+        self.book.keys.contains_key(key)
+    }
+
+    /// Every entry whose key starts with `prefix`, oldest first.
+    pub fn keyed(&self, prefix: &str) -> Vec<&Entry> {
+        self.book
+            .entries
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+            .collect()
+    }
+
+    /// Stakes `amount` from `wallet` on a prediction, atomically: refused with nothing changed
+    /// when the balance is short. `key` names the bet (a repeat is refused); `note` is the side.
+    pub fn bet(
+        &mut self,
+        wallet: &Wallet,
+        amount: u64,
+        by: &str,
+        key: String,
+        note: &str,
+        now_ms: u64,
+    ) -> Result<Entry> {
+        if amount == 0 || amount > MAX_AMOUNT {
+            return Err(invalid(format!("a bet must be 1 to {MAX_AMOUNT}")));
+        }
+        if self.book.keys.contains_key(&key) {
+            return Err(invalid(format!("`{key}` is in the ledger already")));
+        }
+        let balance = self.balance(wallet);
+        if balance < amount {
+            return Err(PointsError::Insufficient { balance });
+        }
+        let mut e = self.entry(wallet, -(amount as i64), Reason::Bet, by, now_ms);
+        e.key = Some(key);
+        e.note = Some(note.to_owned());
+        Ok(self.change(vec![e])?.remove(0))
+    }
+
+    /// Pays out a prediction in one line: every credit lands or none does. The first entry
+    /// carries `key`, and a key already in the ledger pays nothing again (an empty list).
+    /// Zero credits are left out; no credits at all writes nothing.
+    pub fn settle(
+        &mut self,
+        credits: &[(Wallet, u64)],
+        reason: Reason,
+        by: &str,
+        key: &str,
+        note: &str,
+        now_ms: u64,
+    ) -> Result<Vec<Entry>> {
+        if self.book.keys.contains_key(key) {
+            return Ok(Vec::new());
+        }
+        let first = self.book.next_id;
+        let n = credits.iter().filter(|(_, a)| *a > 0).count();
+        let entries: Vec<Entry> = credits
+            .iter()
+            .filter(|(_, a)| *a > 0)
+            .zip(first..)
+            .map(|((w, a), id)| {
+                let mut e = self.entry(w, (*a).min(MAX_AMOUNT) as i64, reason, by, now_ms);
+                e.id = id;
+                e.note = Some(note.to_owned());
+                e.group = (n > 1).then_some(first);
+                if id == first {
+                    e.key = Some(key.to_owned());
+                }
+                e
+            })
+            .collect();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.change(entries)
     }
 
     // ---- audit ------------------------------------------------------------------------

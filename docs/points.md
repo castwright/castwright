@@ -2,7 +2,8 @@
 
 Channel points only exist on Twitch. These work on Twitch and YouTube both: viewers earn them
 by hanging out and chatting, and by following, subbing, cheering, Super Chatting and raiding.
-Plugins spend them (cosmetics, emote effects, predictions later on). Every change goes in a
+Plugins spend them (cosmetics, emote effects), and "Will it live?" predictions on bench
+streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later.
@@ -65,7 +66,7 @@ the cooldown is ignored, not answered. Mods skip the cooldown.
 
 Every change is an entry: the wallet, how much, the balance after, why (`watch`, `follow`,
 `sub`, `gift`, `cheer`, `super_chat`, `raid`, `give`, `add`, `set`, `spend`, `rollback`,
-`import`) and who did it. It lives in the engine's state folder,
+`import`, and for predictions `bet`, `payout`, `refund`) and who did it. It lives in the engine's state folder,
 `stream-events/points/ledger.jsonl`, one line per change, written before anything moves.
 
 - **Roll back** any entry with `POST /points/rollback {"id": n}`. A give rolls back both sides.

@@ -1,0 +1,22 @@
+[
+  {"name": "winners share the losing side by stake",
+   "bets": [["a", "yes", 100], ["b", "yes", 300], ["c", "no", 200]],
+   "outcome": "yes", "paid": [["a", 150], ["b", 450]]},
+  {"name": "a point rounding leaves goes to the first bettor on a full tie",
+   "bets": [["a", "yes", 100], ["b", "yes", 100], ["c", "yes", 100], ["d", "no", 100]],
+   "outcome": "yes", "paid": [["a", 134], ["b", 133], ["c", 133]]},
+  {"name": "leftovers go to the biggest remainder first",
+   "bets": [["a", "yes", 7], ["b", "no", 3], ["c", "no", 5]],
+   "outcome": "no", "paid": [["b", 6], ["c", 9]]},
+  {"name": "nobody called it: every stake back",
+   "bets": [["a", "yes", 50], ["b", "yes", 70]],
+   "outcome": "no", "paid": [["a", 50], ["b", 70]]},
+  {"name": "nobody on the other side: stakes back, nothing more",
+   "bets": [["a", "yes", 10], ["b", "yes", 20]],
+   "outcome": "yes", "paid": [["a", 10], ["b", 20]]},
+  {"name": "a lone long shot takes the lot",
+   "bets": [["a", "yes", 1], ["b", "no", 1000000], ["c", "no", 999999]],
+   "outcome": "yes", "paid": [["a", 2000000]]},
+  {"name": "no bets, nothing paid",
+   "bets": [], "outcome": "yes", "paid": []}
+]
