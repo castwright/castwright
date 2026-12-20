@@ -4,8 +4,9 @@ Something just happened on stream — the cap popped, the fix finally worked, ch
 and you want to find it later. Drop a marker. Castwright saves the moment with the stream,
 and Twitch gets one of its own too.
 
-Markers are the raw material for clips and VOD chapters after the stream. Cutting the clips
-isn't here yet; saving the moments is. Needs engine 0.1.101 or later.
+Markers are the raw material for clips and VOD chapters after the stream: each one gets a
+clip cut from the recording when the stream ends ([Clips](clips.md)). Needs engine 0.1.101
+or later.
 
 ## Dropping one
 
@@ -85,8 +86,5 @@ also wants `state:read`, so it knows when it's on air.
 
 ## Not yet
 
-- Cutting clips from the recording.
-- Vertical crops for short-form clips.
-- A page to review a stream's markers.
 - A marker button in the booth.
 - YouTube VOD chapters from markers (#688).
