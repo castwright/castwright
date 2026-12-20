@@ -24,6 +24,7 @@ pub mod plugins;
 pub mod polls;
 mod preview;
 mod providers;
+mod recap;
 pub mod scene_still;
 pub mod scopes;
 pub mod shm;
@@ -130,6 +131,15 @@ pub trait StreamInfo: Send + Sync {
     /// stay. `"preset": "<id>"` fills in what the change leaves out from that preset. Returns
     /// what the platforms say afterwards. An error says which platform and why.
     fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String>;
+    /// Writes `chapters` (chapter lines already checked against YouTube's rules) into the
+    /// marked chapters block of YouTube video `video_id`'s description, replacing the block
+    /// that's there or adding one at the end, and leaving the rest of the description as it
+    /// is (#688, [`castwright_core::recap::set_block`]). Returns whether the description
+    /// changed. Only `recaps.post` calls it. Blocks.
+    fn write_vod_chapters(&self, video_id: &str, chapters: &str) -> Result<bool, String> {
+        let _ = (video_id, chapters);
+        Err("writing chapters to YouTube isn't available".into())
+    }
 }
 
 /// Stills from sources (obs-websocket's `GetSourceScreenshot`). The engine implements this over
@@ -608,6 +618,8 @@ pub(crate) struct AppState {
     /// Extra tokens with their own scopes ([`tokens`]).
     tokens: Arc<tokens::TokenStore>,
     stream_events: Option<stream_events::SharedStore>,
+    /// Post-stream recaps, beside the stream events ([`recap`]).
+    recaps: Option<recap::SharedRecaps>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     /// Twitch's own goals, as it last reported them (#279).
@@ -836,6 +848,12 @@ impl AppState {
     }
 
     fn switch(&self, req: SwitchRequest) -> Reply {
+        self.switch_as(req, false)
+    }
+
+    /// A switch; `auto` when the engine made it by itself (the auto switcher, a switch rule),
+    /// which the recap's timeline keeps apart ([`recap`]).
+    fn switch_as(&self, req: SwitchRequest, auto: bool) -> Reply {
         let p = self
             .program
             .as_ref()
@@ -850,7 +868,9 @@ impl AppState {
         p.switch(&req.scene, transition).map_err(|e| match e {
             SwitchError::UnknownScene(name) => ApiError::not_found(format!("no scene `{name}`")),
         })?;
-        let data = serde_json::json!({ "scene": p.current() });
+        let scene = p.current();
+        self.recap_scene(&scene, auto);
+        let data = serde_json::json!({ "scene": scene });
         self.emit("program.scene", data.clone());
         Ok(data)
     }
@@ -1078,6 +1098,12 @@ impl AppState {
             }
         }
         let was_recording = l.recording_since().is_some();
+        // The YouTube videos, read before the stop can clear them, for the recap.
+        let videos = if live {
+            Vec::new()
+        } else {
+            recap::youtube_videos(&l.details())
+        };
         let done = tokio::task::spawn_blocking(move || {
             l.set_live(live, end_broadcast)
                 .map(|()| live_json(l.as_ref()))
@@ -1085,7 +1111,11 @@ impl AppState {
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        self.recap_videos(&videos);
         self.stream_live_changed(live, end_broadcast);
+        if live {
+            self.recap_videos(&recap::youtube_videos(&data));
+        }
         self.emit("live", data.clone());
         // Going live records too, and going off air stops that recording: say so.
         if data["recording"].as_bool() != Some(was_recording) {
@@ -1673,6 +1703,10 @@ impl Api {
                     controls.rotate_overlay_token,
                 ),
                 tokens: Arc::new(tokens::TokenStore::open(None)),
+                recaps: controls
+                    .stream_events
+                    .as_ref()
+                    .and_then(|s| recap::open(&s.lock().unwrap())),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
@@ -1868,11 +1902,14 @@ impl Api {
             TransitionSpec::Fade { ms } => (TransitionKind::Fade, ms),
         };
         self.state
-            .switch(SwitchRequest {
-                scene: scene.to_string(),
-                transition: Some(kind),
-                duration_ms,
-            })
+            .switch_as(
+                SwitchRequest {
+                    scene: scene.to_string(),
+                    transition: Some(kind),
+                    duration_ms,
+                },
+                true,
+            )
             .map(|_| ())
     }
 
@@ -2293,6 +2330,7 @@ fn native_router(state: AppState) -> Router {
         .merge(goals::routes())
         .merge(polls::routes())
         .merge(credits::routes())
+        .merge(recap::routes())
         .merge(treats::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())

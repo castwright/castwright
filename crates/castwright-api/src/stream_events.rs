@@ -501,12 +501,21 @@ impl AppState {
         let r = {
             let mut store = store.lock().unwrap();
             if live {
-                store.open_session(now_ms()).map(|_| ())
+                let opened = store.open_session(now_ms()).map(|s| s.id);
+                if let Ok(id) = opened {
+                    self.recap_live(id);
+                }
+                opened.map(|_| ())
             } else if end_broadcast {
-                // Goals take this stream's progress while its events are still open.
+                // The recap and the goals take this stream while its events are still open,
+                // the recap first so it sees the goals as they ended.
+                self.recap_end(&store);
                 self.goals_end_of_stream(&store);
                 store.close_session(now_ms()).map(|_| ())
             } else {
+                if let Some(s) = store.session() {
+                    self.recap_off(s.id);
+                }
                 return;
             }
         };

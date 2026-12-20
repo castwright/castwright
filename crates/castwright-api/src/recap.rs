@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Post-stream recaps and VOD chapters over the API (#688). What a recap holds and how
+//! chapters are picked is in [`castwright_core::recap`].
+//!
+//! ```text
+//! recaps.list                     GET  /recaps
+//! ← {"recaps": [{"session", "live", "started_ms", "ended_ms"?, "duration_secs",
+//!                "chapters", "youtube_ok", "posted"}, …]}       (newest first, the live one on top)
+//! recaps.get {session}            GET  /recaps/{session}
+//! ← {"recap": {…}, "youtube_check": null | "why YouTube wouldn't take the youtube draft"}
+//! recaps.edit {session, youtube?, twitch?, discord?, clear?: ["twitch", …]}
+//!                                 POST /recaps/{session}     (same body, no session)
+//! ← as recaps.get
+//! recaps.post {session, video_id?} POST /recaps/{session}/post  {video_id?}
+//! ← {"posted": [{"at_ms", "video_id", "changed"}], "errors": [{"video_id", "error"}],
+//!    "recap": {…}}
+//! event recap: a listing, when a stream's recap is saved, edited or posted
+//! ```
+//!
+//! The recap's shape (for the booth, castwright/booth): `session` (the stream events session
+//! id, ms), `live`, `started_ms`, `ended_ms`, `duration_secs`, `summary` {`followers`,
+//! `subs`, `patrons`: {count, names: [{platform, display, anonymous?}]}, `gifters`:
+//! [{platform, display, count, …}], `raiders`: [{platform, from, viewers}], `cheers`: {bits,
+//! names}, `tips`: [{platform, count, money: {"USD": micros}, names}], `goals`: [{id, label?,
+//! preset, window, unit, target, progress, reached}]}, `not_recorded` (`["top_chatters"]`),
+//! `chapters` [{at_secs, title, source: scene | marker | track}], `chapter_notes`,
+//! `youtube_ok`, `youtube_videos`, `drafts` {youtube, twitch, discord}, `edits` (the same
+//! keys, only those edited), `posted` [{at_ms, video_id, changed}].
+//!
+//! When things happen:
+//! - **Go-live** starts the stream's timeline with the scene on program; every program switch
+//!   after that is added, marked `auto` when the auto switcher or a switch rule made it. The
+//!   YouTube broadcast ids are taken from the go-live and again just before it stops.
+//! - **The end** (an end that ends the broadcast) works the recap out and saves it, before the
+//!   goals start over, so `goals` is how they stood at the end.
+//! - While live, `recaps.get` works it out fresh each time; edits are saved and kept.
+//! - **Nothing posts by itself.** `recaps.post` is the only call that writes anywhere: it puts
+//!   the `youtube` draft, checked against YouTube's chapter rules, into each of the stream's
+//!   YouTube videos' descriptions (or the `video_id` given) through the engine
+//!   ([`crate::StreamInfo::write_vod_chapters`]), inside a marked block that replaces the
+//!   last one and leaves the rest of the description alone. It's refused while the stream is
+//!   live. Twitch and Discord drafts are copy-ready text only.
+//!
+//! Reading needs `events:read` (the overlay token has it, for the recap page); editing and
+//! posting need `admin`.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use castwright_core::recap::{
+    DISCORD_MAX, Edits, GoalResult, Inputs, Listing, MAX_DESCRIPTION, Mark, Point, Posted, Recap,
+    Recaps, Rules, TWITCH_MAX, parse_chapters,
+};
+use castwright_core::stream_events::{Session, Store};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::stream_events::now_ms;
+use crate::{ApiError, AppState, Reply};
+
+/// The recaps on disk, beside the stream events.
+pub(crate) type SharedRecaps = Arc<Mutex<Recaps>>;
+
+/// Opens the recaps folder inside the stream events' folder. `None` (and recaps are off)
+/// when it can't be made.
+pub(crate) fn open(store: &Store) -> Option<SharedRecaps> {
+    Recaps::open(store.dir().join("recaps"))
+        .ok()
+        .map(|r| Arc::new(Mutex::new(r)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionParams {
+    pub session: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditParams {
+    pub session: u64,
+    #[serde(default)]
+    pub youtube: Option<String>,
+    #[serde(default)]
+    pub twitch: Option<String>,
+    #[serde(default)]
+    pub discord: Option<String>,
+    /// Drafts to put back to the generated text.
+    #[serde(default)]
+    pub clear: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PostParams {
+    pub session: u64,
+    /// Write to this video instead of the ones the stream went to.
+    #[serde(default)]
+    pub video_id: Option<String>,
+}
+
+/// The YouTube broadcast ids in `/live`'s `youtube` list (`[{broadcast: {id}}]`).
+pub(crate) fn youtube_videos(live: &Value) -> Vec<String> {
+    live["youtube"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|y| y["broadcast"]["id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A plausible YouTube video id: what the Data API uses, and nothing that could reach a URL
+/// as anything else.
+fn valid_video_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn bad(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, message)
+}
+
+fn conflict(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, message)
+}
+
+fn recap_json(r: &Recap) -> Value {
+    json!({
+        "recap": r,
+        "youtube_check": parse_chapters(&r.drafts.youtube).err(),
+    })
+}
+
+impl AppState {
+    fn recaps(&self) -> Result<&SharedRecaps, ApiError> {
+        self.recaps
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no recaps: stream events are off"))
+    }
+
+    /// Scene names and the chapter rules, from the config when the engine has one.
+    fn recap_config(&self) -> (BTreeMap<String, String>, Rules) {
+        match &self.editor {
+            Some(e) => {
+                let c = e.config();
+                let names = c
+                    .scenes
+                    .iter()
+                    .map(|s| (s.id.to_string(), s.name.clone()))
+                    .collect();
+                (names, Rules::from_config(&c.extra).0)
+            }
+            None => (BTreeMap::new(), Rules::default()),
+        }
+    }
+
+    /// Stream markers (#687) as chapter points for the stream `session`, between `from_ms`
+    /// and `to_ms`. **The hook for markers**: empty until the marker store lands (#699);
+    /// then this reads that stream's markers and turns each into a
+    /// `Point { at_ms, title: label, source: Source::Marker }`. Nothing else changes.
+    fn recap_markers(&self, session: u64, from_ms: u64, to_ms: u64) -> Vec<Point> {
+        let _ = (session, from_ms, to_ms);
+        Vec::new()
+    }
+
+    /// A DJ set's tracklist (#685) as chapter points (`Source::Track`): the slot for it, empty
+    /// until there's a tracklist to read.
+    fn recap_tracks(&self, session: u64, from_ms: u64, to_ms: u64) -> Vec<Point> {
+        let _ = (session, from_ms, to_ms);
+        Vec::new()
+    }
+
+    /// Adds `mark` to the stream's timeline. A failure costs the chapters, not the stream.
+    fn recap_mark(&self, session: u64, mark: &Mark) {
+        let Some(r) = &self.recaps else { return };
+        if let Err(e) = r.lock().unwrap().mark(session, mark) {
+            self.emit(
+                "stream.error",
+                json!({ "error": format!("recap timeline: {e}") }),
+            );
+        }
+    }
+
+    /// The open stream's id, if one is open.
+    fn open_session_id(&self) -> Option<u64> {
+        self.stream_events
+            .as_ref()
+            .and_then(|s| s.lock().unwrap().session().map(|s| s.id))
+    }
+
+    /// Go-live: the timeline starts (or carries on) with the scene on program.
+    pub(crate) fn recap_live(&self, session: u64) {
+        let scene = self
+            .program
+            .as_ref()
+            .map(|p| p.current())
+            .filter(|s| !s.is_empty());
+        self.recap_mark(
+            session,
+            &Mark::Live {
+                at_ms: now_ms(),
+                scene,
+            },
+        );
+    }
+
+    /// A stop that keeps the broadcast.
+    pub(crate) fn recap_off(&self, session: u64) {
+        self.recap_mark(session, &Mark::Off { at_ms: now_ms() });
+    }
+
+    /// Program switched to `scene`; `auto` when the engine did it by itself.
+    pub(crate) fn recap_scene(&self, scene: &str, auto: bool) {
+        if self.recaps.is_none() {
+            return;
+        }
+        if let Some(id) = self.open_session_id() {
+            self.recap_mark(
+                id,
+                &Mark::Scene {
+                    at_ms: now_ms(),
+                    scene: scene.to_owned(),
+                    auto,
+                },
+            );
+        }
+    }
+
+    /// The YouTube videos the open stream goes to.
+    pub(crate) fn recap_videos(&self, ids: &[String]) {
+        if ids.is_empty() || self.recaps.is_none() {
+            return;
+        }
+        let Some(session) = self.open_session_id() else {
+            return;
+        };
+        let known = self.recaps().map_or_else(
+            |_| Vec::new(),
+            |r| r.lock().unwrap().timeline(session).videos(),
+        );
+        for id in ids.iter().filter(|id| !known.contains(id)) {
+            self.recap_mark(
+                session,
+                &Mark::Video {
+                    at_ms: now_ms(),
+                    id: id.clone(),
+                },
+            );
+        }
+    }
+
+    fn recap_goals(&self, store: &Store) -> Vec<GoalResult> {
+        self.goals
+            .as_ref()
+            .map(|g| {
+                g.lock()
+                    .unwrap()
+                    .view(store)
+                    .iter()
+                    .map(GoalResult::of)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The recap of `session` (the store's open one) as it stands, with the saved edits.
+    fn recap_compose(&self, store: &Store, session: &Session) -> Option<Recap> {
+        let recaps = self.recaps.as_ref()?.lock().unwrap();
+        let timeline = recaps.timeline(session.id);
+        let previous = recaps.load(session.id);
+        drop(recaps);
+        let (names, rules) = self.recap_config();
+        let now = now_ms();
+        let from = timeline.started_ms().unwrap_or(session.id);
+        let to = timeline.ended_ms().unwrap_or(now);
+        Some(Recap::compose(
+            Inputs {
+                session,
+                timeline: &timeline,
+                goals: self.recap_goals(store),
+                markers: self.recap_markers(session.id, from, to),
+                tracks: self.recap_tracks(session.id, from, to),
+                scene_names: &names,
+                rules: &rules,
+                now_ms: now,
+            },
+            previous.as_ref(),
+        ))
+    }
+
+    /// The end of the stream, called while its session is still open and before the goals
+    /// start over: the timeline ends, and the recap is worked out and saved.
+    pub(crate) fn recap_end(&self, store: &Store) {
+        let (Some(recaps), Some(session)) = (&self.recaps, store.session()) else {
+            return;
+        };
+        self.recap_mark(session.id, &Mark::End { at_ms: now_ms() });
+        let Some(r) = self.recap_compose(store, session) else {
+            return;
+        };
+        match recaps.lock().unwrap().save(&r) {
+            Ok(()) => self.emit("recap", json!(Listing::of(&r))),
+            Err(e) => self.emit(
+                "stream.error",
+                json!({ "error": format!("recap not saved: {e}") }),
+            ),
+        }
+    }
+
+    /// The open stream's recap, worked out now, if `session` is it.
+    fn live_recap(&self, session: Option<u64>) -> Option<Recap> {
+        let store = self.stream_events.as_ref()?.lock().unwrap();
+        let open = store.session()?;
+        if session.is_some_and(|s| s != open.id) {
+            return None;
+        }
+        self.recap_compose(&store, open)
+    }
+
+    /// The recap of `session`: the live one worked out now, else the saved one.
+    fn recap(&self, session: u64) -> Result<Recap, ApiError> {
+        let recaps = self.recaps()?;
+        if let Some(r) = self.live_recap(Some(session)) {
+            return Ok(r);
+        }
+        recaps
+            .lock()
+            .unwrap()
+            .load(session)
+            .ok_or_else(|| ApiError::not_found(format!("no recap for stream {session}")))
+    }
+
+    /// `recaps.list` / `GET /recaps`.
+    pub(crate) fn recaps_list(&self) -> Reply {
+        let recaps = self.recaps()?;
+        let live = self.live_recap(None);
+        let saved = recaps.lock().unwrap().list();
+        let list: Vec<Listing> = live
+            .iter()
+            .chain(
+                saved
+                    .iter()
+                    .filter(|r| live.as_ref().is_none_or(|l| l.session != r.session)),
+            )
+            .map(Listing::of)
+            .collect();
+        Ok(json!({ "recaps": list }))
+    }
+
+    /// `recaps.get` / `GET /recaps/{session}`.
+    pub(crate) fn recaps_get(&self, p: SessionParams) -> Reply {
+        Ok(recap_json(&self.recap(p.session)?))
+    }
+
+    /// `recaps.edit` / `POST /recaps/{session}`: change or clear drafts. Saved at once, and
+    /// kept over the generated text until cleared.
+    pub(crate) fn recaps_edit(&self, p: EditParams) -> Reply {
+        for c in &p.clear {
+            if !["youtube", "twitch", "discord"].contains(&c.as_str()) {
+                return Err(bad(format!(
+                    "`clear` takes youtube, twitch and discord, not `{c}`"
+                )));
+            }
+        }
+        if p.youtube
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_DESCRIPTION)
+        {
+            return Err(bad(format!(
+                "the youtube draft is over {MAX_DESCRIPTION} bytes"
+            )));
+        }
+        if p.twitch
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > TWITCH_MAX)
+        {
+            return Err(bad(format!(
+                "the twitch draft is over {TWITCH_MAX} characters, Twitch's limit for a chat message"
+            )));
+        }
+        if p.discord
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > DISCORD_MAX)
+        {
+            return Err(bad(format!(
+                "the discord draft is over {DISCORD_MAX} characters, Discord's limit for a message"
+            )));
+        }
+        let mut r = self.recap(p.session)?;
+        let generated = r.generated();
+        r.edit(
+            Edits {
+                youtube: p.youtube,
+                twitch: p.twitch,
+                discord: p.discord,
+            },
+            &p.clear,
+            generated,
+        );
+        self.recaps()?
+            .lock()
+            .unwrap()
+            .save(&r)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.emit("recap", json!(Listing::of(&r)));
+        Ok(recap_json(&r))
+    }
+
+    /// `recaps.post` / `POST /recaps/{session}/post`: the one call that writes the chapters
+    /// to YouTube. Blocks on YouTube, so it runs off the async workers.
+    pub(crate) async fn recaps_post(&self, p: PostParams) -> Reply {
+        let recaps = self.recaps()?.clone();
+        if self.open_session_id() == Some(p.session) {
+            return Err(conflict(
+                "the stream is still live: post its chapters after it ends",
+            ));
+        }
+        let mut r = self.recap(p.session)?;
+        let chapters = r.drafts.youtube.trim().to_owned();
+        parse_chapters(&chapters)
+            .map_err(|e| conflict(format!("YouTube wouldn't take these chapters: {e}")))?;
+        let videos = match &p.video_id {
+            Some(id) if valid_video_id(id) => vec![id.clone()],
+            Some(id) => return Err(bad(format!("`{id}` isn't a YouTube video id"))),
+            None => r.youtube_videos.clone(),
+        };
+        if videos.is_empty() {
+            return Err(conflict(
+                "no YouTube video is known for this stream: pass video_id",
+            ));
+        }
+        let si = self
+            .stream_info
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no platforms: YouTube isn't available"))?;
+        let results = tokio::task::spawn_blocking(move || {
+            videos
+                .into_iter()
+                .map(|v| {
+                    let r = si.write_vod_chapters(&v, &chapters);
+                    (v, r)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut posted = Vec::new();
+        let mut errors = Vec::new();
+        for (video_id, res) in results {
+            match res {
+                Ok(changed) => posted.push(Posted {
+                    at_ms: now_ms(),
+                    video_id,
+                    changed,
+                }),
+                Err(error) => errors.push(json!({ "video_id": video_id, "error": error })),
+            }
+        }
+        if posted.is_empty() {
+            let why = errors
+                .iter()
+                .filter_map(|e| e["error"].as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("the chapters weren't written: {why}"),
+            ));
+        }
+        r.posted.extend(posted.iter().cloned());
+        recaps
+            .lock()
+            .unwrap()
+            .save(&r)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.emit("recap", json!(Listing::of(&r)));
+        Ok(json!({ "posted": posted, "errors": errors, "recap": r }))
+    }
+}
+
+/// The HTTP routes, merged into the native router.
+pub(crate) fn routes() -> axum::Router<AppState> {
+    use axum::Json;
+    use axum::extract::{Path, State};
+    use axum::routing::{get, post};
+
+    /// The body (none is `{}`) with the path's session put in, read as `T`.
+    fn with_session<T: serde::de::DeserializeOwned>(
+        session: u64,
+        body: &[u8],
+    ) -> Result<T, ApiError> {
+        let mut v: Value = if body.iter().all(u8::is_ascii_whitespace) {
+            json!({})
+        } else {
+            serde_json::from_slice(body).map_err(|e| bad(e.to_string()))?
+        };
+        let Some(o) = v.as_object_mut() else {
+            return Err(bad("the body must be a JSON object"));
+        };
+        o.insert("session".into(), json!(session));
+        serde_json::from_value(v).map_err(|e| bad(e.to_string()))
+    }
+
+    axum::Router::new()
+        .route(
+            "/recaps",
+            get(|State(s): State<AppState>| async move { s.recaps_list().map(Json) }),
+        )
+        .route(
+            "/recaps/{session}",
+            get(
+                |State(s): State<AppState>, Path(session): Path<u64>| async move {
+                    s.recaps_get(SessionParams { session }).map(Json)
+                },
+            )
+            .post(
+                |State(s): State<AppState>,
+                 Path(session): Path<u64>,
+                 body: axum::body::Bytes| async move {
+                    s.recaps_edit(with_session(session, &body)?).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/recaps/{session}/post",
+            post(
+                |State(s): State<AppState>,
+                 Path(session): Path<u64>,
+                 body: axum::body::Bytes| async move {
+                    s.recaps_post(with_session(session, &body)?).await.map(Json)
+                },
+            ),
+        )
+}
