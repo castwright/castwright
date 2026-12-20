@@ -11,7 +11,8 @@
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
-//! | `events:read` | read stream events, goals, polls, credits; overlay pages and the active theme's stylesheet |
+//! | `events:read` | read stream events, goals, polls, credits, the points leaderboard; overlay pages and the active theme's stylesheet |
+//! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
@@ -62,6 +63,8 @@ const AUDIO_MONITOR: &str = "audio:monitor";
 const THEMES_WRITE: &str = "themes:write";
 const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
+const POINTS_READ: &str = "points:read";
+const POINTS_SPEND: &str = "points:spend";
 
 /// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
 pub const SCOPES: &[&str] = &[
@@ -74,6 +77,8 @@ pub const SCOPES: &[&str] = &[
     EVENTS_READ,
     ACTIONS_PROVIDE,
     ACTIONS_INVOKE,
+    POINTS_READ,
+    POINTS_SPEND,
     "sources:provide",
     "docks:provide",
     SCENES_SWITCH,
@@ -171,6 +176,14 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/goals", ADMIN),
     ("POST", "/goals/{id}/reset", ADMIN),
     ("DELETE", "/goals/{id}", ADMIN),
+    ("GET", "/points/balances", POINTS_READ),
+    ("GET", "/points/balances/{platform}/{user_id}", POINTS_READ),
+    ("GET", "/points/leaderboard", EVENTS_READ),
+    ("POST", "/points/spend", POINTS_SPEND),
+    ("GET", "/points/ledger", ADMIN),
+    ("POST", "/points/rollback", ADMIN),
+    ("GET", "/points/export", ADMIN),
+    ("POST", "/points/import", ADMIN),
     ("GET", "/polls", EVENTS_READ),
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
@@ -263,6 +276,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ("goals.set", ADMIN),
     ("goals.reset", ADMIN),
     ("goals.delete", ADMIN),
+    ("points.get", POINTS_READ),
+    ("points.balances", POINTS_READ),
+    ("points.leaderboard", EVENTS_READ),
+    ("points.spend", POINTS_SPEND),
+    ("points.ledger", ADMIN),
+    ("points.rollback", ADMIN),
+    ("points.export", ADMIN),
+    ("points.import", ADMIN),
     ("polls.get", EVENTS_READ),
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
@@ -371,6 +392,7 @@ mod tests {
             include_str!("overlay_token.rs"),
             include_str!("goals.rs"),
             include_str!("polls.rs"),
+            include_str!("points.rs"),
             include_str!("credits.rs"),
             include_str!("treats.rs"),
             include_str!("import_obs.rs"),

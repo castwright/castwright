@@ -177,6 +177,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         obs_probe: None,
         obs_dirs: None,
         plugins: None,
+        points: None,
         catalog: castwright_api::Catalog {
             plugin_sources: Vec::new(),
             scenes: vec![castwright_api::Named {
