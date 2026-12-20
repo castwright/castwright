@@ -295,7 +295,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.program`, `audio.meters`, `source.controls` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.program`, `audio.meters`, `source.controls` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read) |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |

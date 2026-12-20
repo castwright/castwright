@@ -59,7 +59,9 @@
 //! Events: `hello` (a full snapshot, first thing after connecting, with this stream's totals
 //! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
-//! `audio.strip` (whoever made the change, HTTP or WebSocket), `audio.program` (after
+//! `audio.strip` (whoever made the change, HTTP or WebSocket, or the engine when a strip's
+//! `battery` or `input` changes), `audio.alert` ({source, name, alert: battery-low |
+//! input-lost | input-back, level, message, battery?}: a mic to deal with, #611), `audio.program` (after
 //! `audio.program.set`), `status` every second
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
 //! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),

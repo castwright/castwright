@@ -78,6 +78,11 @@ pub const PROGRAM_BUS: &str = "program";
 /// its id either.
 pub const MONITOR_BUS: &str = "monitor";
 
+/// The words a `pipewire-audio` source's failure carries when a wireless receiver is plugged
+/// in but its transmitter is gone (castwright#611): the engine shows that strip's input as
+/// `lost`, not just down.
+pub const LOST_TRANSMITTER: &str = "it lost its transmitter";
+
 /// A named mix beside Program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bus {

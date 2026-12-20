@@ -158,6 +158,8 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
                 filters_dropped: Vec::new(),
                 buffered_ms: None,
                 trimmed_ms: None,
+                battery: None,
+                input: None,
                 monitor: Default::default(),
             })))),
             screenshots: Some(Arc::new(FakeShots)),
