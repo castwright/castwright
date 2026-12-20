@@ -8,6 +8,7 @@ use std::path::Path;
 
 use castwright_core::model::{Codec, Source, SourceKind, V4l2Format, parse_color};
 
+pub mod app_audio;
 pub mod audio_devices;
 pub mod browser;
 #[cfg(all(feature = "gst", unix))]
@@ -389,6 +390,52 @@ fn pipewire_audio_src(node: &str) -> String {
     }
 }
 
+/// The mixer an `app-audio` source's capture and its silence meet in.
+const APP_MIX: &str = "cw-appmix";
+
+/// An `app-audio` source's pipeline on `os`, before its tail (#481). Linux only: macOS per-app
+/// capture comes with Phase 3.
+///
+/// Its PipeWire capture stream never connects on its own: the engine links the app's
+/// streams to it ([`app_audio`]), into its two ports, `FL` and `FR`. Mixed with generated silence, so the strip keeps running
+/// (silent, not stalled) while nothing's linked or the app is paused, and the pipeline never
+/// changes as the app's streams come and go. Run on the system clock (see
+/// [`app_audio_setup`]): the capture's own clock stands still while nothing drives it.
+fn app_audio_src(os: elements::Os, source_id: &str) -> Option<String> {
+    if os != elements::Os::Linux {
+        return None;
+    }
+    let node = app_audio::capture_node(source_id);
+    Some(app_audio_mix(&format!(
+        "pipewiresrc autoconnect=false client-name={node} do-timestamp=true min-buffers=8 \
+         stream-properties=\"props,node.name={node},node.autoconnect=false,\
+         node.always-process=true\" ! audio/x-raw,channels=2"
+    )))
+}
+
+/// [`app_audio_src`] around any `capture`: the mix with silence, ending in the mixer's
+/// format, for the tail to follow. Tests put generated sound where the PipeWire capture goes.
+fn app_audio_mix(capture: &str) -> String {
+    // A capture pad that has never had data is ignored, and one that stops is waited for only
+    // as long as `latency`, so neither holds the mix up.
+    format!(
+        "audiotestsrc is-live=true wave=silence samplesperbuffer=480 ! {MIX_CAPS} ! {APP_MIX}. \
+         {capture} ! audioconvert ! audioresample ! {MIX_CAPS} \
+         ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 leaky=downstream \
+         ! {APP_MIX}. \
+         audiomixer name={APP_MIX} ignore-inactive-pads=true latency=30000000 ! {MIX_CAPS}"
+    )
+}
+
+/// Run an `app-audio` pipeline on the system clock: a PipeWire stream that nothing drives
+/// yet has a clock that stands still, and the silence would wait on it.
+#[cfg(feature = "gst")]
+fn app_audio_setup(pipeline: &gstreamer::Pipeline) -> Result<(), String> {
+    use gstreamer::prelude::*;
+    pipeline.use_clock(Some(&gstreamer::SystemClock::obtain()));
+    Ok(())
+}
+
 fn raw_caps(width: Option<u32>, height: Option<u32>, fps: Option<u32>) -> String {
     let mut c = String::new();
     if let Some(w) = width {
@@ -585,6 +632,11 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
         SourceKind::PipewireAudio { node } => Some(format!(
             "{} ! audio/x-raw ! {}",
             pipewire_audio_src(node),
+            audio_tail(source, true, hosted)
+        )),
+        SourceKind::AppAudio { .. } => Some(format!(
+            "{} ! {}",
+            app_audio_src(elements::Os::CURRENT, source.id.as_str())?,
             audio_tail(source, true, hosted)
         )),
         SourceKind::Camera {
@@ -862,6 +914,9 @@ pub fn source_unit_in(
         .on_frame(ctx.on_frame.clone());
     if matches!(source.kind, SourceKind::AudioInput { .. }) {
         unit = unit.with_setup(Box::new(drift::install));
+    }
+    if matches!(source.kind, SourceKind::AppAudio { .. }) {
+        unit = unit.with_setup(Box::new(app_audio_setup));
     }
     // An SRT caller says why it's offline: unreachable, not streaming, or no video.
     if let SourceKind::Srt { uri, .. } = &source.kind
@@ -1400,6 +1455,150 @@ mod tests {
                 "{d}"
             );
         }
+    }
+
+    #[test]
+    fn an_app_strip_captures_through_its_own_unconnected_stream() {
+        let mut s = src(SourceKind::AppAudio {
+            app: "spotify".into(),
+        });
+        s.id = Id::new("music");
+        let d = source_pipeline(&s, VA);
+        if elements::Os::CURRENT != elements::Os::Linux {
+            assert_eq!(d, None, "Linux only until Phase 3");
+            return;
+        }
+        let d = d.unwrap();
+        assert!(
+            d.contains("pipewiresrc autoconnect=false client-name=castwright-app.music ")
+                && d.contains("node.name=castwright-app.music")
+                && d.contains("node.autoconnect=false")
+                && d.contains("min-buffers=8"),
+            "{d}"
+        );
+        assert!(
+            !d.contains("target-object") && !d.contains("on-disconnect=error"),
+            "it targets nothing and a stream leaving is no error: {d}"
+        );
+        assert!(
+            d.contains("wave=silence") && d.contains("ignore-inactive-pads=true"),
+            "{d}"
+        );
+        assert!(
+            d.ends_with(&format!(
+                "identity name=cw-tap silent=true ! interaudiosink sync=false channel={}",
+                audio_channel("music")
+            )),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn app_audio_is_linux_only_for_now() {
+        assert!(app_audio_src(elements::Os::Linux, "m").is_some());
+        assert_eq!(app_audio_src(elements::Os::MacOs, "m"), None);
+        assert_eq!(app_audio_src(elements::Os::Windows, "m"), None);
+    }
+
+    /// An app strip's mix with `capture` where PipeWire's goes, run as a unit on the system
+    /// clock, its loudest sample each 100 ms window read at `cw-tap`.
+    #[cfg(feature = "gst")]
+    fn app_mix_unit(
+        capture: &str,
+    ) -> (
+        pipeline::PipelineUnit,
+        std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    ) {
+        use castwright_core::unit::Unit;
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        let desc = format!(
+            "{} ! identity name=cw-tap silent=true ! fakesink sync=false async=false",
+            app_audio_mix(capture)
+        );
+        let mut u = pipeline::PipelineUnit::new(desc, std::time::Duration::from_secs(1))
+            .with_setup(Box::new(app_audio_setup));
+        u.start().unwrap();
+        let peaks = std::sync::Arc::new(std::sync::Mutex::new(vec![0.0f32]));
+        let (p, t0) = (peaks.clone(), std::time::Instant::now());
+        u.element("cw-tap")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(b) = info.buffer()
+                    && let Ok(m) = b.map_readable()
+                {
+                    let peak = m
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c).abs())
+                        .fold(0.0, f32::max);
+                    let mut p = p.lock().unwrap();
+                    let window = (t0.elapsed().as_millis() / 100) as usize;
+                    let n = p.len().max(window + 1);
+                    p.resize(n, 0.0);
+                    p[window] = p[window].max(peak);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        (u, peaks)
+    }
+
+    #[cfg(feature = "gst")]
+    fn live_for(u: &mut pipeline::PipelineUnit, secs: f32) {
+        use castwright_core::unit::{Unit, UnitHealth};
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs_f32() < secs {
+            let h = u.health();
+            assert!(
+                matches!(h, UnitHealth::Live { .. } | UnitHealth::Starting),
+                "{h:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(matches!(u.health(), UnitHealth::Live { fps: Some(_) }));
+    }
+
+    /// Nothing linked yet: an app that isn't running. The strip runs, silent.
+    #[cfg(feature = "gst")]
+    #[test]
+    fn an_app_strip_with_nothing_playing_runs_silent() {
+        gstreamer::init().unwrap();
+        let (mut u, peaks) =
+            app_mix_unit(&format!("appsrc is-live=true format=time caps={MIX_CAPS}"));
+        live_for(&mut u, 2.0);
+        let p = peaks.lock().unwrap().clone();
+        assert!(p.len() >= 15, "it keeps flowing: {p:?}");
+        assert!(p.iter().all(|v| *v == 0.0), "{p:?}");
+    }
+
+    /// The app plays, then its stream goes (it quit, or paused): playing, then silent, and
+    /// live all the way through, with no restart.
+    #[cfg(feature = "gst")]
+    #[test]
+    fn an_app_strip_goes_from_playing_to_silent_and_stays_live() {
+        use castwright_core::unit::Unit;
+        gstreamer::init().unwrap();
+        // One second of tone (100 buffers of 10 ms), then the stream ends.
+        let (mut u, peaks) = app_mix_unit(&format!(
+            "audiotestsrc is-live=true wave=sine volume=0.5 samplesperbuffer=480 num-buffers=100 \
+             ! {MIX_CAPS}"
+        ));
+        live_for(&mut u, 2.5);
+        let p = peaks.lock().unwrap().clone();
+        u.stop();
+        assert!(p.len() >= 20, "{p:?}");
+        assert!(
+            p[2..7].iter().all(|v| *v > 0.3),
+            "playing: the tone is heard: {p:?}"
+        );
+        let tail = &p[15..p.len() - 1];
+        assert!(
+            !tail.is_empty() && tail.iter().all(|v| *v == 0.0),
+            "gone: silent: {p:?}"
+        );
     }
 
     #[test]

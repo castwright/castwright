@@ -908,6 +908,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
     #[cfg(media)]
     let battery_config = current.clone();
+    #[cfg(all(media, target_os = "linux"))]
+    let app_config = current.clone();
     #[cfg(media)]
     let editor: Option<Arc<dyn castwright_api::Editor>> = Some(Arc::new(Editor {
         doc,
@@ -988,7 +990,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(api) = events_api.get() {
                     let config = fallback_config.read().unwrap().clone();
                     let found = castwright_engine::mic_watch::mic_sources(&config);
-                    castwright_engine::mic_watch::announce(api, mics.see_units(&found, &units));
+                    let apps = castwright_engine::mic_watch::app_sources(&config);
+                    castwright_engine::mic_watch::announce(
+                        api,
+                        mics.see_units(&found, &apps, &units),
+                    );
                 }
                 // Sources that aren't live: the compositor shows their fallbacks.
                 #[cfg(media)]
@@ -1209,6 +1215,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let found = castwright_engine::mic_watch::mic_sources(&config);
                 let notices = mics.read_batteries(provider.as_ref(), &found).await;
                 castwright_engine::mic_watch::announce(&api, notices);
+            }
+        });
+    }
+    // App strips (#481): their apps' streams linked to them as they come, and whether each
+    // app plays, from PipeWire every second.
+    #[cfg(all(media, target_os = "linux"))]
+    {
+        let (api, mics, config) = (api.clone(), mics.clone(), app_config);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(castwright_media::app_audio::EVERY);
+            let failed = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+            loop {
+                every.tick().await;
+                let found = {
+                    let config = config.read().unwrap();
+                    castwright_engine::mic_watch::app_sources(&config)
+                };
+                if found.is_empty() {
+                    continue;
+                }
+                let failed = failed.clone();
+                let read = tokio::task::spawn_blocking(move || app_audio_links(&found, &failed));
+                if let Ok(Some(playing)) = read.await {
+                    castwright_engine::mic_watch::announce(&api, mics.see_apps(&playing));
+                }
             }
         });
     }
@@ -1476,6 +1507,37 @@ impl castwright_core::plugin_url::BaseUrls for LatePluginUrls {
             )),
         }
     }
+}
+
+/// One read of PipeWire for the app strips (#481): link each app's new streams to its
+/// strip, and say whether each app plays, `(source id, playing)`. `None` when PipeWire can't be
+/// read. A link that fails is logged once, not every second.
+#[cfg(all(media, target_os = "linux"))]
+fn app_audio_links(
+    apps: &[castwright_engine::mic_watch::AppSource],
+    failed: &Mutex<std::collections::BTreeSet<(u64, u64)>>,
+) -> Option<Vec<(String, bool)>> {
+    use castwright_media::app_audio;
+    let dump = castwright_media::audio_devices::pw_dump()?;
+    let wanted: Vec<(String, String)> =
+        apps.iter().map(|a| (a.id.clone(), a.app.clone())).collect();
+    let plan = app_audio::plan(&dump, &wanted);
+    for (s, a) in plan.iter().zip(apps) {
+        for &(out, input) in &s.links {
+            match app_audio::link(out, input) {
+                Ok(()) => {
+                    failed.lock().unwrap().remove(&(out, input));
+                    info!(source = %s.source, app = %a.app, out, input, "app audio linked");
+                }
+                Err(e) => {
+                    if failed.lock().unwrap().insert((out, input)) {
+                        warn!(source = %s.source, app = %a.app, "app audio not linked: {e}");
+                    }
+                }
+            }
+        }
+    }
+    Some(plan.into_iter().map(|s| (s.source, s.playing)).collect())
 }
 
 /// Supervise a source. An audio input backs off further when it keeps failing the same way
@@ -2831,11 +2893,19 @@ fn mixer_unit(
                         DeviceKind::System => "system",
                         DeviceKind::Input => "input",
                         DeviceKind::Output => "output",
+                        DeviceKind::App => "app",
                     },
-                    node: d.node,
+                    node: if d.app.is_some() {
+                        String::new()
+                    } else {
+                        d.node
+                    },
                     name: d.name,
                     default: d.default,
                     following: d.following,
+                    streams: d.app.as_ref().map(|a| a.streams),
+                    playing: d.app.as_ref().map(|a| a.playing),
+                    app: d.app.map(|a| a.app),
                 })
                 .collect()
         }
@@ -3059,7 +3129,9 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
         .iter()
         .filter(|s| s.audio == AudioPolicy::Use)
         .filter(|s| match &s.kind {
-            SourceKind::PipewireAudio { .. } | SourceKind::AudioInput { .. } => true,
+            SourceKind::PipewireAudio { .. }
+            | SourceKind::AppAudio { .. }
+            | SourceKind::AudioInput { .. } => true,
             SourceKind::Media { .. } => !s.kind.has_video(), // audio-only files; video files' audio comes later
             _ => false,
         })

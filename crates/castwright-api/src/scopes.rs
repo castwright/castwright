@@ -113,6 +113,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/program/scene", SCENES_SWITCH),
     ("GET", "/audio", STATE_READ),
     ("GET", "/audio/filters", STATE_READ),
+    ("GET", "/audio/devices", STATE_READ),
     ("POST", "/audio/{source}", AUDIO_WRITE),
     ("POST", "/audio/{source}/ducking", AUDIO_DUCK),
     ("POST", "/audio/{source}/monitor", AUDIO_MONITOR),

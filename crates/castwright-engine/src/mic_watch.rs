@@ -11,6 +11,9 @@
 //! - **Input:** a `pipewire-audio` strip gets `input: ok | lost | down`. `lost` is a wireless
 //!   receiver that's plugged in with its transmitter gone ([`LOST_TRANSMITTER`]). Going `lost`
 //!   sends one `audio.alert`, and coming back sends another.
+//! - **App strips** (`app-audio`, #481) get `input: ok | idle | down`: `ok` while the app
+//!   plays, `idle` while it's closed or paused (the strip runs on, silent), from
+//!   [`MicWatch::see_apps`].
 //!
 //! Batteries come from a [`BatteryProvider`]: UPower and BlueZ over D-Bus on Linux
 //! ([`crate::battery_dbus`]), none elsewhere. Others (a DJI one, after #611's USB spike) plug in
@@ -121,6 +124,8 @@ pub enum Input {
     Lost,
     /// Unplugged, or failing some other way.
     Down,
+    /// An app strip whose app isn't playing: running, silent, nothing wrong.
+    Idle,
 }
 
 impl Input {
@@ -129,6 +134,7 @@ impl Input {
             Input::Ok => "ok",
             Input::Lost => "lost",
             Input::Down => "down",
+            Input::Idle => "idle",
         }
     }
 
@@ -168,6 +174,8 @@ struct State {
     inputs: BTreeMap<String, Input>,
     /// Strips whose `input-lost` alert went out with no `input-back` yet.
     alerted_lost: BTreeMap<String, bool>,
+    /// App strips' apps: playing or not, from the last `pw-dump`.
+    app_playing: BTreeMap<String, bool>,
 }
 
 /// Strips' batteries and inputs, shared by the mixer's API (which shows them) and the engine's
@@ -288,6 +296,25 @@ impl MicWatch {
         s.alerted_low.retain(|k, _| keep(k));
         s.inputs.retain(|k, _| keep(k));
         s.alerted_lost.retain(|k, _| keep(k));
+        s.app_playing.retain(|k, _| keep(k));
+    }
+
+    /// Whether each app strip's app plays, `(source id, playing)`, from the engine's read of
+    /// PipeWire: what to announce. A running strip goes `ok` or `idle` with it; a strip whose
+    /// unit is down stays `down` until it runs again.
+    pub fn see_apps(&self, playing: &[(String, bool)]) -> Vec<Notice> {
+        let mut s = self.0.lock().unwrap();
+        let mut out = Vec::new();
+        for (source, now) in playing {
+            s.app_playing.insert(source.clone(), *now);
+            let want = if *now { Input::Ok } else { Input::Idle };
+            if matches!(s.inputs.get(source), Some(Input::Ok | Input::Idle))
+                && s.inputs.insert(source.clone(), want) != Some(want)
+            {
+                out.push(Notice::Strip(source.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -297,6 +324,30 @@ pub struct MicSource {
     pub id: String,
     pub name: String,
     pub node: String,
+}
+
+/// An `app-audio` source: its id, name and app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppSource {
+    pub id: String,
+    pub name: String,
+    pub app: String,
+}
+
+/// The config's `app-audio` sources (#481).
+pub fn app_sources(config: &castwright_core::Config) -> Vec<AppSource> {
+    config
+        .sources
+        .iter()
+        .filter_map(|s| match &s.kind {
+            castwright_core::model::SourceKind::AppAudio { app } => Some(AppSource {
+                id: s.id.to_string(),
+                name: s.name.clone(),
+                app: app.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The config's `pipewire-audio` sources, the strips this watches.
@@ -320,16 +371,31 @@ impl MicWatch {
     pub fn see_units(
         &self,
         mics: &[MicSource],
+        apps: &[AppSource],
         units: &BTreeMap<String, crate::supervisor::UnitStatus>,
     ) -> Vec<Notice> {
-        let seen: Vec<_> = mics
+        let unit = |id: &String| units.get(id).and_then(|u| Input::from_unit(&u.state));
+        let mut seen: Vec<_> = mics
             .iter()
-            .map(|m| {
-                let input = units.get(&m.id).and_then(|u| Input::from_unit(&u.state));
-                (m.id.clone(), m.name.clone(), input)
-            })
+            .map(|m| (m.id.clone(), m.name.clone(), unit(&m.id)))
             .collect();
-        let ids: Vec<&str> = mics.iter().map(|m| m.id.as_str()).collect();
+        {
+            // A running app strip is as its app is: playing, or idle until it's known.
+            let s = self.0.lock().unwrap();
+            seen.extend(apps.iter().map(|a| {
+                let input = unit(&a.id).map(|i| match i {
+                    Input::Ok if s.app_playing.get(&a.id) == Some(&true) => Input::Ok,
+                    Input::Ok => Input::Idle,
+                    other => other,
+                });
+                (a.id.clone(), a.name.clone(), input)
+            }));
+        }
+        let ids: Vec<&str> = mics
+            .iter()
+            .map(|m| m.id.as_str())
+            .chain(apps.iter().map(|a| a.id.as_str()))
+            .collect();
         self.keep_only(&ids);
         self.inputs(&seen)
     }
@@ -646,5 +712,83 @@ mod tests {
         assert_eq!(w.battery("mic").unwrap().level, "critical");
         assert_eq!(w.battery("tuner"), None);
         assert!(NoBatteries.read(&[node]).await.is_empty());
+    }
+
+    fn units(state: UnitState) -> BTreeMap<String, crate::supervisor::UnitStatus> {
+        BTreeMap::from([(
+            "music".to_string(),
+            crate::supervisor::UnitStatus {
+                state,
+                restarts: 0,
+                down_for_ms: None,
+                metrics: BTreeMap::new(),
+                labels: BTreeMap::new(),
+            },
+        )])
+    }
+
+    #[test]
+    fn an_app_strip_is_ok_while_its_app_plays_and_idle_while_it_doesnt() {
+        let w = MicWatch::default();
+        let apps = [AppSource {
+            id: "music".into(),
+            name: "Music".into(),
+            app: "spotify".into(),
+        }];
+        let live = || units(UnitState::Live { fps: None });
+        let strip = vec![Notice::Strip("music".into())];
+        // Running, nothing known about the app yet: idle, never `down`.
+        assert_eq!(w.see_units(&[], &apps, &live()), strip);
+        assert_eq!(w.input("music"), Some("idle"));
+        // The app starts playing, pauses, plays again: each change goes out once.
+        assert_eq!(w.see_apps(&[("music".into(), true)]), strip);
+        assert_eq!(w.input("music"), Some("ok"));
+        assert_eq!(w.see_apps(&[("music".into(), true)]), vec![]);
+        assert_eq!(w.see_units(&[], &apps, &live()), vec![], "steady");
+        assert_eq!(w.see_apps(&[("music".into(), false)]), strip);
+        assert_eq!(w.input("music"), Some("idle"));
+        assert_eq!(w.see_units(&[], &apps, &live()), vec![], "steady");
+        assert_eq!(w.see_apps(&[("music".into(), true)]), strip);
+        assert_eq!(w.input("music"), Some("ok"));
+        // Its unit failing is `down`, whatever the app does, and no alert: it's not a mic.
+        let down = w.see_units(
+            &[],
+            &apps,
+            &units(UnitState::Failed {
+                reason: "no pipewiresrc".into(),
+            }),
+        );
+        assert_eq!(down, strip);
+        assert_eq!(w.input("music"), Some("down"));
+        assert_eq!(w.see_apps(&[("music".into(), false)]), vec![]);
+        assert_eq!(w.input("music"), Some("down"));
+        // Back up while the app is paused: idle.
+        assert_eq!(w.see_units(&[], &apps, &live()), strip);
+        assert_eq!(w.input("music"), Some("idle"));
+        // Removed from the config: forgotten.
+        w.see_units(&[], &[], &live());
+        assert_eq!(w.input("music"), None);
+    }
+
+    #[test]
+    fn app_sources_come_from_the_config() {
+        let c = castwright_core::Config::from_toml(
+            "schema_version = 1\n[[source]]\nid = \"music\"\nname = \"Music\"\nkind = \"app-audio\"\napp = \"spotify\"\n\
+             [[source]]\nid = \"mic\"\nname = \"Mic\"\nkind = \"pipewire-audio\"\nnode = \"alsa_input.x\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            app_sources(&c),
+            [AppSource {
+                id: "music".into(),
+                name: "Music".into(),
+                app: "spotify".into()
+            }]
+        );
+        assert_eq!(
+            mic_sources(&c).len(),
+            1,
+            "an app strip has no battery to read"
+        );
     }
 }
