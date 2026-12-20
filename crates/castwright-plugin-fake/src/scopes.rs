@@ -96,6 +96,9 @@ pub const ADMIN: &[&str] = &[
     "points.rollback",
     "points.export",
     "points.import",
+    "points.links",
+    "points.link",
+    "points.unlink",
 ];
 
 pub fn method(name: &str) -> Option<&'static str> {
