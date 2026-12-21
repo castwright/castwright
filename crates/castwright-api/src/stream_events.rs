@@ -497,9 +497,15 @@ impl AppState {
 
     /// Opens the session at go-live, and closes it at an end that ends the broadcast.
     pub(crate) fn stream_live_changed(&self, live: bool, end_broadcast: bool) {
+        // Going live stops a clip cut at once: the stream's encode comes first (#687).
+        if live {
+            self.clips_going_live();
+        }
         let Some(store) = &self.stream_events else {
             return;
         };
+        // The stream that ends here, for its clips once its events are closed.
+        let mut ended = None;
         let r = {
             let mut store = store.lock().unwrap();
             if live {
@@ -511,6 +517,7 @@ impl AppState {
             } else if end_broadcast {
                 // The recap and the goals take this stream while its events are still open,
                 // the recap first so it sees the goals as they ended.
+                ended = store.session().map(|s| s.id);
                 self.recap_end(&store);
                 self.goals_end_of_stream(&store);
                 store.close_session(now_ms()).map(|_| ())
@@ -526,6 +533,10 @@ impl AppState {
             self.emit("stream.error", json!({ "error": e.to_string() }));
         }
         self.totals_changed();
+        // Clips around the stream's markers (#687), in the background.
+        if let Some(stream) = ended {
+            self.clips_after_stream(stream);
+        }
     }
 
     /// `stream.totals` now, or once [`TOTALS_EVERY`] has passed since the last one.

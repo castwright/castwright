@@ -11,6 +11,7 @@ pub mod bench;
 #[cfg(unix)]
 pub mod browser_gpu;
 pub mod chat;
+pub mod clips;
 pub mod config;
 pub mod credits;
 pub mod data;

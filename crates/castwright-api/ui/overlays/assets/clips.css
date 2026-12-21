@@ -1,0 +1,136 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* The clip review page (#687): a working page, not an on-air overlay, so it scrolls and sits
+   on a background. A theme's own css may restyle any .cw-clip* class here. */
+html, body.cw-clips-page {
+  overflow: auto;
+  height: auto;
+}
+
+body.cw-clips-page {
+  background: var(--cw-overlay-bg);
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+.cw-clips {
+  max-width: 70em;
+  margin: 0 auto;
+  padding: 1.5em 1em 3em;
+}
+
+.cw-clips-title {
+  margin: 0 0 0.4em;
+  font-size: 1.8em;
+}
+
+.cw-clips-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6em 1em;
+  align-items: center;
+}
+
+.cw-clips-status {
+  min-height: 1.4em;
+  opacity: 0.8;
+}
+
+.cw-clips-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cw-clip {
+  margin: 0 0 1.2em;
+  padding: 0.9em 1em;
+  background: rgba(0, 0, 0, 0.35);
+  border-radius: 8px;
+  border-left: 4px solid transparent;
+}
+
+.cw-clip[data-action="keep"] { border-left-color: #4caf50; }
+.cw-clip[data-action="trim"] { border-left-color: var(--cw-overlay-accent); }
+.cw-clip[data-action="drop"] { border-left-color: #e05555; opacity: 0.6; }
+
+.cw-clip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1em;
+}
+
+.cw-clip-name {
+  margin: 0;
+  font-size: 1.15em;
+}
+
+.cw-clip-decision {
+  font-weight: 700;
+  color: var(--cw-overlay-accent);
+}
+
+.cw-clip-meta,
+.cw-clip-error {
+  margin: 0.2em 0 0.6em;
+  opacity: 0.8;
+}
+
+.cw-clip-error {
+  color: #ff9b9b;
+  opacity: 1;
+}
+
+.cw-clip-videos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1em;
+  align-items: flex-start;
+}
+
+.cw-clip-videos figure {
+  margin: 0;
+}
+
+.cw-clip-flat video {
+  width: 32em;
+  max-width: 100%;
+}
+
+.cw-clip-vertical video {
+  height: 24em;
+  max-height: 70vh;
+}
+
+.cw-clip-videos figcaption {
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.cw-clip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5em;
+  align-items: center;
+  margin-top: 0.7em;
+}
+
+.cw-clip-trim {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.4em;
+  align-items: center;
+  padding: 0 0.6em;
+  border-left: 1px solid rgba(255, 255, 255, 0.2);
+  border-right: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.cw-clip-trim input {
+  width: 5.5em;
+}
+
+.cw-clips button,
+.cw-clips select,
+.cw-clips input {
+  font: inherit;
+}

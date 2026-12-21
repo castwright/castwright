@@ -86,6 +86,10 @@ pub struct Config {
         skip_serializing_if = "crate::markers::MarkersConfig::is_empty"
     )]
     pub markers: crate::markers::MarkersConfig,
+    /// Clips around the markers after the stream ([`crate::clips`], #687): how much before
+    /// and after, and vertical layouts.
+    #[serde(default, skip_serializing_if = "crate::clips::ClipsConfig::is_empty")]
+    pub clips: crate::clips::ClipsConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -144,6 +148,8 @@ pub enum Problem {
     StreamType(String),
     /// Something wrong with `[alerts]`, said in full.
     Alerts(String),
+    /// Something wrong with `[clips]`, said in full.
+    Clips(String),
     /// Something wrong with `[auto_switch]`, said in full.
     AutoSwitch(String),
     /// Something wrong with the mix buses, said in full.
@@ -273,6 +279,7 @@ impl fmt::Display for Problem {
             Problem::EmptyId { kind } => write!(f, "a {kind} has an empty id"),
             Problem::StreamType(why) => f.write_str(why),
             Problem::Alerts(why)
+            | Problem::Clips(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
             | Problem::Switch(why)
@@ -437,6 +444,7 @@ impl Config {
             buses: Vec::new(),
             audio: Default::default(),
             markers: Default::default(),
+            clips: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -723,6 +731,13 @@ impl Config {
                 .map(Problem::StreamType),
         );
         problems.extend(self.alerts.problems().into_iter().map(Problem::Alerts));
+        let scene_ids: Vec<&Id> = self.scenes.iter().map(|s| &s.id).collect();
+        problems.extend(
+            self.clips
+                .problems((self.canvas.width, self.canvas.height), &scene_ids)
+                .into_iter()
+                .map(Problem::Clips),
+        );
         let sources: Vec<&Id> = self.sources.iter().map(|s| &s.id).collect();
         problems.extend(
             crate::audio::audio_problems(&self.audio, &sources)

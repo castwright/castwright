@@ -889,6 +889,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             mix: mix_control.clone(),
         })
     });
+    // Clips around the markers (#687): cut from the recording outputs' files after a stream.
+    #[cfg(media)]
+    let clip_media = Arc::new(ClipMedia {
+        current: current.clone(),
+    });
     #[cfg(media)]
     let live: Option<Arc<dyn castwright_api::Live>> = live_control
         .clone()
@@ -1242,6 +1247,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             goals,
             markers,
             markers_config: config.markers.clone(),
+            clips_config: config.clips.clone(),
             catalog,
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
@@ -1327,6 +1333,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Stream markers (#687): Twitch's own beside ours.
     api.set_marker_platforms(marker_platforms);
+    // Clips around those markers, from the recordings (#687).
+    #[cfg(media)]
+    api.set_clip_cutter(clip_media);
     let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
@@ -3356,6 +3365,50 @@ fn mixer_strips(config: &Config) -> Vec<castwright_media::mixer::Strip> {
             strip
         })
         .collect()
+}
+
+/// Cuts clips around stream markers (#687) from the recording outputs' files, with the
+/// encoder the media context found (VA, VideoToolbox, else x264).
+#[cfg(media)]
+struct ClipMedia {
+    current: Current,
+}
+
+#[cfg(media)]
+impl castwright_core::clips::Renderer for ClipMedia {
+    fn probe(&self, path: &std::path::Path) -> Result<castwright_core::clips::Probe, String> {
+        castwright_media::clips::probe(path)
+    }
+
+    fn render(
+        &self,
+        job: &castwright_core::clips::RenderJob,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        castwright_media::clips::render(job, media_context().caps, stop)
+    }
+}
+
+#[cfg(media)]
+impl castwright_api::clips::ClipCutter for ClipMedia {
+    /// Every recording output's folder, enabled or not: an output switched off since still
+    /// holds the recordings it made.
+    fn recording_dirs(&self) -> Vec<std::path::PathBuf> {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        for o in &self.current.read().unwrap().outputs {
+            if let castwright_core::model::OutputKind::Recording { dir } = &o.kind
+                && !dirs.contains(dir)
+            {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+
+    fn canvas(&self) -> (u32, u32) {
+        let c = self.current.read().unwrap();
+        (c.canvas.width, c.canvas.height)
+    }
 }
 
 /// Going live and back: starts the encoders, destinations and recordings, and removes them

@@ -1980,6 +1980,9 @@ impl Unit for RecordingUnit {
             self.audio = None;
             return Err(e);
         }
+        // When it started, so clips around stream markers (#687) can find their moment in
+        // it. A sidecar that can't be written costs that, not the recording.
+        write_sidecar(&self.dir, &started);
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         self.prefix = Some(format!("castwright-{started}-"));
         self.window = None;
@@ -2099,6 +2102,22 @@ fn disk_free_bytes(_dir: &std::path::Path) -> Option<u64> {
 impl Drop for RecordingUnit {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// `castwright-<started>.json` beside a recording's files: its start in wall time
+/// ([`castwright_core::clips::Sidecar`]).
+fn write_sidecar(dir: &std::path::Path, started: &str) {
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let path = dir.join(castwright_core::clips::sidecar_name(&format!(
+        "castwright-{started}"
+    )));
+    let body = serde_json::to_vec(&castwright_core::clips::Sidecar { started_ms })
+        .expect("a sidecar always serializes");
+    if let Err(e) = std::fs::write(&path, body) {
+        tracing::warn!("recording: couldn't write {}: {e}", path.display());
     }
 }
 

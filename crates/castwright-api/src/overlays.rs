@@ -537,6 +537,25 @@ pub const PAGES: &[Page] = &[
         ],
         html: include_str!("../ui/overlays/recap.html"),
     },
+    Page {
+        name: "clips",
+        title: "Clip review",
+        description: "A working page, not an on-air overlay: one stream's clips around its \
+                      markers, as recorded and vertical, to keep, trim or drop (#687). \
+                      Nothing uploads. Deciding and cutting need a token with admin; the \
+                      overlay token only watches.",
+        options: &[PageOption {
+            name: "stream",
+            kind: OptionKind::Int {
+                min: 0,
+                max: i64::MAX,
+            },
+            default: "0",
+            label: "Stream",
+            help: "The stream's id (its go-live time, as in /clips); 0 is the newest.",
+        }],
+        html: include_str!("../ui/overlays/clips.html"),
+    },
 ];
 
 /// The credits page's groups, as `?kinds=` names them ([`castwright_core::credits::Group`]).
@@ -667,6 +686,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "recap.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/recap.css"),
+    ),
+    (
+        "clips.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/clips.js"),
+    ),
+    (
+        "clips.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/clips.css"),
     ),
 ];
 

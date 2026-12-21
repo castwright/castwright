@@ -11,6 +11,7 @@ mod auth;
 pub mod auto_switch;
 mod bench;
 mod chat;
+pub mod clips;
 mod credits;
 pub mod device_controls;
 mod event_actions;
@@ -713,6 +714,12 @@ pub(crate) struct AppState {
     markers_config: castwright_core::markers::MarkersConfig,
     /// Asks Twitch for its own marker, once the engine hands it over.
     marker_platforms: markers::SharedMarkerPlatforms,
+    /// Cuts clips around the markers ([`clips`], #687), once the engine hands it over.
+    clip_cutter: clips::SharedClipCutter,
+    /// `[clips]` as the engine started, for an engine without an editable config.
+    clips_config: castwright_core::clips::ClipsConfig,
+    /// The cut running now, and what stops it when the stream goes live.
+    clips_run: clips::ClipsRun,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
     /// Viewer points ([`points`], #684).
@@ -874,6 +881,8 @@ pub struct Controls {
     pub markers: Option<Arc<std::sync::Mutex<castwright_core::markers::Store>>>,
     /// `[markers]`: `!clip` and its cooldown. The editable config's wins when there is one.
     pub markers_config: castwright_core::markers::MarkersConfig,
+    /// `[clips]`: clips around the markers. The editable config's wins when there is one.
+    pub clips_config: castwright_core::clips::ClipsConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -1854,6 +1863,9 @@ impl Api {
                 markers: controls.markers,
                 markers_config: controls.markers_config,
                 marker_platforms: Arc::default(),
+                clip_cutter: Arc::default(),
+                clips_config: controls.clips_config,
+                clips_run: Arc::default(),
                 treats: None,
                 points: controls.points,
                 #[cfg(test)]
@@ -1964,6 +1976,12 @@ impl Api {
     /// Only the first call counts; without one, markers are only Castwright's.
     pub fn set_marker_platforms(&self, p: Arc<dyn markers::MarkerPlatforms>) {
         let _ = self.state.marker_platforms.set(p);
+    }
+
+    /// Hands the API what cuts clips from the recordings ([`clips`]). Only the first call
+    /// counts; without one, there are no clips.
+    pub fn set_clip_cutter(&self, c: Arc<dyn clips::ClipCutter>) {
+        let _ = self.state.clip_cutter.set(c);
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
@@ -2481,6 +2499,7 @@ fn native_router(state: AppState) -> Router {
         .merge(goals::routes())
         .merge(polls::routes())
         .merge(markers::routes())
+        .merge(clips::routes())
         .merge(points::routes())
         .merge(bench::routes())
         .merge(predictions::routes())
