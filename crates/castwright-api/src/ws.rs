@@ -260,7 +260,7 @@ impl AppState {
             }
             "edit.get" => self.get_edit(),
             "edit.config" => self.get_edit_config(),
-            "edit.apply" => self.edit(crate::Edit::Apply(Box::new(params(p)?))).await,
+            "edit.apply" => self.edit_scenes(params(p)?).await,
             "edit.undo" => self.edit(crate::Edit::Undo).await,
             "edit.redo" => self.edit(crate::Edit::Redo).await,
             "profiles.get" => self.get_profiles(),
@@ -318,6 +318,7 @@ impl AppState {
             "stream-events.alerts" => self.alerts_control(params(p)?),
             "stream-events.replay" => self.alerts_replay(params(p)?),
             "stream-events.actions" => self.event_actions_list(),
+            "stream-events.actions.set" => self.event_actions_set(params(p)?).await,
             "stream-events.actions.test" => self.event_actions_test(params(p)?).await,
             "goals.get" => self.goals_get(),
             "polls.get" => self.polls_get(),

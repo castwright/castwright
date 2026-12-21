@@ -78,6 +78,12 @@ pub enum Op {
     Batch {
         ops: Vec<Op>,
     },
+    /// Replace the event rules, `[[alerts.actions]]` (#683), as a whole. Admin only: the API
+    /// takes it from `stream-events.actions.set`, never from `edit.apply`
+    /// ([`Op::admin_only`]).
+    SetEventActions {
+        rules: Vec<crate::event_actions::ActionRule>,
+    },
 }
 
 /// The item settings a [`Op::SetItem`] changes. `None` leaves a setting alone; a
@@ -209,6 +215,16 @@ fn check_insert(index: usize, len: usize) -> Result<(), EditError> {
 }
 
 impl Op {
+    /// Whether this op (or one in its batch) changes something a `scenes:edit` token mustn't:
+    /// the event rules, which fire plugin actions.
+    pub fn admin_only(&self) -> bool {
+        match self {
+            Op::SetEventActions { .. } => true,
+            Op::Batch { ops } => ops.iter().any(Op::admin_only),
+            _ => false,
+        }
+    }
+
     /// Apply to `config` and return the op that undoes it. On error `config` is unchanged:
     /// the op runs on a copy, and the copy must still validate.
     pub fn apply(self, config: &mut Config) -> Result<Op, EditError> {
@@ -337,6 +353,10 @@ impl Op {
                 }
                 inverses.reverse();
                 Op::Batch { ops: inverses }
+            }
+            Op::SetEventActions { rules } => {
+                let old = std::mem::replace(&mut c.alerts.actions, rules);
+                Op::SetEventActions { rules: old }
             }
         })
     }
