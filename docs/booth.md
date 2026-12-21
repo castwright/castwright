@@ -696,8 +696,8 @@ item says *Connect to an engine first: the import runs there.*
 
 ## Plugins and API tokens
 
-**Booth → Plugins…** opens the plugin manager, with three tabs: **Plugins**, **Providers** and
-**API tokens**. **Booth → API tokens…** opens it on the last one.
+**Booth → Plugins…** opens the plugin manager, with four tabs: **Plugins**, **Providers**,
+**Event rules** and **API tokens**. **Booth → API tokens…** opens it on the last one.
 
 <!-- screenshot: the plugin manager's Plugins tab with one plugin selected -->
 
@@ -741,6 +741,27 @@ with a column for Twitch and one for YouTube. Each can be **Engine** (except cha
 
 When a provider goes down, its slots go quiet rather than switching to another by themselves —
 switching mid-stream can count totals twice.
+
+### Event rules
+
+An event rule sends a stream event to a plugin's action — an emote explosion on a tier 3 sub, a
+rain of emotes on a raid of 10 or more. The tab lists your rules, with what sets each one off,
+what it does, and whether it can fire right now. When it can't, it says why: its plugin isn't
+running, say.
+
+- **New rule** and **Edit** open the form. **When** picks the event, and the filters under it
+  fit that event: **Platform**, a minimum **Amount**, a sub **Tier**, gifted subs only, or a
+  channel points **Reward** by title or id. **Plugin** and **Action** pick what it does, from
+  the plugins that are running. Each param gets a field, and a field can hold a fixed value or
+  one of the event's, like `{count}` or `{user_login}`; the form lists which ones that event
+  has. **Name** is optional, and the plugin hears it.
+- **Remove** asks first. Undo in the scene editor brings a removed rule back.
+- **Test** fires a made-up event at the selected rule. Nothing is recorded and nothing goes on
+  the alert box; the line under the list says what the plugin answered.
+
+Rules save to the engine's config file, comments and all, and the next event uses them — no
+restart. The tab needs the engine release after 0.1.105. On an older engine it says it has no
+event rules. The rules themselves are in [Alerts](alerts.md#plugin-effects).
 
 ### API tokens
 
