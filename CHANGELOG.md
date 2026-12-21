@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.106](https://github.com/castwright/castwright/compare/v0.1.105...v0.1.106) (2026-12-21)
+
+
+### Features
+
+* **api:** save event rules over the API for the booth's rule editor ([a2e23f9](https://github.com/castwright/castwright/commit/a2e23f9b64deffa71f29466c19611ea084b0e190))
+* **points:** link Twitch and YouTube wallets, points leaderboard overlay ([04718cc](https://github.com/castwright/castwright/commit/04718cc7b811b525d1511e31b87fd347b359a2c4))
+
+
+### Bug Fixes
+
+* **guest:** stop a guest mic left by a killed engine ([0db7ffc](https://github.com/castwright/castwright/commit/0db7ffcd457f84e214e9a73a602baa412778b704))
+* **guest:** stop a guest mic left by a killed engine ([39980a9](https://github.com/castwright/castwright/commit/39980a940e74a1b2643a58127b8ef6b539285c22))
+
 ## [0.1.105](https://github.com/castwright/castwright/compare/v0.1.104...v0.1.105) (2026-12-20)
 
 
