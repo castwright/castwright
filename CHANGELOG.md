@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.107](https://github.com/castwright/castwright/compare/v0.1.106...v0.1.107) (2026-12-21)
+
+
+### Features
+
+* **bench:** will-it-live predictions paid in viewer points ([1bd012d](https://github.com/castwright/castwright/commit/1bd012d0e0617ba949640fce3384f4f77f17ed3c))
+
 ## [0.1.106](https://github.com/castwright/castwright/compare/v0.1.105...v0.1.106) (2026-12-21)
 
 
