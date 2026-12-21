@@ -417,7 +417,8 @@ are unsaved changes. Problems the relay would refuse, like a link that isn't `ht
 spelled out before anything's sent. Under the button, the relay's answer: *The public page is up
 to date.*, or why it isn't.
 
-An engine too old for treat menus turns the panel off and says so. How the relay serves the
+Needs booth 0.1.7 or later and engine 0.1.72 or later. An engine too old for treat menus turns
+the panel off and says so. How the relay serves the
 page is on [Relay](relay.md#the-treat-menu-442).
 
 ### Accounts

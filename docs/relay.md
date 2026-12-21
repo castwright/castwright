@@ -114,12 +114,16 @@ and the new pair stored. Nothing typed is shown. It's kept in the keyring as
 ## The treat menu (#442)
 
 Viewers can send Aaron food by buying a delivery-app e-gift card and mailing it to the treats
-inbox (#470). The relay serves the public page that says what's on the menu, which app's card
+inbox. The relay serves the public page that says what's on the menu, which app's card
 to buy and where to send it. **No payment goes through the relay or this page.**
 
+The menu and the page need engine 0.1.72 or later and booth 0.1.7 or later. Reading the
+inbox (#470) and the order queue (booth#93) aren't built yet, so for now a gift card that
+arrives is handled by hand. None of it has run on the real relay yet.
+
 - `GET /treats` is the page. `GET /treats/img/{id}` serves an item's picture.
-- The menu comes only from the engine, over its socket, which gets it from the booth's menu
-  editor (booth#93) through `POST /treats/menu` or `treats.menu.set` (admin only; the engine
+- The menu comes only from the engine, over its socket, which gets it from the booth's Treats
+  panel ([Booth](booth.md#treats)) through `POST /treats/menu` or `treats.menu.set` (admin only; the engine
   keeps it in `treats-menu.json` beside its tokens). The engine sends it on every new socket and
   after every change: `{"type":"menu","menu":{…}}`. The relay answers `{"type":"menu_saved"}`
   or `{"type":"menu_refused","why":…}`, and keeps it in `menu.json` next to the queue.
