@@ -227,13 +227,19 @@ async fn a_stream_gets_a_recap_that_only_an_explicit_post_writes_to_youtube() {
     assert_eq!(r["recap"]["summary"]["raiders"][0]["from"], "felix");
     assert_eq!(r["recap"]["not_recorded"], json!(["top_chatters"]));
     assert_eq!(r["recap"]["youtube_videos"], json!([VIDEO]));
-    // The marker (#687) is a chapter, outranking the scene changes around it.
+    // The marker (#687) is a chapter, outranking the scene changes around it. When go-live
+    // and the marker fall either side of a second boundary, the marker is a 0-second last
+    // chapter of a 1-second stream and is left out on purpose, with a note saying so.
     let chapters = r["recap"]["chapters"].as_array().unwrap();
+    let notes = r["recap"]["chapter_notes"].as_array().unwrap();
     assert!(
         chapters
             .iter()
-            .any(|c| c["source"] == "marker" && c["title"] == "Found the bad cap"),
-        "{chapters:?}"
+            .any(|c| c["source"] == "marker" && c["title"] == "Found the bad cap")
+            || notes.iter().any(|n| n
+                .as_str()
+                .is_some_and(|n| n.contains("left out marker `Found the bad cap`"))),
+        "{chapters:?} {notes:?}"
     );
     let (code, v) = http(
         s.addr,
