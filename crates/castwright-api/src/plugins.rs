@@ -159,6 +159,42 @@ impl AppState {
         Ok(self.plugin_json(&r, p))
     }
 
+    /// The first time a scan finds a renamed plugin under its new id (chatwright, once
+    /// duplexchat; [`castwright_core::plugins::RENAMED`]), copies its old data keys
+    /// (`plugin.duplexchat.*`) to the new id's (`plugin.chatwright.*`) where those have no
+    /// value yet. Copies, never moves: the old keys stay until the alias goes.
+    pub(crate) fn copy_renamed_data(&self) {
+        let (Some(r), Some(data)) = (&self.plugins, &self.data) else {
+            return;
+        };
+        let found: Vec<(&str, &str)> = {
+            let r = r.lock().unwrap_or_else(|e| e.into_inner());
+            castwright_core::plugins::RENAMED
+                .iter()
+                .filter(|(_, new)| {
+                    r.plugins()
+                        .iter()
+                        .any(|p| p.id == *new && p.manifest.is_some())
+                })
+                .copied()
+                .collect()
+        };
+        let mut done = self.renamed_data.lock().unwrap_or_else(|e| e.into_inner());
+        for (old, new) in found {
+            if done.insert(new.to_string()) {
+                let n = data.copy_missing(&format!("plugin.{old}."), &format!("plugin.{new}."));
+                if n > 0 {
+                    tracing::info!(
+                        from = old,
+                        to = new,
+                        keys = n,
+                        "copied a renamed plugin's data keys"
+                    );
+                }
+            }
+        }
+    }
+
     /// Reading the folder touches the disk: off the async workers.
     pub(crate) async fn plugins_rescan(&self) -> Reply {
         let Some(r) = self.plugins.clone() else {
@@ -167,6 +203,7 @@ impl AppState {
         let changes = tokio::task::spawn_blocking(move || r.lock().unwrap().rescan())
             .await
             .map_err(|e| internal(format!("rescan stopped: {e}")))?;
+        self.copy_renamed_data();
         for c in changes {
             self.emit("plugin.state", c.to_json());
         }
@@ -198,7 +235,9 @@ impl AppState {
             ));
         }
         let r = self.plugins.clone().ok_or_else(|| no_plugin(id))?;
-        let has_token = self.tokens.has(id);
+        // An attached plugin's token is the extra token named after it (or after the id it
+        // had before a rename).
+        let token_id = self.tokens.id_for(id);
         let (config, all) = {
             let r = r.lock().unwrap();
             let p = r.get(id).ok_or_else(|| no_plugin(id))?;
@@ -233,12 +272,15 @@ impl AppState {
                     c.granted.push(s);
                 }
             }
-            // An attached plugin's token is the extra token named after it.
-            if m.mode() == Mode::Attached && c.token.is_none() && has_token {
-                c.token = Some(id.to_string());
+            if m.mode() == Mode::Attached && c.token.is_none() {
+                c.token = token_id;
             }
             let mut all = r.configs().clone();
-            all.insert(id.to_string(), c.clone());
+            // Kept under the id the plugin goes by now (`duplexchat`'s grant as chatwright's).
+            all.insert(
+                castwright_core::plugins::canonical_plugin_id(id).to_string(),
+                c.clone(),
+            );
             (c, all)
         };
         if let Some(path) = self.plugins_file.clone() {
@@ -251,6 +293,7 @@ impl AppState {
             tokio::task::spawn_blocking(move || r.lock().unwrap().configure(&id_owned, config))
                 .await
                 .map_err(|e| internal(format!("rescan stopped: {e}")))?;
+        self.copy_renamed_data();
         for c in changes {
             self.emit("plugin.state", c.to_json());
         }
@@ -343,7 +386,19 @@ impl AppState {
         };
         let mut problems = Vec::new();
         let mut r = r.lock().unwrap();
+        let renamed: Vec<String> = saved
+            .keys()
+            .filter(|id| {
+                let now = castwright_core::plugins::canonical_plugin_id(id);
+                now != id.as_str() && saved.contains_key(now)
+            })
+            .cloned()
+            .collect();
         for (id, s) in saved {
+            // A renamed plugin's entry under its new id wins over the one under its old id.
+            if renamed.contains(&id) {
+                continue;
+            }
             if !castwright_core::plugins::valid_id(&id) {
                 problems.push(format!(
                     "{}: `{id}` isn't a plugin id; skipped",

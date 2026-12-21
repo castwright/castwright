@@ -86,6 +86,54 @@ pub const ENGINE: &str = "engine";
 /// A slot's value meaning nobody provides it.
 pub const OFF: &str = "off";
 
+/// Plugins that were renamed, `(old id, new id)`. The old id is accepted wherever an id is
+/// looked up (saved provider slots, `[plugins.<id>]` grants, `plugin://` URLs, tokens) and
+/// the new one is written back. duplexchat became chatwright in its 2.0.0; the alias is for
+/// one release, so drop the entry after that.
+pub const RENAMED: &[(&str, &str)] = &[("duplexchat", "chatwright")];
+
+/// The id a plugin goes by now: `chatwright` for `duplexchat` ([`RENAMED`]), anything else
+/// as it is.
+pub fn canonical_plugin_id(id: &str) -> &str {
+    RENAMED
+        .iter()
+        .find(|(old, _)| *old == id)
+        .map_or(id, |(_, new)| new)
+}
+
+/// The id a plugin had before its rename, if it was renamed: `duplexchat` for `chatwright`.
+pub fn legacy_plugin_id(id: &str) -> Option<&'static str> {
+    RENAMED
+        .iter()
+        .find(|(_, new)| *new == id)
+        .map(|(old, _)| *old)
+}
+
+/// Whether `a` and `b` name the same plugin, once renames are followed.
+pub fn same_plugin(a: &str, b: &str) -> bool {
+    canonical_plugin_id(a) == canonical_plugin_id(b)
+}
+
+/// `[plugins.<id>]` entries under the id the plugin goes by now. An entry under an old id
+/// moves to the new one, unless the new one has its own (that one wins).
+pub fn canonical_configs(
+    configs: BTreeMap<String, PluginConfig>,
+) -> BTreeMap<String, PluginConfig> {
+    let mut out = BTreeMap::new();
+    let mut legacy = Vec::new();
+    for (id, c) in configs {
+        if canonical_plugin_id(&id) == id {
+            out.insert(id, c);
+        } else {
+            legacy.push((canonical_plugin_id(&id).to_string(), c));
+        }
+    }
+    for (id, c) in legacy {
+        out.entry(id).or_insert(c);
+    }
+    out
+}
+
 /// Whether `s` is a plugin id: `[a-z0-9][a-z0-9-]*`, at most 40, not `engine` or `off`.
 pub fn valid_id(s: &str) -> bool {
     let b = s.as_bytes();
@@ -538,7 +586,7 @@ impl PluginConfig {
             }
             out.insert(id.clone(), c);
         }
-        (out, problems)
+        (canonical_configs(out), problems)
     }
 }
 
@@ -590,7 +638,7 @@ impl Default for Providers {
                 .iter()
                 .map(|s| {
                     let v = if s.starts_with("chat.") {
-                        "duplexchat"
+                        "chatwright"
                     } else {
                         ENGINE
                     };
@@ -627,7 +675,7 @@ impl Providers {
             }
         }
         for (slot, v) in entries {
-            if let Err(why) = p.set(&slot, v.as_str().unwrap_or("")) {
+            if let Err(why) = p.set_saved(&slot, v.as_str().unwrap_or("")) {
                 problems.push(format!("[providers] {why}; the default stays"));
             }
         }
@@ -654,6 +702,12 @@ impl Providers {
         Ok(())
     }
 
+    /// Sets one slot from saved state (`[providers]`, `providers.json`): a renamed
+    /// plugin's old id is kept as its new one ([`RENAMED`]), so the next save writes that.
+    pub fn set_saved(&mut self, slot: &str, value: &str) -> Result<(), String> {
+        self.set(slot, canonical_plugin_id(value))
+    }
+
     pub fn get(&self, slot: &str) -> Option<&str> {
         self.0.get(slot).map(String::as_str)
     }
@@ -668,7 +722,7 @@ impl Providers {
     pub fn accepts(&self, slot: &str, from: Producer) -> bool {
         match (self.get(slot), from) {
             (Some(v), Producer::Engine) => v == ENGINE,
-            (Some(v), Producer::Plugin(id)) => v == id,
+            (Some(v), Producer::Plugin(id)) => same_plugin(v, id),
             (None, _) => false,
         }
     }
@@ -686,7 +740,7 @@ impl Providers {
     pub fn providing(&self, id: &str) -> Vec<&str> {
         self.0
             .iter()
-            .filter(|(_, v)| *v == id)
+            .filter(|(_, v)| same_plugin(v, id))
             .map(|(k, _)| k.as_str())
             .collect()
     }
@@ -873,7 +927,10 @@ pub fn discover(dir: &Path, configs: &BTreeMap<String, PluginConfig>) -> Vec<Plu
     let mut claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, _, parsed) in &read {
         if let Ok(p) = parsed {
-            claims.entry(&p.manifest.id).or_default().push(name);
+            claims
+                .entry(canonical_plugin_id(&p.manifest.id))
+                .or_default()
+                .push(name);
         }
     }
 
@@ -898,7 +955,7 @@ pub fn discover(dir: &Path, configs: &BTreeMap<String, PluginConfig>) -> Vec<Plu
             Ok(p) => p,
         };
         let id = &p.manifest.id;
-        let folders = &claims[id.as_str()];
+        let folders = &claims[canonical_plugin_id(id)];
         if folders.len() > 1 {
             out.push(invalid(
                 format!(
@@ -909,7 +966,9 @@ pub fn discover(dir: &Path, configs: &BTreeMap<String, PluginConfig>) -> Vec<Plu
             ));
             continue;
         }
-        if id != name {
+        // A renamed plugin may stay in its old folder (`plugins/duplexchat/` holding
+        // chatwright): an upgrade in place doesn't move folders.
+        if id != name && id != canonical_plugin_id(name) {
             out.push(invalid(
                 format!(
                     "the folder is `{}` but the id is `{id}`; they must match",
@@ -923,7 +982,9 @@ pub fn discover(dir: &Path, configs: &BTreeMap<String, PluginConfig>) -> Vec<Plu
             p.manifest.clone(),
             p.warnings.clone(),
             path.clone(),
-            configs.get(id),
+            configs
+                .get(canonical_plugin_id(id))
+                .or_else(|| configs.get(id.as_str())),
             now,
         ));
     }
@@ -1008,7 +1069,7 @@ impl Registry {
     ) -> Self {
         let mut r = Self {
             dir,
-            configs,
+            configs: canonical_configs(configs),
             providers,
             plugins: Vec::new(),
         };
@@ -1039,8 +1100,13 @@ impl Registry {
         &self.plugins
     }
 
+    /// The plugin called `id`, or failing that the one it was renamed to or from
+    /// ([`RENAMED`]): `duplexchat` finds chatwright, and the other way round.
     pub fn get(&self, id: &str) -> Option<&Plugin> {
-        self.plugins.iter().find(|p| p.id == id)
+        self.plugins
+            .iter()
+            .find(|p| p.id == id)
+            .or_else(|| self.plugins.iter().find(|p| same_plugin(&p.id, id)))
     }
 
     pub fn providers(&self) -> &Providers {
@@ -1052,8 +1118,9 @@ impl Registry {
         self.providers = providers;
     }
 
+    /// `[plugins.<id>]`, kept under the id the plugin goes by now ([`RENAMED`]).
     pub fn config(&self, id: &str) -> Option<&PluginConfig> {
-        self.configs.get(id)
+        self.configs.get(canonical_plugin_id(id))
     }
 
     /// Every `[plugins.<id>]` entry, as the config and `plugins.*` changes left them.
@@ -1064,7 +1131,8 @@ impl Registry {
     /// Replaces one plugin's config (`plugins.enable`, `disable`, `grant`, #236) and reads
     /// the folder again, so its state follows. Returns what changed, like [`Self::rescan`].
     pub fn configure(&mut self, id: &str, config: PluginConfig) -> Vec<Change> {
-        self.configs.insert(id.to_string(), config);
+        self.configs
+            .insert(canonical_plugin_id(id).to_string(), config);
         self.rescan()
     }
 
@@ -1105,7 +1173,12 @@ impl Registry {
     /// Moves a plugin to `state`, for the supervisor (#235). `None` when there's no such
     /// plugin or nothing changed; otherwise the `plugin.state` event's data.
     pub fn set_state(&mut self, id: &str, state: State, reason: Option<String>) -> Option<Change> {
-        let p = self.plugins.iter_mut().find(|p| p.id == id)?;
+        let i = self
+            .plugins
+            .iter()
+            .position(|p| p.id == id)
+            .or_else(|| self.plugins.iter().position(|p| same_plugin(&p.id, id)))?;
+        let p = &mut self.plugins[i];
         if p.state == state && p.reason == reason {
             return None;
         }
@@ -1502,7 +1575,7 @@ actions = [{ id = "chat.send", name = "Send to chat", params = "schemas/chat-sen
         assert_eq!(Providers::count_slot("subs.twitch"), Some("subs.twitch"));
         assert_eq!(Providers::count_slot("viewers.total"), None);
         assert_eq!(Providers::count_slot("chat.twitch"), None);
-        assert_eq!(p.get("chat.twitch"), Some("duplexchat"));
+        assert_eq!(p.get("chat.twitch"), Some("chatwright"));
         assert_eq!(p.get("events.youtube"), Some(ENGINE));
         assert_eq!(p.slots().len(), SLOTS.len());
 
@@ -1520,11 +1593,12 @@ actions = [{ id = "chat.send", name = "Send to chat", params = "schemas/chat-sen
             .unwrap(),
         );
         assert_eq!(p.get("chat.twitch"), Some(OFF));
-        assert_eq!(p.get("events.youtube"), Some("duplexchat"));
-        assert_eq!(p.get("viewers.youtube"), Some("duplexchat"));
+        // Saved as duplexchat, kept as chatwright (its new id).
+        assert_eq!(p.get("events.youtube"), Some("chatwright"));
+        assert_eq!(p.get("viewers.youtube"), Some("chatwright"));
         assert_eq!(
             p.get("chat.youtube"),
-            Some("duplexchat"),
+            Some("chatwright"),
             "engine refused for chat"
         );
         assert_eq!(p.get("subs.twitch"), Some(ENGINE));
@@ -1533,6 +1607,88 @@ actions = [{ id = "chat.send", name = "Send to chat", params = "schemas/chat-sen
             p.providing("duplexchat"),
             ["chat.youtube", "events.youtube", "viewers.youtube"]
         );
+    }
+
+    /// chatwright 2.0 upgraded in place: its manifest says `chatwright`, its folder is still
+    /// `plugins/duplexchat/`, and its grant is still `[plugins.duplexchat]`.
+    #[test]
+    fn a_renamed_plugin_in_its_old_folder_scans_with_its_old_grant() {
+        let dir = tmp("renamed");
+        let chatwright = DUPLEXCHAT.replace("\"duplexchat\"", "\"chatwright\"");
+        write(&dir, "duplexchat", &chatwright);
+        let configs = config(
+            r#"
+            [plugins.duplexchat]
+            enabled = true
+            granted = ["chat:publish", "events:publish:twitch", "state:read", "actions:provide",
+                       "sources:provide", "docks:provide"]
+            "#,
+        );
+        assert!(configs.contains_key("chatwright"), "kept under the new id");
+        assert!(!configs.contains_key("duplexchat"));
+        let ps = discover(&dir, &configs);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].id, "chatwright");
+        assert_eq!(ps[0].state, State::Enabled, "{:?}", ps[0].reason);
+        assert_eq!(ps[0].granted.len(), 6, "no new grant prompt");
+
+        let r = Registry::new(Some(dir.clone()), configs, Providers::default());
+        assert_eq!(r.get("duplexchat").unwrap().id, "chatwright");
+        assert!(r.config("duplexchat").is_some_and(|c| c.enabled));
+        // duplexchat 1.x and chatwright both installed claim the same plugin: both invalid.
+        write(&dir, "chatwright", DUPLEXCHAT);
+        let ps = discover(&dir, &BTreeMap::new());
+        assert_eq!(ps.len(), 2);
+        assert!(ps.iter().all(|p| p.state == State::Invalid), "{ps:?}");
+        // Only the old folder may hold the new id: `plugins/other/` with chatwright can't,
+        // and neither can chatwright's folder hold duplexchat.
+        for (folder, text) in [("other", chatwright.as_str()), ("chatwright", DUPLEXCHAT)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            write(&dir, folder, text);
+            let ps = discover(&dir, &BTreeMap::new());
+            assert!(
+                ps[0].reason.as_deref().unwrap().contains("they must match"),
+                "{ps:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grant_under_the_new_id_wins_over_the_old_one() {
+        let c = config(
+            r#"
+            [plugins.duplexchat]
+            enabled = false
+            [plugins.chatwright]
+            enabled = true
+            "#,
+        );
+        assert_eq!(c.len(), 1);
+        assert!(c["chatwright"].enabled);
+    }
+
+    #[test]
+    fn saved_duplexchat_slots_resolve_to_chatwright() {
+        assert_eq!(canonical_plugin_id("duplexchat"), "chatwright");
+        assert_eq!(canonical_plugin_id("chatwright"), "chatwright");
+        assert_eq!(canonical_plugin_id("echo"), "echo");
+        assert_eq!(legacy_plugin_id("chatwright"), Some("duplexchat"));
+        let (p, problems) = Providers::from_config(
+            &"[providers]\nchat.twitch = \"duplexchat\"\nevents.youtube = \"duplexchat\"\n"
+                .parse()
+                .unwrap(),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(p.get("chat.twitch"), Some("chatwright"));
+        assert_eq!(p.get("events.youtube"), Some("chatwright"));
+        // Either id is the provider: chatwright 2.0, or duplexchat 1.x not yet upgraded.
+        assert!(p.accepts("chat.twitch", Producer::Plugin("chatwright")));
+        assert!(p.accepts("chat.twitch", Producer::Plugin("duplexchat")));
+        assert!(!p.accepts("chat.twitch", Producer::Plugin("echo")));
+        assert_eq!(p.providing("duplexchat"), p.providing("chatwright"));
+        // The default is chatwright too.
+        assert_eq!(Providers::default().get("chat.youtube"), Some("chatwright"));
     }
 
     #[test]

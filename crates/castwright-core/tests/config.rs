@@ -93,6 +93,30 @@ fn the_compositor_is_wgpu_and_gl_is_refused() {
     }
 }
 
+/// duplexchat became chatwright: a scene saved with `plugin://duplexchat/…` loads (and so
+/// saves) as `plugin://chatwright/…`.
+#[test]
+fn renamed_plugin_urls_load_under_the_new_id() {
+    let text = BENCH.replace(
+        "http://127.0.0.1:8780/panel/meter",
+        "plugin://duplexchat/overlay?size=22",
+    );
+    let c = Config::from_toml(&text).unwrap();
+    let urls: Vec<&str> = c
+        .sources
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SourceKind::Browser { url, .. } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        urls.contains(&"plugin://chatwright/overlay?size=22"),
+        "{urls:?}"
+    );
+    assert!(!c.to_toml().unwrap().contains("duplexchat"));
+}
+
 #[test]
 fn unknown_keys_survive_a_round_trip() {
     let c = Config::from_toml(BENCH).unwrap();

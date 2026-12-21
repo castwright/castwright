@@ -171,14 +171,30 @@ impl Role {
         self.owner().map(|id| format!("plugin.{id}."))
     }
 
+    /// Every prefix this role's own data keys may start with: [`Self::own_prefix`], and for
+    /// a token made under a renamed plugin's old id, the new id's too
+    /// (`plugin.duplexchat.` and `plugin.chatwright.`), so chatwright keeps its old token.
+    fn own_prefixes(&self) -> Vec<String> {
+        let Some(id) = self.owner() else {
+            return Vec::new();
+        };
+        let now = castwright_core::plugins::canonical_plugin_id(id);
+        let mut out = vec![format!("plugin.{id}.")];
+        if now != id {
+            out.push(format!("plugin.{now}."));
+        }
+        out
+    }
+
     /// Whether this role may read data key `key`: the API token every key, others on-air
     /// keys and their own.
     pub(crate) fn may_read_key(&self, key: &str, on_air: bool) -> bool {
         self.is_admin()
             || on_air
             || self
-                .own_prefix()
-                .is_some_and(|prefix| key.starts_with(&prefix))
+                .own_prefixes()
+                .iter()
+                .any(|prefix| key.starts_with(prefix.as_str()))
     }
 
     /// Whether this role may write data key `key`.
@@ -186,8 +202,9 @@ impl Role {
         self.is_admin()
             || (self.allow(scopes::DATA_WRITE_OWN)
                 && self
-                    .own_prefix()
-                    .is_some_and(|prefix| key.starts_with(&prefix) && key.len() > prefix.len()))
+                    .own_prefixes()
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix.as_str()) && key.len() > prefix.len()))
     }
 
     /// The 403 for reaching something that needs `need` (`None`: nothing in the table).

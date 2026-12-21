@@ -538,7 +538,8 @@ fn browser_urls(c: &Config) -> Vec<String> {
 }
 
 /// #239: with `plugin_urls`, a browser source at duplexchat's old port comes in as
-/// `plugin://duplexchat/…`, but only when duplexchat is installed.
+/// `plugin://chatwright/…` (its new id), but only when it's installed, here still as
+/// duplexchat 1.x.
 #[tokio::test]
 async fn plugin_urls_map_duplexchats_port_when_installed() {
     let obs = BENCH_OBS.replace(
@@ -582,14 +583,14 @@ async fn plugin_urls_map_duplexchats_port_when_installed() {
     .await;
     assert!(on["error"].is_null(), "{on}");
     let notes = on["result"]["notes"].to_string();
-    assert!(notes.contains("plugin://duplexchat/"), "{notes}");
+    assert!(notes.contains("plugin://chatwright/"), "{notes}");
     assert!(
         !notes.contains("3131"),
         "notes never carry the URL: {notes}"
     );
     let urls = browser_urls(&s.saved());
     assert!(
-        urls.contains(&"plugin://duplexchat/overlay?size=22".to_string()),
+        urls.contains(&"plugin://chatwright/overlay?size=22".to_string()),
         "{urls:?}"
     );
     assert!(!urls.iter().any(|u| u.contains("3131")), "{urls:?}");

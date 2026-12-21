@@ -151,9 +151,20 @@ impl TokenStore {
         found(&self.lock()).or_else(|| found(&self.minted()))
     }
 
-    /// Whether an extra token (not a managed plugin's per-start one) is called `id`.
-    pub(crate) fn has(&self, id: &str) -> bool {
-        self.lock().iter().any(|r| r.id == id)
+    /// The extra token (not a managed plugin's per-start one) for plugin `id`: the one
+    /// called `id`, or else the one called after its old or new id
+    /// ([`castwright_core::plugins::RENAMED`]), so a `duplexchat` token serves chatwright.
+    pub(crate) fn id_for(&self, id: &str) -> Option<String> {
+        let tokens = self.lock();
+        tokens
+            .iter()
+            .find(|r| r.id == id)
+            .or_else(|| {
+                tokens
+                    .iter()
+                    .find(|r| castwright_core::plugins::same_plugin(&r.id, id))
+            })
+            .map(|r| r.id.clone())
     }
 
     /// Whether the token `id` with hash `hash` still works.

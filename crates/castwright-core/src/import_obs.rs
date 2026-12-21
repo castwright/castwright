@@ -819,20 +819,23 @@ pub fn filter_label(f: &Filter) -> &'static str {
     }
 }
 
-/// Where plugins serve by default, for [`map_plugin_urls`]: duplexchat's overlay and dock
-/// were at `http://127.0.0.1:3131` under OBS.
+/// Where plugins serve by default, for [`map_plugin_urls`]: chatwright's overlay and dock
+/// (duplexchat's, before its rename) were at `http://127.0.0.1:3131` under OBS.
 pub const PLUGIN_ORIGINS: &[(&str, &str)] = &[
-    ("duplexchat", "http://127.0.0.1:3131"),
-    ("duplexchat", "http://localhost:3131"),
+    ("chatwright", "http://127.0.0.1:3131"),
+    ("chatwright", "http://localhost:3131"),
 ];
 
 /// The origins [`map_plugin_urls`] maps for these installed plugins: each one's defaults
-/// from [`PLUGIN_ORIGINS`], and the `base_url` it runs on now, if it's running.
+/// from [`PLUGIN_ORIGINS`], and the `base_url` it runs on now, if it's running. A plugin
+/// installed under an id it has since been renamed from maps to its new id
+/// ([`crate::plugins::RENAMED`]): duplexchat 1.x installed gives `plugin://chatwright/…`.
 pub fn plugin_origins<'a>(
     installed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (id, base_url) in installed {
+        let id = crate::plugins::canonical_plugin_id(id);
         for (plugin, origin) in PLUGIN_ORIGINS {
             if *plugin == id {
                 out.push((id.to_string(), origin.to_string()));
@@ -1051,8 +1054,8 @@ mod tests {
         assert_eq!(
             urls,
             [
-                "plugin://duplexchat/overlay?size=22",
-                "plugin://duplexchat/",
+                "plugin://chatwright/overlay?size=22",
+                "plugin://chatwright/",
                 "http://127.0.0.1:31310/overlay",
                 "https://example.com/alerts",
             ]
