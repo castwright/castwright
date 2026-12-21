@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.109](https://github.com/castwright/castwright/compare/v0.1.108...v0.1.109) (2026-12-21)
+
+
+### Features
+
+* **clips:** cut clips around stream markers after the stream, with vertical crops and a review page ([332e1ac](https://github.com/castwright/castwright/commit/332e1ac76b5d052245423eecd4b6e06a93571c80))
+
 ## [0.1.108](https://github.com/castwright/castwright/compare/v0.1.107...v0.1.108) (2026-12-21)
 
 
