@@ -145,7 +145,7 @@ Replies go out through the platform's chat plugin (its `chat.send` action), the 
 
 A prediction on the job on the bench, paid in viewer points, on Twitch and YouTube at the same
 time. Not Twitch's own predictions: those spend Twitch channel points and don't exist on
-YouTube. Needs `[points] enabled = true` and the engine release after 0.1.106. It's been
+YouTube. Needs `[points] enabled = true` and engine 0.1.107 or later. It's been
 tested in CI only — not yet in real chat or on the bench.
 
 ### Running one
