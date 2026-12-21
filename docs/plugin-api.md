@@ -3,8 +3,8 @@
 # Castwright plugin API, v1
 
 A plugin is a separate program that adds to Castwright: chat, stream events, browser
-sources, booth docks, and actions the booth and the Stream Deck can call. duplexchat is the
-first one. This document is the contract between the engine, plugins and the clients
+sources, booth docks, and actions the booth and the Stream Deck can call. chatwright (duplexchat,
+before its 2.0.0) is the first one. This document is the contract between the engine, plugins and the clients
 that manage them. The JSON Schemas in [`schemas/plugin/v1/`](../schemas/plugin/v1/) are
 the machine-readable half of it.
 
@@ -665,7 +665,7 @@ only running plugins and their actions, which is what a key's property inspector
 ## 8. The chat stream
 
 **The engine relays chat. It doesn't publish it.** No IRC, no InnerTube in the engine. A
-provider (duplexchat, by default) reads chat and publishes it. The engine keeps one stream
+provider (chatwright, by default) reads chat and publishes it. The engine keeps one stream
 that every client can read: the booth's chat panel, the tablet page, later overlays.
 Replying is the provider's own action (`chat.send`), so the engine never holds a sign-in
 that can write to chat. The one thing the engine hands over is YouTube chat it already
@@ -1017,7 +1017,7 @@ booth's): see
 
 ## 10. Providers
 
-The engine reads Twitch EventSub (#217) and YouTube's official API (#219). duplexchat sees
+The engine reads Twitch EventSub (#217) and YouTube's official API (#219). chatwright sees
 many of the same things: Twitch's `USERNOTICE` subs, raids, gifts and cheers, and YouTube's
 Super Chats and members through InnerTube. Two producers of one sub make a doubled
 leaderboard, and IRC and EventSub don't share ids, so de-duplicating by id can't fix that.
@@ -1025,22 +1025,22 @@ leaderboard, and IRC and EventSub don't share ids, so de-duplicating by id can't
 
 | Slot | Values | Default |
 |---|---|---|
-| `chat.twitch`, `chat.youtube` | a plugin id or `off` (the engine never reads chat) | `duplexchat` |
+| `chat.twitch`, `chat.youtube` | a plugin id or `off` (the engine never reads chat) | `chatwright` |
 | `events.twitch` | `engine`, a plugin id, or `off` | `engine` (EventSub) |
 | `events.youtube` | `engine`, a plugin id, or `off` | `engine` (official API) |
 | `viewers.twitch`, `viewers.youtube` | `engine`, a plugin id, or `off` | `engine` |
 | `subs.twitch`, `subs.youtube` | `engine`, a plugin id, or `off` | `engine` |
 
-YouTube through duplexchat's InnerTube is the **opt-in fallback** for when the API quota is
-tight: set `events.youtube` and `viewers.youtube` to `duplexchat`. InnerTube is unofficial.
+YouTube through chatwright's InnerTube is the **opt-in fallback** for when the API quota is
+tight: set `events.youtube` and `viewers.youtube` to `chatwright`. InnerTube is unofficial.
 That's the trade.
 
 They live in the engine config:
 
 ```toml schema=none
 [providers]
-chat.twitch = "duplexchat"
-chat.youtube = "duplexchat"
+chat.twitch = "chatwright"
+chat.youtube = "chatwright"
 events.twitch = "engine"
 events.youtube = "engine"
 viewers.youtube = "engine"
@@ -1066,19 +1066,19 @@ answers with all of them. Both are `admin`, and `admin` connections hear `provid
 change.
 
 ```json
-{ "id": 50, "method": "providers.set", "params": { "events.youtube": "duplexchat", "viewers.youtube": "duplexchat" } }
+{ "id": 50, "method": "providers.set", "params": { "events.youtube": "chatwright", "viewers.youtube": "chatwright" } }
 ```
 
 ```json result=providers.set
 {
   "id": 50,
   "result": {
-    "chat.twitch": "duplexchat",
-    "chat.youtube": "duplexchat",
+    "chat.twitch": "chatwright",
+    "chat.youtube": "chatwright",
     "events.twitch": "engine",
-    "events.youtube": "duplexchat",
+    "events.youtube": "chatwright",
     "viewers.twitch": "engine",
-    "viewers.youtube": "duplexchat",
+    "viewers.youtube": "chatwright",
     "subs.twitch": "engine",
     "subs.youtube": "engine"
   }
@@ -1091,6 +1091,27 @@ with a 400. A slot set to a plugin that's disabled is allowed. It's just quiet.
 `providers.set` keeps its changes in `providers.json`, beside the engine's `tokens.json`,
 and the engine reads that file over `[providers]` at start. So the config holds the
 defaults and the file holds what someone chose since.
+
+### `duplexchat` is an alias, for one release
+
+duplexchat renamed itself chatwright in its 2.0.0 — new id, new binary, `plugin.chatwright.*`
+keys. **For one release the engine takes `duplexchat` wherever it looks a plugin id up**, so
+an upgrade in place keeps working:
+
+- A slot saved as `duplexchat` (`[providers]`, `providers.json`, `providers.set`) is
+  chatwright's. Either id counts as the provider, so duplexchat 1.x still works until it's
+  upgraded.
+- `[plugins.duplexchat]` and its `plugins.json` entry are chatwright's grant: no new
+  approval, as long as the manifest asks for nothing more. A token made for `duplexchat`
+  serves chatwright, and may write `plugin.chatwright.*` as well as its own keys.
+- chatwright may stay in `plugins/duplexchat/`. That's the one folder allowed to hold a
+  different id; nothing on disk moves.
+- `plugin://duplexchat/…` URLs and event rules naming `duplexchat` reach chatwright.
+- The first scan that finds chatwright copies `plugin.duplexchat.*` data keys to
+  `plugin.chatwright.*` where those have no value yet. It copies; the old keys stay.
+
+Whatever the engine saves next — slots, grants, scenes — carries `chatwright`, so the alias
+can go in the release after.
 
 ## 11. `plugin://` URLs
 
@@ -1125,7 +1146,7 @@ plugin://duplexchat/overlay?size=22
   ```
 
 - The OBS importer maps `http://127.0.0.1:3131/...` (and `localhost:3131`) to
-  `plugin://duplexchat/...` when duplexchat is installed, and a running plugin's current
+  `plugin://chatwright/...` when chatwright (or duplexchat 1.x) is installed, and a running plugin's current
   `base_url` to its `plugin://` URL. It's off unless asked: `castwright-engine import-obs
   --plugin-urls`, or `plugin_urls: true` on `import.obs.preview` / `import.obs.apply`. Each
   mapped source gets a note naming the source and the plugin, never the URL.

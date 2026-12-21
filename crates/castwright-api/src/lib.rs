@@ -700,6 +700,9 @@ pub(crate) struct AppState {
     plugin_control: Arc<std::sync::OnceLock<Arc<dyn plugins::PluginControl>>>,
     /// Publishes dropped per plugin, mirrored in `plugin.<id>.dropped`.
     dropped: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
+    /// Renamed plugins whose old `plugin.<old id>.*` keys were copied to their new id, once
+    /// per run ([`AppState::copy_renamed_data`]).
+    renamed_data: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// The engine's scene switcher ([`auto_switch`]), when the config turns it on.
     auto_switch: Arc<std::sync::OnceLock<Arc<dyn auto_switch::AutoSwitch>>>,
     /// Camera controls on sources ([`device_controls`]).
@@ -1856,6 +1859,7 @@ impl Api {
                 links: plugin_links::PluginLinks::default(),
                 chat: Arc::default(),
                 dropped: Arc::default(),
+                renamed_data: Arc::default(),
                 auto_switch: Arc::default(),
                 device_controls: Arc::default(),
                 polls: Arc::default(),
@@ -1883,6 +1887,7 @@ impl Api {
         };
         // The job settles its prediction (#686).
         api.state.follow_job();
+        api.state.copy_renamed_data();
         api
     }
 

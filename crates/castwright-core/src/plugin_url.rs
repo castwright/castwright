@@ -60,6 +60,15 @@ fn join(base: &str, rest: &str) -> String {
     }
 }
 
+/// `url` with a renamed plugin's old id swapped for its new one
+/// ([`crate::plugins::RENAMED`]): `plugin://duplexchat/overlay` becomes
+/// `plugin://chatwright/overlay`. `None` when there's nothing to change.
+pub fn renamed(url: &str) -> Option<String> {
+    let (id, rest) = split(url)?;
+    let now = crate::plugins::canonical_plugin_id(id);
+    (now != id).then(|| format!("{SCHEME}{now}{rest}"))
+}
+
 /// The `plugin://` URL for a path a plugin serves: `plugin://duplexchat/overlay`.
 pub fn url(plugin: &str, path: &str) -> String {
     format!("{SCHEME}{plugin}/{}", path.trim_start_matches('/'))
@@ -135,5 +144,20 @@ mod tests {
         assert_eq!(url("echo", "card"), "plugin://echo/card");
         assert_eq!(split("plugin://echo/card?x"), Some(("echo", "/card?x")));
         assert!(!is_plugin_url("https://example.com"));
+    }
+
+    #[test]
+    fn renamed_plugin_urls_take_the_new_id() {
+        assert_eq!(
+            renamed("plugin://duplexchat/overlay?size=22").as_deref(),
+            Some("plugin://chatwright/overlay?size=22")
+        );
+        assert_eq!(
+            renamed("plugin://duplexchat").as_deref(),
+            Some("plugin://chatwright")
+        );
+        assert_eq!(renamed("plugin://chatwright/overlay"), None);
+        assert_eq!(renamed("plugin://echo/card"), None);
+        assert_eq!(renamed("http://127.0.0.1:3131/overlay"), None);
     }
 }

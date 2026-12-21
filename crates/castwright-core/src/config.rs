@@ -451,7 +451,8 @@ impl Config {
 
     /// Parse and validate.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text).map_err(|e| ConfigError::parse(&e, text))?;
+        let mut config: Config = toml::from_str(text).map_err(|e| ConfigError::parse(&e, text))?;
+        config.rename_plugins();
         if config.schema_version > SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedVersion {
                 found: config.schema_version,
@@ -468,6 +469,24 @@ impl Config {
 
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Browser sources at a renamed plugin's old `plugin://` id, and event rules calling
+    /// it, name its new one ([`crate::plugins::RENAMED`]), so the next save writes that.
+    fn rename_plugins(&mut self) {
+        for s in &mut self.sources {
+            if let crate::model::SourceKind::Browser { url, .. } = &mut s.kind
+                && let Some(new) = crate::plugin_url::renamed(url)
+            {
+                *url = new;
+            }
+        }
+        for rule in &mut self.alerts.actions {
+            let now = crate::plugins::canonical_plugin_id(&rule.plugin);
+            if now != rule.plugin {
+                rule.plugin = now.to_string();
+            }
+        }
     }
 
     /// Load from a file. Relative media, image and mask paths are resolved against the

@@ -244,6 +244,20 @@ impl DataStore {
         self.values.lock().unwrap().clone()
     }
 
+    /// Copies every key under prefix `from` (`plugin.duplexchat.`) to the same key under
+    /// `to` (`plugin.chatwright.`), each with its writer, unless the new key has a value
+    /// already. Nothing is removed. Returns how many were copied.
+    pub fn copy_missing(&self, from: &str, to: &str) -> usize {
+        let old: Vec<(String, Entry)> = self
+            .all()
+            .into_iter()
+            .filter_map(|(k, e)| Some((format!("{to}{}", k.strip_prefix(from)?), e)))
+            .collect();
+        old.into_iter()
+            .filter(|(k, e)| self.get(k).is_none() && self.set(k, e.value.clone(), &e.by).is_ok())
+            .count()
+    }
+
     /// `key`'s value for an on-air source: `None` unless the whitelist allows it.
     pub fn on_air(&self, key: &str) -> Option<serde_json::Value> {
         if !self.whitelist.allows(key) {

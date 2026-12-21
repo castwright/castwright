@@ -493,7 +493,9 @@ pub(crate) fn for_role(e: &crate::Event, role: &Role) -> Option<serde_json::Valu
     // A plugin's own slots, to that plugin's connections only.
     if e.event == "plugin.providers" {
         let id = e.data["id"].as_str()?;
-        return (role.owner() == Some(id))
+        return role
+            .owner()
+            .is_some_and(|o| castwright_core::plugins::same_plugin(o, id))
             .then(|| serde_json::json!({ "providing": e.data["providing"] }));
     }
     if role.is_admin() {

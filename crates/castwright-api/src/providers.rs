@@ -102,7 +102,8 @@ impl AppState {
         let old = self.with_providers(Providers::clone);
         let mut new = old.clone();
         for (slot, value) in &changes {
-            new.set(slot, value).map_err(bad)?;
+            // A renamed plugin's old id is kept as its new one (`duplexchat` → chatwright).
+            new.set_saved(slot, value).map_err(bad)?;
             if value != castwright_core::plugins::ENGINE
                 && value != castwright_core::plugins::OFF
                 && !known(value)
@@ -122,8 +123,13 @@ impl AppState {
         let slots = serde_json::to_value(new.slots()).unwrap_or_default();
         self.emit("providers", slots.clone());
         // Each plugin that gained or lost a slot hears its own list.
-        let mut ids: Vec<&str> = old.slots().values().map(String::as_str).collect();
-        ids.extend(new.slots().values().map(String::as_str));
+        use castwright_core::plugins::canonical_plugin_id;
+        let mut ids: Vec<&str> = old
+            .slots()
+            .values()
+            .map(|v| canonical_plugin_id(v))
+            .collect();
+        ids.extend(new.slots().values().map(|v| canonical_plugin_id(v)));
         ids.sort_unstable();
         ids.dedup();
         for id in ids {
@@ -154,7 +160,8 @@ impl AppState {
         let mut problems = Vec::new();
         let mut p = self.with_providers(Providers::clone);
         for (slot, value) in saved {
-            if let Err(why) = p.set(&slot, &value) {
+            // A renamed plugin's old id comes back as its new one, and is saved that way.
+            if let Err(why) = p.set_saved(&slot, &value) {
                 problems.push(format!("{}: {why}", path.display()));
             }
         }
@@ -294,7 +301,7 @@ mod tests {
             &Role::admin(),
         )
         .await;
-        assert_eq!(r["result"]["events.youtube"], "duplexchat");
+        assert_eq!(r["result"]["events.youtube"], "chatwright");
         assert_eq!(r["result"]["events.twitch"], "engine");
 
         let dx = plugin(
@@ -540,10 +547,15 @@ mod tests {
         assert_eq!(r["result"].as_object().unwrap().len(), 8);
         let e = events.try_recv().unwrap();
         assert_eq!(e.event, "providers");
-        assert_eq!(e.data["events.youtube"], "duplexchat");
+        // Set as duplexchat, kept under its new id.
+        assert_eq!(e.data["events.youtube"], "chatwright");
         let e = events.try_recv().unwrap();
         assert_eq!(e.event, "plugin.providers");
-        assert_eq!(e.data["id"], "duplexchat");
+        assert_eq!(e.data["id"], "chatwright");
+        assert!(
+            events.try_recv().is_err(),
+            "one plugin.providers per plugin"
+        );
         // duplexchat hears its own slots; another plugin and the desk don't hear them.
         let dx = plugin("duplexchat", &["state:read"]);
         assert_eq!(
@@ -568,13 +580,13 @@ mod tests {
 
         // Kept, and read back over the config at the next start.
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(saved["events.youtube"], "duplexchat");
+        assert_eq!(saved["events.youtube"], "chatwright");
         let dir2 = Dir::new("set2");
         let (again, _) = engine(&dir2);
         let (again, problems) = again.with_providers_file(file);
         assert!(problems.is_empty());
         let r = call(&again, "providers.get", json!(null), &admin).await;
-        assert_eq!(r["result"]["events.youtube"], "duplexchat");
+        assert_eq!(r["result"]["events.youtube"], "chatwright");
         assert_eq!(r["result"]["chat.twitch"], "off");
 
         // Over HTTP too.

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use castwright_core::plugins::{API_MAJORS, State};
+use castwright_core::plugins::{API_MAJORS, State, canonical_plugin_id as key, same_plugin};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{Role, Who};
@@ -164,21 +164,24 @@ impl PluginLinks {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // Connections are kept under the id a plugin goes by now, so `duplexchat` and
+    // `chatwright` reach the same one through a rename.
+
     /// The plugin's connection, if it said hello and is still there.
     pub fn connected(&self, id: &str) -> Option<Connected> {
-        self.lock().live.get(id).map(|l| l.info.clone())
+        self.lock().live.get(key(id)).map(|l| l.info.clone())
     }
 
     /// How many hellos from this plugin were accepted since the engine started.
     pub fn hellos(&self, id: &str) -> u64 {
-        self.lock().hellos.get(id).copied().unwrap_or(0)
+        self.lock().hellos.get(key(id)).copied().unwrap_or(0)
     }
 
     /// Sends `plugin.shutdown {reason, grace_ms}` down its socket. `false`: not connected.
     pub fn shutdown(&self, id: &str, reason: ShutdownReason, grace: Duration) -> bool {
         self.lock()
             .live
-            .get(id)
+            .get(key(id))
             .is_some_and(|l| l.tx.send(LinkCmd::Shutdown { reason, grace }).is_ok())
     }
 
@@ -186,7 +189,7 @@ impl PluginLinks {
     pub fn close(&self, id: &str) -> bool {
         self.lock()
             .live
-            .get(id)
+            .get(key(id))
             .is_some_and(|l| l.tx.send(LinkCmd::Close).is_ok())
     }
 
@@ -195,6 +198,7 @@ impl PluginLinks {
         id: &str,
         mut info: Connected,
     ) -> Result<(u64, tokio::sync::mpsc::UnboundedReceiver<LinkCmd>), ApiError> {
+        let id = key(id);
         let mut inner = self.lock();
         if inner.live.contains_key(id) {
             return Err(ApiError::new(
@@ -214,6 +218,7 @@ impl PluginLinks {
     /// The hello'd socket `conn` closed. Its calls still waiting get nothing: their callers
     /// see the sender gone and answer 504.
     pub(crate) fn detach(&self, id: &str, conn: u64) {
+        let id = key(id);
         let mut inner = self.lock();
         if inner.live.get(id).is_some_and(|l| l.info.conn == conn) {
             inner.live.remove(id);
@@ -234,6 +239,7 @@ impl PluginLinks {
         timeout: Duration,
         trigger: Option<serde_json::Value>,
     ) -> Option<(String, tokio::sync::oneshot::Receiver<CallAnswer>)> {
+        let id = key(id);
         let mut inner = self.lock();
         inner.next_call += 1;
         let call_id = format!("c-{:x}", inner.next_call);
@@ -269,6 +275,7 @@ impl PluginLinks {
     /// `false`: no such call of this plugin's is waiting (it was answered, timed out, or
     /// isn't this plugin's).
     pub(crate) fn answer(&self, id: &str, call_id: &str, answer: CallAnswer) -> bool {
+        let id = key(id);
         let mut inner = self.lock();
         if !inner.calls.get(call_id).is_some_and(|c| c.plugin == id) {
             return false;
@@ -281,7 +288,8 @@ impl PluginLinks {
 }
 
 /// Running plugins' `base_url`s for `plugin://` URLs (#239), read live from the hello'd
-/// connections: a source that loads after the plugin came back gets its new address.
+/// connections: a source that loads after the plugin came back gets its new address. A
+/// renamed plugin answers to its old id too (`plugin://duplexchat/…` finds chatwright).
 #[derive(Clone)]
 pub struct PluginUrls {
     pub(crate) plugins: Option<crate::SharedPlugins>,
@@ -401,7 +409,8 @@ impl AppState {
         };
         let p: HelloParams = serde_json::from_value(p)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-        if p.id != **token_id {
+        // A token made under a renamed plugin's old id still serves it.
+        if !same_plugin(&p.id, token_id) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 format!("this token was made for `{token_id}`, not `{}`", p.id),
@@ -698,5 +707,255 @@ sources = [
         );
         assert!(running_sources(None, &links).is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// duplexchat became chatwright in its 2.0.0 (castwright/duplexchat#210). For one release the
+/// engine takes the old id wherever it looks one up, and an upgrade in place keeps working.
+#[cfg(test)]
+mod renamed {
+    use std::path::{Path, PathBuf};
+
+    use castwright_core::data::DataStore;
+    use castwright_core::plugins::{MANIFEST, PluginConfig, Registry};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{Api, Controls};
+
+    const PERMISSIONS: &str =
+        r#"["chat:publish", "state:read", "sources:provide", "data:write:own"]"#;
+
+    fn manifest(id: &str, version: &str) -> String {
+        format!(
+            "id = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi = \"1\"\n\
+             permissions = {PERMISSIONS}\n\
+             [provides]\nsources = [{{ id = \"overlay\", name = \"Chat overlay\", path = \"/overlay\" }}]\n"
+        )
+    }
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!(
+                "cw-renamed-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        /// Installs `text` as the manifest in `plugins/duplexchat/`, the folder it always had.
+        fn install(&self, text: &str) -> PathBuf {
+            let folder = self.0.join("plugins").join("duplexchat");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(MANIFEST), text).unwrap();
+            self.0.join("plugins")
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The grant duplexchat 1.x was given, under its old id.
+    fn old_grant() -> BTreeMapConfigs {
+        let mut c = BTreeMapConfigs::new();
+        c.insert(
+            "duplexchat".into(),
+            PluginConfig {
+                enabled: true,
+                granted: serde_json::from_str(PERMISSIONS).unwrap(),
+                asked: None,
+                token: Some("duplexchat".into()),
+            },
+        );
+        c
+    }
+    type BTreeMapConfigs = std::collections::BTreeMap<String, PluginConfig>;
+
+    fn api(plugins: &Path, data: Arc<DataStore>) -> Api {
+        let reg = Registry::new(Some(plugins.to_path_buf()), old_grant(), Default::default());
+        Api::new(
+            Arc::new(|| json!({})),
+            Controls {
+                plugins: Some(Arc::new(Mutex::new(reg))),
+                data: Some(data),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The token made for duplexchat 1.x, attached, before the rename.
+    fn old_token(api: &Api) -> Role {
+        let params: crate::tokens::CreateParams =
+            serde_json::from_value(json!({ "id": "duplexchat", "scopes": serde_json::from_str::<serde_json::Value>(PERMISSIONS).unwrap() }))
+                .unwrap();
+        let secret = api.state.tokens.create(params).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        Role::token(api.state.tokens.find(&secret).unwrap(), false)
+    }
+
+    fn hello(id: &str, version: &str) -> serde_json::Value {
+        json!({
+            "id": id, "version": version, "api": "1", "base_url": "http://127.0.0.1:3131",
+            "provides": { "sources": ["overlay"] }
+        })
+    }
+
+    #[test]
+    fn a_duplexchat_grant_and_token_serve_chatwright_without_a_new_prompt() {
+        let dir = Dir::new("grant");
+        let plugins = dir.install(&manifest("chatwright", "2.0.0"));
+        let api = api(&plugins, Arc::default());
+        let s = &api.state;
+        {
+            let r = s.plugins.as_ref().unwrap().lock().unwrap();
+            let p = r.get("chatwright").unwrap();
+            assert_eq!(p.state, State::Enabled, "{:?}", p.reason);
+            assert_eq!(p.granted.len(), 4, "the old grant holds");
+        }
+        let role = old_token(&api);
+        assert_eq!(role.owner(), Some("duplexchat"));
+        assert_eq!(s.plugin_of(&role).as_deref(), Some("chatwright"));
+        // The old token says hello as chatwright, and writes chatwright's keys.
+        let accepted = s.plugin_hello(&role, hello("chatwright", "2.0.0")).unwrap();
+        assert_eq!(accepted.id, "chatwright");
+        assert_eq!(accepted.answer["granted"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            accepted.answer["providing"],
+            json!(["chat.twitch", "chat.youtube"])
+        );
+        assert!(role.may_write_key("plugin.chatwright.viewers"));
+        assert!(role.may_write_key("plugin.duplexchat.viewers"));
+        assert!(!role.may_write_key("plugin.other.viewers"));
+        assert_eq!(s.tokens.id_for("chatwright").as_deref(), Some("duplexchat"));
+        // A token for some other plugin still can't.
+        let e = s
+            .plugin_hello(
+                &Role::token(
+                    crate::tokens::Found {
+                        id: "echo".into(),
+                        hash: "h".into(),
+                        scopes: crate::scopes::Scopes::of(["chat:publish"]),
+                    },
+                    false,
+                ),
+                hello("chatwright", "2.0.0"),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(e.code, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_kept_duplexchat_grant_is_read_and_written_back_as_chatwright() {
+        let dir = Dir::new("kept");
+        let plugins = dir.install(&manifest("chatwright", "2.0.0"));
+        let reg = Registry::new(Some(plugins), Default::default(), Default::default());
+        let api = Api::new(
+            Arc::new(|| json!({})),
+            Controls {
+                plugins: Some(Arc::new(Mutex::new(reg))),
+                ..Default::default()
+            },
+        );
+        let file = dir.0.join("plugins.json");
+        std::fs::write(
+            &file,
+            json!({ "duplexchat": { "enabled": true, "granted": serde_json::from_str::<serde_json::Value>(PERMISSIONS).unwrap() } })
+                .to_string(),
+        )
+        .unwrap();
+        let (api, problems) = api.with_plugins_file(file.clone());
+        assert!(problems.is_empty(), "{problems:?}");
+        let s = &api.state;
+        {
+            let r = s.plugins.as_ref().unwrap().lock().unwrap();
+            assert_eq!(r.get("chatwright").unwrap().state, State::Enabled);
+        }
+        // The next change writes the new id.
+        s.plugins_disable("duplexchat").await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(saved.get("chatwright").is_some(), "{saved}");
+        assert!(saved.get("duplexchat").is_none(), "{saved}");
+    }
+
+    #[test]
+    fn a_duplexchat_scene_url_resolves_to_chatwright_s_port() {
+        use castwright_core::plugin_url::resolve;
+        let dir = Dir::new("url");
+        let plugins = dir.install(&manifest("chatwright", "2.0.0"));
+        let api = api(&plugins, Arc::default());
+        let role = old_token(&api);
+        let accepted = api
+            .state
+            .plugin_hello(&role, hello("chatwright", "2.0.0"))
+            .unwrap();
+        let urls = api.plugin_urls();
+        assert_eq!(
+            resolve("plugin://duplexchat/overlay?size=22", Some(&urls)).unwrap(),
+            "http://127.0.0.1:3131/overlay?size=22"
+        );
+        assert_eq!(
+            resolve("plugin://chatwright/overlay", Some(&urls)).unwrap(),
+            "http://127.0.0.1:3131/overlay"
+        );
+        // And the other way: duplexchat 1.x, not yet upgraded, serves chatwright's URLs.
+        api.state.links.detach("chatwright", accepted.conn);
+        dir.install(&manifest("duplexchat", "1.4.0"));
+        api.state.plugins.as_ref().unwrap().lock().unwrap().rescan();
+        api.state
+            .plugin_hello(&role, hello("duplexchat", "1.4.0"))
+            .unwrap();
+        assert_eq!(
+            resolve("plugin://chatwright/overlay", Some(&urls)).unwrap(),
+            "http://127.0.0.1:3131/overlay"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplexchat_data_keys_are_copied_once_chatwright_is_found() {
+        let dir = Dir::new("data");
+        let plugins = dir.install(&manifest("duplexchat", "1.4.0"));
+        let data = Arc::new(DataStore::default());
+        let api = api(&plugins, data.clone());
+        data.set("plugin.duplexchat.viewers", json!(12), "plugin:duplexchat")
+            .unwrap();
+        data.set("plugin.duplexchat.chatters", json!(3), "plugin:duplexchat")
+            .unwrap();
+        data.set("plugin.chatwright.chatters", json!(5), "plugin:chatwright")
+            .unwrap();
+        // Still duplexchat: nothing to copy.
+        api.state.plugins_rescan().await.unwrap();
+        assert!(data.get("plugin.chatwright.viewers").is_none());
+
+        // Upgraded in place; the next scan finds chatwright.
+        dir.install(&manifest("chatwright", "2.0.0"));
+        api.state.plugins_rescan().await.unwrap();
+        let v = data.get("plugin.chatwright.viewers").unwrap();
+        assert_eq!(v.value, json!(12));
+        assert_eq!(
+            data.get("plugin.chatwright.chatters").unwrap().value,
+            json!(5),
+            "a key chatwright has already isn't overwritten"
+        );
+        assert_eq!(
+            data.get("plugin.duplexchat.viewers").unwrap().value,
+            json!(12),
+            "copied, not moved"
+        );
+        // Once: a key set under the old id later isn't copied again.
+        data.set("plugin.duplexchat.late", json!(1), "plugin:duplexchat")
+            .unwrap();
+        api.state.plugins_rescan().await.unwrap();
+        assert!(data.get("plugin.chatwright.late").is_none());
     }
 }
