@@ -206,6 +206,15 @@ fn video_encoder_on(spec: &EncoderSpec, caps: MediaCaps, host: crate::elements::
     }
 }
 
+/// How long flvmux waits for a late frame before muxing what it has. FLV keeps one clock
+/// for audio and video, so flvmux stamps a tag that arrives behind one it already sent with
+/// that one's time: a frame the encoder took too long over went out with the audio's
+/// timestamp, two video tags shared a DTS, and destinations can reject that
+/// (castwright/castwright#751). It costs nothing while both streams flow: the wait only runs
+/// while one of them has nothing queued. 100 ms was too little for a slow encode (CI's
+/// macOS runner, a busy bench): frames were seen up to ~190 ms late.
+const MUX_LATENCY_NS: u64 = 1_000_000_000;
+
 // ---- FLV hub -----------------------------------------------------------------------------
 
 /// The muxed FLV stream, handed to every destination. A slow destination drops tags (its
@@ -1004,7 +1013,7 @@ impl StreamEncoderUnit {
         format!(
             "{} ! {} ! tee name=vt vt. ! queue ! mux.video vt. ! {es} name=es-video \
              {} ! tee name=at at. ! queue ! mux.audio at. ! {es} name=es-audio \
-             flvmux name=mux streamable=true latency=100000000 ! identity name=cw-tap silent=true \
+             flvmux name=mux streamable=true latency={MUX_LATENCY_NS} ! identity name=cw-tap silent=true \
              ! appsink name=flv max-buffers=64 drop=false sync=false emit-signals=false",
             program_video(),
             // A restart keeps whatever bitrate the link last allowed.
@@ -2382,6 +2391,12 @@ mod tests {
             "{d}"
         );
         assert!(d.contains("flvmux name=mux streamable=true"), "{d}");
+        // Room for a slow encode's late frame: at 100 ms a CI runner's went out with the
+        // audio's timestamp, two video tags sharing a DTS (#751).
+        assert!(
+            d.contains("flvmux name=mux streamable=true latency=1000000000 "),
+            "{d}"
+        );
     }
 
     /// A link judged once a second (`(sent, acked, backlog s)` per second) from a fake clock.
