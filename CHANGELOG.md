@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.111](https://github.com/castwright/castwright/compare/v0.1.110...v0.1.111) (2026-12-21)
+
+
+### Bug Fixes
+
+* **media:** give flvmux a second for a late frame so a slow encode can't send two video tags with one DTS ([752ef92](https://github.com/castwright/castwright/commit/752ef92a4ebcee69ca245226b649c23a1976f181))
+* **media:** give flvmux a second for a late frame so a slow encode can't send two video tags with one DTS ([#751](https://github.com/castwright/castwright/issues/751)) ([ab835a0](https://github.com/castwright/castwright/commit/ab835a00b122574ef33673990ba5bc34a3c2548b))
+
 ## [0.1.110](https://github.com/castwright/castwright/compare/v0.1.109...v0.1.110) (2026-12-21)
 
 
