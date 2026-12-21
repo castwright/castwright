@@ -2471,13 +2471,21 @@ impl Editor {
                 .map(|s| scene_layers(next, &s.id))
                 .collect();
             let plan = PadPlan::new(&scenes);
+            let old_scenes: Vec<_> = old
+                .scenes
+                .iter()
+                .map(|s| scene_layers(&old, &s.id))
+                .collect();
             if switching {
                 // The scene on program may be the old profile's: start on the new one's.
                 let start = next
                     .starting_scene()
                     .ok_or("that profile has no scenes to put on program")?;
                 control.replace_plan_at(plan, start.id.as_str())?;
-            } else {
+            } else if plan != PadPlan::new(&old_scenes) {
+                // An edit that leaves the scenes as they were (an event rule, a source's
+                // settings) keeps the compositor as it is: a fade finishes and layers shown or
+                // hidden from a deck stay that way.
                 control.replace_plan(plan)?;
             }
         }

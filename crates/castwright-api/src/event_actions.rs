@@ -12,6 +12,12 @@
 //! - `stream-events.actions` / `GET /stream-events/actions` (`admin`): the rules, each with
 //!   `ready` and, when it isn't, `why`; and `plugins`, the running plugins' actions as
 //!   `plugins.actions` lists them, for a rule editor.
+//! - `stream-events.actions.set` / `PUT /stream-events/actions` (`admin`) {rules}: replace
+//!   the rules, all of them, as the booth's rule editor saves them. Checked as the config is
+//!   at load (a 400 lists every problem), then applied as a `set-event-actions` edit: saved
+//!   to the config file, on the shared undo history, and live for the next event. Answers
+//!   like `stream-events.actions`, plus the edit's `change` and `state`. `edit.apply` refuses
+//!   that op, since `scenes:edit` isn't enough to fire plugin actions.
 //! - `stream-events.actions.test` / `POST /stream-events/actions/test` (`admin`)
 //!   {kind, platform?, user?, user_id?, user_login?, amount?, message?, gifted?, reward?,
 //!   rule?}: a fake event through the rules, and only the rules: nothing is recorded, alerted
@@ -55,6 +61,13 @@ pub(crate) struct TestParams {
     rule: Option<String>,
 }
 
+/// `stream-events.actions.set`'s parameters.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetParams {
+    rules: Vec<ActionRule>,
+}
+
 /// What the plugin hears about why it was called.
 fn trigger(rule: &str, e: &StreamEvent) -> Value {
     let mut t = json!({
@@ -70,8 +83,8 @@ fn trigger(rule: &str, e: &StreamEvent) -> Value {
 }
 
 impl AppState {
-    fn rules(&self) -> &[ActionRule] {
-        &self.alerts.config.actions
+    fn rules(&self) -> Vec<ActionRule> {
+        self.alerts.rules.read().unwrap().clone()
     }
 
     /// Runs a new event through the rules. Never waits, never fails: problems are logged.
@@ -150,6 +163,23 @@ impl AppState {
             .collect();
         let plugins = self.plugins_actions()?["plugins"].take();
         Ok(json!({ "rules": rules, "plugins": plugins }))
+    }
+
+    /// `stream-events.actions.set`: replace the rules, checked as loading checks them.
+    pub(crate) async fn event_actions_set(&self, p: SetParams) -> Reply {
+        let problems = castwright_core::event_actions::problems(&p.rules);
+        if !problems.is_empty() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, problems.join("; ")));
+        }
+        let done = self
+            .edit(crate::Edit::Apply(Box::new(
+                castwright_core::edit::Op::SetEventActions { rules: p.rules },
+            )))
+            .await?;
+        let mut out = self.event_actions_list()?;
+        out["change"] = done["change"].clone();
+        out["state"] = done["state"].clone();
+        Ok(out)
     }
 
     /// `stream-events.actions.test`: a fake event through the rules alone.
@@ -244,7 +274,11 @@ pub(crate) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route(
             "/stream-events/actions",
-            get(|State(s): State<AppState>| async move { s.event_actions_list().map(Json) }),
+            get(|State(s): State<AppState>| async move { s.event_actions_list().map(Json) }).put(
+                |State(s): State<AppState>, Json(p): Json<SetParams>| async move {
+                    s.event_actions_set(p).await.map(Json)
+                },
+            ),
         )
         .route(
             "/stream-events/actions/test",

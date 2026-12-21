@@ -204,6 +204,9 @@ impl Queue {
 /// The queue and the config it plays by, shared by every client.
 pub(crate) struct Alerts {
     pub(crate) config: AlertsConfig,
+    /// The event rules as they stand: `config.actions` at start, then whatever the last
+    /// edit left ([`crate::event_actions`]).
+    pub(crate) rules: std::sync::RwLock<Vec<castwright_core::event_actions::ActionRule>>,
     queue: Mutex<Queue>,
 }
 
@@ -211,6 +214,7 @@ impl Alerts {
     pub(crate) fn new(config: AlertsConfig) -> Self {
         let gap = Duration::from_millis(config.gap_ms());
         Self {
+            rules: std::sync::RwLock::new(config.actions.clone()),
             config,
             queue: Mutex::new(Queue::new(gap)),
         }

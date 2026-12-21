@@ -238,6 +238,14 @@ impl ActionRule {
                 "{at}.params must be a table, like params = {{ count = \"{{count}}\" }}"
             )),
         }
+        if let Some(p) = &self.params
+            && has_null(p)
+        {
+            // TOML has no null, so the config couldn't be saved.
+            out.push(format!(
+                "{at}.params can't hold null; leave the field out instead"
+            ));
+        }
         if let Some(p) = &self.params {
             let mut unknown = Vec::new();
             placeholders_in(p, &mut unknown);
@@ -458,6 +466,15 @@ fn fill_str(s: &str, vals: &Map<String, Value>) -> Option<Value> {
 }
 
 /// Every `{name}` in `p`'s strings that looks like a placeholder (letters and `_` only).
+fn has_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.iter().any(has_null),
+        Value::Object(o) => o.values().any(has_null),
+        _ => false,
+    }
+}
+
 fn placeholders_in(p: &Value, out: &mut Vec<String>) {
     match p {
         Value::String(s) => {
@@ -669,5 +686,21 @@ mod tests {
         assert!(has("params must be a table"), "{p:?}");
         assert!(has("`dup` is used twice"), "{p:?}");
         assert_eq!(p.len(), 11, "{p:?}");
+    }
+
+    #[test]
+    fn null_params_are_refused() {
+        let r = ActionRule {
+            kind: "sub".into(),
+            plugin: "p".into(),
+            action: "a".into(),
+            params: Some(json!({ "a": { "b": [1, null] } })),
+            ..Default::default()
+        };
+        let p = r.problems("alerts.actions[0]");
+        assert_eq!(
+            p,
+            vec!["alerts.actions[0].params can't hold null; leave the field out instead"]
+        );
     }
 }

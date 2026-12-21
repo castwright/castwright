@@ -539,3 +539,72 @@ fn a_document_save_keeps_the_files_comments() {
     assert_eq!(before.lines().count(), saved.lines().count());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn event_rules_are_an_edit_saved_checked_and_undone() {
+    use castwright_core::event_actions::ActionRule;
+    let dir = std::env::temp_dir().join(format!("cw-edit-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench.toml");
+    std::fs::write(&path, commented()).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let rule = ActionRule {
+        id: Some("sub-boom".into()),
+        enabled: true,
+        kind: "sub".into(),
+        tier: Some("3".into()),
+        plugin: "spritewright".into(),
+        action: "emotes.explode".into(),
+        params: Some(serde_json::json!({ "count": "{count}", "size": 1.5 })),
+        ..Default::default()
+    };
+    let op = Op::SetEventActions {
+        rules: vec![rule.clone()],
+    };
+    assert!(op.admin_only());
+    assert!(
+        Op::Batch {
+            ops: vec![op.clone()]
+        }
+        .admin_only()
+    );
+    doc.apply(op).unwrap();
+    assert_eq!(doc.config().alerts.actions, vec![rule.clone()]);
+    // Saved, comments kept, and it reads back the same.
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("# A BENCH repair-stream config"));
+    assert!(saved.contains("[[alerts.actions]]"), "{saved}");
+    let reread = Config::from_toml(&saved).unwrap();
+    assert_eq!(reread.alerts.actions, vec![rule]);
+
+    // A bad rule is refused by the same checks loading uses, and nothing changes.
+    let bad = ActionRule {
+        kind: "subb".into(),
+        plugin: "p".into(),
+        action: "a".into(),
+        ..Default::default()
+    };
+    let err = doc
+        .apply(Op::SetEventActions { rules: vec![bad] })
+        .unwrap_err();
+    assert!(matches!(err, EditError::Invalid(_)), "{err}");
+    assert!(
+        err.to_string().contains("isn't a stream event kind"),
+        "{err}"
+    );
+    assert_eq!(doc.config().alerts.actions.len(), 1);
+
+    let undo = doc.undo().unwrap();
+    assert_eq!(undo.kind, ChangeKind::Undo);
+    assert!(doc.config().alerts.actions.is_empty());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("[[alerts.actions]]"), "{saved}");
+    assert!(
+        !Op::RenameScene {
+            id: id("x"),
+            name: "y".into()
+        }
+        .admin_only()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

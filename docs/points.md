@@ -7,7 +7,8 @@ streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
-the points overlay need the release after 0.1.103.
+the points overlay need the release after 0.1.105. Linking's been tested in CI, not yet in
+real chat.
 
 ## Config
 
@@ -74,7 +75,7 @@ the cooldown is ignored, not answered. Mods skip the cooldown.
 Someone who watches on both platforms can put both accounts in one wallet. It's three steps,
 because the code shows up in public chat:
 
-1. On Twitch (or YouTube), type `!link`. The reply has a six-letter code.
+1. On Twitch (or YouTube), type `!link`. The reply has a six-character code (capital letters and digits).
 2. In the other platform's chat, type `!link <code>` within `link_minutes`.
 3. Back on the first platform, type `!link confirm`. The reply names the account that used
    the code, so if someone else grabbed it first, don't confirm — just `!link` again.
@@ -142,7 +143,8 @@ The [plugin API](plugin-api.md#viewer-points) has the details.
 viewers (default 5), on both platforms or one (`platform=twitch|youtube`; a linked viewer
 counts on both), a linked pair as one row with both badges. The heading defaults to "Top" and
 your `name`. It asks the engine for the board every `every` seconds (default 5), since
-balances move all stream. Add it from the booth's overlay picker like the others.
+balances move all stream. `limit` is 1 to 20, `every` is 2 to 60, and `badges=off` drops the
+platform badges. Add it from the booth's overlay picker like the others.
 
 ## Not yet
 
