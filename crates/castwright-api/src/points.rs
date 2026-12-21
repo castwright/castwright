@@ -159,7 +159,7 @@ impl AppState {
     }
 
     /// Who a call is from, for the ledger's `by`.
-    fn points_by(&self, role: &Role) -> String {
+    pub(crate) fn points_by(&self, role: &Role) -> String {
         match (self.plugin_of(role), role.owner()) {
             (Some(p), _) => format!("plugin:{p}"),
             (None, Some(t)) => format!("token:{t}"),

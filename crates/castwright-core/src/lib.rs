@@ -31,6 +31,7 @@ pub mod plugin_url;
 pub mod plugins;
 pub mod points;
 pub mod polls;
+pub mod predictions;
 pub mod preflight;
 pub mod presets;
 pub mod profiles;

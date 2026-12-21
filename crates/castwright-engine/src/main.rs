@@ -1149,6 +1149,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let points_on = points.as_ref().is_some_and(|p| p.lock().unwrap().enabled());
+    // `[bench]` (#686): the meter commands, and "Will it live?" predictions paid in points.
+    let (bench, problems) = castwright_core::bench::BenchConfig::from_config(&config.extra);
+    for p in problems {
+        warn!("bench: {p}");
+    }
+    // Predictions keep their state beside the points ledger, and their bets in it.
+    let predictions = stream_events_dir()
+        .zip(points.as_ref())
+        .map(|(dir, points)| {
+            let (p, warning) = castwright_core::predictions::Predictions::load(
+                Some(castwright_core::predictions::state_path(&dir)),
+                bench.prediction.clone(),
+                &points.lock().unwrap(),
+            );
+            if let Some(w) = warning {
+                warn!("predictions: {w}");
+            }
+            Arc::new(std::sync::Mutex::new(p))
+        });
     let events_platforms = platforms.clone();
     let counts_platforms = platforms.clone();
     let poll_platforms = platforms.clone();
@@ -1235,15 +1254,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             obs_dirs: None,
             plugins: Some(plugins.clone()),
             points,
-            bench: {
-                // Bench streams (#686): `!volts`, `!amps`, `!temp` and their title gate.
-                let (bench, problems) =
-                    castwright_core::bench::BenchConfig::from_config(&config.extra);
-                for p in problems {
-                    warn!("bench: {p}");
-                }
-                bench
-            },
+            bench,
+            predictions,
         },
     )
     .with_tokens_file(tokens_path())

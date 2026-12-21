@@ -73,6 +73,8 @@ impl AppState {
                         self.points_chat(m);
                         // `!volts`, `!amps`, `!temp` on a bench stream (#686).
                         self.bench_chat(m);
+                        // `!bet yes|no <points>` on "Will it live?" (#686).
+                        self.predictions_chat(m);
                     }
                     self.emit(e.name(), e.data());
                 }

@@ -68,7 +68,7 @@
         "reason": {
           "description": "An open list.",
           "type": "string",
-          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "rollback", "import", "link", "unlink"]
+          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "rollback", "import", "link", "unlink", "bet", "payout", "refund"]
         },
         "by": { "description": "engine, api, plugin:<id>, token:<id> or chat:<platform>:<user id>.", "type": "string" },
         "key": { "type": "string" },

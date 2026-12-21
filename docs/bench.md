@@ -1,9 +1,10 @@
 # Bench streams
 
-A repair stream has two things viewers keep asking about: what's on the bench, and what the
-meters say right now. Castwright reads both off the data channel benchhud already feeds, puts
-the job on an overlay, and answers `!volts`, `!amps` and `!temp` in chat on Twitch and
-YouTube.
+A repair stream has three things viewers keep asking about: what's on the bench, what the
+meters say right now, and whether it's going to make it. Castwright reads the first two off
+the data channel benchhud already feeds, puts the job on an overlay, answers `!volts`, `!amps`
+and `!temp` in chat on Twitch and YouTube — and runs a "Will it live?" prediction, paid in
+[viewer points](points.md), on both platforms at once.
 
 Everything here goes through the on-air whitelist (`[data] on_air`). If a key can't go on a
 data-bound source, it can't go on the job card or into a chat reply either.
@@ -139,6 +140,72 @@ apply.
 
 Replies go out through the platform's chat plugin (its `chat.send` action), the same way
 `!points` answers. No chat plugin for a platform, no replies there.
+
+## "Will it live?"
+
+A prediction on the job on the bench, paid in viewer points, on Twitch and YouTube at the same
+time. Not Twitch's own predictions: those spend Twitch channel points and don't exist on
+YouTube. Needs `[points] enabled = true`.
+
+### Running one
+
+You open, close and settle it — the API token, a deck key, a script:
+
+```text
+predictions.open {question?}                 POST /predictions            admin
+predictions.close                            POST /predictions/close      admin
+predictions.resolve {outcome: "yes" | "no"}  POST /predictions/resolve    admin
+predictions.cancel                           POST /predictions/cancel     admin
+predictions.get                              GET /predictions             events:read
+event prediction                             after every change           events:read
+```
+
+Opening one ties it to the job on the bench right then (`job.id`). From there, **the job
+settles it**: that job going **fixed** resolves it `yes` (it lived), going **dead** resolves
+it `no`. A prediction opened with nothing on the bench is only settled by hand. Resolve or
+cancel it yourself any time.
+
+Chat hears each step on both platforms — opened, bets closed, the result — unless
+`announce = false`.
+
+### Betting
+
+```text
+viewer: !bet yes 500
+castwright: @viewer 500 points on yes. Pot: 1,700.
+```
+
+- `!bet yes <points>` or `!bet no <points>`; `all` stakes the whole balance (up to the cap).
+  `!bet` on its own says where it stands.
+- One side per viewer. Betting again on the same side adds to it, up to `max_bet` in all.
+- Bets go in only while it's open. The broadcaster doesn't bet.
+
+### Paying out
+
+**Parimutuel.** The winners split the whole pot in proportion to their stakes — everyone gets
+their stake back plus their share of the losing side. Shares are whole points; the few points
+rounding leaves go one at a time to the biggest remainders, so the pot is paid out exactly,
+never a point more or less.
+
+- **Nobody called it:** nobody bet on the winning side, so every stake goes back.
+- **Cancelled:** every stake goes back.
+
+Every point moves through the [ledger](points.md#the-ledger): a `bet` entry per stake, and one
+line of `payout` or `refund` entries to settle. That line is keyed to the prediction, so it
+pays once — even across a crash or a restart. Bets are rebuilt from the ledger on start;
+`stream-events/points/predictions.json` only keeps the question, the job and whether bets
+are still open.
+
+### Config
+
+```toml
+[bench.prediction]
+question = "Will it live?"   # when the call doesn't give one; at most 60 characters
+min_bet = 10
+max_bet = 10000              # the most one viewer stakes on one prediction
+auto_resolve = true          # the job's fixed / dead settles it
+announce = true              # say it in chat on both platforms
+```
 
 ## Whitelist changes
 
