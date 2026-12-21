@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.29](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.28...castwright-relay-v0.1.29) (2026-12-21)
+
+
+### Bug Fixes
+
+* **relay:** an Uber Eats gift card, not a ([7377517](https://github.com/castwright/castwright/commit/737751711a64e8208c12cb12e810464aa95ec240))
+* **relay:** an Uber Eats gift card, not a ([ddd66a8](https://github.com/castwright/castwright/commit/ddd66a8e48e01111e5805e8eb5088ab2fa7aedd9))
+
 ## [0.1.28](https://github.com/castwright/castwright/compare/castwright-relay-v0.1.27...castwright-relay-v0.1.28) (2026-12-18)
 
 
