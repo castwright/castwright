@@ -15,7 +15,7 @@ or later.
   marker button yet.
 - **`!clip` in chat**, from the broadcaster, a moderator or a VIP, on Twitch or YouTube:
   `!clip` on its own, or `!clip the cap blew` with a note. Anyone else's `!clip` is ignored.
-  It needs a chat plugin relaying that platform's chat ([duplexchat](https://github.com/castwright/duplexchat)).
+  It needs a chat plugin relaying that platform's chat ([Chatwright](https://github.com/castwright/chatwright)).
 
 A marker only exists on air. Off air there's no stream to mark, and the API answers 409.
 

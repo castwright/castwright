@@ -3,7 +3,7 @@
 # Castwright plugin API, v1
 
 A plugin is a separate program that adds to Castwright: chat, stream events, browser
-sources, booth docks, and actions the booth and the Stream Deck can call. chatwright (duplexchat,
+sources, booth docks, and actions the booth and the Stream Deck can call. Chatwright (duplexchat
 before its 2.0.0) is the first one. This document is the contract between the engine, plugins and the clients
 that manage them. The JSON Schemas in [`schemas/plugin/v1/`](../schemas/plugin/v1/) are
 the machine-readable half of it.
@@ -63,7 +63,7 @@ A plugin runs one of two ways:
   when it dies, and stops it on exit.
 - **Attached.** It's already running (a systemd unit, a launchd agent, something you started
   by hand) and connects with a token made for it. The engine tracks the connection but
-  doesn't own the process. This is how the bench moves duplexchat over without touching
+  doesn't own the process. This is how the bench moves Chatwright over without touching
   `multichat.service` on day one.
 
 Both kinds need a manifest. An attach-only plugin leaves out `[run]`. A managed plugin
@@ -115,22 +115,22 @@ Each plugin is a folder under `<config>/castwright/plugins/<id>/` holding a
 `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. The folder's name must
 be the manifest's `id`.
 
-This is duplexchat's:
+This is Chatwright's:
 
 ```toml schema=manifest.schema.json
-id = "duplexchat"
-name = "duplexchat"
-version = "1.4.0"
+id = "chatwright"
+name = "Chatwright"
+version = "2.0.0"
 api = "1"
 licence = "MIT"
-homepage = "https://github.com/castwright/duplexchat"
-description = "Twitch and YouTube chat in one feed."
+homepage = "https://github.com/castwright/chatwright"
+description = "Two-way stream chat: one feed in, replies out. Twitch and YouTube today."
 
 permissions = [
   "chat:publish",
+  "chat:feed:youtube",
   "events:publish:twitch",
   "events:publish:youtube",
-  "state:read",
   "data:write:own",
   "actions:provide",
   "sources:provide",
@@ -138,7 +138,7 @@ permissions = [
 ]
 
 [run]
-command = "duplexchat"
+command = "chatwright"
 args = ["--castwright"]
 health = "/healthz"
 
@@ -147,8 +147,9 @@ sources = [{ id = "overlay", name = "Chat overlay", path = "/overlay", size = [4
 docks = [{ id = "dock", name = "Chat", path = "/dock" }]
 actions = [
   { id = "chat.send", name = "Send to chat", params = "schemas/chat-send.json" },
-  { id = "chat.clear", name = "Clear chat" },
-  { id = "chat.target", name = "Reply target", params = "schemas/chat-target.json" },
+  { id = "chat.clear", name = "Clear chat", params = "schemas/chat-clear.json" },
+  { id = "chat.target.get", name = "Reply target" },
+  { id = "chat.target.set", name = "Set reply target", params = "schemas/chat-target-set.json" },
 ]
 ```
 
@@ -176,7 +177,7 @@ person its permissions, like a phone's install prompt. What they approve is save
 engine config:
 
 ```toml schema=none
-[plugins.duplexchat]
+[plugins.chatwright]
 enabled = true
 granted = ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
            "actions:provide", "sources:provide", "docks:provide"]
@@ -347,14 +348,14 @@ An attached plugin has 10 seconds from connecting.
   "id": 1,
   "method": "plugin.hello",
   "params": {
-    "id": "duplexchat",
-    "version": "1.4.0",
+    "id": "chatwright",
+    "version": "2.0.0",
     "api": "1",
     "base_url": "http://127.0.0.1:3131",
     "provides": {
       "sources": ["overlay"],
       "docks": ["dock"],
-      "actions": ["chat.send", "chat.clear", "chat.target"]
+      "actions": ["chat.send", "chat.clear", "chat.target.get", "chat.target.set"]
     }
   }
 }
@@ -377,7 +378,7 @@ The engine answers:
     "api": "1",
     "api_versions": ["1"],
     "engine": { "version": "0.2.0" },
-    "granted": ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
+    "granted": ["chat:publish", "chat:feed:youtube", "events:publish:youtube", "data:write:own",
                 "actions:provide", "sources:provide", "docks:provide"],
     "providing": ["chat.twitch", "chat.youtube"]
   }
@@ -484,7 +485,7 @@ them.
 The HTTP mirror is under `/plugins` and `/providers` (section 3).
 
 ```json
-{ "id": 7, "method": "plugins.enable", "params": { "id": "duplexchat", "scopes": ["chat:publish", "state:read"] } }
+{ "id": 7, "method": "plugins.enable", "params": { "id": "chatwright", "scopes": ["chat:publish", "chat:feed:youtube"] } }
 ```
 
 `plugins.list` gives the menus what they need: each running plugin's sources and docks with
@@ -497,24 +498,24 @@ has keys this engine doesn't know also carries `warnings`, one line per key.
   "result": {
     "plugins": [
       {
-        "id": "duplexchat",
-        "name": "duplexchat",
-        "version": "1.4.0",
+        "id": "chatwright",
+        "name": "Chatwright",
+        "version": "2.0.0",
         "licence": "MIT",
         "mode": "managed",
         "state": "running",
         "since": "2026-12-07T19:58:12Z",
-        "permissions": ["chat:publish", "events:publish:twitch", "events:publish:youtube",
-                        "state:read", "data:write:own", "actions:provide",
+        "permissions": ["chat:publish", "chat:feed:youtube", "events:publish:twitch",
+                        "events:publish:youtube", "data:write:own", "actions:provide",
                         "sources:provide", "docks:provide"],
-        "granted": ["chat:publish", "events:publish:youtube", "state:read", "data:write:own",
+        "granted": ["chat:publish", "chat:feed:youtube", "events:publish:youtube", "data:write:own",
                     "actions:provide", "sources:provide", "docks:provide"],
         "base_url": "http://127.0.0.1:3131",
         "providing": ["chat.twitch", "chat.youtube"],
         "provides": {
           "sources": [{ "id": "overlay", "name": "Chat overlay", "path": "/overlay",
-                        "size": [450, 700], "url": "plugin://duplexchat/overlay" }],
-          "docks": [{ "id": "dock", "name": "Chat", "path": "/dock", "url": "plugin://duplexchat/dock" }],
+                        "size": [450, 700], "url": "plugin://chatwright/overlay" }],
+          "docks": [{ "id": "dock", "name": "Chat", "path": "/dock", "url": "plugin://chatwright/dock" }],
           "actions": [
             { "id": "chat.clear", "name": "Clear chat" },
             { "id": "chat.send", "name": "Send to chat",
@@ -539,7 +540,7 @@ Every state change goes to `admin` connections as `plugin.state`:
 ```json
 {
   "event": "plugin.state",
-  "data": { "id": "duplexchat", "state": "backoff", "reason": "exited with status 2", "since": "2026-12-07T20:14:03Z" }
+  "data": { "id": "chatwright", "state": "backoff", "reason": "exited with status 2", "since": "2026-12-07T20:14:03Z" }
 }
 ```
 
@@ -548,7 +549,7 @@ or chat text.
 
 ## 7. Actions
 
-An action is something a plugin can do when asked: duplexchat's **Send to chat**,
+An action is something a plugin can do when asked: Chatwright's **Send to chat**,
 **Clear chat** and **Reply target**. The manifest declares it, `plugin.hello` offers it,
 and the booth, the tablet page and the Stream Deck call it. The plugin needs no inbound
 port for this. Calls arrive down its own WebSocket.
@@ -559,7 +560,7 @@ A client with `actions:invoke` calls:
 {
   "id": 21,
   "method": "plugins.invoke",
-  "params": { "plugin": "duplexchat", "action": "chat.send", "params": { "text": "BRB, swapping the board" } }
+  "params": { "plugin": "chatwright", "action": "chat.send", "params": { "text": "BRB, swapping the board" } }
 }
 ```
 
@@ -648,8 +649,8 @@ only running plugins and their actions, which is what a key's property inspector
   "result": {
     "plugins": [
       {
-        "id": "duplexchat",
-        "name": "duplexchat",
+        "id": "chatwright",
+        "name": "Chatwright",
         "actions": [
           { "id": "chat.clear", "name": "Clear chat" },
           { "id": "chat.send", "name": "Send to chat",
@@ -692,7 +693,7 @@ a provider to use.
     { "type": "emote", "url": "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0", "alt": "Kappa" }
   ],
   "kind": "chat",
-  "provider": "duplexchat"
+  "provider": "chatwright"
 }
 ```
 
@@ -780,7 +781,7 @@ chat to disk or to a log, and a restart forgets it.
 
 **On air:** chat text isn't a data key, and no native on-air source shows it. A future
 chat overlay page would be an explicit opt-in, the same rule as stream events' message
-text. A provider's own overlay (duplexchat's `plugin://duplexchat/overlay`) is the
+text. A provider's own overlay (Chatwright's `plugin://chatwright/overlay`) is the
 provider's business: it's a browser source the person chose to put in a scene.
 
 ### The YouTube chat feed
@@ -1094,20 +1095,22 @@ defaults and the file holds what someone chose since.
 
 ### `duplexchat` is an alias, for one release
 
-duplexchat renamed itself chatwright in its 2.0.0 — new id, new binary, `plugin.chatwright.*`
+duplexchat renamed itself Chatwright in its 2.0.0 — new id, new binary, `plugin.chatwright.*`
 keys. **For one release the engine takes `duplexchat` wherever it looks a plugin id up**, so
-an upgrade in place keeps working:
+an upgrade in place keeps working. Needs engine 0.1.110 or later. To upgrade, unpack Chatwright
+2.0 over the old `plugins/duplexchat/` folder and rescan — the same steps as Chatwright's own
+[upgrade notes](https://github.com/castwright/chatwright/blob/main/docs/CASTWRIGHT.md).
 
 - A slot saved as `duplexchat` (`[providers]`, `providers.json`, `providers.set`) is
-  chatwright's. Either id counts as the provider, so duplexchat 1.x still works until it's
+  Chatwright's. Either id counts as the provider, so duplexchat 1.x still works until it's
   upgraded.
-- `[plugins.duplexchat]` and its `plugins.json` entry are chatwright's grant: no new
+- `[plugins.duplexchat]` and its `plugins.json` entry are Chatwright's grant: no new
   approval, as long as the manifest asks for nothing more. A token made for `duplexchat`
-  serves chatwright, and may write `plugin.chatwright.*` as well as its own keys.
-- chatwright may stay in `plugins/duplexchat/`. That's the one folder allowed to hold a
+  serves Chatwright, and may write `plugin.chatwright.*` as well as its own keys.
+- Chatwright may stay in `plugins/duplexchat/`. That's the one folder allowed to hold a
   different id; nothing on disk moves.
-- `plugin://duplexchat/…` URLs and event rules naming `duplexchat` reach chatwright.
-- The first scan that finds chatwright copies `plugin.duplexchat.*` data keys to
+- `plugin://duplexchat/…` URLs and event rules naming `duplexchat` reach Chatwright.
+- The first scan that finds Chatwright copies `plugin.duplexchat.*` data keys to
   `plugin.chatwright.*` where those have no value yet. It copies; the old keys stay.
 
 Whatever the engine saves next — slots, grants, scenes — carries `chatwright`, so the alias
@@ -1115,23 +1118,23 @@ can go in the release after.
 
 ## 11. `plugin://` URLs
 
-A scene that stores `http://127.0.0.1:3131/overlay` breaks when duplexchat ends up on 3132.
+A scene that stores `http://127.0.0.1:3131/overlay` breaks when Chatwright ends up on 3132.
 So scenes and docks store the plugin, not its port:
 
 ```text
 plugin://<id>/<path>?<query>
-plugin://duplexchat/overlay?size=22
+plugin://chatwright/overlay?size=22
 ```
 
 - The engine resolves it against the plugin's `base_url` from `plugin.hello` when the
   browser source loads. The path and query pass through as written, so
-  `plugin://duplexchat/overlay?size=22` becomes `http://127.0.0.1:3131/overlay?size=22`.
+  `plugin://chatwright/overlay?size=22` becomes `http://127.0.0.1:3131/overlay?size=22`.
 - When the plugin comes back on a different `base_url`, every source using it reloads.
   The source checks on every health poll; a changed address fails it once, and the restart
   opens the new one about a second later.
 - While the plugin is down, or isn't known, the source fails like any browser source: the
   fallback slate, then a retry. The reason names the plugin and its state ("plugin
-  `duplexchat` isn't running (backoff)", "no plugin `echo` is installed"). Program output
+  `chatwright` isn't running (backoff)", "no plugin `echo` is installed"). Program output
   keeps rolling, and other browser sources on the same helper are untouched.
 - **The engine never adds its own token to a plugin URL.** A plugin's pages authenticate
   however the plugin likes.
@@ -1141,12 +1144,12 @@ plugin://duplexchat/overlay?size=22
   none):
 
   ```text
-  "plugin_sources": [{ "plugin": "duplexchat", "id": "overlay", "name": "Chat overlay",
-                       "size": [450, 700], "url": "plugin://duplexchat/overlay" }]
+  "plugin_sources": [{ "plugin": "chatwright", "id": "overlay", "name": "Chat overlay",
+                       "size": [450, 700], "url": "plugin://chatwright/overlay" }]
   ```
 
 - The OBS importer maps `http://127.0.0.1:3131/...` (and `localhost:3131`) to
-  `plugin://chatwright/...` when chatwright (or duplexchat 1.x) is installed, and a running plugin's current
+  `plugin://chatwright/...` when Chatwright (or duplexchat 1.x) is installed, and a running plugin's current
   `base_url` to its `plugin://` URL. It's off unless asked: `castwright-engine import-obs
   --plugin-urls`, or `plugin_urls: true` on `import.obs.preview` / `import.obs.apply`. Each
   mapped source gets a note naming the source and the plugin, never the URL.
@@ -1155,8 +1158,8 @@ plugin://duplexchat/overlay?size=22
 
 **The engine owns the title, category and tags** (#88). Two forms writing the same title is
 how titles get clobbered. A plugin that wants to read them asks `stream-info.get` with
-`state:read`. `stream-info:write` exists, but duplexchat's manifest doesn't ask for it, and
-duplexchat's `/info` panel isn't offered as a dock under Castwright. It keeps working
+`state:read`. `stream-info:write` exists, but Chatwright's manifest doesn't ask for it, and
+Chatwright's `/info` panel isn't offered as a dock under Castwright. It keeps working
 for OBS.
 
 ## 13. Versioning
@@ -1177,7 +1180,7 @@ for OBS.
   409, plus `api_versions`.
 - **A new major gets a new folder**, `schemas/plugin/v2/`, beside v1. Files under `v1/`
   only ever change in additive ways.
-- **A plugin's own version is its business.** duplexchat's semver covers duplexchat. A
+- **A plugin's own version is its business.** Chatwright's semver covers Chatwright. A
   plugin API change never forces a plugin release unless it's a new major, and a plugin
   adds a new major in its own minor release.
 - **Conformance.** `castwright-plugin-fake` (#240) is a fake engine that runs a scripted

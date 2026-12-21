@@ -24,7 +24,7 @@ events, but polls report `sign_in_again` until you sign in again from the booth.
 
 Native polls need Affiliate or Partner. Without that, the Twitch part counts chat votes
 instead: `1` to `4` in chat, one vote per viewer, and the last one counts. That needs a chat
-plugin reading Twitch chat ([duplexchat](https://github.com/castwright/duplexchat)). With
+plugin reading Twitch chat ([Chatwright](https://github.com/castwright/chatwright)). With
 none, Twitch reports `no_chat` rather than quietly counting nothing.
 
 ## YouTube
