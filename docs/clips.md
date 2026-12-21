@@ -8,6 +8,9 @@ folder until you do something with them.
 Needs a recording output (`[[output]]` with `kind = "recording"`) and stream markers
 ([Stream markers](markers.md)). Going live records too, so a normal stream has both.
 
+Needs the engine release after 0.1.108. It's been tested in CI and unit tests, not yet on the
+bench with a real recording.
+
 ## When clips get cut
 
 - **When a stream ends** — an end that ends the broadcast, not a stop that keeps it — after
