@@ -22,6 +22,8 @@ concurrency:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    outputs:
+      branches: ${{ steps.release_prs.outputs.branches }}
     steps:
       - uses: googleapis/release-please-action@v5
         id: rp
@@ -29,41 +31,99 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-      # release-please bumps the workspace version in Cargo.toml but can't edit Cargo.lock's
-      # [[package]] entries, and CI builds with --locked. Re-sync the lock on the open release
-      # PR on every push — release-please only reports a PR when it creates or edits one.
-      - name: Find the open release PR
-        id: release_pr
+      # Every component has its own release PR (separate-pull-requests), and more than one can be
+      # open at once: the engine's nearly always is. Each one gets the job below, one at a time.
+      # Taking only the first left the others (the plugin fake's 0.1.2) with a stale Cargo.lock
+      # and no checks, so they never merged.
+      - name: Find the open release PRs
+        id: release_prs
         env:
           GH_TOKEN: ${{ github.token }}
-          RP_PR: ${{ steps.rp.outputs.pr }}
+          RP_PRS: ${{ steps.rp.outputs.prs }}
         run: |
-          # A PR release-please opened in this very run isn't in the label search yet, and with
-          # no later push to main nothing would come back for it. Take the one it reported first.
-          pr=$(jq -c 'select(.number != null) | {number, headRefName: .headBranchName}' <<<"${RP_PR:-null}" 2>/dev/null || true)
+          # A PR release-please opened in this very run isn't in the label search yet, so take the
+          # ones it reported too.
+          reported=$(jq -c '[.[]? | .headBranchName // empty]' <<<"${RP_PRS:-[]}" 2>/dev/null || echo '[]')
+          branches=$reported
           for _ in 1 2 3; do
-            [[ -n "$pr" ]] && break
-            pr=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --label "autorelease: pending" \
-              --json number,headRefName --jq '.[0] // empty')
-            [[ -n "$pr" ]] || sleep 10
+            listed=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --label "autorelease: pending" \
+              --json headRefName --jq '[.[].headRefName]')
+            branches=$(jq -cn --argjson a "$reported" --argjson b "${listed:-[]}" '$a + $b | unique')
+            [[ "$branches" != "[]" ]] && break
+            sleep 10
           done
-          [[ -n "$pr" ]] || exit 0
+          echo "Open release PRs: $branches"
+          echo "branches=$branches" >> "$GITHUB_OUTPUT"
+
+      # A release PR merged by hand is tagged by the run above; build its assets here.
+      - name: Build the relay image for the release
+        if: steps.rp.outputs['crates/castwright-relay--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rp.outputs['crates/castwright-relay--tag_name'] }}
+        run: gh workflow run relay-image.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
+      - name: Build the engine packages for the release
+        if: steps.rp.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rp.outputs.tag_name }}
+        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+      - name: Build the plugin fake's binaries for the release
+        if: steps.rp.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rp.outputs['crates/castwright-plugin-fake--tag_name'] }}
+        run: gh workflow run plugin-fake-release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
+      - name: Attach the .streamDeckPlugin to the release
+        if: steps.rp.outputs['streamdeck--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rp.outputs['streamdeck--tag_name'] }}
+        run: gh workflow run streamdeck-release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
+
+  # One release PR at a time, so a merge and its tag land before the next PR is looked at.
+  release:
+    needs: release-please
+    if: needs.release-please.outputs.branches != '' && needs.release-please.outputs.branches != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.release-please.outputs.branches) }}
+    steps:
+      # The PR before this one may have merged and moved main, which leaves this PR's manifest
+      # conflicting. Running release-please again rebuilds its branch on today's main.
+      - uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
+      - name: Find the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          number=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --head "$BRANCH" --json number --jq '.[0].number // empty')
+          [[ -n "$number" ]] || { echo "No open release PR on $BRANCH any more"; exit 0; }
           # release-please rebuilds its branch only when there's something new to release. Bring
           # it up to date with main so the checks dispatched below run today's workflows.
-          number=$(jq -r .number <<<"$pr")
           if gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$number/update-branch" >/dev/null 2>&1; then
             sleep 10
           fi
-          echo "branch=$(jq -r .headRefName <<<"$pr")" >> "$GITHUB_OUTPUT"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+      # release-please bumps the version in Cargo.toml but can't edit Cargo.lock's [[package]]
+      # entries, and CI builds with --locked. Re-sync the lock on the release PR.
       - name: Check out the release PR
-        if: steps.release_pr.outputs.branch != ''
+        if: steps.pr.outputs.number != ''
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.release_pr.outputs.branch }}
+          ref: ${{ matrix.branch }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.release_pr.outputs.branch != ''
-      - name: Sync Cargo.lock with the bumped workspace version
-        if: steps.release_pr.outputs.branch != ''
+        if: steps.pr.outputs.number != ''
+      - name: Sync Cargo.lock with the bumped version
+        if: steps.pr.outputs.number != ''
         run: |
           cargo update --workspace
           if git diff --quiet -- Cargo.lock; then
@@ -77,7 +137,7 @@ jobs:
       # Stream Deck wants a four-part version in the plugin's manifest; release-please only bumps
       # streamdeck/package.json. Copy it across on the release PR.
       - name: Sync the Stream Deck manifest version
-        if: steps.release_pr.outputs.branch != ''
+        if: steps.pr.outputs.number != ''
         run: |
           node streamdeck/scripts/sync-version.mjs
           if git diff --quiet -- streamdeck/com.castwright.streamdeck.sdPlugin/manifest.json; then
@@ -95,11 +155,11 @@ jobs:
       # The token's own events start no workflows, so this job dispatches the PR's required
       # checks, waits for them, merges, and runs release-please again to tag and publish.
       - name: Run the release PR's checks
-        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
+        if: steps.pr.outputs.number != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         id: checks
         env:
           GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ steps.release_pr.outputs.branch }}
+          BRANCH: ${{ matrix.branch }}
         run: |
           pr=$(gh pr view "$BRANCH" -R "$GITHUB_REPOSITORY" --json number,title)
           # The branch's tip, from the ref itself: the PR's headRefOid lags behind the
@@ -141,7 +201,7 @@ jobs:
           status "DCO + Conventional Commits" "$run_commits"
           status "PR title is a Conventional Commit" "$run_commits"
       - name: Merge the release PR
-        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
+        if: steps.pr.outputs.number != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -149,65 +209,33 @@ jobs:
             --match-head-commit "${{ steps.checks.outputs.head }}"
       - name: Tag and publish the release
         id: publish
-        if: steps.release_pr.outputs.branch != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
+        if: steps.pr.outputs.number != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         uses: googleapis/release-please-action@v5
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-      # castwright-relay is its own release-please component (tags castwright-relay-vX.Y.Z), so a
-      # relay release publishes its image under the relay's version. The tag was pushed with this
-      # token, which starts no workflows, so dispatch it on the tag.
       - name: Build the relay image for the release
-        if: steps.rp.outputs['crates/castwright-relay--release_created'] == 'true' || steps.publish.outputs['crates/castwright-relay--release_created'] == 'true'
+        if: steps.publish.outputs['crates/castwright-relay--release_created'] == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.publish.outputs['crates/castwright-relay--tag_name'] || steps.rp.outputs['crates/castwright-relay--tag_name'] }}
+          TAG: ${{ steps.publish.outputs['crates/castwright-relay--tag_name'] }}
         run: gh workflow run relay-image.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
-
-      # The engine's own release (the root component, tags vX.Y.Z) gets its installable
-      # packages: the .deb, the universal macOS tarball and SHA256SUMS. Dispatched on the tag.
       - name: Build the engine packages for the release
-        if: steps.rp.outputs.release_created == 'true' || steps.publish.outputs.release_created == 'true'
+        if: steps.publish.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.publish.outputs.tag_name || steps.rp.outputs.tag_name }}
+          TAG: ${{ steps.publish.outputs.tag_name }}
         run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
-
-      # castwright-plugin-fake is its own component too (tags castwright-plugin-fake-vX.Y.Z), and
-      # its release carries binaries a plugin's CI can download. Dispatched on the tag, like the
-      # relay image.
       - name: Build the plugin fake's binaries for the release
-        if: steps.rp.outputs['crates/castwright-plugin-fake--release_created'] == 'true' || steps.publish.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
+        if: steps.publish.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.publish.outputs['crates/castwright-plugin-fake--tag_name'] || steps.rp.outputs['crates/castwright-plugin-fake--tag_name'] }}
+          TAG: ${{ steps.publish.outputs['crates/castwright-plugin-fake--tag_name'] }}
         run: gh workflow run plugin-fake-release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
-
-      # A Stream Deck plugin release carries the installable .streamDeckPlugin. Either run of
-      # release-please may have cut it (the merge above, or a release PR merged by hand).
-      - name: Check out the Stream Deck release
-        id: sd
-        if: steps.rp.outputs['streamdeck--release_created'] == 'true' || steps.publish.outputs['streamdeck--release_created'] == 'true'
-        env:
-          TAG: ${{ steps.publish.outputs['streamdeck--tag_name'] || steps.rp.outputs['streamdeck--tag_name'] }}
-        run: echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        if: steps.sd.outputs.tag != ''
-        with:
-          ref: ${{ steps.sd.outputs.tag }}
-      - uses: actions/setup-node@v6
-        if: steps.sd.outputs.tag != ''
-        with:
-          node-version: 20
       - name: Attach the .streamDeckPlugin to the release
-        if: steps.sd.outputs.tag != ''
-        working-directory: streamdeck
+        if: steps.publish.outputs['streamdeck--release_created'] == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.sd.outputs.tag }}
-        run: |
-          npm ci
-          npm run build
-          npx streamdeck pack com.castwright.streamdeck.sdPlugin --force -o dist
-          gh release upload "$TAG" dist/com.castwright.streamdeck.streamDeckPlugin -R "$GITHUB_REPOSITORY" --clobber
+          TAG: ${{ steps.publish.outputs['streamdeck--tag_name'] }}
+        run: gh workflow run streamdeck-release.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"

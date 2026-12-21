@@ -1,0 +1,29 @@
+name: streamdeck release
+
+# The Stream Deck plugin's release (tags streamdeck-vX.Y.Z) carries the installable
+# .streamDeckPlugin. That tag is pushed with the workflow token, which starts no workflows, so
+# release-please.yml dispatches this one on it, like the relay image and the plugin fake.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+      - name: Attach the .streamDeckPlugin to the release
+        working-directory: streamdeck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          npm ci
+          npm run build
+          npx streamdeck pack com.castwright.streamdeck.sdPlugin --force -o dist
+          gh release upload "$TAG" dist/com.castwright.streamdeck.streamDeckPlugin -R "$GITHUB_REPOSITORY" --clobber
