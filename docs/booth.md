@@ -474,7 +474,7 @@ jumps back to the newest.
 **Replying.** Type in the box at the bottom and press ++enter++ or **Send**. With both platforms
 available, a drop-down picks **Both**, **Twitch** or **YouTube**. Click a line in chat to aim the
 reply at that line's platform. The box's placeholder says where the reply goes, like *Reply to
-Twitch and YouTube through duplexchat*. Your message shows when the platform sends it back —
+Twitch and YouTube through Chatwright*. Your message shows when the platform sends it back —
 there's no local echo.
 
 **Clear** (shown when the chat provider offers it) clears chat from the overlay on stream, the

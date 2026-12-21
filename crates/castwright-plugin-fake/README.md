@@ -13,7 +13,7 @@ castwright-plugin-fake path/to/your-plugin
 The folder holds your `castwright-plugin.toml`, and its name has to be the manifest's `id`. The fake starts the plugin from `[run]` the way the engine does: in that folder, with `CASTWRIGHT_API`, `CASTWRIGHT_PLUGIN_ID`, `CASTWRIGHT_PLUGIN_TOKEN_FILE` and `CASTWRIGHT_PLUGIN_API` set. To start a build that isn't where `[run]` points, put it after `--`:
 
 ```bash
-castwright-plugin-fake ./plugin --expect chat.publish -- ./bin/duplexchat --castwright
+castwright-plugin-fake ./plugin --expect chat.publish -- ./bin/chatwright --castwright
 ```
 
 An attach-only plugin, or one you'd rather start yourself:
@@ -84,7 +84,7 @@ Each has a `.sha256` beside it. A Go plugin's workflow, say:
     curl -fsSLO "https://github.com/castwright/castwright/releases/download/castwright-plugin-fake-v${VERSION}/$f.sha256"
     sha256sum -c "$f.sha256"
     tar -xzf "$f"
-    go build -o plugin/duplexchat .
+    go build -o plugin/chatwright .
     ./castwright-plugin-fake plugin --expect chat.publish
 ```
 

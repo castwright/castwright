@@ -51,7 +51,7 @@ nothing rather than a guess.
 
 ## Chat commands
 
-Replies go out through the chat plugin ([duplexchat](https://github.com/castwright/duplexchat))
+Replies go out through the chat plugin ([Chatwright](https://github.com/castwright/chatwright))
 on the platform the command came from.
 
 | Command | Who | Does |
