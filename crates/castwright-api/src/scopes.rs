@@ -11,7 +11,7 @@
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
-//! | `events:read` | read stream events, goals, polls, credits, recaps, the points leaderboard; overlay pages and the active theme's stylesheet |
+//! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, the points leaderboard; overlay pages and the active theme's stylesheet |
 //! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
@@ -25,7 +25,7 @@
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, recap drafts and posting them, the treat menu, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, predictions, recap drafts and posting them, the treat menu, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -197,6 +197,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/polls", EVENTS_READ),
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
+    ("GET", "/predictions", EVENTS_READ),
+    ("POST", "/predictions", ADMIN),
+    ("POST", "/predictions/close", ADMIN),
+    ("POST", "/predictions/resolve", ADMIN),
+    ("POST", "/predictions/cancel", ADMIN),
     ("GET", "/markers", STATE_READ),
     ("POST", "/markers", MARKERS_WRITE),
     ("GET", "/credits", EVENTS_READ),
@@ -309,6 +314,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.get", EVENTS_READ),
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
+    ("predictions.get", EVENTS_READ),
+    ("predictions.open", ADMIN),
+    ("predictions.close", ADMIN),
+    ("predictions.resolve", ADMIN),
+    ("predictions.cancel", ADMIN),
     ("markers.get", STATE_READ),
     ("markers.add", MARKERS_WRITE),
     ("credits.get", EVENTS_READ),
@@ -366,7 +376,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.program" | "status"
         | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
-        "goals" | "goals.test" | "poll" | "credits" | "recap" | "themes.active" => {
+        "goals" | "goals.test" | "poll" | "prediction" | "credits" | "recap" | "themes.active" => {
             Some(EVENTS_READ)
         }
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
@@ -425,6 +435,7 @@ mod tests {
             include_str!("markers.rs"),
             include_str!("points.rs"),
             include_str!("bench.rs"),
+            include_str!("predictions.rs"),
             include_str!("credits.rs"),
             include_str!("recap.rs"),
             include_str!("treats.rs"),
@@ -643,6 +654,7 @@ mod tests {
             include_str!("overlay_token.rs"),
             include_str!("plugins.rs"),
             include_str!("polls.rs"),
+            include_str!("predictions.rs"),
             include_str!("markers.rs"),
             include_str!("providers.rs"),
             include_str!("stats.rs"),

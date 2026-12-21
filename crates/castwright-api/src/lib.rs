@@ -25,6 +25,7 @@ pub mod plugin_links;
 pub mod plugins;
 pub mod points;
 pub mod polls;
+pub mod predictions;
 mod preview;
 mod providers;
 mod recap;
@@ -724,6 +725,11 @@ pub(crate) struct AppState {
     /// Chat replies the meter commands sent, for tests to read.
     #[cfg(test)]
     bench_said: Arc<std::sync::Mutex<Vec<castwright_core::bench::Reply>>>,
+    /// "Will it live?" ([`predictions`], #686).
+    predictions: Option<predictions::SharedPredictions>,
+    /// What predictions said in chat, for tests to read.
+    #[cfg(test)]
+    predictions_said: Arc<std::sync::Mutex<Vec<castwright_core::predictions::Say>>>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -882,6 +888,8 @@ pub struct Controls {
     pub points: Option<points::SharedPoints>,
     /// `[bench]` (#686): the meter commands and their title gate.
     pub bench: castwright_core::bench::BenchConfig,
+    /// "Will it live?" predictions ([`predictions`], #686); only with `points`.
+    pub predictions: Option<predictions::SharedPredictions>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1782,7 +1790,7 @@ impl Api {
             // The job card, announced when it changes (#686).
             bench::watch_job(data, events.clone());
         }
-        Self {
+        let api = Self {
             state: AppState {
                 status,
                 program: controls.program,
@@ -1856,8 +1864,14 @@ impl Api {
                 }),
                 #[cfg(test)]
                 bench_said: Arc::default(),
+                predictions: controls.predictions,
+                #[cfg(test)]
+                predictions_said: Arc::default(),
             },
-        }
+        };
+        // The job settles its prediction (#686).
+        api.state.follow_job();
+        api
     }
 
     /// Keeps extra tokens ([`tokens`]) in `path` (ids, scopes and hashes, mode 0600), reading
@@ -2469,6 +2483,7 @@ fn native_router(state: AppState) -> Router {
         .merge(markers::routes())
         .merge(points::routes())
         .merge(bench::routes())
+        .merge(predictions::routes())
         .merge(credits::routes())
         .merge(recap::routes())
         .merge(treats::routes())

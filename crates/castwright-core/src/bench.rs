@@ -53,6 +53,8 @@ pub struct BenchConfig {
     pub cooldown_secs: u64,
     /// Which keys each command reads: exact keys or `prefix.*`. Still only on-air keys.
     pub keys: MeterKeys,
+    /// "Will it live?" ([`crate::predictions`]).
+    pub prediction: crate::predictions::PredictionConfig,
 }
 
 /// The keys each meter command reads, in the order the reply gives them.
@@ -82,6 +84,7 @@ impl Default for BenchConfig {
             title_keyword: "BENCH".into(),
             cooldown_secs: 30,
             keys: MeterKeys::default(),
+            prediction: Default::default(),
         }
     }
 }
@@ -114,7 +117,7 @@ impl BenchConfig {
         if self.title_keyword.chars().count() > 30 {
             return Err("`title_keyword` is at most 30 characters".into());
         }
-        Ok(())
+        self.prediction.check()
     }
 
     fn keys(&self, c: MeterCommand) -> &[String] {
