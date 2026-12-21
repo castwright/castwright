@@ -4,7 +4,7 @@ description = "A fake Castwright engine that runs the plugin API v1 conformance 
 # Versioned on its own by release-please (component castwright-plugin-fake, tags
 # castwright-plugin-fake-vX.Y.Z). MIT OR Apache-2.0 like the spec it checks: a plugin's CI can
 # download and run it whatever the plugin's own licence is.
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
