@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.110](https://github.com/castwright/castwright/compare/v0.1.109...v0.1.110) (2026-12-21)
+
+
+### Features
+
+* **plugins:** alias duplexchat to chatwright for one release ([712e22b](https://github.com/castwright/castwright/commit/712e22bd4b0b092900b81399c211ac4315849d65))
+
 ## [0.1.109](https://github.com/castwright/castwright/compare/v0.1.108...v0.1.109) (2026-12-21)
 
 
