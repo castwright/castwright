@@ -760,7 +760,7 @@ running, say.
   the alert box; the line under the list says what the plugin answered.
 
 Rules save to the engine's config file, comments and all, and the next event uses them — no
-restart. The tab needs engine 0.1.106 or later. On an older engine it says it has no
+restart. The tab is in booth 0.1.12 and needs engine 0.1.106 or later. On an older engine it says it has no
 event rules. The rules themselves are in [Alerts](alerts.md#plugin-effects).
 
 ### API tokens
