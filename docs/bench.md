@@ -145,11 +145,13 @@ Replies go out through the platform's chat plugin (its `chat.send` action), the 
 
 A prediction on the job on the bench, paid in viewer points, on Twitch and YouTube at the same
 time. Not Twitch's own predictions: those spend Twitch channel points and don't exist on
-YouTube. Needs `[points] enabled = true`.
+YouTube. Needs `[points] enabled = true` and the engine release after 0.1.106. It's been
+tested in CI only — not yet in real chat or on the bench.
 
 ### Running one
 
-You open, close and settle it — the API token, a deck key, a script:
+You open, close and settle it over the API, with an `admin` token — from a script, say. There's
+no deck key or overlay for it yet:
 
 ```text
 predictions.open {question?}                 POST /predictions            admin
@@ -179,6 +181,9 @@ castwright: @viewer 500 points on yes. Pot: 1,700.
   `!bet` on its own says where it stands.
 - One side per viewer. Betting again on the same side adds to it, up to `max_bet` in all.
 - Bets go in only while it's open. The broadcaster doesn't bet.
+- Someone who's [linked](points.md#linking-twitch-and-youtube) their Twitch and YouTube
+  accounts bets from the one wallet on either platform, counts as one viewer, and is paid
+  there.
 
 ### Paying out
 
