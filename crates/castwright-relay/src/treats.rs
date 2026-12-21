@@ -256,6 +256,15 @@ fn esc(s: &str) -> String {
     o
 }
 
+/// "a DoorDash", "an Uber Eats".
+fn article(name: &str) -> &'static str {
+    if name.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 fn dollars(cents: u32) -> String {
     if cents.is_multiple_of(100) {
         format!("${}", cents / 100)
@@ -304,8 +313,9 @@ fn page(menu: Option<&Menu>, images: &HashMap<String, (String, Vec<u8>)>) -> Str
         }
         let name = app_name(&a.app).unwrap_or("");
         o.push_str(&format!(
-            "<h2>{name}</h2><p><a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">Buy a {name} gift card</a></p><div class=\"grid\">",
+            "<h2>{name}</h2><p><a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">Buy {article} {name} gift card</a></p><div class=\"grid\">",
             u = esc(&a.gift_card_url),
+            article = article(name),
         ));
         for it in items {
             o.push_str("<div class=\"item\">");
@@ -389,6 +399,8 @@ mod tests {
         assert!(!s.page.contains("<large>"));
         assert!(s.page.contains("treats@example.com"));
         assert!(s.page.contains("Buy a DoorDash gift card"));
+        assert_eq!(article("Uber Eats"), "an");
+        assert_eq!(article("Grubhub"), "a");
         assert!(s.page.contains("about $12.50 with delivery"));
         assert!(s.page.contains("counts as a tip"));
         assert!(s.page.contains("/treats/img/iced-latte"));
