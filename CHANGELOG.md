@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.108](https://github.com/castwright/castwright/compare/v0.1.107...v0.1.108) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** run every open release PR through the lock sync, checks and merge ([c3e6e67](https://github.com/castwright/castwright/commit/c3e6e67ecd7f436d51202a7aab9181a374d96e31))
+* **ci:** run every open release PR through the lock sync, checks and merge ([fa7816e](https://github.com/castwright/castwright/commit/fa7816e0d6f2f3d088e8e09d337b5ae2507a697b))
+
 ## [0.1.107](https://github.com/castwright/castwright/compare/v0.1.106...v0.1.107) (2026-12-21)
 
 
