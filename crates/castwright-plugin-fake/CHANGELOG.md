@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.2](https://github.com/castwright/castwright/compare/castwright-plugin-fake-v0.1.1...castwright-plugin-fake-v0.1.2) (2026-12-21)
+
+
+### Features
+
+* **audio:** guest send for co-streams, a mix-minus into a PipeWire virtual mic ([a89f80d](https://github.com/castwright/castwright/commit/a89f80da309a21dad95cc9f692ef8919c2e76c8b))
+* **audio:** guest send for co-streams, a mix-minus into a PipeWire virtual mic ([8356f61](https://github.com/castwright/castwright/commit/8356f61a0835e8745e4da79226c1cf2bf23ba976))
+* **bench:** repair job card and live meter commands for bench streams ([fbe12e7](https://github.com/castwright/castwright/commit/fbe12e7ecf4264c72bb9cac50c8a636457790ed0))
+* **bench:** repair job card and live meter commands for bench streams ([cb00649](https://github.com/castwright/castwright/commit/cb00649483d31514b9dd6de71c4c82120e0c51d8))
+* **bench:** will-it-live predictions paid in viewer points ([1bd012d](https://github.com/castwright/castwright/commit/1bd012d0e0617ba949640fce3384f4f77f17ed3c))
+* **bench:** will-it-live predictions paid in viewer points ([e5dcad7](https://github.com/castwright/castwright/commit/e5dcad748790e592ece25fd0f028d83aa05ab33f))
+* **points:** link Twitch and YouTube wallets, points leaderboard overlay ([04718cc](https://github.com/castwright/castwright/commit/04718cc7b811b525d1511e31b87fd347b359a2c4))
+* **points:** link Twitch and YouTube wallets, points leaderboard overlay ([2fbdee1](https://github.com/castwright/castwright/commit/2fbdee1c48438a4c4df9c8d86a64319d6f990888))
+* **points:** viewer points across Twitch and YouTube ([33d8d5d](https://github.com/castwright/castwright/commit/33d8d5dc388e6b9cf4ce6d5cf8b58fe4886d43fd))
+
 ## [0.1.1](https://github.com/castwright/castwright/compare/castwright-plugin-fake-v0.1.0...castwright-plugin-fake-v0.1.1) (2026-12-20)
 
 
