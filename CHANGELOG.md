@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.112](https://github.com/castwright/castwright/compare/v0.1.111...v0.1.112) (2026-12-22)
+
+
+### Bug Fixes
+
+* **bench:** keep the Mevo off VA decode by default after it hung the G11's gfx ring ([a800c6e](https://github.com/castwright/castwright/commit/a800c6ea7d5d5bac86b2d3cb7c5225996c02659f))
+* **bench:** keep the Mevo off VA decode by default after it hung the G11's gfx ring ([#757](https://github.com/castwright/castwright/issues/757)) ([f75f033](https://github.com/castwright/castwright/commit/f75f033365626b91399e3d1c31cfee7a11848959))
+
 ## [0.1.111](https://github.com/castwright/castwright/compare/v0.1.110...v0.1.111) (2026-12-21)
 
 
