@@ -68,10 +68,12 @@ pub struct MediaCaps {
     /// (castwright/castwright#186), so MJPEG decodes with libjpeg by default.
     pub va_jpeg: bool,
     /// SRT cameras (the Mevo) decode on VA the way OBS does: the decoder hands frames over in
-    /// system memory and nothing else in the source host touches VA, so no `vapostproc` on the
-    /// gfx ring, where the 2026-12-09 hang was (castwright/castwright#404). Kept when
-    /// `CASTWRIGHT_SOURCE_VA=off` takes the rest of the sources off VA. Off unless
-    /// `CASTWRIGHT_SRT_VA_DECODE=1` until it has soaked on the bench with the real camera.
+    /// system memory and nothing else in the source host touches VA (castwright/castwright#404).
+    /// Kept when `CASTWRIGHT_SOURCE_VA=off` takes the rest of the sources off VA. Off unless
+    /// `CASTWRIGHT_SRT_VA_DECODE=1`, and leave it off on the G11 (Raven): handing a decoded
+    /// surface over in system memory still has Mesa copy it on the gfx ring, and that hung the
+    /// ring from the Mevo's source host twice on 2026-12-20/21, once 7 min into a run
+    /// (castwright/castwright#757).
     pub va_decode: bool,
     /// VA-decoded frames stay on the GPU and reach the compositor as linear NV12 DMA-BUFs,
     /// for the wgpu compositor to import.
