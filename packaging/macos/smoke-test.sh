@@ -123,7 +123,9 @@ deadline=$((SECONDS + 60))
 size=0
 while ((SECONDS < deadline)); do
   kill -0 "$pid" 2>/dev/null || fail "the engine exited while recording"
-  f=$(find "$work/rec" -type f -size +0 | head -1)
+  # The recording itself, not clips/<stream>/clips.json (#729): find's order isn't fixed, and
+  # a 28-byte clips.json read first failed 0.1.111's bundle.
+  f=$(find "$work/rec" -maxdepth 1 -type f -name 'castwright-*.mkv' -size +0 | head -1)
   if [[ -n "$f" ]]; then
     size=$(stat -f %z "$f")
     ((size > 100000)) && break
