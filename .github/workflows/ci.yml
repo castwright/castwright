@@ -67,6 +67,10 @@ jobs:
           CW_REQUIRE_GPU: "1"
           CW_REQUIRE_TWITCH_CLI: "1"
           CW_REQUIRE_RTMP: "1"
+      # The crashed thread first, then every thread, then where each library was loaded: a frame
+      # in a plugin's static function shows as `?? () from libgst….so`, and its address less the
+      # library's start finds the line in that package's -dbgsym. A SIGFPE comes from C (Rust
+      # panics instead), and Ubuntu's debuginfod has no symbols for these GStreamer builds.
       - name: Backtraces of crashed test binaries
         if: failure()
         run: |
@@ -77,7 +81,8 @@ jobs:
           for core in "${cores[@]}"; do
             exe=$(basename "$core" | cut -d. -f3- | tr '!' '/')
             echo "::group::$exe"
-            gdb -q -batch -ex "bt 40" -ex "thread apply all bt 25" "$exe" "$core" 2>&1 \
+            timeout 600 gdb -q -batch -ex "bt 40" -ex "thread apply all bt 25" \
+              -ex "info sharedlibrary" "$exe" "$core" 2>&1 \
               | grep -v "^warning: "
             echo "::endgroup::"
           done
