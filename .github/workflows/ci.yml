@@ -52,12 +52,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --exclude castwright-browser --all-targets --locked -- -D warnings
+      # A test binary that dies on a signal in C code (GStreamer, a plugin) leaves nothing but
+      # "signal: 8, SIGFPE" (#760). Keep a core of it, named after the binary's path (%E, with
+      # `!` for `/`), for the backtrace step below.
+      - name: Keep core dumps
+        run: |
+          mkdir -p "$RUNNER_TEMP/cores"
+          sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/cores/core.%p.%E"
       # The compositor's pixel tests render on lavapipe (mesa-vulkan-drivers) and must not skip.
-      - run: cargo test --workspace --exclude castwright-browser --locked
+      - run: |
+          ulimit -c unlimited
+          cargo test --workspace --exclude castwright-browser --locked
         env:
           CW_REQUIRE_GPU: "1"
           CW_REQUIRE_TWITCH_CLI: "1"
           CW_REQUIRE_RTMP: "1"
+      # The crashed thread first, then every thread, then where each library was loaded: a frame
+      # in a plugin's static function shows as `?? () from libgst….so`, and its address less the
+      # library's start finds the line in that package's -dbgsym. A SIGFPE comes from C (Rust
+      # panics instead), and Ubuntu's debuginfod has no symbols for these GStreamer builds.
+      - name: Backtraces of crashed test binaries
+        if: failure()
+        run: |
+          shopt -s nullglob
+          cores=("$RUNNER_TEMP"/cores/core.*)
+          [ ${#cores[@]} -gt 0 ] || { echo "no core dumps"; exit 0; }
+          sudo apt-get install -y -q --no-install-recommends gdb
+          for core in "${cores[@]}"; do
+            exe=$(basename "$core" | cut -d. -f3- | tr '!' '/')
+            echo "::group::$exe"
+            timeout 600 gdb -q -batch -ex "bt 40" -ex "thread apply all bt 25" \
+              -ex "info sharedlibrary" "$exe" "$core" 2>&1 \
+              | grep -v "^warning: "
+            echo "::endgroup::"
+          done
 
       - name: Engine smoke test
         run: |
