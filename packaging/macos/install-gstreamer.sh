@@ -22,7 +22,11 @@ for part in "${@:-runtime}"; do
     *) echo "unknown part $part (runtime or devel)"; exit 2 ;;
   esac
   if ! echo "$sum  $cache/$pkg" | shasum -a 256 --check --status 2>/dev/null; then
-    curl -fsSL --retry 3 -o "$cache/$pkg" "https://gstreamer.freedesktop.org/data/pkg/osx/$version/$pkg"
+    # HTTP/1.1 and --retry-all-errors: freedesktop.org's HTTP/2 drops streams mid-download
+    # (curl exit 92, PROTOCOL_ERROR), which plain --retry doesn't count as transient. It cost
+    # the 0.1.106, 0.1.108 and 0.1.110 macOS packages.
+    curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 10 \
+      -o "$cache/$pkg" "https://gstreamer.freedesktop.org/data/pkg/osx/$version/$pkg"
     echo "$sum  $cache/$pkg" | shasum -a 256 --check
   fi
   sudo installer -pkg "$cache/$pkg" -target /

@@ -62,12 +62,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.rp.outputs['crates/castwright-relay--tag_name'] }}
         run: gh workflow run relay-image.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
+      # On main, not the tag: the source still comes from the tag (inputs.tag), and main's
+      # cache is the one every release can read, so GStreamer.framework downloads once.
       - name: Build the engine packages for the release
         if: steps.rp.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.rp.outputs.tag_name }}
-        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
       - name: Build the plugin fake's binaries for the release
         if: steps.rp.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
         env:
@@ -221,12 +223,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.publish.outputs['crates/castwright-relay--tag_name'] }}
         run: gh workflow run relay-image.yml -R "$GITHUB_REPOSITORY" --ref "$TAG"
+      # On main, not the tag: the source still comes from the tag (inputs.tag), and main's
+      # cache is the one every release can read, so GStreamer.framework downloads once.
       - name: Build the engine packages for the release
         if: steps.publish.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.publish.outputs.tag_name }}
-        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
       - name: Build the plugin fake's binaries for the release
         if: steps.publish.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
         env:

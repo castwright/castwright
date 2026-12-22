@@ -5,9 +5,11 @@ name: engine packages
 # bundle is the full engine (`--features media`) with the official GStreamer.framework's
 # plugins and libraries inside it, signed and notarized; booth's .dmg ships it (#347,
 # castwright/booth#87). Each slice is built and run on its own runner, never under Rosetta.
-# release-please.yml dispatches this on every engine release (its tag is pushed with the
-# workflow token, which starts no workflows). Run it by hand with a tag to build an older
-# release: the source comes from the tag, the packaging scripts from this workflow's commit.
+# release-please.yml dispatches this on main for every engine release (its tag is pushed with
+# the workflow token, which starts no workflows). Run it by hand on main with a tag to build an
+# older release: the source comes from the tag, the packaging scripts from this workflow's
+# commit. On main, not the tag: a cache saved on a tag is that tag's alone, so every release
+# downloaded the ~1 GB GStreamer.framework again.
 # Pull requests that touch packaging build both, sign nothing and publish nothing.
 on:
   pull_request:
