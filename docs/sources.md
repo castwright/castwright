@@ -74,9 +74,9 @@ the stream and nothing else — rather than handing Castwright the admin login.
 - **`codec`**: `auto` reads what the camera sends from its stream description. Set `h264` or
   `hevc` to have the source refuse anything else.
 
-Decoding follows the SRT camera's rules: VA-API on the G11 where it's on
-(`CASTWRIGHT_SRT_VA_DECODE=1` decodes straight to system memory; `CASTWRIGHT_SOURCE_VA=off`
-keeps every source off VA), libav otherwise.
+Decoding follows the SRT camera's rules: VA-API where it's on, libav otherwise.
+`CASTWRIGHT_SOURCE_VA=off` keeps every source off VA. `CASTWRIGHT_SRT_VA_DECODE=1` decodes
+straight to system memory — leave it off on the G11, where it hung the GPU's gfx ring (#757).
 
 **MJPEG isn't taken.** A camera stream set to MJPEG goes offline with "the camera sends MJPEG".
 VA JPEG decode hung the G11's GPU, and a camera that does MJPEG does H.264 too — switch it.

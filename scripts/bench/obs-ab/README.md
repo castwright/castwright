@@ -9,7 +9,7 @@ ssh repair-bench '~/obs-ab/obs-ab.sh'
 
 Close OBS and stop any engine first. The script refuses to start while anything holds 4455 or 4466. A full run is 2 rounds per app, alternating OBS and Castwright, and takes about 30 minutes. For a quick smoke run use `ROUNDS=1 DWELL=10`.
 
-Castwright runs the way the bench streams: sources off VA except the Mevo, which decodes on VA to system memory (#404). `CW_SRT_VA_DECODE=0` puts the Mevo back on the CPU. Any `[auto_switch]` section is dropped so the harness alone picks the scenes.
+Castwright runs the way the bench streams: every source off VA, the Mevo included — its VA decode hung the gfx ring twice (#757). `CW_SRT_VA_DECODE=1` puts the Mevo back on VA (#404) for a test that wants it. Any `[auto_switch]` section is dropped so the harness alone picks the scenes.
 
 To compare two Castwright builds instead, name them in `ORDER` as `castwright-<label>` and point `CW_BIN_<label>` at each engine. For example, `ORDER="castwright-old castwright-new" CW_BIN_old=/usr/bin/castwright-engine CW_BIN_new=~/build/castwright-engine KEEP_VIDEO=1`.
 
