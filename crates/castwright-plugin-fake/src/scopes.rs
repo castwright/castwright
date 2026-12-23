@@ -39,6 +39,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("points.balances", "points:read"),
     ("points.leaderboard", "events:read"),
     ("points.spend", "points:spend"),
+    ("points.award", "points:award"),
     ("program.switch", "scenes:switch"),
     ("stream-type.set", "scenes:switch"),
     ("edit.get", "scenes:edit"),

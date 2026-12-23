@@ -350,6 +350,7 @@ impl AppState {
             "points.balances" => self.points_balances(params(p)?),
             "points.leaderboard" => self.points_leaderboard(params(p)?),
             "points.spend" => self.points_spend(params(p)?, role),
+            "points.award" => self.points_award(params(p)?, role),
             "points.ledger" => self.points_ledger(params(p)?),
             "points.rollback" => self.points_rollback(params(p)?, role),
             "points.export" => self.points_export(),

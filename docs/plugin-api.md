@@ -222,6 +222,7 @@ PR.
 | `actions:invoke` | Calling any running plugin's actions. |
 | `points:read` | Reading viewers' points balances (section 9). |
 | `points:spend` | Spending from a viewer's points (section 9). |
+| `points:award` | Awarding a viewer new points, within the streamer's caps (section 9). |
 | `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
@@ -260,6 +261,7 @@ read them. They stay in the keyring.
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `points:read` | `points.get`, `points.balances` |
 | `points:spend` | `points.spend` |
+| `points:award` | `points.award` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
@@ -291,6 +293,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `points:read` | `GET /points/balances`, `GET /points/balances/{platform}/{user_id}` |
 | `points:spend` | `POST /points/spend` |
+| `points:award` | `POST /points/award` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
@@ -1003,6 +1006,40 @@ With `points:spend` it spends:
 - A spend is a ledger entry with `reason: "spend"`, `by: "plugin:<id>"` and the `note`.
   Over HTTP it's `POST /points/spend` with the params as the body.
 
+With `points:award` it awards new points: a mini-game's prize, a quest's reward. `reason` is
+required and goes in the ledger:
+
+```json
+{
+  "id": 53,
+  "method": "points.award",
+  "params": { "platform": "youtube", "user_id": "UCx9b0zW2c4n6m8p0r2t4v6x", "amount": 250, "reason": "won the slime race", "ref": "race-112" }
+}
+```
+
+```json result=points.award
+{
+  "id": 53,
+  "result": {
+    "balance": 5450,
+    "entry": {
+      "id": 5530, "at_ms": 1797797100000,
+      "wallet": { "platform": "youtube", "user_id": "UCx9b0zW2c4n6m8p0r2t4v6x" },
+      "delta": 250, "balance": 5450, "reason": "award", "by": "plugin:spritewright",
+      "key": "award:plugin:spritewright:race-112", "note": "won the slime race"
+    }
+  }
+}
+```
+
+- **Awards are capped** by the streamer's `[points]` config: `award_max` per call (default
+  1000, more is a 400) and `award_per_hour` per plugin over any rolling hour (default 10000).
+  Over the hourly cap it's a 429 with `data: {"used", "cap", "left", "retry_in_ms"}`, and
+  nothing changes. While points are off, or either cap is `0`, it's a 409.
+- **`ref` makes a retry safe**, the same as a spend's: paid once, `duplicate: true` after.
+- A viewer with no wallet gets one, and a linked account's award lands in the shared wallet.
+  The streamer can roll any award back. Over HTTP it's `POST /points/award`.
+
 `points.leaderboard` {platform?, limit?} (`events:read`, `GET /points/leaderboard`) lists the
 wallets with points, most first, ten by default, for an overlay. A linked pair is one row,
 and `name` is what the streamer calls their points:
@@ -1215,7 +1252,7 @@ schemas and every event to its data schema, for code generators.
 | `chat-get.schema.json` | `chat.get` and its result |
 | `youtube-chat-feed.schema.json` | `chat.youtube.*` events |
 | `stream-event.schema.json` | `StreamEvent` (#214), and `Removal` under `$defs/removal` |
-| `points.schema.json` | `points.get`, `points.spend`, `points.leaderboard` and their results |
+| `points.schema.json` | `points.get`, `points.spend`, `points.award`, `points.leaderboard` and their results |
 | `publish-result.schema.json` | What `chat.publish`, `stream-events.publish` and `stream-events.remove` answer |
 | `error.schema.json` | The `error` of an error frame |
 
