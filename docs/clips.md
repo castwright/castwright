@@ -8,8 +8,8 @@ folder until you do something with them.
 Needs a recording output (`[[output]]` with `kind = "recording"`) and stream markers
 ([Stream markers](markers.md)). Going live records too, so a normal stream has both.
 
-Needs engine 0.1.109 or later. It's been tested in CI and unit tests, not yet on the
-bench with a real recording.
+Needs engine 0.1.109 or later; trimmed files need the release after 0.1.115. It's been
+tested in CI and unit tests, not yet on the bench with a real recording.
 
 ## When clips get cut
 
@@ -43,6 +43,37 @@ recording started after the moment you wanted.
 
 The cut is exact — decoded and re-encoded, not snapped to keyframes. Clips are MP4
 (H.264 + AAC), 8 Mbps, `faststart` so a browser plays one before it's all loaded.
+
+## Trimmed files
+
+Save a trim and it gets rendered into its own file — and a vertical one too, when the clip
+has a vertical version. The original clip stays as cut, next to it.
+
+- **Cut again from the recording**, not from the clip. The trim maps back onto the
+  recording by wall time, the same way the clip did, so it's encoded once — no second
+  generation of compression. Only when the recording can't hold the whole trim any more
+  (moved off the machine, deleted) does it re-encode the cut clip instead, and the render
+  says `from: "clip"` so you know.
+- **Same encoder as the cut**: VA on Linux, VideoToolbox on a Mac, `x264enc` otherwise. The
+  vertical one uses the scene's layout as it stands now — change the layout, and the next
+  trim follows it.
+- **In the background, one job at a time.** Trims queue behind any cut that's running, and
+  the review page shows each one as it goes: queued, rendering (with a progress bar),
+  ready, or failed with the reason.
+- **Never while live** — the same rule as the cut. A trim saved while live waits, queued,
+  and renders after the stream ends (after `auto_delay_s`, with the cut — and with
+  `auto = false` too, since you asked for it). Going live
+  mid-render stops it at once, throws away the half-written files and queues it again.
+- **A new trim replaces the old files whole.** It renders into `.part` files and only takes
+  the real names once both are done, so the trimmed file on disk is always a complete one —
+  the old trim until the new one's ready. Saving the same trim again doesn't re-render.
+- **Keep or Drop removes the trimmed files.** Keep means the whole clip; drop means none of
+  it. The clip itself stays either way.
+- **Cut again re-renders the trim**, since the trim's points are from the clip's start and
+  the clip just changed. If the new clip's too short for the trim, the render fails and says
+  so — trim it again.
+
+A failed render stays failed until you save the trim again.
 
 ## Vertical clips
 
@@ -103,8 +134,10 @@ One folder per stream (the stream's id, which is its go-live time):
 <recording folder>/clips/<stream>/
   marker-1.mp4
   marker-1-vertical.mp4
+  marker-1-trim.mp4            # the trim, once rendered
+  marker-1-vertical-trim.mp4
   marker-2.mp4
-  clips.json          # every clip, and the review's decisions
+  clips.json                   # every clip, the review's decisions and the trims' renders
 ```
 
 ## The review page
@@ -114,12 +147,12 @@ versions playing in the page. For each one:
 
 - **Keep** or **Drop**.
 - **Trim** — set new in and out points (type them, or "here" at the playhead), **Play trim**
-  to check, then **Trim** to save them.
+  to check, then **Trim** to save them. The trimmed file renders in the background; the page
+  shows its progress, then plays the trimmed versions beside the originals.
 - **Cut again** — re-cuts that marker with the config as it stands now.
 
-The decision is saved in `clips.json`. The files stay as cut; a trim is points, not a new
-file. Deciding and cutting need a token with `admin` (the engine's API token); the overlay
-token can watch but not decide.
+The decision is saved in `clips.json`. Deciding and cutting need a token with `admin` (the
+engine's API token); the overlay token can watch but not decide.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -137,15 +170,19 @@ event clips                                                              events:
 ```
 
 - `clips.list` without `stream` gives the newest stream with clips, plus every stream that has
-  any (`streams`), whether a cut is running (`cutting`) and whether you're live.
+  any (`streams`), whether a cut is running (`cutting`), the trim rendering right now
+  (`rendering`: `{stream, marker, progress}`) and whether you're live.
 - `clips.cut` answers at once with the stream and how many markers it'll cut, then cuts in the
   background. Without `stream`, the newest stream with markers. 409 while live or while
   another cut runs.
 - `clips.decide` takes `action` `keep`, `drop` or `trim`. A trim's `in_ms` and `out_ms` are
-  from the clip's start, at least a second apart, inside the clip.
-- The `clips` event carries `{stream, clip}` for each clip cut or decided, and
-  `{stream, done: true, count, error?}` when a stream's cut ends — with `paused: true` and
-  `reason: "live"` when going live stopped it.
+  from the clip's start, at least a second apart, inside the clip. A trim queues its render
+  and answers at once.
+- The `clips` event carries `{stream, clip}` for each clip cut or decided and each step of a
+  trim's render, and `{stream, done: true, count, error?}` when a stream's cut ends — with
+  `paused: true` and `reason: "live"` when going live stopped it. While a trim renders:
+  `{stream, marker, progress}` (0–100, every 5 %), and `{stream, marker, paused: true,
+  reason: "live"}` if going live stops it.
 
 A clip in the list:
 
@@ -162,9 +199,13 @@ A clip in the list:
 | `file`, `vertical` | The files in the stream's folder |
 | `error` | Why there's no clip (or no vertical one) |
 | `decision` | `{action, in_ms?, out_ms?, at_ms}` once reviewed |
+| `render` | A trim's own files: `{state, in_ms, out_ms, file?, vertical?, from?, error?, at_ms}` |
+
+`render.state` is `queued`, `rendering`, `ready` or `failed`. `file` and `vertical` are set
+once it's ready; `from` is `recording` or `clip`. A ready render with an `error` has its
+landscape file but not the vertical one.
 
 ## Not yet
 
-- Uploading. The decisions are there for whatever does it next.
-- Rendering a trim into its own file.
+- Uploading. The decisions and the trimmed files are there for whatever does it next.
 - A clip that spans two recording files.

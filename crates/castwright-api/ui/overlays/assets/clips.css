@@ -102,6 +102,19 @@ body.cw-clips-page {
   max-height: 70vh;
 }
 
+.cw-clip-render {
+  margin: 0.2em 0 0.6em;
+}
+
+.cw-clip-render[data-state="failed"] {
+  color: #ff9b9b;
+}
+
+.cw-clip-render-bar {
+  width: 10em;
+  vertical-align: middle;
+}
+
 .cw-clip-videos figcaption {
   font-size: 0.85em;
   opacity: 0.7;

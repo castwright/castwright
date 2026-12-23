@@ -8,6 +8,7 @@ export interface FakeEngine {
   resume(): void;
   kick(): void;
   setPluginRunning(id: string, running: boolean): void;
+  bet(user: string, side: "yes" | "no", amount: number): boolean;
   close(): Promise<void>;
 }
 export function startFakeEngine(opts?: { port?: number; token?: string; statusEveryMs?: number; scenes?: { id: string; name: string }[]; tokens?: Record<string, string[]> }): Promise<FakeEngine>;

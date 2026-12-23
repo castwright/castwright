@@ -20,12 +20,13 @@
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
+//! | `predictions:run` | open, lock, resolve and cancel the bench's "Will it live?" prediction (#686), so a deck key can run one |
 //! | `stream-info:write` | `stream-info.set` |
-//! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
+//! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set`, `audio.bus.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, predictions, recap drafts and posting them, cutting clips and the review's decisions, the treat menu, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, recap drafts and posting them, cutting clips and the review's decisions, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -58,6 +59,7 @@ const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
 const RECORD: &str = "record:control";
 const MARKERS_WRITE: &str = "markers:write";
+const PREDICTIONS_RUN: &str = "predictions:run";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const AUDIO_DUCK: &str = "audio:duck";
@@ -88,6 +90,7 @@ pub const SCOPES: &[&str] = &[
     LIVE,
     RECORD,
     MARKERS_WRITE,
+    PREDICTIONS_RUN,
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
     AUDIO_DUCK,
@@ -128,6 +131,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/monitor", AUDIO_MONITOR),
     ("POST", "/program/audio", AUDIO_WRITE),
     ("POST", "/guest", AUDIO_WRITE),
+    ("POST", "/buses/{bus}", AUDIO_WRITE),
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
@@ -199,10 +203,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
     ("GET", "/predictions", EVENTS_READ),
-    ("POST", "/predictions", ADMIN),
-    ("POST", "/predictions/close", ADMIN),
-    ("POST", "/predictions/resolve", ADMIN),
-    ("POST", "/predictions/cancel", ADMIN),
+    ("POST", "/predictions", PREDICTIONS_RUN),
+    ("POST", "/predictions/close", PREDICTIONS_RUN),
+    ("POST", "/predictions/resolve", PREDICTIONS_RUN),
+    ("POST", "/predictions/cancel", PREDICTIONS_RUN),
     ("GET", "/markers", STATE_READ),
     ("POST", "/markers", MARKERS_WRITE),
     ("GET", "/clips", EVENTS_READ),
@@ -217,6 +221,13 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/recaps/{session}/post", ADMIN),
     ("GET", "/treats/menu", ADMIN),
     ("POST", "/treats/menu", ADMIN),
+    ("GET", "/treats/queue", ADMIN),
+    ("POST", "/treats/queue", ADMIN),
+    ("POST", "/treats/queue/mark", ADMIN),
+    ("POST", "/treats/queue/swap", ADMIN),
+    ("POST", "/treats/queue/threshold", ADMIN),
+    ("POST", "/treats/queue/food-run", ADMIN),
+    ("DELETE", "/treats/queue/{id}", ADMIN),
     ("GET", "/import/obs/collections", ADMIN),
     ("POST", "/import/obs/preview", ADMIN),
     ("POST", "/import/obs/apply", ADMIN),
@@ -283,6 +294,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("audio.set", AUDIO_WRITE),
     ("audio.program.set", AUDIO_WRITE),
     ("audio.guest.set", AUDIO_WRITE),
+    ("audio.bus.set", AUDIO_WRITE),
     ("audio.duck", AUDIO_DUCK),
     ("audio.monitor.set", AUDIO_MONITOR),
     ("audio.monitor.mode", AUDIO_MONITOR),
@@ -321,10 +333,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
     ("predictions.get", EVENTS_READ),
-    ("predictions.open", ADMIN),
-    ("predictions.close", ADMIN),
-    ("predictions.resolve", ADMIN),
-    ("predictions.cancel", ADMIN),
+    ("predictions.open", PREDICTIONS_RUN),
+    ("predictions.close", PREDICTIONS_RUN),
+    ("predictions.resolve", PREDICTIONS_RUN),
+    ("predictions.cancel", PREDICTIONS_RUN),
     ("markers.get", STATE_READ),
     ("markers.add", MARKERS_WRITE),
     ("clips.list", EVENTS_READ),
@@ -338,6 +350,13 @@ pub const METHODS: &[(&str, &str)] = &[
     ("recaps.post", ADMIN),
     ("treats.menu.get", ADMIN),
     ("treats.menu.set", ADMIN),
+    ("treats.queue.get", ADMIN),
+    ("treats.queue.add", ADMIN),
+    ("treats.queue.mark", ADMIN),
+    ("treats.queue.swap", ADMIN),
+    ("treats.queue.remove", ADMIN),
+    ("treats.queue.threshold", ADMIN),
+    ("treats.queue.food-run", ADMIN),
     ("import.obs.collections", ADMIN),
     ("import.obs.preview", ADMIN),
     ("import.obs.apply", ADMIN),
@@ -382,8 +401,8 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
-        | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.program" | "status"
-        | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
+        | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.bus" | "audio.program"
+        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "prediction" | "credits" | "recap" | "clips"
         | "themes.active" => Some(EVENTS_READ),
@@ -449,6 +468,7 @@ mod tests {
             include_str!("credits.rs"),
             include_str!("recap.rs"),
             include_str!("treats.rs"),
+            include_str!("treat_queue.rs"),
             include_str!("import_obs.rs"),
             include_str!("scene_still.rs"),
             include_str!("tokens.rs"),
@@ -659,6 +679,7 @@ mod tests {
             include_str!("alerts.rs"),
             include_str!("credits.rs"),
             include_str!("treats.rs"),
+            include_str!("treat_queue.rs"),
             include_str!("goals.rs"),
             include_str!("import_obs.rs"),
             include_str!("overlay_token.rs"),
@@ -702,6 +723,7 @@ mod tests {
         "scene.item",
         "tokens",
         "treats.menu",
+        "treats.queue",
     ];
 
     #[test]

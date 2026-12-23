@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The clip review page (#687): each marker's clip, as recorded and vertical, with keep, trim
 // (new in and out points) and drop. Decisions are saved beside the clips; nothing uploads.
+// A saved trim renders into its own files in the background (queued, rendering with a
+// progress bar, ready, or failed), and the trimmed versions play here once they're ready.
 //
 // Options (checked by the engine, listed at GET /overlays): stream (a stream's id; 0, the
 // default, is the newest with clips). Reading works with the overlay token; deciding and
 // cutting need a token with `admin`, and the page says so when the token can't.
 //
-// It loads when it connects and again on every `clips` event. Everything is shown as text,
-// never as markup.
+// It loads when it connects and again on every `clips` event, except a render's progress,
+// which only moves its bar. Everything is shown as text, never as markup.
 "use strict";
 
 (function () {
@@ -22,6 +24,7 @@
   const template = $(".cw-clip-template");
 
   const ACTION = { keep: "Keep", trim: "Trim", drop: "Drop" };
+  let live = false;
 
   function clock(ms) {
     const s = Math.floor(ms / 1000);
@@ -54,7 +57,38 @@
     return ACTION[d.action] || d.action;
   }
 
-  function render(s, c) {
+  // What a trim's render says, and its progress (0–100) when it's rendering.
+  function renderText(r, progress) {
+    switch (r.state) {
+      case "queued":
+        return live ? "Trimmed file: queued — renders after the stream." : "Trimmed file: queued.";
+      case "rendering":
+        return `Trimmed file: rendering${progress == null ? "…" : ` ${progress}%`}`;
+      case "ready": {
+        const from = r.from === "clip"
+          ? " (from the clip: the recording isn't there any more)" : "";
+        return `Trimmed file: ready${from}.${r.error ? ` ${r.error}` : ""}`;
+      }
+      case "failed":
+        return `Trimmed file failed: ${r.error || "no reason given"}. Save the trim again to retry.`;
+      default:
+        return "";
+    }
+  }
+
+  function showRender(li, r, progress) {
+    const box = $(".cw-clip-render", li);
+    box.hidden = !r;
+    if (!r) return;
+    box.dataset.state = r.state;
+    $(".cw-clip-render-text", box).textContent = renderText(r, progress);
+    const bar = $(".cw-clip-render-bar", box);
+    bar.hidden = r.state !== "rendering";
+    if (progress == null) bar.removeAttribute("value");
+    else bar.value = progress;
+  }
+
+  function render(s, c, progress) {
     const li = template.content.firstElementChild.cloneNode(true);
     li.dataset.key = String(c.marker);
     if (c.decision) li.dataset.action = c.decision.action;
@@ -80,6 +114,19 @@
     if (c.vertical) {
       vert.hidden = false;
       vertVideo.src = url(`/clips/${s}/${encodeURIComponent(c.vertical)}`);
+    }
+    // A trim's own files, once rendered. A new trim keeps the names, so `v` keeps a cached
+    // copy of the old one from playing.
+    const r = c.render;
+    showRender(li, r, progress);
+    const ready = r && r.state === "ready";
+    for (const [sel, file] of [[".cw-clip-trimmed", ready && r.file],
+      [".cw-clip-trimmed-vertical", ready && r.vertical]]) {
+      const fig = $(sel, li);
+      fig.hidden = !file;
+      if (file) {
+        $("video", fig).src = url(`/clips/${s}/${encodeURIComponent(file)}`, { v: String(r.at_ms) });
+      }
     }
     // The trim points act on whichever video played last.
     let current = flatVideo;
@@ -133,6 +180,8 @@
     const r = await act("clips.list", stream ? { stream } : {});
     if (!r) return;
     stream = r.stream;
+    live = !!r.live;
+    const now = r.rendering && r.rendering.stream === r.stream ? r.rendering : null;
     picker.replaceChildren(...r.streams.slice().reverse().map((id) => {
       const o = document.createElement("option");
       o.value = String(id);
@@ -149,9 +198,13 @@
     const next = r.clips.map((c) => {
       const key = String(c.marker);
       const was = old.get(key);
-      const sig = JSON.stringify(c);
-      if (was && was.dataset.sig === sig) return was;
-      const li = render(r.stream, c);
+      const sig = JSON.stringify(c) + (live ? " live" : "");
+      const progress = now && now.marker === c.marker ? now.progress : null;
+      if (was && was.dataset.sig === sig) {
+        if (c.render && c.render.state === "rendering") showRender(was, c.render, progress);
+        return was;
+      }
+      const li = render(r.stream, c, progress);
       li.dataset.sig = sig;
       return li;
     });
@@ -168,9 +221,23 @@
     if (r) say(`Cutting ${r.markers} clip${r.markers === 1 ? "" : "s"}…`);
   });
 
+  // A rendering trim's progress: just its bar, nothing reloads.
+  function progressed(data) {
+    if (data.stream !== stream) return;
+    const li = list.querySelector(`.cw-clip[data-key="${Number(data.marker)}"]`);
+    if (!li) return;
+    showRender(li, { state: "rendering" }, data.progress);
+  }
+
   let pending = null;
   function changed(data) {
-    if (data && data.done) {
+    if (data && typeof data.progress === "number") {
+      progressed(data);
+      return;
+    }
+    if (data && data.paused && data.marker != null) {
+      say(`Trim of marker ${data.marker} paused for the stream; it renders after.`);
+    } else if (data && data.done) {
       say(data.error ? `The cut stopped: ${data.error}`
         : `Cut ${data.count} clip${data.count === 1 ? "" : "s"}.`);
     }

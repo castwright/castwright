@@ -7,16 +7,18 @@
 //! predictions.get                        GET /predictions                 events:read
 //! ← {"prediction": <p> | null, "recent": [<p>…], "available": bool,
 //!    "limits": {"min_bet", "max_bet", "question"}}
-//! predictions.open {question?}           POST /predictions                admin
+//! predictions.open {question?}           POST /predictions                predictions:run
 //! ← {"prediction": <p>}     on the job on the bench now, if any; 409 while one is going or
 //!                           with points off; 400 for a question over 60 characters
-//! predictions.close                      POST /predictions/close          admin
+//! predictions.close                      POST /predictions/close          predictions:run
 //! ← {"prediction": <p>}     no more bets; 409 when none is open
-//! predictions.resolve {outcome: "yes" | "no"}   POST /predictions/resolve   admin
+//! predictions.resolve {outcome: "yes" | "no"}   POST /predictions/resolve   predictions:run
 //! ← {"prediction": <p>}     pays out; 409 when none is going
-//! predictions.cancel                     POST /predictions/cancel         admin
+//! predictions.cancel                     POST /predictions/cancel         predictions:run
 //! ← {"prediction": <p>}     refunds every stake; 409 when none is going
 //! event prediction: {"prediction": <p>} after any change: opened, a bet, closed, settled
+//! hello: `predictions`, what predictions.get gives (`null` when they aren't set up), for
+//!        `events:read` and the API token
 //!
 //! <p> = {"id", "question", "job_id"?, "device"?,
 //!        "state": "open" | "closed" | "resolved" | "cancelled",
@@ -24,6 +26,10 @@
 //!        "totals": {"yes", "no"}, "bettors": {"yes", "no"}, "pot",
 //!        "paid"?: [{"wallet": {"platform", "user_id"}, "name"?, "amount"}…]  (top 10)}
 //! ```
+//!
+//! `predictions:run` (#686 follow-up) runs one and does nothing else, so a deck key can open,
+//! lock and settle it without the API token; `admin` holds it too. The overlay page
+//! (`/overlays/predictions`) reads `predictions.get` and follows the `prediction` event.
 //!
 //! Bets are `!bet yes <points>` / `!bet no <points>` in chat on either platform. The job on
 //! the bench going `fixed` resolves its prediction `yes`, and `dead` resolves it `no`

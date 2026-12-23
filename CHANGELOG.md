@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.117](https://github.com/castwright/castwright/compare/v0.1.116...v0.1.117) (2026-12-23)
+
+
+### Features
+
+* **clips:** render a kept trim into its own files ([f19dfd0](https://github.com/castwright/castwright/commit/f19dfd0b36812f367fdb0c82797a9eba90b0a6af))
+
+## [0.1.116](https://github.com/castwright/castwright/compare/v0.1.115...v0.1.116) (2026-12-23)
+
+
+### Features
+
+* **api:** bus level and mute, the whole mix in the meter push, gate state and strip kind ([7b83073](https://github.com/castwright/castwright/commit/7b83073d75b97e39e634fe55531cca6b860540e1))
+
+## [0.1.115](https://github.com/castwright/castwright/compare/v0.1.114...v0.1.115) (2026-12-23)
+
+
+### Bug Fixes
+
+* **media:** keep each stream's FLV DTS rising when a stalled encode outlasts the mux latency ([db58973](https://github.com/castwright/castwright/commit/db589733b11345513188b42ae1ab5057205e99dd))
+
+## [0.1.114](https://github.com/castwright/castwright/compare/v0.1.113...v0.1.114) (2026-12-23)
+
+
+### Features
+
+* **api:** a treat queue the engine keeps, pooled by restaurant (castwright/booth[#93](https://github.com/castwright/castwright/issues/93)) ([eee38e5](https://github.com/castwright/castwright/commit/eee38e5e2ae52bb1a01b235b64a7872bbe7c24dc))
+* **api:** a treat queue the engine keeps, pooled by restaurant (castwright/booth[#93](https://github.com/castwright/castwright/issues/93)) ([4c3a85a](https://github.com/castwright/castwright/commit/4c3a85a6468eb22234fe4fcd7f1b671408355c18))
+
 ## [0.1.113](https://github.com/castwright/castwright/compare/v0.1.112...v0.1.113) (2026-12-23)
 
 

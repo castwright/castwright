@@ -536,7 +536,7 @@ async fn the_overlay_token_is_events_read_and_data_read() {
     keys.sort();
     assert_eq!(
         keys,
-        ["goals", "polls", "stream_events", "version"],
+        ["goals", "polls", "predictions", "stream_events", "version"],
         "{hello}"
     );
 }

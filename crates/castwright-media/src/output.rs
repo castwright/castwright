@@ -212,7 +212,8 @@ fn video_encoder_on(spec: &EncoderSpec, caps: MediaCaps, host: crate::elements::
 /// timestamp, two video tags shared a DTS, and destinations can reject that
 /// (castwright/castwright#751). It costs nothing while both streams flow: the wait only runs
 /// while one of them has nothing queued. 100 ms was too little for a slow encode (CI's
-/// macOS runner, a busy bench): frames were seen up to ~190 ms late.
+/// macOS runner, a busy bench): frames were seen up to ~190 ms late. A stall past even 1 s
+/// still happens on a loaded machine; [`DtsClamp`] keeps those tags' DTS moving forward.
 const MUX_LATENCY_NS: u64 = 1_000_000_000;
 
 // ---- FLV hub -----------------------------------------------------------------------------
@@ -227,6 +228,8 @@ pub struct FlvHub {
     video_seq: AtomicU64,
     /// Video tags a destination's channel was too full to take (#406).
     video_full: AtomicU64,
+    /// The last timestamp each stream's tags went out with (see [`DtsClamp`]).
+    clamp: Mutex<DtsClamp>,
     /// Each destination's link, for an adaptive encoder (#608).
     links: Mutex<Vec<std::sync::Weak<LinkGauge>>>,
     /// What the stream sends now, video plus audio and framing, in kbps: what a destination
@@ -264,10 +267,95 @@ fn is_flv_video(buf: &gst::BufferRef) -> bool {
         && buf.map_readable().is_ok_and(|m| m.first() == Some(&9))
 }
 
+/// Keeps each stream's FLV timestamps moving forward on the way out of flvmux.
+///
+/// FLV has one clock for audio and video, so flvmux stamps a tag that arrives behind one it
+/// already sent with that one's time. [`MUX_LATENCY_NS`] covers a frame that's a little late,
+/// but an encode stalled past it (a loaded machine, CI's macOS runner) comes out as a run of
+/// late tags all stamped with the same time: two video tags, or five audio ones, on one DTS
+/// (castwright/castwright#751). An RTMP ingest wants each stream's DTS to rise, so a tag that
+/// doesn't move past its stream's last one goes out 1 ms after it. Only for a small step back:
+/// flvmux never stamps a tag behind the last one, so a big one is a new timeline, not a late
+/// tag, and clamping it would pin every tag after it to +1 ms.
+#[derive(Default)]
+struct DtsClamp {
+    /// The last timestamp in ms of the audio and the video tags.
+    last: [Option<u32>; 2],
+    /// Tags moved so far, for the log.
+    moved: u64,
+}
+
+impl DtsClamp {
+    /// Past this far back a tag starts a new timeline.
+    const NEW_TIMELINE_MS: u32 = 5_000;
+
+    fn apply(&mut self, buffer: &mut gst::Buffer) {
+        if buffer.flags().contains(gst::BufferFlags::HEADER) {
+            return;
+        }
+        let Some((stream, ms)) = buffer
+            .map_readable()
+            .ok()
+            .and_then(|m| Some((flv_stream(&m)?, flv_tag_ms(&m)?)))
+        else {
+            return;
+        };
+        let to = match self.last[stream] {
+            Some(last) if ms <= last && last - ms < Self::NEW_TIMELINE_MS => last.saturating_add(1),
+            _ => ms,
+        };
+        self.last[stream] = Some(to);
+        if to == ms {
+            return;
+        }
+        let b = buffer.make_mut();
+        if let Ok(mut m) = b.map_writable() {
+            set_flv_tag_ms(&mut m, to);
+        }
+        let shift = gst::ClockTime::from_mseconds(u64::from(to - ms));
+        if let Some(dts) = b.dts() {
+            b.set_dts(dts + shift);
+        }
+        if let Some(pts) = b.pts() {
+            b.set_pts(pts + shift);
+        }
+        self.moved += 1;
+        if self.moved.is_power_of_two() {
+            tracing::warn!(
+                stream = if stream == 1 { "video" } else { "audio" },
+                from_ms = ms,
+                to_ms = to,
+                moved = self.moved,
+                "stream: flvmux stamped a late tag on its stream's last time; moved it 1 ms on"
+            );
+        }
+    }
+}
+
+/// Which stream an FLV tag belongs to: 0 audio, 1 video, `None` for anything else.
+fn flv_stream(tag: &[u8]) -> Option<usize> {
+    match tag.first() {
+        Some(8) => Some(0),
+        Some(9) => Some(1),
+        _ => None,
+    }
+}
+
+/// An FLV tag's timestamp in ms: 24 bits big-endian at bytes 4–6, the top 8 at byte 7.
+fn flv_tag_ms(tag: &[u8]) -> Option<u32> {
+    (tag.len() >= 11).then(|| u32::from_be_bytes([tag[7], tag[4], tag[5], tag[6]]))
+}
+
+fn set_flv_tag_ms(tag: &mut [u8], ms: u32) {
+    let [top, hi, mid, lo] = ms.to_be_bytes();
+    tag[4..8].copy_from_slice(&[hi, mid, lo, top]);
+}
+
 impl FlvHub {
     /// Publish a muxed FLV tag. Video tags are numbered in their `offset`, so a destination
     /// can count the ones it never sent (dropped here or in its backlog) from the gaps.
     fn publish_flv(&self, caps: Option<gst::Caps>, mut buffer: gst::Buffer) {
+        self.clamp.lock().unwrap().apply(&mut buffer);
         if is_flv_video(&buffer) {
             let n = self.video_seq.fetch_add(1, Ordering::Relaxed);
             buffer.make_mut().set_offset(n);
@@ -299,6 +387,11 @@ impl FlvHub {
                 }
                 Err(TrySendError::Disconnected(_)) => false,
             });
+    }
+
+    /// A new encode starts its timestamps over: forget the last one's.
+    fn new_timeline(&self) {
+        *self.clamp.lock().unwrap() = DtsClamp::default();
     }
 
     fn subscribe(&self) -> Receiver<gst::Buffer> {
@@ -1032,6 +1125,7 @@ impl StreamEncoderUnit {
 impl Unit for StreamEncoderUnit {
     fn start(&mut self) -> Result<(), String> {
         self.audio = Some(ProgramTap::open());
+        self.hub.new_timeline();
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(3));
         if let Err(e) = inner.start() {
             self.audio = None;
@@ -2212,6 +2306,83 @@ mod tests {
         let (_, out) = run(&[0.0, 1.0, 31.0]);
         assert_eq!(out.len(), 2 + MAX_FILL as usize + 1);
         assert_eq!(out.last(), Some(&31));
+    }
+
+    /// An FLV tag of `kind` at `ms`, its buffer stamped the same.
+    fn tag_at(kind: u8, ms: u32) -> gst::Buffer {
+        let mut b = tag(kind);
+        {
+            let b = b.get_mut().unwrap();
+            set_flv_tag_ms(&mut b.map_writable().unwrap(), ms);
+            b.set_dts(gst::ClockTime::from_mseconds(u64::from(ms)));
+            b.set_pts(gst::ClockTime::from_mseconds(u64::from(ms)));
+        }
+        b
+    }
+
+    fn sent(rx: &Receiver<gst::Buffer>) -> Vec<(u8, u32, u64)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|b| {
+                let m = b.map_readable().unwrap();
+                (m[0], flv_tag_ms(&m).unwrap(), b.dts().unwrap().mseconds())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flv_tag_timestamps_round_trip_with_the_extended_byte() {
+        let mut t = [0u8; 11];
+        set_flv_tag_ms(&mut t, 0x1234_5678);
+        assert_eq!(&t[4..8], &[0x34, 0x56, 0x78, 0x12]);
+        assert_eq!(flv_tag_ms(&t), Some(0x1234_5678));
+    }
+
+    #[test]
+    fn late_tags_flvmux_stamped_on_one_time_go_out_rising() {
+        gst::init().unwrap();
+        let hub = FlvHub::default();
+        let rx = hub.subscribe();
+        // #751: two video frames a stalled encode sent late, both stamped with the audio's
+        // 9472, and audio that a later stall left five deep on one time.
+        for (kind, ms) in [(8, 9451), (9, 9472), (9, 9472), (8, 9472), (9, 9505)] {
+            hub.publish_flv(None, tag_at(kind, ms));
+        }
+        for _ in 0..5 {
+            hub.publish_flv(None, tag_at(8, 20767));
+        }
+        hub.publish_flv(None, tag_at(8, 20780));
+        assert_eq!(
+            sent(&rx),
+            [
+                (8, 9451, 9451),
+                (9, 9472, 9472),
+                (9, 9473, 9473),
+                (8, 9472, 9472),
+                (9, 9505, 9505),
+                (8, 20767, 20767),
+                (8, 20768, 20768),
+                (8, 20769, 20769),
+                (8, 20770, 20770),
+                (8, 20771, 20771),
+                (8, 20780, 20780),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_timeline_isnt_clamped_to_the_old_one() {
+        gst::init().unwrap();
+        let hub = FlvHub::default();
+        let rx = hub.subscribe();
+        hub.publish_flv(None, tag_at(9, 60_000));
+        // A restarted encode starts over: after new_timeline, and even without it.
+        hub.new_timeline();
+        hub.publish_flv(None, tag_at(9, 0));
+        hub.publish_flv(None, tag_at(9, 33));
+        hub.publish_flv(None, tag_at(9, 90_000));
+        hub.publish_flv(None, tag_at(9, 0));
+        let ms: Vec<_> = sent(&rx).into_iter().map(|t| t.1).collect();
+        assert_eq!(ms, [60_000, 0, 33, 90_000, 0]);
     }
 
     #[test]

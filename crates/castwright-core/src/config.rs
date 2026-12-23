@@ -763,6 +763,17 @@ impl Config {
                 .into_iter()
                 .map(Problem::Audio),
         );
+        // The meter push keys strips by source id, and keeps the mix's levels under this one.
+        if let Some(s) = self
+            .sources
+            .iter()
+            .find(|s| s.id.as_str() == crate::audio::METERS_MIX_KEY)
+        {
+            problems.push(Problem::Audio(format!(
+                "source id `{}` is kept for the mixer's meters; give the source another id",
+                s.id
+            )));
+        }
         // The guest send's own mic, captured back into the mix, would feed itself.
         for s in &self.sources {
             if let crate::model::SourceKind::PipewireAudio { node } = &s.kind

@@ -90,6 +90,11 @@ pub const PROGRAM_BUS: &str = "program";
 /// its id either.
 pub const MONITOR_BUS: &str = "monitor";
 
+/// The key the API's `audio.meters` push keeps the buses, the monitor, the guest send,
+/// Program and each strip's ducking and gate under, beside the strips' peaks (keyed by source
+/// id). No source may take it as its id.
+pub const METERS_MIX_KEY: &str = "@mix";
+
 /// The built-in guest send (#484), set up in `[audio.guest]`. No `[[bus]]` may take its id.
 pub const GUEST_BUS: &str = "guest";
 
@@ -115,6 +120,11 @@ pub struct Bus {
     /// The output device it plays to. None: it plays nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Master level, linear, 0 – 4.
+    #[serde(default = "unit", skip_serializing_if = "is_unit")]
+    pub volume: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mute: bool,
     /// Which strips feed it, by source id, and where on the strip they're taken.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sends: BTreeMap<Id, SendPoint>,
@@ -131,6 +141,8 @@ impl Bus {
             id: Id::new(id),
             name: name.into(),
             device: None,
+            volume: 1.0,
+            mute: false,
             sends: BTreeMap::new(),
             profiles: Vec::new(),
             extra: toml::Table::new(),
@@ -316,6 +328,14 @@ fn speed_s() -> f64 {
 }
 fn ceiling_dbtp() -> f64 {
     -1.0
+}
+
+fn is_unit(v: &f64) -> bool {
+    (v - 1.0).abs() < 1e-9
+}
+
+fn is_false(v: &bool) -> bool {
+    !v
 }
 
 fn unit() -> f64 {

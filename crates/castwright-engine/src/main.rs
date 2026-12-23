@@ -1113,6 +1113,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(w) = warning {
         warn!("treats: {w}");
     }
+    // Treats waiting to be ordered (castwright/booth#93).
+    let (treat_queue, warning) = castwright_core::treat_queue::TreatQueue::open(
+        tokens_path().with_file_name("treat-queue.json"),
+    );
+    if let Some(w) = warning {
+        warn!("treats: {w}");
+    }
     // Goals (#224) live beside the stream events they count, in `goals.json`.
     let goals = stream_events_dir().filter(|_| events_on).map(|dir| {
         let (rates, problems) = castwright_core::goals::Rates::from_config(&config.extra);
@@ -1277,6 +1284,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_tokens_file(tokens_path())
     .with_treat_menu(treat_menu.clone())
+    .with_treat_queue(treat_queue)
     .with_providers_file(providers_path());
     for p in problems {
         warn!("providers: {p}");
@@ -2827,6 +2835,7 @@ fn mixer_unit(
     }
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
+            let config = self.1.read().unwrap().clone();
             self.0
                 .status()
                 .into_iter()
@@ -2834,9 +2843,45 @@ fn mixer_unit(
                 .map(|mut s| {
                     s.battery = self.5.battery(&s.source);
                     s.input = self.5.input(&s.source);
+                    s.kind = config
+                        .sources
+                        .iter()
+                        .find(|c| c.id.as_str() == s.source)
+                        .and_then(|c| source_kind(&c.kind));
                     s
                 })
                 .collect()
+        }
+        fn set_bus(
+            &self,
+            bus: &str,
+            c: castwright_api::BusChange,
+        ) -> Result<castwright_api::BusInfo, String> {
+            use castwright_media::{guest::GUEST_BUS, mixer::MONITOR_BUS};
+            // The built-in buses have their own calls, scopes and places in the show file.
+            if bus == MONITOR_BUS || bus == GUEST_BUS {
+                return Err(format!("no bus `{bus}`; use audio.{bus}.set"));
+            }
+            self.0.set_bus(bus, c.volume, c.mute)?;
+            let b = castwright_api::Audio::buses(self)
+                .into_iter()
+                .find(|b| b.id == bus)
+                .ok_or_else(|| format!("no bus `{bus}`"))?;
+            let mut keep = Vec::new();
+            if c.volume.is_some() {
+                keep.push(Patch::BusVolume {
+                    bus: bus.into(),
+                    volume: b.volume,
+                });
+            }
+            if c.mute.is_some() {
+                keep.push(Patch::BusMute {
+                    bus: bus.into(),
+                    mute: b.mute,
+                });
+            }
+            self.keep(keep);
+            Ok(b)
         }
         fn duck(
             &self,
@@ -3110,6 +3155,8 @@ fn mixer_unit(
             trimmed_ms,
             battery: None,
             input: None,
+            gate_open: s.gate_open,
+            kind: None,
             source: s.strip.source,
             volume: s.strip.volume,
             mute: s.strip.mute,
@@ -3158,6 +3205,13 @@ fn mixer_unit(
     )
 }
 
+/// A source's `kind` as the show file writes it (`pipewire-audio`, `app-audio`, …).
+#[cfg(media)]
+fn source_kind(kind: &castwright_core::model::SourceKind) -> Option<String> {
+    let v = serde_json::to_value(kind).ok()?;
+    Some(v.get("kind")?.as_str()?.to_string())
+}
+
 /// The mixer's view of the config's buses, with the built-in guest send (when there is one)
 /// and monitor last.
 #[cfg(media)]
@@ -3186,8 +3240,8 @@ fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
                 .iter()
                 .map(|(source, point)| (source.as_str().into(), *point))
                 .collect(),
-            volume: 1.0,
-            mute: false,
+            volume: b.volume,
+            mute: b.mute,
         })
         .chain(guest)
         .chain(std::iter::once(BusSpec {
@@ -3407,6 +3461,15 @@ impl castwright_core::clips::Renderer for ClipMedia {
         stop: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         castwright_media::clips::render(job, media_context().caps, stop)
+    }
+
+    fn render_with_progress(
+        &self,
+        job: &castwright_core::clips::RenderJob,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(), String> {
+        castwright_media::clips::render_with_progress(job, media_context().caps, stop, progress)
     }
 }
 

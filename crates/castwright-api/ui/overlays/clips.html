@@ -29,6 +29,7 @@
     </header>
     <p class="cw-clip-meta"></p>
     <p class="cw-clip-error" hidden></p>
+    <p class="cw-clip-render" hidden><span class="cw-clip-render-text"></span> <progress class="cw-clip-render-bar" max="100" hidden></progress></p>
     <div class="cw-clip-videos">
       <figure class="cw-clip-flat" hidden>
         <video controls preload="metadata"></video>
@@ -37,6 +38,14 @@
       <figure class="cw-clip-vertical" hidden>
         <video controls preload="metadata"></video>
         <figcaption>Vertical</figcaption>
+      </figure>
+      <figure class="cw-clip-flat cw-clip-trimmed" hidden>
+        <video controls preload="metadata"></video>
+        <figcaption>Trimmed</figcaption>
+      </figure>
+      <figure class="cw-clip-vertical cw-clip-trimmed-vertical" hidden>
+        <video controls preload="metadata"></video>
+        <figcaption>Trimmed, vertical</figcaption>
       </figure>
     </div>
     <div class="cw-clip-actions">
