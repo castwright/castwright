@@ -146,7 +146,7 @@ Replies go out through the platform's chat plugin (its `chat.send` action), the 
 A prediction on the job on the bench, paid in viewer points, on Twitch and YouTube at the same
 time. Not Twitch's own predictions: those spend Twitch channel points and don't exist on
 YouTube. Needs `[points] enabled = true` and engine 0.1.107 or later (the overlay, the deck
-keys and `predictions:write` need a release after 0.1.114). It's been tested in CI only — not yet in real
+keys and `predictions:run` need a release after 0.1.114). It's been tested in CI only — not yet in real
 chat, on stream or on a real deck.
 
 ### Running one
@@ -157,13 +157,13 @@ bets. **Resolve prediction** keys settle it: one set to *Yes wins*, one to *No w
 undone. See the [Stream Deck README](https://github.com/castwright/castwright/tree/main/streamdeck)
 for what each key shows.
 
-Or over the API, with a token that has `predictions:write` (the deck's) or the API token:
+Or over the API, with a token that has `predictions:run` (the deck's) or the API token:
 
 ```text
-predictions.open {question?}                 POST /predictions            predictions:write
-predictions.close                            POST /predictions/close      predictions:write
-predictions.resolve {outcome: "yes" | "no"}  POST /predictions/resolve    predictions:write
-predictions.cancel                           POST /predictions/cancel     predictions:write
+predictions.open {question?}                 POST /predictions            predictions:run
+predictions.close                            POST /predictions/close      predictions:run
+predictions.resolve {outcome: "yes" | "no"}  POST /predictions/resolve    predictions:run
+predictions.cancel                           POST /predictions/cancel     predictions:run
 predictions.get                              GET /predictions             events:read
 event prediction                             after every change           events:read
 ```
@@ -171,8 +171,8 @@ event prediction                             after every change           events
 `hello` carries it too, under `predictions` — the same as `predictions.get` gives, or `null`
 when points are off on this engine — so a client doesn't need to ask on every connect.
 
-`predictions:write` runs the prediction and nothing else. A deck token for the prediction keys
-is `{"id": "deck", "scopes": ["predictions:write", "events:read"]}` — `events:read` so the keys
+`predictions:run` runs the prediction and nothing else. A deck token for the prediction keys
+is `{"id": "deck", "scopes": ["predictions:run", "events:read"]}` — `events:read` so the keys
 can see where it stands.
 
 Opening one ties it to the job on the bench right then (`job.id`). From there, **the job

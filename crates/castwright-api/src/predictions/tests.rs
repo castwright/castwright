@@ -346,7 +346,7 @@ async fn refusals_and_scopes() {
     let got = rpc(&r.api, &Role::admin(), "predictions.open", json!({})).await;
     assert_eq!(got["error"]["code"], 409, "one at a time");
 
-    // The overlay reads it and hears it; `predictions:write` (or admin) runs it.
+    // The overlay reads it and hears it; `predictions:run` (or admin) runs it.
     let overlay = role("overlay", &["events:read", "data:read"]);
     let got = rpc(&r.api, &overlay, "predictions.get", json!({})).await;
     assert_eq!(got["result"]["prediction"]["state"], "open");
@@ -359,8 +359,8 @@ async fn refusals_and_scopes() {
         let got = rpc(&r.api, &overlay, m, json!({})).await;
         assert_eq!(got["error"]["code"], 403, "{m}");
     }
-    // A deck token: `predictions:write` runs it, and nothing else.
-    let deck = role("deck", &["predictions:write", "events:read"]);
+    // A deck token: `predictions:run` runs it, and nothing else.
+    let deck = role("deck", &["predictions:run", "events:read"]);
     let got = rpc(&r.api, &deck, "predictions.close", json!({})).await;
     assert_eq!(got["result"]["prediction"]["state"], "closed", "{got}");
     let got = rpc(&r.api, &deck, "predictions.cancel", json!({})).await;

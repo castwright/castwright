@@ -637,7 +637,7 @@ function predictionWhy(e: unknown): string {
 
 /** Shared by the prediction keys: the prediction comes in `hello` and then the `prediction`
  * event. When `hello` doesn't carry it (an older engine, or a token without `events:read`), the
- * keys ask `predictions.get`, which says why. Running one needs `predictions:write` (or the API
+ * keys ask `predictions.get`, which says why. Running one needs `predictions:run` (or the API
  * token). */
 abstract class PredictionKey<T extends JsonObject, V extends { error?: string }> extends EngineAction<T> {
   protected view = new Map<string, V>();

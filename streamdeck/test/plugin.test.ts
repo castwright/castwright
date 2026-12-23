@@ -441,12 +441,12 @@ describe.skipIf(!existsSync(bundle))("plugin action keys with an actions:invoke 
 }, 60000);
 
 // ---------------------------------------------------------------------------------------------
-// "Will it live?" keys (#686), on a deck whose token holds `predictions:write` + `events:read`.
+// "Will it live?" keys (#686), on a deck whose token holds `predictions:run` + `events:read`.
 
 const PREDICT = "deck-predictions-token";
 const READ_ONLY = "deck-events-read-token";
 
-describe.skipIf(!existsSync(bundle))("prediction keys with a predictions:write token", () => {
+describe.skipIf(!existsSync(bundle))("prediction keys with a predictions:run token", () => {
   let fake: FakeEngine;
   let deck: Awaited<ReturnType<typeof startDeck>>;
   const keys = {
@@ -474,7 +474,7 @@ describe.skipIf(!existsSync(bundle))("prediction keys with a predictions:write t
     fake = await startFakeEngine({
       token: TOKEN,
       statusEveryMs: 200,
-      tokens: { [PREDICT]: ["predictions:write", "events:read"], [READ_ONLY]: ["events:read"] },
+      tokens: { [PREDICT]: ["predictions:run", "events:read"], [READ_ONLY]: ["events:read"] },
     });
     deck = await startDeck({ host: "127.0.0.1", port: fake.port, token: PREDICT });
     for (const k of Object.keys(keys) as (keyof typeof keys)[]) key("willAppear", k);
@@ -552,7 +552,7 @@ describe.skipIf(!existsSync(bundle))("prediction keys with a predictions:write t
     expect(deck.face("no")).toBe("NO WINS / NONE");
   });
 
-  it("a token without predictions:write reads it and says why a press fails", async () => {
+  it("a token without predictions:run reads it and says why a press fails", async () => {
     const ro = await startDeck({ host: "127.0.0.1", port: fake.port, token: READ_ONLY });
     try {
       ro.keyEvent("willAppear", "pred", {}, {}, "prediction");

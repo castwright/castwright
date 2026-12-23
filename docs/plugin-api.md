@@ -228,7 +228,7 @@ PR.
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
 | `record:control` | Starting and stopping recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
-| `predictions:write` | Opening, locking, resolving and cancelling the bench's "Will it live?" prediction, and nothing else: the deck's prediction keys. Resolving pays out viewer points. |
+| `predictions:run` | Opening, locking, resolving and cancelling the bench's "Will it live?" prediction, and nothing else: the deck's prediction keys. Resolving pays out viewer points. |
 | `stream-info:write` | Setting the title, category and tags. |
 | `audio:write` | Volume, mute, sync offset, bus sends, ducking settings, mic filters, and Program's master gain, loudness and limiter. |
 | `audio:duck` | Turning a strip's ducking on and off, and nothing else: a deck key. |
@@ -260,7 +260,7 @@ read them. They stay in the keyring.
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
 | `markers:write` | `markers.add` |
-| `predictions:write` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
+| `predictions:run` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
 | `stream-info:write` | `stream-info.set` |
 | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
 | `audio:duck` | `audio.duck` |
@@ -292,7 +292,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
 | `record:control` | `POST /record` |
 | `markers:write` | `POST /markers` |
-| `predictions:write` | `POST /predictions`, `POST /predictions/close`, `POST /predictions/resolve`, `POST /predictions/cancel` |
+| `predictions:run` | `POST /predictions`, `POST /predictions/close`, `POST /predictions/resolve`, `POST /predictions/cancel` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}`, `POST /program/audio`, `POST /guest` |
 | `audio:duck` | `POST /audio/{source}/ducking` |

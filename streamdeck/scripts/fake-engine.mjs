@@ -27,10 +27,10 @@ const METHOD_SCOPES = {
   "plugins.actions": "actions:invoke",
   "markers.add": "markers:write",
   "predictions.get": "events:read",
-  "predictions.open": "predictions:write",
-  "predictions.close": "predictions:write",
-  "predictions.resolve": "predictions:write",
-  "predictions.cancel": "predictions:write",
+  "predictions.open": "predictions:run",
+  "predictions.close": "predictions:run",
+  "predictions.resolve": "predictions:run",
+  "predictions.cancel": "predictions:run",
 };
 const STATE_EVENTS = new Set(["status", "program.scene", "live", "record", "audio.strip", "preflight", "marker"]);
 const EVENTS_READ = new Set(["prediction"]);
