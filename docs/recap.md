@@ -52,7 +52,7 @@ engine restart, so viewers keep earning without having to chat again.
 
 The Twitch draft names the top three ("most chatty"); the Discord draft lists them all with
 their counts. Streams from before this have no counts and no top chatters. Needs engine
-CHATVER or later.
+0.1.120 or later.
 
 **`top_chatters = 0` hides the list, not the counting.** The counts are still written, because
 points use them too, and nothing deletes them. They name your viewers, so if you'd rather not

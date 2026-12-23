@@ -46,7 +46,7 @@ nothing rather than a guess.
   engine was down eats into it, and the first minute after a restart pays a minute after the
   engine is back: downtime never earns. The counts are saved every 15 seconds, so a crash
   can forget the last few seconds of who chatted. Needs stream events on (they are by
-  default) and engine CHATVER; before that, people need to chat again after a restart.
+  default) and engine 0.1.120; before that, people need to chat again after a restart.
 - **Bonuses** come from the stream events the engine already records. A redelivered event
   (EventSub resending, a YouTube reconnect) pays once, across restarts too. Test events,
   refunds, anonymous gifts and the people who *received* a gifted sub earn nothing; the
