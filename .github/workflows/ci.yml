@@ -122,6 +122,16 @@ jobs:
           CW_CONF: scripts/bench/obs-ab/tests/fixtures/bench.toml
         run: HOURS=2 FAULTS=1 scripts/bench/obs-ab/obs-ab.sh --dry-run
 
+  gpu-watch:
+    name: GPU watchdog script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends shellcheck
+      - run: shellcheck -S warning scripts/bench/engine/gpu-watch.sh scripts/bench/engine/tests/test-gpu-watch.sh
+      - name: Restart, give up and stop against a stand-in engine
+        run: bash scripts/bench/engine/tests/test-gpu-watch.sh
+
   streamdeck:
     name: Stream Deck plugin
     runs-on: ubuntu-latest
