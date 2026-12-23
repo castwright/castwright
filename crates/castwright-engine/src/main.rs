@@ -3581,10 +3581,8 @@ struct Recording {
     since: std::time::SystemTime,
     /// Started by going live, so going off air stops it too.
     with_live: bool,
-    /// Since when it's been paused, if it is.
-    paused_since: Option<Instant>,
-    /// How long earlier pauses lasted, in all.
-    paused_before: Duration,
+    /// How long it's been paused in all, a pause still running included.
+    paused: castwright_api::PauseClock,
 }
 
 #[cfg(media)]
@@ -4417,8 +4415,7 @@ impl LiveControl {
             started,
             since: std::time::SystemTime::now(),
             with_live,
-            paused_since: None,
-            paused_before: Duration::ZERO,
+            paused: castwright_api::PauseClock::default(),
         });
         Ok(())
     }
@@ -4548,16 +4545,14 @@ impl castwright_api::Live for LiveControl {
 
     fn recording_paused(&self) -> bool {
         let run = self.running.lock().unwrap();
-        run.record
-            .as_ref()
-            .is_some_and(|r| r.paused_since.is_some())
+        run.record.as_ref().is_some_and(|r| r.paused.paused())
     }
 
     fn recording_paused_for(&self) -> Duration {
         let run = self.running.lock().unwrap();
-        run.record.as_ref().map_or(Duration::ZERO, |r| {
-            r.paused_before + r.paused_since.map_or(Duration::ZERO, |t| t.elapsed())
-        })
+        run.record
+            .as_ref()
+            .map_or(Duration::ZERO, |r| r.paused.total(Instant::now()))
     }
 
     fn pause_recording(&self, paused: bool) -> Result<bool, String> {
@@ -4565,7 +4560,7 @@ impl castwright_api::Live for LiveControl {
         let Some(rec) = run.record.as_mut() else {
             return Err("not recording".into());
         };
-        if rec.paused_since.is_some() == paused {
+        if rec.paused.paused() == paused {
             return Ok(false);
         }
         for p in &rec.started.pauses {
@@ -4576,9 +4571,9 @@ impl castwright_api::Live for LiveControl {
             }
         }
         if paused {
-            rec.paused_since = Some(Instant::now());
-        } else if let Some(t) = rec.paused_since.take() {
-            rec.paused_before += t.elapsed();
+            rec.paused.pause(Instant::now());
+        } else {
+            rec.paused.resume(Instant::now());
         }
         info!(paused, "recording");
         Ok(true)

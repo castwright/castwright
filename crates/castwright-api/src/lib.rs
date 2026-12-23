@@ -116,8 +116,14 @@ pub trait Live: Send + Sync {
         false
     }
     /// How long the running recording has been paused in all, a pause still running included.
+    /// [`PauseClock`] keeps this count.
     fn recording_paused_for(&self) -> std::time::Duration {
         std::time::Duration::ZERO
+    }
+    /// The wall clock the recording's time is read against ([`recording_time`]). The engine
+    /// keeps the default; tests freeze it.
+    fn now(&self) -> std::time::SystemTime {
+        std::time::SystemTime::now()
     }
     /// Pause or resume the running recording: the paused stretch is left out of its files.
     /// `Ok(false)` when it was that way already; an error when nothing is recording.
@@ -139,6 +145,70 @@ pub trait Live: Send + Sync {
     fn retry_youtube(&self) -> Result<serde_json::Value, String> {
         Err("there's no YouTube broadcast to retry".into())
     }
+}
+
+/// How long a recording has been paused in all (#71): earlier pauses, plus the one running
+/// now. Time is passed in, so it's tested without sleeps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PauseClock {
+    /// Since when it's been paused, if it is.
+    since: Option<std::time::Instant>,
+    /// How long earlier pauses lasted, in all.
+    before: std::time::Duration,
+}
+
+impl PauseClock {
+    pub fn paused(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Pause at `now`. `false` when it was paused already.
+    pub fn pause(&mut self, now: std::time::Instant) -> bool {
+        if self.since.is_some() {
+            return false;
+        }
+        self.since = Some(now);
+        true
+    }
+
+    /// Resume at `now`. `false` when it wasn't paused.
+    pub fn resume(&mut self, now: std::time::Instant) -> bool {
+        let Some(t) = self.since.take() else {
+            return false;
+        };
+        self.before += now.saturating_duration_since(t);
+        true
+    }
+
+    /// The time paused in all at `now`, the pause still running included.
+    pub fn total(&self, now: std::time::Instant) -> std::time::Duration {
+        self.before
+            + self
+                .since
+                .map_or_else(Default::default, |t| now.saturating_duration_since(t))
+    }
+}
+
+/// The running recording's time: what's in the file and what was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingTime {
+    /// Time recorded, pauses left out. obs-websocket's `GetRecordStatus` reports this too.
+    pub recorded: std::time::Duration,
+    /// Time paused in all, a pause still running included.
+    pub paused: std::time::Duration,
+}
+
+/// The running recording's time at [`Live::now`], or `None` when nothing is recording. The one
+/// place it's worked out: `/live`, the `record` event and `GetRecordStatus` all read it, so they
+/// can't disagree.
+pub fn recording_time(l: &dyn Live) -> Option<RecordingTime> {
+    let since = l.recording_since()?;
+    let elapsed = l.now().duration_since(since).unwrap_or_default();
+    let paused = l.recording_paused_for();
+    Some(RecordingTime {
+        recorded: elapsed.saturating_sub(paused),
+        paused,
+    })
 }
 
 /// The stream's title, category and tags on each platform (§2.21). The engine implements it
@@ -2777,6 +2847,17 @@ fn live_json(l: &dyn Live) -> serde_json::Value {
         "recording_since_unix": recording,
         "recording_paused": recording.is_some() && l.recording_paused(),
     });
+    // Left out when nothing is recording.
+    if let (Some(t), Some(v)) = (recording_time(l), v.as_object_mut()) {
+        v.insert(
+            "recording_ms".into(),
+            (t.recorded.as_millis() as u64).into(),
+        );
+        v.insert(
+            "recording_paused_ms".into(),
+            (t.paused.as_millis() as u64).into(),
+        );
+    }
     if let (Some(v), serde_json::Value::Object(more)) = (v.as_object_mut(), l.details()) {
         v.extend(more);
     }
@@ -3616,6 +3697,30 @@ name = "Overhead"
             (code, json["error"].clone()),
             (StatusCode::NOT_FOUND, "no audio strip `ghost`".into())
         );
+    }
+
+    #[test]
+    fn the_pause_clock_counts_paused_time_a_running_pause_included() {
+        let t0 = std::time::Instant::now();
+        let at = |s: f64| t0 + std::time::Duration::from_secs_f64(s);
+        let ms = |c: &PauseClock, s: f64| c.total(at(s)).as_millis();
+        let mut c = PauseClock::default();
+        assert_eq!((c.paused(), ms(&c, 3.0)), (false, 0));
+        // After the pause: nothing yet.
+        assert!(c.pause(at(10.0)));
+        assert_eq!((c.paused(), ms(&c, 10.0)), (true, 0));
+        assert!(!c.pause(at(11.0)), "pausing twice changes nothing");
+        // During it: it grows.
+        assert_eq!(ms(&c, 14.5), 4_500);
+        // After the resume: it holds.
+        assert!(c.resume(at(16.0)));
+        assert!(!c.resume(at(17.0)), "resuming twice changes nothing");
+        assert_eq!((c.paused(), ms(&c, 30.0)), (false, 6_000));
+        // A second pause adds to the first.
+        c.pause(at(40.0));
+        assert_eq!(ms(&c, 41.0), 7_000);
+        c.resume(at(42.0));
+        assert_eq!(ms(&c, 99.0), 8_000);
     }
 
     struct FakeLive(Mutex<Option<std::time::SystemTime>>, bool);

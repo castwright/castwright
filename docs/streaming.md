@@ -124,8 +124,17 @@ doesn't notice: only the recording pauses.
 - **API:** `POST /record/pause` and `POST /record/resume`, or `record.pause` and
   `record.resume` over the WebSocket. Both need `record:control`. Pausing a paused recording
   is fine and changes nothing (`"changed": false`); with nothing recording it's a 409.
-  `GET /live` says `recording_paused`, and each change is a `record` event with `state`
-  set to `paused` or `resumed`.
+  Each change is a `record` event with `state` set to `paused` or `resumed`.
+- **Recording time:** `GET /live` and every `record` event carry three fields while a
+  recording runs:
+  - `recording_paused`: whether it's paused right now.
+  - `recording_ms`: the time recorded, pauses left out. It's the same number
+    `GetRecordStatus` reports as `outputDuration`, worked out in one place.
+  - `recording_paused_ms`: the time paused in all, the pause running now included.
+
+  `recording_ms` and `recording_paused_ms` are left out when nothing is recording. A client
+  that connects mid-pause can show the right recording time without having watched the pause
+  start.
 - **obs-websocket:** `PauseRecord`, `ResumeRecord` and `ToggleRecordPause`, with
   `RecordStateChanged` sending `OBS_WEBSOCKET_OUTPUT_PAUSED` and `…_RESUMED` the way OBS
   does. Nothing recording is 501; pausing twice is 502, resuming when not paused is 503.
