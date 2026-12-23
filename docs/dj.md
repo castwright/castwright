@@ -5,7 +5,7 @@ the answer straight off the Pioneer CDJs over Pro DJ Link — the deck that's on
 artist and BPM — puts it on the data channel for an overlay, answers `!id` in chat, and keeps
 the set's tracklist so the [recap](recap.md) can turn it into YouTube chapters.
 
-Needs an engine newer than 0.1.120. **It hasn't been tried against real CDJs.** The packet
+Needs engine 0.1.121 or later. **It hasn't been tried against real CDJs.** The packet
 handling is tested in CI against fixtures written from the published protocol analysis, not
 captures off real players. See [Testing with the CDJs](#testing-with-the-cdjs).
 

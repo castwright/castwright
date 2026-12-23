@@ -8,7 +8,7 @@ streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
-the points overlay need 0.1.106 or later; plugin awards need an engine newer than 0.1.120. Linking's been tested in CI, not yet in
+the points overlay need 0.1.106 or later; plugin awards need 0.1.121 or later. Linking's been tested in CI, not yet in
 real chat.
 
 ## Config
@@ -126,7 +126,7 @@ with `reason: "award"`, `by: "plugin:<id>"` and the plugin's reason in `note`, s
 see who paid what and why, and roll back any of them like everything else.
 
 You grant it in the booth when you enable the plugin: **Give viewers points, up to a cap per
-award and per hour**. Needs booth 0.1.19 or later.
+award and per hour**. Needs booth 0.1.19 and engine 0.1.121 or later.
 
 ## The ledger
 
