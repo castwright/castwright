@@ -59,8 +59,9 @@ Data keys, written by `dj`, on air by default (`dj.*` is on the default whitelis
 | `dj.bpm` | `130.0` | With the pitch on it, to a tenth |
 | `dj.deck` | `2` | The player number |
 
-Put them in a text source with `{{key}}` placeholders (`Now playing: {{dj.line}}`), the same way as `nowplaying.*`. They
-change when the deck or track does; the BPM follows the pitch fader.
+Put them in a text source with `{{key}}` placeholders (`Now playing: {{dj.line}}`), the same
+way as `nowplaying.*`. They change when the deck or track does; the BPM follows the pitch
+fader.
 
 ## `!id`
 
