@@ -19,7 +19,8 @@ const OVERLAY: &str = "overlay-t0k";
 const VIDEO: &str = "vid1";
 const CHAPTERS: &str = "0:00 Bench\n5:00 Scope\n10:00 Outro";
 
-struct FakeLive(Mutex<Option<std::time::SystemTime>>);
+/// On air or not, and the YouTube broadcast a go-live goes to (a test may change it).
+struct FakeLive(Mutex<Option<std::time::SystemTime>>, Mutex<String>);
 impl Live for FakeLive {
     fn live_since(&self) -> Option<std::time::SystemTime> {
         *self.0.lock().unwrap()
@@ -29,7 +30,8 @@ impl Live for FakeLive {
         Ok(())
     }
     fn details(&self) -> Value {
-        json!({ "youtube": [{ "output": "yt", "state": "live", "broadcast": { "id": VIDEO } }] })
+        let id = self.1.lock().unwrap().clone();
+        json!({ "youtube": [{ "output": "yt", "state": "live", "broadcast": { "id": id } }] })
     }
 }
 
@@ -87,15 +89,17 @@ struct Server {
     addr: std::net::SocketAddr,
     api: castwright_api::Api,
     youtube: Arc<FakeYouTube>,
+    live: Arc<FakeLive>,
 }
 
 async fn serve(dir: &TempDir) -> Server {
     let store = Store::open(dir.0.join("events")).unwrap();
     let youtube = Arc::new(FakeYouTube::default());
+    let live = Arc::new(FakeLive(Mutex::new(None), Mutex::new(VIDEO.into())));
     let api = castwright_api::Api::new(
         Arc::new(|| json!({"units": {}})),
         Controls {
-            live: Some(Arc::new(FakeLive(Mutex::new(None)))),
+            live: Some(live.clone()),
             program: Some(Arc::new(FakeProgram(Mutex::new("bench".into())))),
             stream_info: Some(youtube.clone()),
             token: Some(TOKEN.into()),
@@ -111,7 +115,12 @@ async fn serve(dir: &TempDir) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Server { addr, api, youtube }
+    Server {
+        addr,
+        api,
+        youtube,
+        live,
+    }
 }
 
 async fn http(
@@ -455,4 +464,70 @@ async fn a_stop_that_keeps_the_broadcast_keeps_the_recap_going() {
     );
     assert!(kinds.contains(&"off".to_string()));
     assert!(!kinds.contains(&"end".to_string()));
+}
+
+#[tokio::test]
+async fn a_new_broadcast_after_a_kept_stop_gets_its_own_chapters_when_posted() {
+    let dir = TempDir::new("vods");
+    let s = serve(&dir).await;
+
+    // On air, a QA stop that keeps the broadcast, back on the same broadcast, another stop,
+    // then on air again on a new one (the old one was ended in Studio).
+    live(&s, true, true).await;
+    live(&s, false, false).await;
+    live(&s, true, true).await;
+    live(&s, false, false).await;
+    *s.live.1.lock().unwrap() = "vid2".into();
+    live(&s, true, true).await;
+    let session = ok(&s, "GET", "/recaps", None).await["recaps"][0]["session"]
+        .as_u64()
+        .unwrap();
+    live(&s, false, true).await;
+
+    // Each go-live records its videos, a reused one too, so the recap can tell them apart.
+    let t = timeline(&dir, session);
+    let ids: Vec<&str> = t
+        .iter()
+        .filter(|m| m["t"] == "video")
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, [VIDEO, VIDEO, "vid2"], "{t:?}");
+
+    let r = ok(&s, "GET", &format!("/recaps/{session}"), None).await;
+    assert_eq!(r["recap"]["youtube_videos"], json!([VIDEO, "vid2"]));
+    let yt: Vec<&Value> = r["recap"]["vods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["platform"] == "youtube")
+        .collect();
+    assert_eq!(yt.len(), 2, "{r}");
+    assert_eq!(yt[0]["video_ids"], json!([VIDEO]));
+    assert_eq!(yt[0]["gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(yt[1]["video_ids"], json!(["vid2"]));
+
+    // The edited draft goes to the first broadcast; the second gets its own generated
+    // chapters, which a few seconds of stream can't make YouTube-ready, so it's refused alone.
+    ok(
+        &s,
+        "POST",
+        &format!("/recaps/{session}"),
+        Some(json!({"youtube": CHAPTERS})),
+    )
+    .await;
+    let v = ok(&s, "POST", &format!("/recaps/{session}/post"), None).await;
+    assert_eq!(v["posted"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["posted"][0]["video_id"], VIDEO);
+    assert_eq!(v["errors"][0]["video_id"], "vid2");
+    assert!(
+        v["errors"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("this VOD's chapters"),
+        "{v}"
+    );
+    assert_eq!(
+        *s.youtube.0.lock().unwrap(),
+        [(VIDEO.to_string(), CHAPTERS.to_string())]
+    );
 }

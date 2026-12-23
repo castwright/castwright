@@ -46,8 +46,35 @@ min_chapter_secs = 60          # 10 or more
 auto_switch_chapters = false   # true makes the auto switcher's flips chapters too
 ```
 
-Chapter times count from the first go-live. If you stopped mid-stream and the YouTube broadcast
-carried on, the chapters after the gap can sit a little off the VOD.
+### A stop that keeps the broadcast
+
+Stop mid-stream without ending the broadcast (a QA stop) and the encoder's output has a gap.
+Each platform's VOD treats that gap its own way, so the recap keeps a chapter list per VOD
+under `vods`, each starting at `0:00` and each held to YouTube's rules on its own.
+
+- **YouTube** — the next go-live goes back to the broadcast that's still on air, so it's one
+  video. The VOD is taken to keep the gap in its clock: chapters after the restart sit at wall
+  time from the first go-live. If the go-live lands on a **new** broadcast (the old one was
+  ended in Studio), that video gets its own list from `0:00`, and posting writes each video
+  its own chapters.
+- **Twitch** — if you dropped a [marker](markers.md) after the restart, Twitch's answer says
+  where its VOD is, and that wins: a new VOD, or the same one with the gap in or out. With no
+  marker, a gap over `twitch_new_vod_secs` is taken as a new VOD, and a shorter one as the same
+  VOD with the gap cut out. Twitch has no description chapters — the list is there to read
+  or paste.
+
+```toml
+[recap]
+youtube_gaps = "kept"          # "cut" if your YouTube VODs skip the gap
+twitch_gaps = "cut"            # "kept" if your Twitch VODs hold the gap
+twitch_new_vod_secs = 30       # a longer gap with no marker to go by is a new Twitch VOD
+```
+
+Those three are best guesses, not platform guarantees — neither platform documents what a
+VOD does with a reconnect, and Twitch's behaviour shifts with how long the gap was. Each gap
+is named in the VOD's `chapter_notes` with how it was counted and whether that was measured or
+assumed. If a VOD disagrees, flip the setting and the recap follows. The recap's own
+`chapters` and the YouTube draft are the first YouTube VOD's.
 
 ## Drafts
 
@@ -103,8 +130,9 @@ event recap                                                     events:read
 `recaps.list` is newest first, with the live stream on top. While live, `recaps.get` works the
 recap out fresh each time. `recaps.get` also says why YouTube wouldn't take the draft as
 chapters, if it wouldn't (`youtube_check`). `recaps.post` writes to each of the stream's
-YouTube videos, or just `video_id`. The `recap` event goes out when a recap is saved, edited
-or posted.
+YouTube videos, or just `video_id`: the draft to the first VOD's videos (and any video the
+recap doesn't know), a later VOD's own chapters to its videos. The `recap` event goes out when
+a recap is saved, edited or posted.
 
 Each stream's timeline is in `<stream events>/recaps/<session>.timeline.jsonl`, and its recap
 in `<session>.json` beside it, saved when the stream ends and before goals start over.

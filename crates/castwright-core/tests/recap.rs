@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use castwright_core::recap::{
     BLOCK_END, BLOCK_START, Edits, Inputs, Mark, Point, Recap, Recaps, Rules, Source, Summary,
-    parse_chapters, set_block,
+    VodRules, parse_chapters, set_block,
 };
 use castwright_core::stream_events::{Platform, Store};
 
@@ -134,6 +134,8 @@ fn a_recap_from_the_fixtures_has_youtube_ready_chapters_and_drafts() {
             scene_names: &names,
             rules: &rules,
             now_ms: 0,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         None,
     );
@@ -184,6 +186,8 @@ fn a_recap_from_the_fixtures_has_youtube_ready_chapters_and_drafts() {
             scene_names: &names,
             rules: &rules,
             now_ms: 0,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         Some(&saved),
     );
@@ -209,6 +213,8 @@ fn the_youtube_draft_round_trips_through_a_description() {
             scene_names: &names,
             rules: &Rules::default(),
             now_ms: 0,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         None,
     );
@@ -251,6 +257,8 @@ fn a_live_recap_runs_to_now_and_a_go_live_after_a_stop_continues() {
             scene_names: &scene_names(),
             rules: &Rules::default(),
             now_ms: SESSION + 600_000,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         None,
     );

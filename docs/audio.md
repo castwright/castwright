@@ -85,7 +85,8 @@ A bus's master level and mute: `audio.bus.set` / `POST /buses/{bus}` `{volume?, 
 "volume": 0.5}`. It answers with the bus as `audio.get` lists it, and every client hears it
 as `audio.bus`. A field it doesn't know is a 400, a bus it doesn't have a 404. The monitor and
 the guest send aren't `[[bus]]`es — they keep their own calls, `audio.monitor.set` and
-`audio.guest.set`. Level and mute are saved to the `[[bus]]` like the faders.
+`audio.guest.set`. Level and mute are saved to the `[[bus]]` like the faders. Needs engine
+0.1.116 or later.
 
 ## Headphones (the monitor)
 
@@ -320,7 +321,7 @@ integrated loudness and true peak at the end.
 
 Every WebSocket client with `state:read` gets `audio.meters` ten times a second. Each strip's
 peak sits under its source id, as it always has. The rest of the mix — enough to draw a whole
-mixer without polling `audio.get` — sits beside them under `@mix`:
+mixer without polling `audio.get` — sits beside them under `@mix`, from engine 0.1.116:
 
 ```json
 {
