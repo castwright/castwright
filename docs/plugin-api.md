@@ -229,7 +229,7 @@ PR.
 | `record:control` | Starting and stopping recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
 | `stream-info:write` | Setting the title, category and tags. |
-| `audio:write` | Volume, mute, sync offset, bus sends, ducking settings, mic filters, and Program's master gain, loudness and limiter. |
+| `audio:write` | Volume, mute, sync offset, bus sends, ducking settings, mic filters, a bus's or the guest send's level and mute, and Program's master gain, loudness and limiter. |
 | `audio:duck` | Turning a strip's ducking on and off, and nothing else: a deck key. |
 | `audio:monitor` | The headphones: their device, level and mute, and which strips are in them. |
 | `themes:write` | Checking, installing and switching themes. |
@@ -260,7 +260,7 @@ read them. They stay in the keyring.
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
 | `markers:write` | `markers.add` |
 | `stream-info:write` | `stream-info.set` |
-| `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
+| `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set`, `audio.bus.set` |
 | `audio:duck` | `audio.duck` |
 | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
@@ -291,7 +291,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `record:control` | `POST /record` |
 | `markers:write` | `POST /markers` |
 | `stream-info:write` | `POST /stream-info` |
-| `audio:write` | `POST /audio/{source}`, `POST /program/audio`, `POST /guest` |
+| `audio:write` | `POST /audio/{source}`, `POST /program/audio`, `POST /guest`, `POST /buses/{bus}` |
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `audio:monitor` | `POST /monitor`, `POST /audio/{source}/monitor` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
@@ -305,7 +305,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.program`, `audio.meters`, `source.controls`, `marker` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read), `bench.job` |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
