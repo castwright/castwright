@@ -8,6 +8,7 @@ pub mod auto_switch;
 pub mod battery_dbus;
 pub mod camera_controls;
 pub mod data_feed;
+pub mod dj;
 pub mod dropouts;
 pub mod eventsub;
 pub mod malloc;

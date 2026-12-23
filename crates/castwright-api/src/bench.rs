@@ -137,7 +137,7 @@ impl AppState {
     }
 
     /// The stream's title on `platform`: the last one read if it's fresh, else asked again.
-    async fn bench_title(&self, platform: Platform) -> Option<String> {
+    pub(crate) async fn bench_title(&self, platform: Platform) -> Option<String> {
         {
             let t = self.bench.titles.lock().unwrap();
             if t.fresh() {

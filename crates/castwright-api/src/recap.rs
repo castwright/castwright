@@ -40,8 +40,9 @@
 //! lately from them ([`castwright_core::points::Points::restore_chatters`], #684).
 //!
 //! Chapters come from the timeline's scene changes and the stream's markers ([`crate::markers`],
-//! #687): each marker at the time it was dropped, titled with its note. The DJ tracklist
-//! (#685) has a slot (`recap_tracks`) that's empty until there's a tracklist to read.
+//! #687): each marker at the time it was dropped, titled with its note; and on a DJ stream
+//! from its tracklist ([`crate::dj`], #685): each track at the time it became now playing,
+//! titled `Artist – Title`.
 //!
 //! When things happen:
 //! - **Go-live** starts the stream's timeline with the scene on program; every program switch
@@ -229,11 +230,19 @@ impl AppState {
             .collect()
     }
 
-    /// A DJ set's tracklist (#685) as chapter points (`Source::Track`): the slot for it, empty
-    /// until there's a tracklist to read.
+    /// A DJ set's tracklist (#685) as chapter points (`Source::Track`): each track at the time
+    /// it became now playing, titled `Artist – Title`. No tracklist (not a DJ stream, or DJ
+    /// streams off): none.
     fn recap_tracks(&self, session: u64, from_ms: u64, to_ms: u64) -> Vec<Point> {
-        let _ = (session, from_ms, to_ms);
-        Vec::new()
+        self.dj_tracklist(session)
+            .into_iter()
+            .filter(|p| (from_ms..=to_ms).contains(&p.at_ms))
+            .map(|p| Point {
+                at_ms: p.at_ms,
+                title: p.line(),
+                source: Source::Track,
+            })
+            .collect()
     }
 
     /// Adds `mark` to the stream's timeline. A failure costs the chapters, not the stream.
@@ -248,7 +257,7 @@ impl AppState {
     }
 
     /// The open stream's id, if one is open.
-    fn open_session_id(&self) -> Option<u64> {
+    pub(crate) fn open_session_id(&self) -> Option<u64> {
         self.stream_events
             .as_ref()
             .and_then(|s| s.lock().unwrap().session().map(|s| s.id))
