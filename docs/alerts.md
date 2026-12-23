@@ -82,6 +82,8 @@ action = "preset"
 params = { name = "confetti", label = "{user} redeemed {reward}" }
 ```
 
+The action names are examples. Spritewright doesn't offer actions yet: its avatars react to events on their own, and emote effects like these are planned in [castwright/spritewright#13](https://github.com/castwright/spritewright/issues/13). Check a plugin's `[[actions]]` in its manifest, or `plugins.list`, for what it really offers.
+
 A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it. Needs engine 0.1.99 or later.
 
 - **Filters.** `kind` is required. `platform`, `min` (the kind's own unit, as above), `tier` (`"Tier 3"`, `"3"` and `"3000"` are the same), `gifted` and `reward` narrow it. Every filter given has to hold.
