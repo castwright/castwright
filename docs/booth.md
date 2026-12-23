@@ -157,7 +157,7 @@ The line under the bar says where it landed and whether Twitch made one as well:
 0:42:10: the cap blew. Twitch marked it too.* If Twitch didn't, it says why, and Castwright's
 own marker is saved either way. Off air the button is greyed out — there's no stream to mark.
 
-Needs a booth newer than 0.1.13 and engine 0.1.101 or later. For what happens to markers after
+Needs booth 0.1.14 or later and engine 0.1.101 or later. For what happens to markers after
 the stream, see [Stream markers](markers.md).
 
 ### When YouTube is stuck on its waiting screen
@@ -171,7 +171,7 @@ It often clears by itself — the engine keeps trying, and the booth checks ever
 live on YouTube** asks YouTube again right now and says what came of it. The line goes away once
 every YouTube destination is live.
 
-Needs a booth newer than 0.1.13 and engine 0.1.60 or later.
+Needs booth 0.1.14 or later and engine 0.1.60 or later.
 
 ### Program
 
@@ -483,7 +483,7 @@ YouTube at once.
 If there was a job on the bench when you opened it, marking that job fixed or dead settles the
 prediction by itself, unless `auto_resolve` is off. The last few results stay under the form.
 
-Needs a booth newer than 0.1.13, engine 0.1.107 or later, and viewer points on. With points off,
+Needs booth 0.1.14 or later, engine 0.1.107 or later, and viewer points on. With points off,
 the panel says so. The rules and config are on [Bench streams](bench.md).
 
 ### Treats
@@ -514,6 +514,9 @@ confirms a change. Closing the booth or restarting the engine loses nothing.
 
 Needs booth 0.1.13 or later and engine 0.1.114 or later. An older engine turns this tab off and
 says so.
+
+If **Add treat** or **Swap…** opens a form too squashed to use, make the panel taller. It happens at
+the panel's default size on booth 0.1.13 and 0.1.14.
 
 #### Menu
 

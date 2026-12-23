@@ -12,7 +12,7 @@ or later.
 ## Dropping one
 
 - **The booth.** **Marker** in the top bar, or ++ctrl+shift+m++, with a note if you want one
-  ([Marking a moment](booth.md#marking-a-moment)). Needs a booth newer than 0.1.13.
+  ([Marking a moment](booth.md#marking-a-moment)). Needs booth 0.1.14 or later.
 - **A Stream Deck key.** The **Marker** key drops one with the note set on the key, if any.
 - **Anything with a token**, over the API (below) — a script, a plugin.
 - **`!clip` in chat**, from the broadcaster, a moderator or a VIP, on Twitch or YouTube:
