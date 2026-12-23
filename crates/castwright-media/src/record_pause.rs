@@ -10,7 +10,9 @@
 //! - **Its own encode: cut the raw program, before the encoders.** The cut runs from the
 //!   pipeline's running time at the pause to its running time at the resume. The encoders
 //!   never see the stretch at all, so the encoded stream needs no new keyframe and stays
-//!   continuous.
+//!   continuous. Frames can be stamped a little ahead of the running time, so what already
+//!   went by a gate when a press comes stays on the side it went: the cut starts after what
+//!   went in, and ends after what was cut.
 //! - **A recording of the stream: cut the encoded stream, by its timestamps.** The stream
 //!   encoder isn't touched (forcing a keyframe there would cost the stream). A press is read
 //!   off the stream encoder's running time, the base its buffers are stamped in, so a frame's
@@ -84,7 +86,7 @@ pub(crate) type RunningTime = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 /// How a recording reads the time of a press.
 pub(crate) enum Cutter {
     /// Its own encode: its pipeline's running time, and a cut ends right at the resume.
-    Own(gst::Pipeline),
+    Own(RunningTime),
     /// A recording of the stream: the stream encoder's running time, and a cut ends at the
     /// first keyframe stamped at or after the resume.
     Stream(RunningTime),
@@ -108,6 +110,11 @@ struct State {
     /// A recording of the stream: its start press, in the stream's running time and in wall
     /// time, so the sidecar can say when its first keyframe was.
     begun: Option<(u64, u64)>,
+    /// Its own encode: the newest timestamp its gates let through, and the newest they cut.
+    /// Frames can be stamped a little ahead of the running time (a feeder that started late
+    /// keeps that lead), so one stamped after a press can pass its gate before the press.
+    passed: u64,
+    cut: u64,
 }
 
 impl State {
@@ -134,7 +141,7 @@ impl State {
     /// recording of the stream whose encoder isn't running reads the newest frame it saw.
     fn now(&self) -> Option<u64> {
         match self.cutter.as_ref()? {
-            Cutter::Own(p) => p.current_running_time().map(gst::ClockTime::nseconds),
+            Cutter::Own(clock) => clock(),
             Cutter::Stream(clock) => Some(clock().unwrap_or(self.horizon)),
         }
     }
@@ -172,7 +179,9 @@ impl RecordPause {
         s.paused = true;
         s.resume_at = None;
         if let Some(now) = s.now() {
-            s.open_at(now);
+            // What already went in stays in: the cut starts after it.
+            let at = if s.own() { now.max(s.passed + 1) } else { now };
+            s.open_at(at);
         }
         true
     }
@@ -185,7 +194,12 @@ impl RecordPause {
         }
         s.paused = false;
         match s.now() {
-            Some(now) if s.own() => s.close_at(now),
+            // What was already cut stays cut, audio and video alike: the cut ends after it, so
+            // the next frame lands right after the last one before the pause (#803).
+            Some(now) if s.own() => {
+                let at = now.max(s.cut + 1);
+                s.close_at(at);
+            }
             now => s.resume_at = now,
         }
         true
@@ -208,6 +222,7 @@ impl RecordPause {
         s.open_wall = None;
         s.horizon = 0;
         s.resume_at = None;
+        (s.passed, s.cut) = (0, 0);
         s.sidecar = Some(SidecarAt {
             path: sidecar,
             body,
@@ -251,9 +266,17 @@ impl RecordPause {
         write_sidecar(side);
     }
 
-    /// Where a buffer at running time `t` goes: moved back this much, or dropped.
-    fn shift(&self, t: u64) -> Option<u64> {
-        self.lock().cuts.shift(t)
+    /// Where a buffer of its own encode at running time `t` goes: moved back this much, or
+    /// dropped. Each is noted, for where a press's cut starts and ends.
+    fn gated(&self, t: u64) -> Option<u64> {
+        let mut s = self.lock();
+        let by = s.cuts.shift(t);
+        if by.is_some() {
+            s.passed = s.passed.max(t);
+        } else {
+            s.cut = s.cut.max(t);
+        }
+        by
     }
 
     /// A recording of the stream's video at `t` (`key`: a keyframe). The cut opened at the
@@ -351,7 +374,7 @@ pub(crate) fn gate(pad: &gst::Pad, pause: RecordPause, by_start: bool) {
                     .and_then(|s| s.to_running_time(pts))
             })
             .unwrap_or(pts);
-        let Some(by) = pause.shift(run.nseconds()) else {
+        let Some(by) = pause.gated(run.nseconds()) else {
             return gst::PadProbeReturn::Drop;
         };
         let out = run.nseconds().saturating_sub(by);
@@ -447,6 +470,11 @@ mod tests {
 
     /// A recording of the stream, its encoder's running time set by hand, and its sidecar.
     fn stream(name: &str) -> (RecordPause, Arc<AtomicU64>, PathBuf) {
+        recording(name, false)
+    }
+
+    /// A recording, of the stream or with its own encode, its running time set by hand.
+    fn recording(name: &str, own: bool) -> (RecordPause, Arc<AtomicU64>, PathBuf) {
         gst::init().unwrap();
         let clock = Arc::new(AtomicU64::new(0));
         let c = clock.clone();
@@ -455,12 +483,52 @@ mod tests {
             "cw-record-pause-{}-{name}.json",
             std::process::id()
         ));
+        let clock_: RunningTime = Arc::new(move || Some(c.load(Ordering::Relaxed)));
+        let cutter = if own {
+            Cutter::Own(clock_)
+        } else {
+            Cutter::Stream(clock_)
+        };
         p.begin(
-            Cutter::Stream(Arc::new(move || Some(c.load(Ordering::Relaxed)))),
+            cutter,
             path.clone(),
             castwright_core::clips::Sidecar::default(),
         );
         (p, clock, path)
+    }
+
+    /// Its own encode, frames stamped ahead of the running time: a feeder that started late
+    /// keeps that lead, and under load it varies. Here the frames come on time at the pause,
+    /// and 0.25 s ahead at the resume: the two after the resume press were cut before it. Cut
+    /// at the press, the splice lost them, a step of three frames (#803, on CI's macOS runner).
+    #[test]
+    fn its_own_encode_cuts_what_went_by_before_a_press_on_the_same_side() {
+        let (p, clock, path) = recording("own", true);
+        let at = |ms: u64| ms * MS;
+        clock.store(at(2400), Ordering::Relaxed);
+        assert_eq!(p.gated(at(2400)), Some(0));
+        clock.store(at(2450), Ordering::Relaxed);
+        assert!(p.pause());
+        for t in (2500..=4200).step_by(100) {
+            assert_eq!(p.gated(at(t)), None, "{t}");
+        }
+        clock.store(at(4050), Ordering::Relaxed);
+        assert!(p.resume());
+        // The next frame lands right after the last one before the pause.
+        let by = p.gated(at(4300)).unwrap();
+        let step = at(4300) - by - at(2400);
+        assert!(step < at(200), "a {} ms step at the splice", step / MS);
+        // Audio from what was cut is cut too, wherever it arrives.
+        assert_eq!(p.gated(at(4150)), None);
+        assert_eq!(sidecar(&path).pauses[0].for_ms, 4200 - 2450);
+
+        // And what went in ahead of a pause press stays in: the cut starts after it.
+        clock.store(at(5000), Ordering::Relaxed);
+        assert!(p.gated(at(5200)).is_some());
+        assert!(p.pause());
+        assert_eq!(p.gated(at(5100)), Some(by), "stamped before what went in");
+        assert_eq!(p.gated(at(5300)), None);
+        let _ = std::fs::remove_file(path);
     }
 
     fn sidecar(path: &std::path::Path) -> castwright_core::clips::Sidecar {

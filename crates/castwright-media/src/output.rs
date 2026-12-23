@@ -2277,7 +2277,12 @@ impl Unit for RecordingUnit {
             let Some(pipeline) = pipeline else {
                 return Err("recording: no pipeline to read a pause's time from".into());
             };
-            self.pause.begin(Cutter::Own(pipeline), sidecar, body);
+            let clock: RunningTime = Arc::new(move || {
+                pipeline
+                    .current_running_time()
+                    .map(gst::ClockTime::nseconds)
+            });
+            self.pause.begin(Cutter::Own(clock), sidecar, body);
         } else if let RecordFrom::Stream { video, .. } = &self.from {
             // A press is read off the stream encoder's running time, which its buffers carry.
             let video = video.clone();
