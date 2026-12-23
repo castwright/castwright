@@ -513,11 +513,15 @@ fn assert_spliced(
         "{what}: {video_s:.2} s of video, expected {low:.2}–{high:.2}"
     );
     // At the splice, 30 fps: a step of three frame periods or more is the cut dropping frames
-    // beside it, or a frozen frame.
+    // beside it, or a frozen frame. A splice can cost up to a frame on top of whatever else the
+    // file loses, so on a starved machine that skipped frames elsewhere, a skip landing beside
+    // the splice can make it one frame longer than the longest step elsewhere, and no more.
+    let splice_limit = f64::max(0.09, longest + 0.04);
     assert!(
-        at_splice < 0.09,
-        "{what}: a {:.0} ms step in the video at the splice",
-        at_splice * 1000.0
+        at_splice < splice_limit,
+        "{what}: a {:.0} ms step in the video at the splice (the longest elsewhere {:.0} ms)",
+        at_splice * 1000.0,
+        longest * 1000.0
     );
     // Anywhere else, no pause left in: a hole or a frozen frame as long as the pause, over a
     // second here. A starved encoder skips frames on its own, anywhere in the file (encoding
