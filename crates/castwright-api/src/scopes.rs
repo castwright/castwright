@@ -6,7 +6,7 @@
 //! | Scope | Allows |
 //! |---|---|
 //! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
-//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686) |
+//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686); what the CDJs play (#685) |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
@@ -144,6 +144,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/data", DATA_WRITE_OWN),
     ("GET", "/data/{key}", DATA_READ),
     ("GET", "/bench/job", DATA_READ),
+    ("GET", "/dj", DATA_READ),
     ("GET", "/stream-events", EVENTS_READ),
     ("POST", "/stream-events", PER_PLATFORM),
     ("GET", "/stream-events/totals", EVENTS_READ),
@@ -275,6 +276,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("data.set", DATA_WRITE_OWN),
     ("data.watch", DATA_READ),
     ("bench.job", DATA_READ),
+    ("dj.get", DATA_READ),
     ("audio.get", STATE_READ),
     ("audio.devices", STATE_READ),
     ("audio.filters", STATE_READ),
@@ -391,7 +393,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "chat.youtube.delete-user"
         | "chat.youtube.feed" => Some(CHAT_FEED_YOUTUBE),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
-        "data.changed" | "bench.job" => Some(DATA_READ),
+        "data.changed" | "bench.job" | "dj.track" => Some(DATA_READ),
         _ => None,
     }
 }
@@ -442,6 +444,7 @@ mod tests {
             include_str!("clips.rs"),
             include_str!("points.rs"),
             include_str!("bench.rs"),
+            include_str!("dj.rs"),
             include_str!("predictions.rs"),
             include_str!("credits.rs"),
             include_str!("recap.rs"),

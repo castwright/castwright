@@ -192,6 +192,8 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         plugins: None,
         points: None,
         bench: Default::default(),
+        dj: Default::default(),
+        dj_tracklists: None,
         predictions: None,
         catalog: castwright_api::Catalog {
             plugin_sources: Vec::new(),

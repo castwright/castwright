@@ -23,6 +23,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("data.get", "data:read"),
     ("data.watch", "data:read"),
     ("bench.job", "data:read"),
+    ("dj.get", "data:read"),
     ("predictions.get", "events:read"),
     ("data.set", "data:write:own"),
     ("chat.publish", "chat:publish"),
