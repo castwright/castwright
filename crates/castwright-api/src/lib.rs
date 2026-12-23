@@ -1379,7 +1379,7 @@ impl AppState {
     }
 
     /// Everything a client needs to draw itself, sent when it connects.
-    fn snapshot(&self) -> serde_json::Value {
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "version": castwright_core::VERSION,
             "catalog": self.get_catalog(),
@@ -1392,17 +1392,20 @@ impl AppState {
             "stream_events": self.stream_snapshot(&auth::Role::admin()),
             "goals": self.goals_get().ok(),
             "polls": self.polls_get().ok(),
+            "predictions": self.predictions_get().ok(),
         })
     }
 
     /// What a token less than `admin` gets on connecting: the parts its scopes cover. The
-    /// overlay token's (`events:read`) is `version`, `stream_events`, `goals` and `polls`.
-    fn snapshot_for(&self, role: &auth::Role) -> serde_json::Value {
+    /// overlay token's (`events:read`) is `version`, `stream_events`, `goals`, `polls` and
+    /// `predictions` (`null` when predictions aren't set up).
+    pub(crate) fn snapshot_for(&self, role: &auth::Role) -> serde_json::Value {
         let mut v = serde_json::json!({ "version": castwright_core::VERSION });
         if role.allow(scopes::EVENTS_READ) {
             v["stream_events"] = self.stream_snapshot(role).into();
             v["goals"] = self.goals_get().ok().into();
             v["polls"] = self.polls_get().ok().into();
+            v["predictions"] = self.predictions_get().ok().into();
         }
         if role.allow(scopes::STATE_READ) {
             v["catalog"] = serde_json::to_value(self.get_catalog()).unwrap_or_default();

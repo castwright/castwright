@@ -231,3 +231,46 @@ async fn the_poll_overlay_is_served_like_the_others() {
         "the picker lists it"
     );
 }
+
+#[tokio::test]
+async fn the_prediction_overlay_is_served_like_the_others() {
+    let addr = serve().await;
+    assert_eq!(get(addr, "/overlays/predictions").await.code, 401);
+    let r = get(
+        addr,
+        &format!("/overlays/predictions?token={OVERLAY}&hold=30&numbers=percent&bettors=off"),
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(r.header("content-security-policy"), Some(overlays::CSP));
+    assert_eq!(r.header("referrer-policy"), Some("no-referrer"));
+    assert!(r.body.contains("cw-pred"));
+    for f in ["predictions.js", "predictions.css"] {
+        assert!(r.body.contains(&format!("assets/{f}")), "{f}");
+        assert_eq!(get(addr, &format!("/overlays/assets/{f}")).await.code, 200);
+    }
+    let r = get(
+        addr,
+        &format!("/overlays/predictions?token={OVERLAY}&hold=600"),
+    )
+    .await;
+    assert_eq!(r.code, 400, "hold over two minutes");
+    assert!(r.body.contains("hold"), "{}", r.body);
+    let index = get(addr, &format!("/overlays?token={OVERLAY}"))
+        .await
+        .json();
+    let page = index["overlays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "predictions")
+        .expect("the picker lists it");
+    assert_eq!(page["path"], "/overlays/predictions");
+    let names: Vec<&str> = page["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["hold", "numbers", "bettors", "device"]);
+}
