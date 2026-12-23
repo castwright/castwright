@@ -516,7 +516,7 @@ Needs booth 0.1.13 or later and engine 0.1.114 or later. An older engine turns t
 says so.
 
 If **Add treat** or **Swap…** opens a form too squashed to use, make the panel taller. It happens at
-the panel's default size on booth 0.1.13 and 0.1.14.
+the panel's default size on booth 0.1.13 and 0.1.14, and booth 0.1.15 fixes it.
 
 #### Menu
 
