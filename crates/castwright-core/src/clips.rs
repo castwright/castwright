@@ -13,7 +13,9 @@
 //!   marker. The recording's own clock is mapped onto wall time through the sidecar a
 //!   recording writes when it starts (`castwright-<started>.json`, `started_ms`); a recording
 //!   without one (older engines) starts at its first file's modification time minus its
-//!   length. A recording's hour-long files lie end to end from there.
+//!   length. A recording's hour-long files lie end to end from there, except where it was
+//!   paused (#71): the sidecar lists each pause, and the recording's clock skips that much
+//!   wall time there. A clip whose window runs into a pause is cut short at it (`clamped`).
 //! - **One file per clip.** A window that runs past the end of the file holding the marker
 //!   is cut short at that edge, and the clip says `clamped`. Hour-long files make that rare.
 //! - **The vertical crop never stretches.** Each region gets a slot of the output's height in
@@ -227,12 +229,14 @@ impl Window {
 
 // ---------- recordings ----------
 
-/// One recording file laid on wall time.
+/// One recording file laid on wall time, or the part of one between two pauses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     pub path: PathBuf,
     pub start_ms: u64,
     pub duration_ms: u64,
+    /// Where in the file it starts: 0, except for the part of a file after a pause.
+    pub offset_ms: u64,
 }
 
 impl Segment {
@@ -241,11 +245,25 @@ impl Segment {
     }
 }
 
-/// What a recording writes beside its files when it starts: `<prefix>.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What a recording writes beside its files when it starts: `<prefix>.json`. Rewritten as
+/// each pause ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sidecar {
     /// When the recording started, ms since the Unix epoch.
     pub started_ms: u64,
+    /// The pauses that ended, in order (#71). A pause still running when the recording
+    /// stopped isn't listed: nothing was recorded after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<Pause>,
+}
+
+/// A stretch of wall time a recording was paused for, so its files don't hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    /// When the pause started, ms since the Unix epoch.
+    pub at_ms: u64,
+    /// How long it lasted.
+    pub for_ms: u64,
 }
 
 /// The sidecar's file name for a recording whose files start with `prefix`
@@ -268,19 +286,49 @@ pub fn parse_recording_name(name: &str) -> Option<(&str, u32)> {
 
 /// A recording's files end to end from `start_ms`, in the order given.
 pub fn lay_out(start_ms: u64, files: &[(PathBuf, u64)]) -> Vec<Segment> {
-    let mut at = start_ms;
-    files
-        .iter()
-        .map(|(path, duration_ms)| {
-            let s = Segment {
+    lay_out_paused(start_ms, files, &[])
+}
+
+/// [`lay_out`] for a recording that was paused: the recording's clock stops for each pause,
+/// so a file a pause falls in is split in two around it, and everything after moves later.
+pub fn lay_out_paused(start_ms: u64, files: &[(PathBuf, u64)], pauses: &[Pause]) -> Vec<Segment> {
+    // Each pause as (recording time it falls at, length), in order.
+    let mut skips = Vec::new();
+    let mut paused = 0u64;
+    for p in pauses {
+        let at = p.at_ms.saturating_sub(start_ms).saturating_sub(paused);
+        skips.push((at, p.for_ms));
+        paused += p.for_ms;
+    }
+    let mut out = Vec::new();
+    // Recording time where the file starts.
+    let mut rec = 0u64;
+    for (path, duration_ms) in files {
+        let end = rec + duration_ms;
+        let mut from = rec;
+        while from < end {
+            // Wall time already skipped before `from`, and the next pause inside this file.
+            let before: u64 = skips
+                .iter()
+                .filter(|(at, _)| *at <= from)
+                .map(|(_, l)| l)
+                .sum();
+            let next = skips
+                .iter()
+                .map(|(at, _)| *at)
+                .find(|at| *at > from && *at < end);
+            let to = next.unwrap_or(end);
+            out.push(Segment {
                 path: path.clone(),
-                start_ms: at,
-                duration_ms: *duration_ms,
-            };
-            at += duration_ms;
-            s
-        })
-        .collect()
+                start_ms: start_ms + from + before,
+                duration_ms: to - from,
+                offset_ms: from - rec,
+            });
+            from = to;
+        }
+        rec = end;
+    }
+    out
 }
 
 /// Where to cut one clip: a stretch of one recording file.
@@ -319,8 +367,8 @@ pub fn locate(segments: &[Segment], window: Window, at_ms: u64) -> Option<Cut> {
     let to = window.to_ms.min(seg.end_ms());
     Some(Cut {
         source: seg.path.clone(),
-        in_ms: from - seg.start_ms,
-        out_ms: to - seg.start_ms,
+        in_ms: from - seg.start_ms + seg.offset_ms,
+        out_ms: to - seg.start_ms + seg.offset_ms,
         covers: Window {
             from_ms: from,
             to_ms: to,
@@ -735,8 +783,12 @@ pub fn recordings(dirs: &[PathBuf], span: Window, r: &dyn Renderer) -> Vec<Segme
         files.sort();
         let sidecar = std::fs::read(dir.join(sidecar_name(&prefix)))
             .ok()
-            .and_then(|b| serde_json::from_slice::<Sidecar>(&b).ok())
-            .map(|s| s.started_ms);
+            .and_then(|b| serde_json::from_slice::<Sidecar>(&b).ok());
+        let pauses = sidecar
+            .as_ref()
+            .map(|s| s.pauses.clone())
+            .unwrap_or_default();
+        let sidecar = sidecar.map(|s| s.started_ms);
         let last_written = files.last().and_then(|(_, p)| mtime_ms(p));
         if last_written.is_some_and(|t| t < span.from_ms) || sidecar.is_some_and(|t| t > span.to_ms)
         {
@@ -758,7 +810,7 @@ pub fn recordings(dirs: &[PathBuf], span: Window, r: &dyn Renderer) -> Vec<Segme
         else {
             continue;
         };
-        out.extend(lay_out(start, &probed));
+        out.extend(lay_out_paused(start, &probed, &pauses));
     }
     out.sort_by_key(|s| s.start_ms);
     out
