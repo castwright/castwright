@@ -20,12 +20,13 @@
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
+//! | `predictions:run` | open, lock, resolve and cancel the bench's "Will it live?" prediction (#686), so a deck key can run one |
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set`, `audio.bus.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, predictions, recap drafts and posting them, cutting clips and the review's decisions, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, recap drafts and posting them, cutting clips and the review's decisions, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -58,6 +59,7 @@ const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
 const RECORD: &str = "record:control";
 const MARKERS_WRITE: &str = "markers:write";
+const PREDICTIONS_RUN: &str = "predictions:run";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const AUDIO_DUCK: &str = "audio:duck";
@@ -88,6 +90,7 @@ pub const SCOPES: &[&str] = &[
     LIVE,
     RECORD,
     MARKERS_WRITE,
+    PREDICTIONS_RUN,
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
     AUDIO_DUCK,
@@ -199,10 +202,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
     ("GET", "/predictions", EVENTS_READ),
-    ("POST", "/predictions", ADMIN),
-    ("POST", "/predictions/close", ADMIN),
-    ("POST", "/predictions/resolve", ADMIN),
-    ("POST", "/predictions/cancel", ADMIN),
+    ("POST", "/predictions", PREDICTIONS_RUN),
+    ("POST", "/predictions/close", PREDICTIONS_RUN),
+    ("POST", "/predictions/resolve", PREDICTIONS_RUN),
+    ("POST", "/predictions/cancel", PREDICTIONS_RUN),
     ("GET", "/markers", STATE_READ),
     ("POST", "/markers", MARKERS_WRITE),
     ("GET", "/clips", EVENTS_READ),
@@ -328,10 +331,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
     ("predictions.get", EVENTS_READ),
-    ("predictions.open", ADMIN),
-    ("predictions.close", ADMIN),
-    ("predictions.resolve", ADMIN),
-    ("predictions.cancel", ADMIN),
+    ("predictions.open", PREDICTIONS_RUN),
+    ("predictions.close", PREDICTIONS_RUN),
+    ("predictions.resolve", PREDICTIONS_RUN),
+    ("predictions.cancel", PREDICTIONS_RUN),
     ("markers.get", STATE_READ),
     ("markers.add", MARKERS_WRITE),
     ("clips.list", EVENTS_READ),

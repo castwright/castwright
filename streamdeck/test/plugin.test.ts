@@ -324,11 +324,11 @@ async function startDeck(globals: Record<string, unknown>) {
   child.stdout?.on("data", (d) => (log += d));
   child.stderr?.on("data", (d) => (log += d));
   await registered;
-  const keyEvent = (ev: string, ctx: string, settings: Record<string, unknown>, payload: Record<string, unknown> = {}) =>
+  const keyEvent = (ev: string, ctx: string, settings: Record<string, unknown>, payload: Record<string, unknown> = {}, action = "plugin-action") =>
     ws.send(
       JSON.stringify({
         event: ev,
-        action: `${PLUGIN}.plugin-action`,
+        action: `${PLUGIN}.${action}`,
         context: ctx,
         device: "dev1",
         payload: { settings, coordinates: { column: 0, row: 0 }, controller: "Keypad", isInMultiAction: false, state: 0, ...payload },
@@ -430,7 +430,142 @@ describe.skipIf(!existsSync(bundle))("plugin action keys with an actions:invoke 
     expect(m.plugins[0].actions[1].params).toMatchObject({ required: ["text"] });
   });
 
+  it("a prediction key with no hello prediction asks, and says the token can't read it", async () => {
+    deck.keyEvent("willAppear", "pred", {}, {}, "prediction");
+    await wait(() => deck.face("pred") === "PREDICT / NO SCOPE", 5000, "no scope on the prediction key");
+  });
+
   it("never logs the token", () => {
     expect(deck.output()).not.toContain(SCOPED);
+  });
+}, 60000);
+
+// ---------------------------------------------------------------------------------------------
+// "Will it live?" keys (#686), on a deck whose token holds `predictions:run` + `events:read`.
+
+const PREDICT = "deck-predictions-token";
+const READ_ONLY = "deck-events-read-token";
+
+describe.skipIf(!existsSync(bundle))("prediction keys with a predictions:run token", () => {
+  let fake: FakeEngine;
+  let deck: Awaited<ReturnType<typeof startDeck>>;
+  const keys = {
+    pred: { action: "prediction", settings: {} },
+    yes: { action: "prediction-resolve", settings: { outcome: "yes", holdMs: 300 } },
+    no: { action: "prediction-resolve", settings: { outcome: "no", holdMs: 300 } },
+    refund: { action: "prediction-resolve", settings: { outcome: "refund", holdMs: 300 } },
+  } as const;
+  const key = (ev: string, ctx: keyof typeof keys) => deck.keyEvent(ev, ctx, keys[ctx].settings, {}, keys[ctx].action);
+  const wait = async (f: () => boolean, ms: number, what: string, d = deck) => {
+    const t0 = Date.now();
+    while (!f()) {
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}; faces: ${JSON.stringify(Object.fromEntries(d.drawn))}`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const hold = async (ctx: keyof typeof keys, ms: number) => {
+    key("keyDown", ctx);
+    await new Promise((r) => setTimeout(r, ms));
+    key("keyUp", ctx);
+  };
+  const settled = () => fake.state.recentPredictions as { state: string; outcome?: string }[];
+
+  beforeAll(async () => {
+    fake = await startFakeEngine({
+      token: TOKEN,
+      statusEveryMs: 200,
+      tokens: { [PREDICT]: ["predictions:run", "events:read"], [READ_ONLY]: ["events:read"] },
+    });
+    deck = await startDeck({ host: "127.0.0.1", port: fake.port, token: PREDICT });
+    for (const k of Object.keys(keys) as (keyof typeof keys)[]) key("willAppear", k);
+  }, 15000);
+
+  afterAll(async () => {
+    deck?.close();
+    await fake?.close();
+  });
+
+  it("reads the prediction without admin: none yet", async () => {
+    await wait(() => deck.face("pred") === "PREDICT / OPEN", 5000, "prediction key ready");
+    expect(deck.face("yes")).toBe("YES WINS / NONE");
+    expect(deck.face("refund")).toBe("REFUND / NONE");
+  });
+
+  it("a hold on a resolve key with nothing going does nothing", async () => {
+    const before = deck.shown.alerts.length;
+    await hold("yes", 400);
+    await wait(() => deck.shown.alerts.length > before, 2000, "alert with none going");
+    expect(settled()).toHaveLength(0);
+  });
+
+  it("opens, follows the bets, then locks", async () => {
+    key("keyDown", "pred");
+    await wait(() => deck.face("pred") === "BETS OPEN / 0 PTS / PRESS: LOCK", 3000, "open");
+    expect((fake.state.prediction as { state: string }).state).toBe("open");
+    expect(fake.bet("a", "yes", 300)).toBe(true);
+    expect(fake.bet("b", "no", 100)).toBe(true);
+    expect(fake.bet("c", "yes", 1200)).toBe(true);
+    await wait(() => deck.face("pred") === "BETS OPEN / 1,600 PTS / PRESS: LOCK", 3000, "bets on the key");
+    expect(deck.face("yes")).toBe("YES WINS / 1,500 PTS / HOLD");
+    expect(deck.face("no")).toBe("NO WINS / 100 PTS / HOLD");
+    expect(deck.face("refund")).toBe("REFUND / 1,600 PTS / HOLD");
+    key("keyDown", "pred");
+    await wait(() => deck.face("pred") === "LOCKED / 1,600 PTS / RESOLVE", 3000, "locked");
+    expect(fake.bet("d", "no", 50)).toBe(false);
+    // Locked, the open/lock key has nothing left to do: settling is the resolve keys'.
+    const before = deck.shown.alerts.length;
+    key("keyDown", "pred");
+    await wait(() => deck.shown.alerts.length > before, 2000, "alert while locked");
+    expect((fake.state.prediction as { state: string }).state).toBe("closed");
+  });
+
+  it("a tap on a resolve key doesn't pay out; a hold does", async () => {
+    await hold("yes", 50);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(settled()).toHaveLength(0);
+    expect(deck.face("yes")).toBe("YES WINS / 1,500 PTS / HOLD");
+    await hold("yes", 500);
+    await wait(() => deck.face("yes") === "PAID 1,600", 3000, "paid");
+    expect(settled()[0]).toMatchObject({ state: "resolved", outcome: "yes" });
+    expect(deck.shown.oks).toContain("yes");
+    await wait(() => deck.face("pred") === "PREDICT / OPEN / LAST: YES", 3000, "ready for the next");
+    expect(deck.face("no")).toBe("NO WINS / NONE");
+  });
+
+  it("refunds every stake", async () => {
+    key("keyDown", "pred");
+    await wait(() => deck.face("pred").startsWith("BETS OPEN"), 3000, "open again");
+    fake.bet("a", "no", 200);
+    await wait(() => deck.face("refund") === "REFUND / 200 PTS / HOLD", 3000, "refund ready");
+    await hold("refund", 500);
+    await wait(() => deck.face("refund") === "REFUNDED", 3000, "refunded");
+    expect(settled()[0]).toMatchObject({ state: "cancelled" });
+    await wait(() => deck.face("pred") === "PREDICT / OPEN / LAST: REFUND", 3000, "last refund");
+  });
+
+  it("follows a prediction settled elsewhere (the job going fixed, the API)", async () => {
+    key("keyDown", "pred");
+    await wait(() => deck.face("pred").startsWith("BETS OPEN"), 3000, "open a third");
+    fake.bet("a", "no", 300);
+    fake.dispatch("predictions.resolve", { outcome: "no" });
+    await wait(() => deck.face("pred") === "PREDICT / OPEN / LAST: NO", 3000, "settled elsewhere");
+    expect(deck.face("no")).toBe("NO WINS / NONE");
+  });
+
+  it("a token without predictions:run reads it and says why a press fails", async () => {
+    const ro = await startDeck({ host: "127.0.0.1", port: fake.port, token: READ_ONLY });
+    try {
+      ro.keyEvent("willAppear", "pred", {}, {}, "prediction");
+      await wait(() => ro.face("pred") === "PREDICT / OPEN / LAST: NO", 5000, "read-only deck reads it", ro);
+      ro.keyEvent("keyDown", "pred", {}, {}, "prediction");
+      await wait(() => ro.face("pred") === "PREDICT / NO SCOPE", 3000, "no scope", ro);
+      expect(fake.state.prediction).toBeNull();
+    } finally {
+      ro.close();
+    }
+  });
+
+  it("never logs the token", () => {
+    expect(deck.output()).not.toContain(PREDICT);
   });
 }, 60000);
