@@ -230,6 +230,61 @@ fn files_lie_end_to_end() {
 }
 
 #[test]
+fn a_pause_splits_its_file_and_moves_the_rest_later() {
+    // Paused 10 min into the first file for 2 min, and again for 1 min right at the end of
+    // it (the file boundary).
+    let pauses = [
+        Pause {
+            at_ms: LIVE + 600_000,
+            for_ms: 120_000,
+        },
+        Pause {
+            at_ms: LIVE + 120_000 + HOUR,
+            for_ms: 60_000,
+        },
+    ];
+    let s = lay_out_paused(
+        LIVE,
+        &[("a-000.mkv".into(), HOUR), ("a-001.mkv".into(), 600_000)],
+        &pauses,
+    );
+    let got: Vec<_> = s
+        .iter()
+        .map(|g| {
+            (
+                g.path.to_str().unwrap(),
+                g.start_ms - LIVE,
+                g.duration_ms,
+                g.offset_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a-000.mkv", 0, 600_000, 0),
+            ("a-000.mkv", 720_000, HOUR - 600_000, 600_000),
+            ("a-001.mkv", HOUR + 180_000, 600_000, 0),
+        ]
+    );
+    // A marker after the first pause lands that far into the file, not 2 min later.
+    let at = LIVE + 900_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!((c.in_ms, c.out_ms), (750_000, 795_000));
+    assert!(!c.clamped);
+    // One whose window starts inside the pause is cut short at its end.
+    let at = LIVE + 730_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!((c.in_ms, c.out_ms), (600_000, 625_000));
+    assert!(c.clamped);
+    // No pauses: the same as lay_out.
+    assert_eq!(
+        lay_out_paused(LIVE, &[("x.mkv".into(), 5)], &[]),
+        lay_out(LIVE, &[("x.mkv".into(), 5)])
+    );
+}
+
+#[test]
 fn a_cut_comes_from_the_file_holding_the_marker() {
     let s = segs();
     let at = LIVE + 600_000;
@@ -467,6 +522,7 @@ fn recording_fixture(dir: &Path, with_sidecar: bool) -> Fake {
             dir.join("castwright-20261220-190000.json"),
             serde_json::to_vec(&Sidecar {
                 started_ms: LIVE + 5_000,
+                ..Default::default()
             })
             .unwrap(),
         )
@@ -1071,6 +1127,7 @@ fn a_trim_the_recording_holds_only_part_of_comes_from_the_clip() {
         rec.join("castwright-20261220-190000.json"),
         serde_json::to_vec(&Sidecar {
             started_ms: LIVE + 45_000,
+            pauses: Vec::new(),
         })
         .unwrap(),
     )

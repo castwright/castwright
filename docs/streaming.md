@@ -113,3 +113,29 @@ adaptive_bitrate = false
 
 An encoder that won't take a rate change mid-stream turns adaptive off for itself and says so
 in the log.
+
+## Pausing a recording
+
+A paused recording leaves the paused stretch out of the file. It plays straight through —
+no gap, no frozen frame — and the audio stays in sync, because audio and video are cut at
+the same timestamps and everything after the cut moves back by exactly that much. Streaming
+doesn't notice: only the recording pauses.
+
+- **API:** `POST /record/pause` and `POST /record/resume`, or `record.pause` and
+  `record.resume` over the WebSocket. Both need `record:control`. Pausing a paused recording
+  is fine and changes nothing (`"changed": false`); with nothing recording it's a 409.
+  `GET /live` says `recording_paused`, and each change is a `record` event with `state`
+  set to `paused` or `resumed`.
+- **obs-websocket:** `PauseRecord`, `ResumeRecord` and `ToggleRecordPause`, with
+  `RecordStateChanged` sending `OBS_WEBSOCKET_OUTPUT_PAUSED` and `…_RESUMED` the way OBS
+  does. Nothing recording is 501; pausing twice is 502, resuming when not paused is 503.
+  `GetRecordStatus` reports `outputPaused`, and its duration leaves the paused time out.
+- **A recording with its own encoder pauses and resumes on the spot.** The cut happens
+  before the encoder, so it never sees the paused stretch.
+- **A recording of the stream's encoder resumes at the next keyframe** — up to 2 seconds
+  later. The stream's encode isn't touched, so the recording waits for a keyframe it can
+  start from. Pausing is immediate.
+- **Stopping while paused finishes the file** at the moment you paused.
+- **Clips still line up.** The recording's sidecar lists each pause, so a marker after one
+  finds its moment in the file. A clip whose window runs into a pause is cut short at it and
+  says `clamped`.

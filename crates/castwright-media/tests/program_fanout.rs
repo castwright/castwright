@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use castwright_core::model::Codec;
 use castwright_core::unit::Unit;
@@ -48,6 +48,8 @@ const HOLE: f32 = 0.001;
 /// 24–38 a second and a fifth to a third of the audio. The limits sit between the two.
 const MAX_HOLES_PER_S: f64 = 10.0;
 const MAX_HOLE_SHARE: f64 = 0.12;
+/// How much checked audio a paused recording needs before its hole rate and share count.
+const RATE_OVER: Duration = Duration::from_secs(3);
 
 /// One test at a time: the mixer's Program is one per process.
 static TURN: Mutex<()> = Mutex::new(());
@@ -173,12 +175,18 @@ fn folder(name: &str) -> PathBuf {
 
 /// Run `for_` while polling `units`' health, as the supervisor does.
 fn run(units: &mut [&mut dyn Unit], for_: Duration) {
-    let steps = (for_.as_millis() / 200).max(1);
-    for _ in 0..steps {
+    // Until a deadline, not a count of rounds: on a loaded machine each round's health checks
+    // take a while on top of its sleep.
+    let until = Instant::now() + for_;
+    loop {
         for u in units.iter_mut() {
             let _ = u.health();
         }
-        sleep(Duration::from_millis(200));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        sleep(left.min(Duration::from_millis(200)));
     }
 }
 
@@ -370,5 +378,246 @@ fn a_stream_starting_and_stopping_never_cuts_into_a_recording() {
     drop(program);
 
     assert_continuous("the recording", &dir, ran);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recording as decoded: each video frame's time, and the audio's start and length.
+struct Decoded {
+    frames: Vec<f64>,
+    audio_from_s: f64,
+    audio_s: f64,
+    samples: Vec<f32>,
+}
+
+/// Decode the one recording in `dir` all the way through, video and audio.
+fn decode_av(dir: &Path) -> Decoded {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "mkv"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 1, "one file in {}: {files:?}", dir.display());
+    let p = gst::parse::launch(&format!(
+        "filesrc location=\"{}\" ! matroskademux name=d \
+         d.audio_0 ! queue ! aacparse ! avdec_aac ! audioconvert ! audioresample ! {MIX_CAPS} \
+         ! appsink name=a sync=false \
+         d.video_0 ! queue ! h264parse ! avdec_h264 ! appsink name=v sync=false",
+        files[0].display()
+    ))
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = |n: &str| {
+        p.by_name(n)
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap()
+    };
+    let (a, v) = (sink("a"), sink("v"));
+    p.set_state(gst::State::Playing).unwrap();
+    let video = std::thread::spawn(move || {
+        let mut frames = Vec::new();
+        while let Ok(s) = v.pull_sample() {
+            frames.push(s.buffer().unwrap().pts().unwrap().nseconds() as f64 / 1e9);
+        }
+        frames
+    });
+    let (mut samples, mut from) = (Vec::new(), None);
+    while let Ok(s) = a.pull_sample() {
+        let b = s.buffer().unwrap();
+        from.get_or_insert(b.pts().unwrap().nseconds() as f64 / 1e9);
+        let map = b.map_readable().unwrap();
+        samples.extend(
+            map.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b)),
+        );
+    }
+    let frames = video.join().unwrap();
+    let err = p
+        .bus()
+        .unwrap()
+        .pop_filtered(&[gst::MessageType::Error])
+        .map(|m| format!("{m:?}"));
+    let _ = p.set_state(gst::State::Null);
+    assert!(err.is_none(), "decoding {}: {err:?}", files[0].display());
+    Decoded {
+        frames,
+        audio_from_s: from.unwrap_or(0.0),
+        audio_s: samples.len() as f64 / 2.0 / 48_000.0,
+        samples,
+    }
+}
+
+/// How far a file's length may be from the time it was recording for: starting, stopping and
+/// frames on their way. Well under any pause the tests cut, so a pause left in still fails.
+const SLACK: f64 = 0.6;
+
+/// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
+/// the video with no gap and no frame shown twice as long, the audio with no hole, and the
+/// two ending together.
+fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
+    let d = decode_av(dir);
+    let (first, last) = (d.frames[0], *d.frames.last().unwrap());
+    let video_s = last - first;
+    let gaps: Vec<f64> = d.frames.windows(2).map(|w| w[1] - w[0]).collect();
+    let longest = gaps.iter().copied().fold(0.0, f64::max);
+    let audio_end = d.audio_from_s + d.audio_s;
+    eprintln!(
+        "{what}: video {first:.3}–{last:.3} s ({} frames, longest step {:.0} ms), audio \
+         {:.3}–{audio_end:.3} s",
+        d.frames.len(),
+        longest * 1000.0,
+        d.audio_from_s,
+    );
+    let kept = kept.as_secs_f64();
+    let (low, high) = (kept - extra_cut.as_secs_f64() - SLACK, kept + SLACK);
+    assert!(
+        (low..=high).contains(&video_s),
+        "{what}: {video_s:.2} s of video, expected {low:.2}–{high:.2}"
+    );
+    // 30 fps: a step of three frame periods or more is a hole or a frozen frame.
+    assert!(
+        longest < 0.09,
+        "{what}: a {:.0} ms step in the video",
+        longest * 1000.0
+    );
+    // In sync: the audio ends with the video (it would end a pause away if one were cut and
+    // the other not).
+    assert!(
+        (audio_end - last).abs() < 0.25,
+        "{what}: audio ends at {audio_end:.3} s, video at {last:.3} s"
+    );
+    // Silence in the decoded audio is the mix starving, not the cut: a cut drops samples, it
+    // doesn't add quiet ones (and audio cut short shows up in the end check above). So the
+    // limits are the starved machine's, as for any reader of Program, plus no long hole.
+    // A rate over a second or so of audio is noise (one 55 ms starve is 4% of it), so the
+    // rate and share limits wait for RATE_OVER of checked audio; a long hole fails anywhere.
+    let h = holes(&d.samples);
+    let per_s = h.count as f64 / h.checked_s.max(0.001);
+    let rated = h.checked_s < RATE_OVER.as_secs_f64()
+        || (per_s <= MAX_HOLES_PER_S && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE);
+    assert!(
+        rated && h.longest_ms < 100.0,
+        "{what}: {} holes in the audio, {:.0} ms in all, the longest {:.0} ms, at {:?} s",
+        h.count,
+        h.total_ms,
+        h.longest_ms,
+        h.at_s
+    );
+}
+
+#[test]
+fn a_paused_recording_plays_straight_through_without_the_pause() {
+    if !available() || gst::ElementFactory::find("avdec_h264").is_none() {
+        return;
+    }
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let program = Program::start("fanout-pause");
+    let (stream_dir, own_dir) = (folder("pause-stream"), folder("pause-own"));
+
+    // Both kinds of recording: its own encode, and the stream's encode recorded as it is.
+    let mut enc = StreamEncoderUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds);
+    enc.start().expect("stream encoder starts");
+    let mut stream = RecordingUnit::from_stream(&enc, &stream_dir);
+    stream.start().expect("stream recording starts");
+    let stream_from = Instant::now();
+    let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &own_dir);
+    own.start().expect("recording starts");
+    let own_from = Instant::now();
+    let (sp, op) = (stream.pause_control(), own.pause_control());
+
+    // What's kept is measured, not assumed: on a loaded machine `run` can still overrun.
+    run(
+        &mut [&mut enc, &mut stream, &mut own],
+        Duration::from_millis(2500),
+    );
+    let paused_at = Instant::now();
+    assert!(sp.pause() && op.pause());
+    assert!(!op.pause(), "pausing twice changes nothing");
+    assert!(op.paused());
+    run(
+        &mut [&mut enc, &mut stream, &mut own],
+        Duration::from_millis(1500),
+    );
+    let resumed_at = Instant::now();
+    assert!(sp.resume() && op.resume());
+    assert!(!op.resume());
+    run(
+        &mut [&mut enc, &mut stream, &mut own],
+        Duration::from_millis(3000),
+    );
+    let stopped_at = Instant::now();
+    own.stop();
+    stream.stop();
+    enc.stop();
+    drop(program);
+
+    let paused = resumed_at - paused_at;
+    let after = stopped_at - resumed_at;
+    eprintln!(
+        "recorded {:.3} s, paused {:.3} s, recorded {:.3} s",
+        (paused_at - own_from).as_secs_f64(),
+        paused.as_secs_f64(),
+        after.as_secs_f64()
+    );
+    assert_spliced(
+        "its own encode",
+        &own_dir,
+        (paused_at - own_from) + after,
+        Duration::ZERO,
+    );
+    // The stream's recording resumes at the next keyframe: up to 2 s later.
+    assert_spliced(
+        "the stream's",
+        &stream_dir,
+        (paused_at - stream_from) + after,
+        Duration::from_secs(2),
+    );
+    // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
+    // from the pause to the resume; the stream's runs on to its next keyframe.
+    let paused_ms = paused.as_millis() as u64;
+    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, 2000)] {
+        let sidecar = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .expect("a sidecar");
+        let s: castwright_core::clips::Sidecar =
+            serde_json::from_slice(&std::fs::read(sidecar.path()).unwrap()).unwrap();
+        assert_eq!(s.pauses.len(), 1, "{}: {s:?}", dir.display());
+        let for_ms = s.pauses[0].for_ms;
+        assert!(
+            for_ms + 200 >= paused_ms && for_ms <= paused_ms + longer_by + 200,
+            "{}: paused for {paused_ms} ms: {s:?}",
+            dir.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&stream_dir);
+    let _ = std::fs::remove_dir_all(&own_dir);
+}
+
+#[test]
+fn stopping_a_paused_recording_still_finishes_its_file() {
+    if !available() || gst::ElementFactory::find("avdec_h264").is_none() {
+        return;
+    }
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let program = Program::start("fanout-pause-stop");
+    let dir = folder("pause-stop");
+    let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &dir);
+    own.start().expect("recording starts");
+    let from = Instant::now();
+    run(&mut [&mut own], Duration::from_millis(2500));
+    let before = from.elapsed();
+    assert!(own.pause_control().pause());
+    run(&mut [&mut own], Duration::from_millis(1000));
+    own.stop();
+    drop(program);
+    eprintln!("recorded {:.3} s, then paused", before.as_secs_f64());
+    assert_spliced("stopped while paused", &dir, before, Duration::ZERO);
     let _ = std::fs::remove_dir_all(&dir);
 }

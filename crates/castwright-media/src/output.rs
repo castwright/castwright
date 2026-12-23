@@ -27,6 +27,7 @@ use gstreamer_app as gst_app;
 
 use crate::pipeline::PipelineUnit;
 use crate::program_tap::ProgramTap;
+use crate::record_pause::{Held, RecordPause};
 use crate::{MediaCaps, PROGRAM_AUDIO_CHANNEL};
 
 /// One encode's settings.
@@ -664,6 +665,7 @@ fn spawn_es_feeder(
     audio: Arc<FlvHub>,
     vsrc: gst_app::AppSrc,
     asrc: gst_app::AppSrc,
+    pause: RecordPause,
 ) -> Result<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>), String> {
     let (vrx, arx) = (video.subscribe(), audio.subscribe());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -672,12 +674,25 @@ fn spawn_es_feeder(
         .name("cw-recording".into())
         .spawn(move || {
             let mut start: Option<gst::ClockTime> = None;
+            // Audio waiting for the video to decide which side of a pause's cut it's on.
+            let mut held = Held::default();
             let shift = |mut buf: gst::Buffer, by: gst::ClockTime| {
                 let b = buf.make_mut();
                 let (pts, dts) = (b.pts(), b.dts());
                 b.set_pts(pts.map(|t| t.saturating_sub(by)));
                 b.set_dts(dts.map(|t| t.saturating_sub(by)));
                 buf
+            };
+            let push_audio = |held: &mut Held, buf: Option<gst::Buffer>, s: gst::ClockTime| {
+                for (b, by) in held.offer(&pause, buf) {
+                    if asrc
+                        .push_buffer(shift(b, s + gst::ClockTime::from_nseconds(by)))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                true
             };
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut idle = true;
@@ -699,7 +714,17 @@ fn spawn_es_feeder(
                             *start.insert(t)
                         }
                     };
-                    if vsrc.push_buffer(shift(buf, s)).is_err() {
+                    let key = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    let t = buf.dts_or_pts().map_or(0, gst::ClockTime::nseconds);
+                    // A pause's cut drops it, or moves it back by the cuts before it.
+                    if let Some(by) = pause.video(t, key)
+                        && vsrc
+                            .push_buffer(shift(buf, s + gst::ClockTime::from_nseconds(by)))
+                            .is_err()
+                    {
+                        return;
+                    }
+                    if !push_audio(&mut held, None, s) {
                         return;
                     }
                 }
@@ -709,7 +734,7 @@ fn spawn_es_feeder(
                     if buf.pts().is_none_or(|p| p < s) {
                         continue;
                     }
-                    if asrc.push_buffer(shift(buf, s)).is_err() {
+                    if !push_audio(&mut held, Some(buf), s) {
                         return;
                     }
                 }
@@ -1942,6 +1967,7 @@ pub struct RecordingUnit {
     disk_free: Option<u64>,
     /// Its own channel of Program's audio while it runs its own encode (#619).
     audio: Option<ProgramTap>,
+    pause: RecordPause,
 }
 
 /// A stream encoder's encoded video and audio, for recordings of it. The same hubs survive
@@ -2022,7 +2048,13 @@ impl RecordingUnit {
             kbps: None,
             disk_free: None,
             audio: None,
+            pause: RecordPause::default(),
         }
+    }
+
+    /// Its pause control (#71), the same across restarts: see [`crate::record_pause`].
+    pub fn pause_control(&self) -> RecordPause {
+        self.pause.clone()
     }
 
     /// Bytes in the current recording's files so far.
@@ -2085,7 +2117,35 @@ impl Unit for RecordingUnit {
         }
         // When it started, so clips around stream markers (#687) can find their moment in
         // it. A sidecar that can't be written costs that, not the recording.
-        write_sidecar(&self.dir, &started);
+        let (sidecar, body) = write_sidecar(&self.dir, &started);
+        let pipeline = inner
+            .element("mux")
+            .and_then(|m| m.parent())
+            .and_then(|p| p.downcast::<gst::Pipeline>().ok());
+        if matches!(self.from, RecordFrom::Encode { .. }) {
+            // Pausing cuts the raw program before the encoders: the video as it leaves its
+            // queue, the audio as it leaves the inter channel. Frames the encoder lag counts
+            // as passed are counted before the cut drops any, so a pause isn't lag.
+            self.lag.watch(&inner);
+            let video = inner
+                .element("cw-video-q")
+                .and_then(|e| e.static_pad("src"));
+            let audio = pipeline.as_ref().and_then(|p| {
+                p.iterate_recurse()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e.factory().is_some_and(|f| f.name() == "interaudiosrc"))
+                    .and_then(|e| e.static_pad("src"))
+            });
+            let (Some(video), Some(audio)) = (video, audio) else {
+                return Err("recording: nowhere to pause its audio and video".into());
+            };
+            crate::record_pause::gate(&video, self.pause.clone(), true);
+            crate::record_pause::gate(&audio, self.pause.clone(), false);
+            self.pause.begin(pipeline, sidecar, body);
+        } else {
+            self.pause.begin(None, sidecar, body);
+        }
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         self.prefix = Some(format!("castwright-{started}-"));
         self.window = None;
@@ -2102,6 +2162,7 @@ impl Unit for RecordingUnit {
                 audio.clone(),
                 src("vsrc")?,
                 src("asrc")?,
+                self.pause.clone(),
             )?);
         }
         if let RecordFrom::Encode { feed, spec, .. } = &self.from {
@@ -2109,7 +2170,6 @@ impl Unit for RecordingUnit {
                 .element("cw-video")
                 .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
                 .ok_or("recording has no program appsrc")?;
-            self.lag.watch(&inner);
             self.feeder = Some(spawn_program_feeder(
                 feed.clone(),
                 src,
@@ -2139,6 +2199,7 @@ impl Unit for RecordingUnit {
             inner.stop();
             self.lag.restart();
         }
+        self.pause.end();
         self.audio = None;
         self.queued = 0;
     }
@@ -2209,19 +2270,24 @@ impl Drop for RecordingUnit {
 }
 
 /// `castwright-<started>.json` beside a recording's files: its start in wall time
-/// ([`castwright_core::clips::Sidecar`]).
-fn write_sidecar(dir: &std::path::Path, started: &str) {
+/// ([`castwright_core::clips::Sidecar`]). Returns where it is and what it says, for pauses to
+/// add to.
+fn write_sidecar(
+    dir: &std::path::Path,
+    started: &str,
+) -> (PathBuf, castwright_core::clips::Sidecar) {
     let started_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let path = dir.join(castwright_core::clips::sidecar_name(&format!(
         "castwright-{started}"
     )));
-    let body = serde_json::to_vec(&castwright_core::clips::Sidecar { started_ms })
-        .expect("a sidecar always serializes");
-    if let Err(e) = std::fs::write(&path, body) {
-        tracing::warn!("recording: couldn't write {}: {e}", path.display());
-    }
+    let body = castwright_core::clips::Sidecar {
+        started_ms,
+        pauses: Vec::new(),
+    };
+    crate::record_pause::write_sidecar_at(&path, &body);
+    (path, body)
 }
 
 /// Local time as `YYYYmmdd-HHMMSS` for file names.

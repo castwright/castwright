@@ -3571,6 +3571,8 @@ struct SharedEncoder {
 struct Started {
     units: Vec<String>,
     encoders: Vec<castwright_core::model::Id>,
+    /// Its recordings' pause controls (#71).
+    pauses: Vec<castwright_media::record_pause::RecordPause>,
 }
 
 #[cfg(media)]
@@ -3579,6 +3581,10 @@ struct Recording {
     since: std::time::SystemTime,
     /// Started by going live, so going off air stops it too.
     with_live: bool,
+    /// Since when it's been paused, if it is.
+    paused_since: Option<Instant>,
+    /// How long earlier pauses lasted, in all.
+    paused_before: Duration,
 }
 
 #[cfg(media)]
@@ -4267,6 +4273,7 @@ impl LiveControl {
         // Encoders to start now, and every encoder this use holds.
         let mut new_encoders: Vec<(castwright_core::model::Id, StreamEncoderUnit)> = Vec::new();
         let mut held: Vec<castwright_core::model::Id> = Vec::new();
+        let mut pauses = Vec::new();
         let mut tap = |id: &castwright_core::model::Id,
                        held: &mut Vec<castwright_core::model::Id>|
          -> Result<
@@ -4333,14 +4340,14 @@ impl LiveControl {
                 }
                 (OutputKind::Recording { dir }, Use::Record) if streamed.contains(&o.encoder) => {
                     let (_, t) = tap(&o.encoder, &mut held)?;
-                    planned.push((
-                        o.id.as_str().into(),
-                        Box::new(RecordingUnit::from_tap(&t, dir)),
-                    ));
+                    let rec = RecordingUnit::from_tap(&t, dir);
+                    pauses.push(rec.pause_control());
+                    planned.push((o.id.as_str().into(), Box::new(rec)));
                 }
                 (OutputKind::Recording { dir }, Use::Record) => {
                     let rec =
                         RecordingUnit::new(spec(&o.encoder)?, canvas, ctx.caps, &ctx.program, dir);
+                    pauses.push(rec.pause_control());
                     planned.push((o.id.as_str().into(), Box::new(rec)));
                 }
                 _ => {}
@@ -4376,6 +4383,7 @@ impl LiveControl {
         Ok(Started {
             units,
             encoders: held,
+            pauses,
         })
     }
 
@@ -4409,6 +4417,8 @@ impl LiveControl {
             started,
             since: std::time::SystemTime::now(),
             with_live,
+            paused_since: None,
+            paused_before: Duration::ZERO,
         });
         Ok(())
     }
@@ -4534,6 +4544,44 @@ impl castwright_api::Live for LiveControl {
             .record
             .as_ref()
             .map(|r| r.since)
+    }
+
+    fn recording_paused(&self) -> bool {
+        let run = self.running.lock().unwrap();
+        run.record
+            .as_ref()
+            .is_some_and(|r| r.paused_since.is_some())
+    }
+
+    fn recording_paused_for(&self) -> Duration {
+        let run = self.running.lock().unwrap();
+        run.record.as_ref().map_or(Duration::ZERO, |r| {
+            r.paused_before + r.paused_since.map_or(Duration::ZERO, |t| t.elapsed())
+        })
+    }
+
+    fn pause_recording(&self, paused: bool) -> Result<bool, String> {
+        let mut run = self.running.lock().unwrap();
+        let Some(rec) = run.record.as_mut() else {
+            return Err("not recording".into());
+        };
+        if rec.paused_since.is_some() == paused {
+            return Ok(false);
+        }
+        for p in &rec.started.pauses {
+            if paused {
+                p.pause();
+            } else {
+                p.resume();
+            }
+        }
+        if paused {
+            rec.paused_since = Some(Instant::now());
+        } else if let Some(t) = rec.paused_since.take() {
+            rec.paused_before += t.elapsed();
+        }
+        info!(paused, "recording");
+        Ok(true)
     }
 
     fn set_recording(&self, on: bool) -> Result<Option<String>, String> {

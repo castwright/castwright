@@ -133,6 +133,7 @@ fn world(name: &str, config: ClipsConfig, rec_start: u64) -> World {
         rec_dir.join("castwright-20261220-190000.json"),
         serde_json::to_vec(&Sidecar {
             started_ms: rec_start,
+            ..Default::default()
         })
         .unwrap(),
     )

@@ -227,7 +227,7 @@ PR.
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
-| `record:control` | Starting and stopping recording. |
+| `record:control` | Starting, stopping, pausing and resuming recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
 | `predictions:run` | Opening, locking, resolving and cancelling the bench's "Will it live?" prediction, and nothing else: the deck's prediction keys. Resolving pays out viewer points. |
 | `stream-info:write` | Setting the title, category and tags. |
@@ -265,6 +265,7 @@ read them. They stay in the keyring.
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
+| `record:control` | `record.pause`, `record.resume` |
 | `markers:write` | `markers.add` |
 | `predictions:run` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
 | `stream-info:write` | `stream-info.set` |
@@ -297,7 +298,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
-| `record:control` | `POST /record` |
+| `record:control` | `POST /record`, `POST /record/pause`, `POST /record/resume` |
 | `markers:write` | `POST /markers` |
 | `predictions:run` | `POST /predictions`, `POST /predictions/close`, `POST /predictions/resolve`, `POST /predictions/cancel` |
 | `stream-info:write` | `POST /stream-info` |

@@ -14,7 +14,10 @@
 //! - Outputs: `GetOutputList` (every enabled stream and recording output, and whether it's
 //!   running)
 //! - Recording (every enabled recording output, on air or off): `GetRecordStatus`,
-//!   `StartRecord`, `StopRecord`, `ToggleRecord`. No pausing.
+//!   `StartRecord`, `StopRecord`, `ToggleRecord`, `PauseRecord`, `ResumeRecord`,
+//!   `ToggleRecordPause`. With nothing recording, the pause requests answer 501
+//!   (OutputNotRunning); pausing a paused recording 502 (OutputPaused), resuming one that
+//!   isn't 503 (OutputNotPaused), as OBS does.
 //! - Sources: `GetSourceScreenshot` (PNG or JPEG) of a video source, or of the program scene
 //! - Scene items: `GetSceneItemList`, `GetSceneItemId`, `GetSceneItemEnabled`,
 //!   `SetSceneItemEnabled`. Item ids count up from 1 at the bottom of the scene.
@@ -78,6 +81,8 @@ pub(crate) mod status {
     pub const REQUEST_FIELD_OUT_OF_RANGE: u16 = 402;
     pub const OUTPUT_RUNNING: u16 = 500;
     pub const OUTPUT_NOT_RUNNING: u16 = 501;
+    pub const OUTPUT_PAUSED: u16 = 502;
+    pub const OUTPUT_NOT_PAUSED: u16 = 503;
     pub const RESOURCE_NOT_FOUND: u16 = 600;
     pub const REQUEST_PROCESSING_FAILED: u16 = 702;
 }
@@ -111,6 +116,9 @@ const REQUESTS: &[&str] = &[
     "StartRecord",
     "StopRecord",
     "ToggleRecord",
+    "PauseRecord",
+    "ResumeRecord",
+    "ToggleRecordPause",
     "GetSourceScreenshot",
     "GetSceneItemList",
     "GetSceneItemId",
@@ -482,16 +490,18 @@ impl AppState {
         json!({ "outputs": outputs })
     }
 
+    /// The recording's state. Its duration is what the files hold: time paused doesn't count.
     fn record_status(&self) -> Value {
-        let since = self
-            .live
-            .as_ref()
+        let live = self.live.as_ref();
+        let since = live
             .and_then(|l| l.recording_since())
             .and_then(|t| t.elapsed().ok());
-        let ms = since.map_or(0, |d| d.as_millis() as u64);
+        let paused = since.is_some() && live.is_some_and(|l| l.recording_paused());
+        let paused_for = live.map_or(std::time::Duration::ZERO, |l| l.recording_paused_for());
+        let ms = since.map_or(0, |d| d.saturating_sub(paused_for).as_millis() as u64);
         json!({
             "outputActive": since.is_some(),
-            "outputPaused": false,
+            "outputPaused": paused,
             "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
             "outputDuration": ms,
             "outputBytes": self.stats_whole_run()["outputs"]
@@ -515,6 +525,37 @@ impl AppState {
                 .await
                 .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message)),
         }
+    }
+
+    /// Pause (`Some(true)`), resume (`Some(false)`) or toggle (`None`) the recording; says
+    /// whether it's paused now. Refused as OBS refuses: not recording, already paused, not
+    /// paused.
+    async fn pause_record(&self, want: Option<bool>) -> Result<bool, (u16, String)> {
+        let status = self.record_status();
+        if status["outputActive"].as_bool() != Some(true) {
+            return Err((status::OUTPUT_NOT_RUNNING, "Not recording.".into()));
+        }
+        let paused = status["outputPaused"].as_bool() == Some(true);
+        let want = match (want, paused) {
+            (Some(true), true) => {
+                return Err((
+                    status::OUTPUT_PAUSED,
+                    "The recording is already paused.".into(),
+                ));
+            }
+            (Some(false), false) => {
+                return Err((
+                    status::OUTPUT_NOT_PAUSED,
+                    "The recording isn't paused.".into(),
+                ));
+            }
+            (Some(w), _) => w,
+            (None, p) => !p,
+        };
+        self.pause_recording(want)
+            .await
+            .map(|_| want)
+            .map_err(|e| (status::REQUEST_PROCESSING_FAILED, e.message))
     }
 
     /// A source or scene by name or UUID, as a screenshot target: a video source's id, or
@@ -807,6 +848,12 @@ impl AppState {
                 self.set_record(on).await?;
                 Ok(Some(json!({ "outputActive": on })))
             }
+            "PauseRecord" => self.pause_record(Some(true)).await.map(|_| None),
+            "ResumeRecord" => self.pause_record(Some(false)).await.map(|_| None),
+            "ToggleRecordPause" => {
+                let paused = self.pause_record(None).await?;
+                Ok(Some(json!({ "outputPaused": paused })))
+            }
             "GetSourceScreenshot" => self.source_screenshot(data).await,
             "GetSceneItemList" => {
                 let (_, items) = self.item_scene(data)?;
@@ -961,12 +1008,18 @@ impl AppState {
             }
             "record" => {
                 let on = data["recording"].as_bool()?;
+                let state = match data["state"].as_str() {
+                    Some("paused") => "OBS_WEBSOCKET_OUTPUT_PAUSED",
+                    Some("resumed") => "OBS_WEBSOCKET_OUTPUT_RESUMED",
+                    _ if on => "OBS_WEBSOCKET_OUTPUT_STARTED",
+                    _ => "OBS_WEBSOCKET_OUTPUT_STOPPED",
+                };
                 Some((
                     "RecordStateChanged",
                     intent::OUTPUTS,
                     json!({
                         "outputActive": on,
-                        "outputState": if on { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" },
+                        "outputState": state,
                         "outputPath": if on { Value::Null } else { data["path"].clone() },
                     }),
                 ))

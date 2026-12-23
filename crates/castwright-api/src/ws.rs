@@ -11,7 +11,8 @@
 //! Methods: `status.get`, `stats.get`, `stats.reset` (zero this session's counters; see
 //! [`crate::stats`]), `catalog.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
-//! problem, unless `force`), `live.preflight`, `stream-info.get`, `stream-info.set`
+//! problem, unless `force`), `live.preflight`, `record.pause` and `record.resume` (pause the
+//! running recording and resume it, #71; `live.get` says `recording_paused`), `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
 //! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null},
 //! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null,
@@ -262,6 +263,8 @@ impl AppState {
             }
             "live.preflight" => self.preflight().await,
             "live.youtube-retry" => self.retry_youtube().await,
+            "record.pause" => self.pause_recording(true).await,
+            "record.resume" => self.pause_recording(false).await,
             "stream-info.get" => self.get_stream_info().await,
             "stream-info.set" => self.set_stream_info(params(p)?).await,
             "accounts.sign-in" => {
