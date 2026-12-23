@@ -48,6 +48,8 @@ const HOLE: f32 = 0.001;
 /// 24–38 a second and a fifth to a third of the audio. The limits sit between the two.
 const MAX_HOLES_PER_S: f64 = 10.0;
 const MAX_HOLE_SHARE: f64 = 0.12;
+/// How much checked audio a paused recording needs before its hole rate and share count.
+const RATE_OVER: Duration = Duration::from_secs(3);
 
 /// One test at a time: the mixer's Program is one per process.
 static TURN: Mutex<()> = Mutex::new(());
@@ -492,12 +494,14 @@ fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
     // Silence in the decoded audio is the mix starving, not the cut: a cut drops samples, it
     // doesn't add quiet ones (and audio cut short shows up in the end check above). So the
     // limits are the starved machine's, as for any reader of Program, plus no long hole.
+    // A rate over a second or so of audio is noise (one 55 ms starve is 4% of it), so the
+    // rate and share limits wait for RATE_OVER of checked audio; a long hole fails anywhere.
     let h = holes(&d.samples);
     let per_s = h.count as f64 / h.checked_s.max(0.001);
+    let rated = h.checked_s < RATE_OVER.as_secs_f64()
+        || (per_s <= MAX_HOLES_PER_S && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE);
     assert!(
-        per_s <= MAX_HOLES_PER_S
-            && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE
-            && h.longest_ms < 100.0,
+        rated && h.longest_ms < 100.0,
         "{what}: {} holes in the audio, {:.0} ms in all, the longest {:.0} ms, at {:?} s",
         h.count,
         h.total_ms,
