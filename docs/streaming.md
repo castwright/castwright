@@ -124,6 +124,12 @@ doesn't notice: only the recording pauses.
 Needs engine 0.1.122 or later. It's been tested in CI, not yet on the bench with the VA encoder — do a
 short test recording before you count on it.
 
+!!! warning "A recording that shares the stream's encoder can lose footage"
+    In one CI run, pausing one lost footage from outside the pause:
+    [#803](https://github.com/castwright/castwright/issues/803). Until that's fixed, don't pause a
+    recording you can't afford to lose unless it has its own encoder. The same run's recording with
+    its own encoder came out whole.
+
 - **API:** `POST /record/pause` and `POST /record/resume`, or `record.pause` and
   `record.resume` over the WebSocket. Both need `record:control`. Pausing a paused recording
   is fine and changes nothing (`"changed": false`); with nothing recording it's a 409.

@@ -175,8 +175,9 @@ says **Resume recording**. The paused stretch is left out of the file, and the s
   one. The file isn't affected.
 
 With nothing recording the button's greyed out, and on an older engine it isn't there. Needs booth
-0.1.20 and engine 0.1.122 or later. It hasn't been tried on a real recording yet. What happens to the
-file is in [Pausing a recording](streaming.md#pausing-a-recording).
+0.1.20 and engine 0.1.122 or later. It hasn't been tried on a real recording yet, and one that
+shares the stream's encoder can lose footage — read
+[Pausing a recording](streaming.md#pausing-a-recording) first.
 
 ### When YouTube is stuck on its waiting screen
 
