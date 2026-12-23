@@ -179,6 +179,8 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
             plugins: None,
             points: None,
             bench: Default::default(),
+            dj: Default::default(),
+            dj_tracklists: None,
             predictions: None,
             overlay_token: None,
             rotate_overlay_token: None,

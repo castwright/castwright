@@ -13,6 +13,10 @@
 //!                                           a linked pair is one row; `name` is the unit
 //! points.spend {platform, user_id, amount, note?, ref?}       POST /points/spend
 //! ← {"balance", "entry", "duplicate"?}      points:spend; 409 when short, `data: {balance}`
+//! points.award {platform, user_id, amount, reason, ref?}      POST /points/award
+//! ← {"balance", "entry", "duplicate"?}      points:award; 400 over `award_max`, 429 over
+//!                                           `award_per_hour` (`data: {used, cap, left,
+//!                                           retry_in_ms}`), 409 when points or awards are off
 //! points.ledger {platform?, user_id?, since?, limit?}         GET /points/ledger
 //! ← {"entries": [<entry>…]}                 admin; oldest first, the last 100 by default
 //! points.rollback {id}                      POST /points/rollback
@@ -38,9 +42,10 @@
 //! A linked account (#684) reads and spends the shared wallet: `points.get` and
 //! `points.spend` take either account's ids.
 //!
-//! A spend's `by` is `plugin:<id>` for a plugin's token, `token:<id>` for another token and
-//! `api` for the API token, and its `ref` is kept per `by`: a plugin retrying a spend after a
-//! timeout sends the same `ref` and is charged once.
+//! A spend's or award's `by` is `plugin:<id>` for a plugin's token, `token:<id>` for another
+//! token and `api` for the API token, and its `ref` is kept per `by`: a plugin retrying a spend
+//! after a timeout sends the same `ref` and is charged once; an award, paid once. The award cap
+//! is per `by` too.
 //!
 //! Chat: every `chat.message` a chat plugin publishes goes through [`AppState::points_chat`]
 //! (activity for watch points, and the commands). A reply goes back out as the platform's chat
@@ -82,6 +87,20 @@ fn points_error(e: PointsError) -> ApiError {
             err
         }
         PointsError::Invalid(_) => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
+        PointsError::Off(_) => ApiError::new(StatusCode::CONFLICT, e.to_string()),
+        PointsError::Cap {
+            used,
+            cap,
+            left,
+            retry_in_ms,
+            ..
+        } => {
+            let mut err = ApiError::new(StatusCode::TOO_MANY_REQUESTS, e.to_string());
+            err.data = Some(json!({
+                "used": used, "cap": cap, "left": left, "retry_in_ms": retry_in_ms
+            }));
+            err
+        }
         PointsError::NoEntry(_) => ApiError::not_found(e.to_string()),
         PointsError::AlreadyRolledBack(_) | PointsError::IsRollback(_) | PointsError::Link(_) => {
             ApiError::new(StatusCode::CONFLICT, e.to_string())
@@ -121,6 +140,18 @@ pub(crate) struct SpendParams {
     pub amount: u64,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AwardParams {
+    pub platform: Platform,
+    pub user_id: String,
+    pub amount: u64,
+    /// The plugin's words for it, kept as the entry's `note`.
+    pub reason: String,
     #[serde(default, rename = "ref")]
     pub reference: Option<String>,
 }
@@ -234,6 +265,24 @@ impl AppState {
             )
             .map_err(points_error)?;
         Ok(serde_json::to_value(spent).unwrap_or_default())
+    }
+
+    pub(crate) fn points_award(&self, p: AwardParams, role: &Role) -> Reply {
+        let by = self.points_by(role);
+        let awarded = self
+            .points()?
+            .lock()
+            .unwrap()
+            .award(
+                &Wallet::new(p.platform, p.user_id),
+                p.amount,
+                &by,
+                &p.reason,
+                p.reference.as_deref(),
+                now_ms(),
+            )
+            .map_err(points_error)?;
+        Ok(serde_json::to_value(awarded).unwrap_or_default())
     }
 
     pub(crate) fn points_ledger(&self, p: LedgerParams) -> Reply {
@@ -393,6 +442,16 @@ pub(crate) fn routes() -> axum::Router<AppState> {
                  ext: axum::http::Extensions,
                  Json(p): Json<SpendParams>| async move {
                     s.points_spend(p, &Role::of(&ext)).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/points/award",
+            post(
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(p): Json<AwardParams>| async move {
+                    s.points_award(p, &Role::of(&ext)).map(Json)
                 },
             ),
         )

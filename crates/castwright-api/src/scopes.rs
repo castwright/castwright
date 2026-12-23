@@ -6,13 +6,14 @@
 //! | Scope | Allows |
 //! |---|---|
 //! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
-//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686) |
+//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686); what the CDJs play (#685) |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the points leaderboard; overlay pages and the active theme's stylesheet |
 //! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
+//! | `points:award` | award viewers new points, within `[points]` `award_max` and `award_per_hour` |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
@@ -69,6 +70,7 @@ const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
 const POINTS_READ: &str = "points:read";
 const POINTS_SPEND: &str = "points:spend";
+const POINTS_AWARD: &str = "points:award";
 
 /// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
 pub const SCOPES: &[&str] = &[
@@ -83,6 +85,7 @@ pub const SCOPES: &[&str] = &[
     ACTIONS_INVOKE,
     POINTS_READ,
     POINTS_SPEND,
+    POINTS_AWARD,
     "sources:provide",
     "docks:provide",
     SCENES_SWITCH,
@@ -148,6 +151,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/data", DATA_WRITE_OWN),
     ("GET", "/data/{key}", DATA_READ),
     ("GET", "/bench/job", DATA_READ),
+    ("GET", "/dj", DATA_READ),
     ("GET", "/stream-events", EVENTS_READ),
     ("POST", "/stream-events", PER_PLATFORM),
     ("GET", "/stream-events/totals", EVENTS_READ),
@@ -191,6 +195,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/points/balances/{platform}/{user_id}", POINTS_READ),
     ("GET", "/points/leaderboard", EVENTS_READ),
     ("POST", "/points/spend", POINTS_SPEND),
+    ("POST", "/points/award", POINTS_AWARD),
     ("GET", "/points/ledger", ADMIN),
     ("POST", "/points/rollback", ADMIN),
     ("GET", "/points/export", ADMIN),
@@ -286,6 +291,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("data.set", DATA_WRITE_OWN),
     ("data.watch", DATA_READ),
     ("bench.job", DATA_READ),
+    ("dj.get", DATA_READ),
     ("audio.get", STATE_READ),
     ("audio.devices", STATE_READ),
     ("audio.filters", STATE_READ),
@@ -320,6 +326,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("points.balances", POINTS_READ),
     ("points.leaderboard", EVENTS_READ),
     ("points.spend", POINTS_SPEND),
+    ("points.award", POINTS_AWARD),
     ("points.ledger", ADMIN),
     ("points.rollback", ADMIN),
     ("points.export", ADMIN),
@@ -410,7 +417,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "chat.youtube.delete-user"
         | "chat.youtube.feed" => Some(CHAT_FEED_YOUTUBE),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
-        "data.changed" | "bench.job" => Some(DATA_READ),
+        "data.changed" | "bench.job" | "dj.track" => Some(DATA_READ),
         _ => None,
     }
 }
@@ -461,6 +468,7 @@ mod tests {
             include_str!("clips.rs"),
             include_str!("points.rs"),
             include_str!("bench.rs"),
+            include_str!("dj.rs"),
             include_str!("predictions.rs"),
             include_str!("credits.rs"),
             include_str!("recap.rs"),

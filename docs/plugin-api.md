@@ -222,6 +222,7 @@ PR.
 | `actions:invoke` | Calling any running plugin's actions. |
 | `points:read` | Reading viewers' points balances (section 9). |
 | `points:spend` | Spending from a viewer's points (section 9). |
+| `points:award` | Awarding a viewer new points, within the streamer's caps (section 9). |
 | `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
@@ -250,7 +251,7 @@ read them. They stay in the keyring.
 |---|---|
 | none: a plugin token | `plugin.hello` |
 | `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get` |
-| `data:read` | `data.get`, `data.watch`, `bench.job` |
+| `data:read` | `data.get`, `data.watch`, `bench.job`, `dj.get` |
 | `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
 | `chat:read` | `chat.get` |
@@ -260,6 +261,7 @@ read them. They stay in the keyring.
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `points:read` | `points.get`, `points.balances` |
 | `points:spend` | `points.spend` |
+| `points:award` | `points.award` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
@@ -283,7 +285,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
 | `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /audio/devices`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls`, `GET /markers` |
-| `data:read` | `GET /data`, `GET /data/{key}`, `GET /bench/job` |
+| `data:read` | `GET /data`, `GET /data/{key}`, `GET /bench/job`, `GET /dj` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
 | `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
@@ -291,6 +293,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `points:read` | `GET /points/balances`, `GET /points/balances/{platform}/{user_id}` |
 | `points:spend` | `POST /points/spend` |
+| `points:award` | `POST /points/award` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
@@ -314,7 +317,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 |---|---|
 | `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker` |
 | `scenes:edit` | `scene.edited` |
-| `data:read` | `data.changed` (for keys it watches and may read), `bench.job` |
+| `data:read` | `data.changed` (for keys it watches and may read), `bench.job`, `dj.track` |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
 | `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
 | `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `stream.error`), `goals`, `goals.test`, `poll`, `prediction`, `credits`, `recap`, `clips`, `themes.active` |
@@ -957,7 +960,7 @@ Viewers earn points on both platforms (#684): for each minute live while they're
 and as bonuses for follows, subs, cheers, Super Chats and raids, all set in the engine's
 `[points]` config. A **wallet** is one viewer on one platform, named by the platform's own
 user id, so a Twitch account and a YouTube account are two wallets — until the viewer links
-them (`!link` in chat). A linked pair shares one wallet: `points.get` and `points.spend`
+them (`!link` in chat). A linked pair shares one wallet: `points.get`, `points.spend` and `points.award`
 take either account's ids and land on the same balance, and the row says who it's linked to
 in `linked`. Every change is a ledger entry the streamer can audit and roll back.
 
@@ -1002,6 +1005,40 @@ With `points:spend` it spends:
   the first one again, `duplicate: true`, charged once. Use one per purchase.
 - A spend is a ledger entry with `reason: "spend"`, `by: "plugin:<id>"` and the `note`.
   Over HTTP it's `POST /points/spend` with the params as the body.
+
+With `points:award` it awards new points: a mini-game's prize, a quest's reward. `reason` is
+required and goes in the ledger:
+
+```json
+{
+  "id": 53,
+  "method": "points.award",
+  "params": { "platform": "youtube", "user_id": "UCx9b0zW2c4n6m8p0r2t4v6x", "amount": 250, "reason": "won the slime race", "ref": "race-112" }
+}
+```
+
+```json result=points.award
+{
+  "id": 53,
+  "result": {
+    "balance": 5450,
+    "entry": {
+      "id": 5530, "at_ms": 1797797100000,
+      "wallet": { "platform": "youtube", "user_id": "UCx9b0zW2c4n6m8p0r2t4v6x" },
+      "delta": 250, "balance": 5450, "reason": "award", "by": "plugin:spritewright",
+      "key": "award:plugin:spritewright:race-112", "note": "won the slime race"
+    }
+  }
+}
+```
+
+- **Awards are capped** by the streamer's `[points]` config: `award_max` per call (default
+  1000, more is a 400) and `award_per_hour` per plugin over any rolling hour (default 10000).
+  Over the hourly cap it's a 429 with `data: {"used", "cap", "left", "retry_in_ms"}`, and
+  nothing changes. While points are off, or either cap is `0`, it's a 409.
+- **`ref` makes a retry safe**, the same as a spend's: paid once, `duplicate: true` after.
+- A viewer with no wallet gets one, and a linked account's award lands in the shared wallet.
+  The streamer can roll any award back. Over HTTP it's `POST /points/award`.
 
 `points.leaderboard` {platform?, limit?} (`events:read`, `GET /points/leaderboard`) lists the
 wallets with points, most first, ten by default, for an overlay. A linked pair is one row,
@@ -1215,7 +1252,7 @@ schemas and every event to its data schema, for code generators.
 | `chat-get.schema.json` | `chat.get` and its result |
 | `youtube-chat-feed.schema.json` | `chat.youtube.*` events |
 | `stream-event.schema.json` | `StreamEvent` (#214), and `Removal` under `$defs/removal` |
-| `points.schema.json` | `points.get`, `points.spend`, `points.leaderboard` and their results |
+| `points.schema.json` | `points.get`, `points.spend`, `points.award`, `points.leaderboard` and their results |
 | `publish-result.schema.json` | What `chat.publish`, `stream-events.publish` and `stream-events.remove` answer |
 | `error.schema.json` | The `error` of an error frame |
 

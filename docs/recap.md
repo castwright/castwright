@@ -60,12 +60,15 @@ keep an old stream's, delete its `<session>.chatters.json` once the stream's ove
 
 ## Chapters
 
-Chapters come from the scenes you switched to and the [markers](markers.md) you dropped. YouTube
+Chapters come from the scenes you switched to, the [markers](markers.md) you dropped and, on a
+DJ stream, the [tracklist](dj.md#the-tracklist) the CDJs gave. YouTube
 only takes a description as chapters when the first is at `0:00`, there are at least three, and
 each is at least 10 seconds, so the list is built to those rules.
 
 - **A marker is a chapter**, at the moment you dropped it, titled with its note. When a marker
   and a scene change land too close together, the marker wins.
+- **A track is a chapter** on a DJ stream, at the moment it became now playing, titled
+  `Artist – Title`. Tracks outrank markers and scenes when two land too close together.
 - **A scene you were on for less than `min_chapter_secs`** (60 by default) folds into the
   chapter before it, so a quick hop to the BRB slate doesn't become a chapter.
 - **The auto switcher's flips don't make chapters** unless you ask for them — the scope arm
@@ -185,5 +188,4 @@ stays in the shape for older clients.
 
 ## Not yet
 
-- A DJ tracklist as chapters (#685). The slot's there.
 - Recap and drafts in the booth.

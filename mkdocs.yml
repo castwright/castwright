@@ -90,6 +90,7 @@ nav:
       - Recap and VOD chapters: recap.md
       - Viewer points: points.md
       - Bench streams: bench.md
+      - DJ streams: dj.md
   - Platforms:
       - YouTube output: youtube-output.md
       - YouTube sign-in: youtube-sign-in.md

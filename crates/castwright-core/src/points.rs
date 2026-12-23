@@ -21,7 +21,8 @@
 //! - **Disk first.** The line is written (and synced) before memory changes, so a failed write
 //!   changes nothing.
 //! - **Nothing pays twice.** A stream event pays under `event:<platform>:<platform id>` and a
-//!   plugin's spend with a `ref` is kept under `spend:<plugin>:<ref>`; a key already in the
+//!   plugin's spend or award with a `ref` is kept under `spend:<plugin>:<ref>` or
+//!   `award:<plugin>:<ref>`; a key already in the
 //!   ledger is a duplicate. Relay redeliveries, a YouTube reconnect re-sending a page and a
 //!   plugin retrying after a timeout all land here.
 //! - **A rollback is an entry too**, never an edit: it reverses the entry it names (both sides
@@ -94,6 +95,8 @@ pub enum Reason {
     Set,
     /// A plugin spent it.
     Spend,
+    /// A plugin awarded it (a mini-game's prize, a quest's reward), its words in `note`.
+    Award,
     /// Undid another entry.
     Rollback,
     /// A balance from an import.
@@ -130,7 +133,7 @@ pub struct Entry {
     /// What makes it a duplicate (see the module's rules).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// A plugin's own words for a spend.
+    /// A plugin's own words for a spend or an award.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The first entry's id, on every entry of a change that touched more than one wallet (a
@@ -250,6 +253,11 @@ pub struct PointsConfig {
     pub link: bool,
     /// How long a `!link` code, and then its confirmation, stay good.
     pub link_minutes: u64,
+    /// The most one plugin award (`points.award`) may give. `0` turns awards off.
+    pub award_max: u64,
+    /// The most one plugin (or token) may award in any rolling hour, all viewers together.
+    /// `0` turns awards off.
+    pub award_per_hour: u64,
 }
 
 impl Default for PointsConfig {
@@ -270,6 +278,8 @@ impl Default for PointsConfig {
             give: true,
             link: true,
             link_minutes: 5,
+            award_max: 1_000,
+            award_per_hour: 10_000,
         }
     }
 }
@@ -315,6 +325,8 @@ impl PointsConfig {
             self.per_usd,
             self.raid,
             self.raid_per_viewer,
+            self.award_max,
+            self.award_per_hour,
         ];
         if amounts.iter().any(|a| *a > 1_000_000) {
             return Err("an amount is over 1000000".into());
@@ -330,15 +342,21 @@ pub struct Reply {
     pub text: String,
 }
 
-/// What a spend did.
+/// What a spend (or an award: see [`Awarded`]) did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Spent {
     pub balance: u64,
     pub entry: Entry,
-    /// The same `ref` was spent before: this is that spend, and nothing changed now.
+    /// The same `ref` was spent (or awarded) before: this is that change, and nothing changed now.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub duplicate: bool,
 }
+
+/// What an award did: the same shape as a spend's answer.
+pub type Awarded = Spent;
+
+/// How far back [`Points::award`]'s per-plugin cap looks.
+pub const AWARD_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PointsError {
@@ -355,6 +373,23 @@ pub enum PointsError {
     /// A link that can't be made or undone as asked: already linked, not linked, gone.
     #[error("{0}")]
     Link(String),
+    /// An award refused because points are off, or awards are (`award_max` or
+    /// `award_per_hour` is 0).
+    #[error("{0}")]
+    Off(String),
+    /// An award that would take its plugin over `award_per_hour`.
+    #[error(
+        "over the award cap: {by} has awarded {used} of {cap} in the last hour, so {left} more \
+         can go out now"
+    )]
+    Cap {
+        by: String,
+        used: u64,
+        cap: u64,
+        left: u64,
+        /// When the oldest award in the window ages out, in milliseconds from now.
+        retry_in_ms: u64,
+    },
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -1403,6 +1438,108 @@ impl Points {
         let mut e = self.entry(wallet, -(amount as i64), Reason::Spend, by, now_ms);
         e.key = key;
         e.note = note;
+        let entry = self.change(vec![e])?.remove(0);
+        Ok(Spent {
+            balance: entry.balance,
+            entry,
+            duplicate: false,
+        })
+    }
+
+    // ---- awarding -----------------------------------------------------------------------
+
+    /// What `by` has awarded in the hour before `now_ms`, and when the oldest of it ages out.
+    /// Awards rolled back since still count: the cap is about what a plugin tried to print.
+    pub fn awarded(&self, by: &str, now_ms: u64) -> (u64, Option<u64>) {
+        let since = now_ms.saturating_sub(AWARD_WINDOW_MS);
+        let mut used = 0u64;
+        let mut oldest = None;
+        // Newest first; the ledger's in time order, so stop at the first one outside the hour.
+        for e in self.book.entries.iter().rev() {
+            if e.at_ms <= since {
+                break;
+            }
+            if e.reason == Reason::Award && e.by == by && e.delta > 0 {
+                used = used.saturating_add(e.delta as u64);
+                oldest = Some(e.at_ms);
+            }
+        }
+        (used, oldest)
+    }
+
+    /// Awards `amount` new points to `wallet` from a plugin: a mini-game's prize, a quest's
+    /// reward. `by` is who's awarding (`plugin:<id>`), `reason` their words for it (kept as the
+    /// entry's `note`). Refused, with nothing changed, when points are off, when `amount` is 0
+    /// or over `award_max`, or when it would take `by` over `award_per_hour` in the last hour.
+    /// A viewer with no wallet yet gets one; a linked account's award lands in the shared
+    /// wallet. With a `reference`, a second award with the same one is the first again.
+    pub fn award(
+        &mut self,
+        wallet: &Wallet,
+        amount: u64,
+        by: &str,
+        reason: &str,
+        reference: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Awarded> {
+        if wallet.user_id.is_empty() || wallet.user_id.len() > 100 {
+            return Err(invalid("`user_id` must be 1 to 100 characters"));
+        }
+        let reason = reason.trim();
+        if reason.is_empty() || reason.chars().count() > MAX_NOTE {
+            return Err(invalid(format!(
+                "`reason` must be 1 to {MAX_NOTE} characters"
+            )));
+        }
+        let key = match reference {
+            Some(r) if r.is_empty() || r.chars().count() > MAX_REF => {
+                return Err(invalid(format!("`ref` must be 1 to {MAX_REF} characters")));
+            }
+            Some(r) => Some(format!("award:{by}:{r}")),
+            None => None,
+        };
+        // A retry of an award that landed answers it again, caps or not.
+        if let Some(id) = key.as_ref().and_then(|k| self.book.keys.get(k)) {
+            let entry = self.book.entry(*id).cloned().expect("a key names an entry");
+            return Ok(Spent {
+                balance: self.balance(&entry.wallet),
+                entry,
+                duplicate: true,
+            });
+        }
+        let c = &self.config;
+        if !c.enabled {
+            return Err(PointsError::Off("points are off on this engine".into()));
+        }
+        if c.award_max == 0 || c.award_per_hour == 0 {
+            return Err(PointsError::Off(
+                "awards are off ([points] award_max or award_per_hour is 0)".into(),
+            ));
+        }
+        if amount == 0 || amount > c.award_max {
+            return Err(invalid(format!(
+                "`amount` must be 1 to {} ([points] award_max)",
+                c.award_max
+            )));
+        }
+        let cap = c.award_per_hour;
+        let (used, oldest) = self.awarded(by, now_ms);
+        if used.saturating_add(amount) > cap {
+            return Err(PointsError::Cap {
+                by: by.to_owned(),
+                used,
+                cap,
+                left: cap.saturating_sub(used),
+                retry_in_ms: oldest.map_or(0, |at| (at + AWARD_WINDOW_MS).saturating_sub(now_ms)),
+            });
+        }
+        let wallet = &self.book.home(wallet);
+        if self.balance(wallet) + amount > MAX_AMOUNT {
+            return Err(invalid("that's more than a wallet holds"));
+        }
+        let mut e = self.entry(wallet, amount as i64, Reason::Award, by, now_ms);
+        e.key = key;
+        e.note = Some(reason.to_owned());
         let entry = self.change(vec![e])?.remove(0);
         Ok(Spent {
             balance: entry.balance,
