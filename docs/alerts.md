@@ -76,13 +76,13 @@ params = { channel = "{user_id}", login = "{user_login}", count = "{viewers}" }
 
 [[alerts.actions]]
 kind = "redemption"
-reward = "Confetti"              # the reward's title, or its id
+reward = "Spell my name"         # the reward's title, or its id
 plugin = "spritewright"
-action = "preset"
-params = { name = "confetti", label = "{user} redeemed {reward}" }
+action = "emotes.spell"
+params = { text = "{user}" }
 ```
 
-The action names are examples. Spritewright doesn't offer actions yet: its avatars react to events on their own, and emote effects like these are planned in [castwright/spritewright#13](https://github.com/castwright/spritewright/issues/13). Check a plugin's `[[actions]]` in its manifest, or `plugins.list`, for what it really offers.
+These are Spritewright's own actions, and they need Spritewright 0.7.0 or later. It has five: `emotes.explode`, `emotes.fountain`, `emotes.rain`, `emotes.firework` and `emotes.spell`. Add its **Emote effects** source to the scene too — with nowhere to draw, nothing shows. Updating from an older Spritewright adds a permission, so the plugin stops, avatars included, until you approve it in the booth. Do that off air. What each action takes is in [Spritewright's setup guide](https://github.com/castwright/spritewright/blob/main/docs/setup.md#emote-effects-from-castwright). For any other plugin, check `actions` in its manifest, or `plugins.list`.
 
 A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it. Needs engine 0.1.99 or later.
 
