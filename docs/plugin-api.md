@@ -236,6 +236,10 @@ PR.
 | `themes:write` | Checking, installing and switching themes. |
 | `admin` | Everything, including what no other scope reaches. Never grantable to a plugin, or to any token but the API token. |
 
+**`markers:write` and `predictions:run` are for tokens, not plugins.** A deck key or a script can
+hold them; a manifest that asks for either is refused, because they aren't in its scope list
+(`schemas/plugin/v1/scope.schema.json`).
+
 **Never grantable, by anyone: a stream key, a destination URL, or a platform token.** No
 method or route returns one, and none ever will. `admin` holds every scope and still can't
 read them. They stay in the keyring.
