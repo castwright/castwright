@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use castwright_core::model::YouTubeLatency;
-use castwright_engine::youtube::{Api, Broadcast, HeldPush, OnAirEnd, Pace, Progress, Template};
+use castwright_engine::youtube::{
+    Api, Broadcast, Clock, HeldPush, OnAirEnd, Pace, Progress, Template,
+};
 use castwright_engine::youtube_chat::Ledger;
 use serde_json::{Value, json};
 
@@ -307,6 +309,31 @@ fn run(
     Run { result, seen }
 }
 
+/// A clock that moves only when the code under test sleeps: each sleep advances it by
+/// exactly what was asked, and nothing else does, however slow the runner.
+struct StepClock {
+    base: Instant,
+    gone: Mutex<Duration>,
+}
+
+impl Default for StepClock {
+    fn default() -> Self {
+        Self {
+            base: Instant::now(),
+            gone: Mutex::new(Duration::ZERO),
+        }
+    }
+}
+
+impl Clock for StepClock {
+    fn now(&self) -> Instant {
+        self.base + *self.gone.lock().unwrap()
+    }
+    fn sleep(&self, d: Duration) {
+        *self.gone.lock().unwrap() += d;
+    }
+}
+
 fn world(w: World) -> Shared {
     Arc::new(Mutex::new(w))
 }
@@ -368,14 +395,27 @@ fn a_refused_transition_keeps_being_retried_with_backoff_until_off_air() {
             "description": "Keyframe frequency is too long"}]),
         ..Default::default()
     });
-    let r = run(&w, None, false, Duration::from_millis(700), &no_kick());
-    let Err(OnAirEnd::Stopped(p)) = r.result else {
-        panic!("{:?}", r.result)
+    // On a clock only the loop moves, so the schedule is the pace's, not the runner's (#556).
+    let clock = StepClock::default();
+    let api = Api::at(&fake(w.clone()), "fake-token", None);
+    let until = clock.now() + Duration::from_millis(700);
+    let mut seen = Vec::new();
+    let result = api.bring_on_air_on(
+        &clock,
+        &broadcast(false),
+        &quick(),
+        &|| clock.now() < until,
+        &no_kick(),
+        &mut |p| seen.push(p.clone()),
+    );
+    let Err(OnAirEnd::Stopped(p)) = result else {
+        panic!("{result:?}")
     };
     let tries = w.lock().unwrap().transitions.len();
-    // 30, 60, 120, 120, … ms apart over 700 ms: several tries, far fewer than the polls.
-    assert!((3..=12).contains(&tries), "{tries} tries");
-    assert!(r.seen.len() > tries * 2, "{} polls", r.seen.len());
+    // Polls every 20 ms; tries at 0, 40, 100, 220, 340, 460 and 580 ms (30, 60, then 120 ms
+    // backoff, each landing on the next poll): seven tries in 35 polls over 700 ms.
+    assert_eq!(tries, 7);
+    assert_eq!(seen.len(), 35);
     assert!(p.receiving);
     assert_eq!(p.refused.as_ref().unwrap().reason, "invalidTransition");
     assert_eq!(p.issues, ["gopSizeLong: Keyframe frequency is too long"]);
@@ -663,39 +703,54 @@ fn pushing_before_the_bind_leaves_a_new_broadcast_waiting() {
 
 #[test]
 fn a_held_push_starts_once_and_never_waits_past_its_timeout() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::mpsc;
     let starts = Arc::new(Mutex::new(0));
     let timed_out = Arc::new(AtomicBool::new(false));
-    // Released by the bind: starts once, and the timeout does nothing.
+    // The wait is one the test ends itself, so which comes first is the test's call, not a
+    // race between `release()` and a timer (#556).
+    let held_wait = || {
+        let (end, ended) = mpsc::channel::<()>();
+        (end, move || {
+            let _ = ended.recv();
+        })
+    };
+
+    // Released by the bind before the wait runs out: starts once, and the timeout does nothing.
     let s = starts.clone();
     let push = HeldPush::new(move || *s.lock().unwrap() += 1);
     let t = timed_out.clone();
-    push.release_after(Duration::from_millis(50), move || {
-        t.store(true, std::sync::atomic::Ordering::SeqCst)
-    });
+    let (end, wait) = held_wait();
+    let waiter = push.release_when(wait, move || t.store(true, SeqCst));
     assert!(push.release());
     assert!(!push.release(), "already started");
-    std::thread::sleep(Duration::from_millis(150));
+    end.send(()).unwrap();
+    waiter.join().unwrap();
     assert_eq!(*starts.lock().unwrap(), 1);
-    assert!(!timed_out.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!timed_out.load(SeqCst), "the bind released it");
+
     // A bind that never comes back: the push starts when the wait runs out.
     let s = starts.clone();
     let push = HeldPush::new(move || *s.lock().unwrap() += 1);
     let t = timed_out.clone();
-    push.release_after(Duration::from_millis(50), move || {
-        t.store(true, std::sync::atomic::Ordering::SeqCst)
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while push.held() {
-        assert!(Instant::now() < deadline, "never started");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let (end, wait) = held_wait();
+    let waiter = push.release_when(wait, move || t.store(true, SeqCst));
+    assert!(push.held(), "nothing starts before the wait ends");
+    end.send(()).unwrap();
+    waiter.join().unwrap();
+    assert!(!push.held());
     assert_eq!(*starts.lock().unwrap(), 2);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "timeout not reported");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert!(timed_out.load(SeqCst), "the timeout is reported");
     assert!(!push.release());
+
+    // And `release_after` is that same wait on a timer: it starts the push without help.
+    let s = starts.clone();
+    let push = HeldPush::new(move || *s.lock().unwrap() += 1);
+    push.release_after(Duration::from_millis(1), || {})
+        .join()
+        .unwrap();
+    assert!(!push.held());
+    assert_eq!(*starts.lock().unwrap(), 3);
 }
 
 /// `liveStarting` isn't where the status stays (#587): reads go on until YouTube says `live`,
