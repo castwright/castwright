@@ -2,12 +2,13 @@
 
 Channel points only exist on Twitch. These work on Twitch and YouTube both: viewers earn them
 by hanging out and chatting, and by following, subbing, cheering, Super Chatting and raiding.
-Plugins spend them (cosmetics, emote effects), and "Will it live?" predictions on bench
+Plugins spend them (cosmetics, emote effects) and can award them (a mini-game's prize, a
+quest's reward), and "Will it live?" predictions on bench
 streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
-the points overlay need 0.1.106 or later. Linking's been tested in CI, not yet in
+the points overlay need 0.1.106 or later; plugin awards need 0.1.117 or later. Linking's been tested in CI, not yet in
 real chat.
 
 ## Config
@@ -29,10 +30,13 @@ cooldown_secs = 30         # between one viewer's commands
 give = true                # whether !give works
 link = true                # whether !link works (!unlink always does)
 link_minutes = 5           # how long a link code, then its confirm, stays good
+award_max = 1000           # the most one plugin award can give
+award_per_hour = 10000     # the most one plugin can award in any rolling hour
 ```
 
 Every key is optional; the values above are the defaults. Set a bonus to `0` to turn it off.
-`chat_window_minutes` is at least 1; `link_minutes` is 1 to 60.
+`chat_window_minutes` is at least 1; `link_minutes` is 1 to 60. `award_max` and
+`award_per_hour` are at most 1000000, and either one at `0` turns plugin awards off.
 A Super Chat in another currency converts through `[goals.rates]`; one with no rate earns
 nothing rather than a guess.
 
@@ -97,11 +101,30 @@ mods' `!addpoints` and `!setpoints`, and plugin spends. The leaderboard shows th
 - The booth can link and unlink by hand: `POST /points/link`, `POST /points/unlink`, and
   `GET /points/links` lists them.
 
+## Plugin awards
+
+A plugin with the `points:award` scope can hand out new points: a Spritewright mini-game
+paying its winner, a quest plugin's reward. That's a bigger deal than spending — an award
+makes points out of nothing — so it's its own scope, and it has two caps a buggy plugin
+can't get past:
+
+- **Per call:** `award_max` (default 1000). More than that is refused.
+- **Per plugin, per rolling hour:** `award_per_hour` (default 10000), all viewers together.
+  An award that would take the plugin over it is refused, and the error says how much is
+  left and when the oldest award in the window ages out. The count comes from the ledger,
+  so a restart doesn't reset it, and an award you've rolled back still counts — the cap is
+  about what the plugin tried to print.
+
+Awards only work while points are on. An award to someone with no wallet yet makes one, and
+one to a linked YouTube account lands in the shared Twitch wallet. Each is a ledger entry
+with `reason: "award"`, `by: "plugin:<id>"` and the plugin's reason in `note`, so you can
+see who paid what and why, and roll back any of them like everything else.
+
 ## The ledger
 
 Every change is an entry: the wallet, how much, the balance after, why (`watch`, `follow`,
 `sub`, `gift`, `cheer`, `super_chat`, `raid`, `give`, `add`, `set`, `spend`, `rollback`,
-`import`, `link`, `unlink`, and for predictions `bet`, `payout`, `refund`) and who did it. It lives in the engine's state folder,
+`import`, `link`, `unlink`, `award`, and for predictions `bet`, `payout`, `refund`) and who did it. It lives in the engine's state folder,
 `stream-events/points/ledger.jsonl`, one line per change, written before anything moves.
 
 - **Roll back** any entry with `POST /points/rollback {"id": n}`. A give rolls back both sides.
@@ -123,6 +146,7 @@ Every change is an entry: the wallet, how much, the balance after, why (`watch`,
 | `points.balances` / `GET /points/balances` | `points:read` |
 | `points.leaderboard` / `GET /points/leaderboard?platform=&limit=` | `events:read` |
 | `points.spend` / `POST /points/spend` | `points:spend` |
+| `points.award` / `POST /points/award` | `points:award` |
 | `points.ledger` / `GET /points/ledger?platform=&user_id=&since=&limit=` | admin |
 | `points.rollback` / `POST /points/rollback` | admin |
 | `points.export` / `GET /points/export` | admin |
@@ -131,10 +155,11 @@ Every change is an entry: the wallet, how much, the balance after, why (`watch`,
 | `points.link` / `POST /points/link {a, b}` | admin |
 | `points.unlink` / `POST /points/unlink {platform, user_id}` | admin |
 
-`points.get` and `points.spend` take either account of a linked pair and use the shared
+`points.get`, `points.spend` and `points.award` take either account of a linked pair and use the shared
 wallet; a row carries `linked` with the other account.
 
-A plugin's spend is atomic and refuses a short balance with a 409; a `ref` makes a retry safe.
+A plugin's spend is atomic and refuses a short balance with a 409; an award over a cap is
+refused with a 400 (per call) or a 429 (per hour). A `ref` makes a retry of either safe.
 The [plugin API](plugin-api.md#viewer-points) has the details.
 
 ## The overlay
@@ -148,5 +173,6 @@ platform badges. Add it from the booth's overlay picker like the others.
 
 ## Not yet
 
-- Plugins awarding points. They can read and spend, not add.
+- The booth's token and grant dialogs don't offer `points:award` yet; a plugin's manifest
+  can ask for it, and the API grants it.
 - A live event when a balance changes. Poll `points.get` or the leaderboard for now.

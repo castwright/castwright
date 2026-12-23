@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/castwright/castwright/main/schemas/plugin/v1/points.schema.json",
-  "title": "Viewer points: points.get, points.spend and points.leaderboard",
+  "title": "Viewer points: points.get, points.spend, points.award and points.leaderboard",
   "description": "A wallet is one viewer on one platform: the platform and its own user id (a Twitch user id, a YouTube channel id). The root is points.get's params; the rest are under $defs.",
   "$ref": "#/$defs/wallet",
   "$defs": {
@@ -55,6 +55,24 @@
         }
       }
     },
+    "award": {
+      "description": "points.award's params: new points for a viewer (a prize, a reward), with the points:award scope. A viewer with no wallet gets one; a linked account's award lands in the shared wallet. Refused with nothing changed: 400 when amount is over [points] award_max, 429 (data: {used, cap, left, retry_in_ms}) when it would take this plugin over award_per_hour in the last hour, 409 when points or awards are off.",
+      "type": "object",
+      "required": ["platform", "user_id", "amount", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "platform": { "$ref": "#/$defs/platform" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "amount": { "description": "At most [points] award_max (1000 unless the streamer changed it).", "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "reason": { "description": "Why, in the plugin's words. Kept as the ledger entry's note.", "type": "string", "minLength": 1, "maxLength": 200 },
+        "ref": {
+          "description": "The plugin's own id for this award. A second award with the same ref answers the first one again (duplicate: true) and pays nothing.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      }
+    },
     "entry": {
       "description": "One ledger entry.",
       "type": "object",
@@ -68,11 +86,11 @@
         "reason": {
           "description": "An open list.",
           "type": "string",
-          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "rollback", "import", "link", "unlink", "bet", "payout", "refund"]
+          "examples": ["watch", "follow", "sub", "gift", "cheer", "super_chat", "raid", "give", "add", "set", "spend", "award", "rollback", "import", "link", "unlink", "bet", "payout", "refund"]
         },
         "by": { "description": "engine, api, plugin:<id>, token:<id> or chat:<platform>:<user id>.", "type": "string" },
         "key": { "type": "string" },
-        "note": { "type": "string" },
+        "note": { "description": "A spend's note, or an award's reason.", "type": "string" },
         "group": { "type": "integer" },
         "undoes": { "type": "integer" },
         "link": { "description": "On a link or unlink entry: the other account.", "$ref": "#/$defs/wallet" }

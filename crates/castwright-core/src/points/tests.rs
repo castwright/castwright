@@ -1631,3 +1631,257 @@ fn the_leaderboard_orders_by_balance_then_platform_then_id_and_shows_a_link_once
         .collect();
     assert_eq!(tw_board, vec!["linked-tw", "a", "b"]);
 }
+
+// ---- plugin awards --------------------------------------------------------------------
+
+const GAME: &str = "plugin:spritewright";
+
+#[test]
+fn an_award_lands_in_the_ledger_with_the_plugin_and_its_reason() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    seed(&mut p, &tw("id-Alice"), "Alice", 100);
+    let a = p
+        .award(&tw("id-Alice"), 250, GAME, "won the slime race", None, T0)
+        .unwrap();
+    assert!(!a.duplicate);
+    assert_eq!(a.balance, 350);
+    assert_eq!(a.entry.reason, Reason::Award);
+    assert_eq!(a.entry.delta, 250);
+    assert_eq!(a.entry.by, GAME);
+    assert_eq!(a.entry.note.as_deref(), Some("won the slime race"));
+    assert_eq!(p.balance(&tw("id-Alice")), 350);
+    // It replays to the same balance.
+    drop(p);
+    let p = open(&d);
+    assert_eq!(p.balance(&tw("id-Alice")), 350);
+    assert_eq!(p.ledger(None, None, 1)[0].reason, Reason::Award);
+}
+
+#[test]
+fn an_award_to_someone_new_makes_their_wallet() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    assert_eq!(p.balances().len(), 0);
+    let a = p
+        .award(&yt("UCnew"), 40, GAME, "first quest", None, T0)
+        .unwrap();
+    assert_eq!(a.balance, 40);
+    assert_eq!(p.balance(&yt("UCnew")), 40);
+    assert_eq!(p.balances().len(), 1);
+    // A later bonus lands in the same wallet.
+    let follow = event(EvPlatform::Youtube, Kind::Follow, "yf1", "Newbie", None);
+    let mut follow = follow;
+    follow.user.id = Some("UCnew".into());
+    p.on_event(&follow, T0 + 1).unwrap();
+    assert_eq!(p.balance(&yt("UCnew")), 40 + PointsConfig::default().follow);
+}
+
+#[test]
+fn an_award_to_a_linked_youtube_account_lands_in_the_home_wallet() {
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    let a = p
+        .award(&yt("id-AliceYT"), 60, GAME, "quest reward", None, T0 + MIN)
+        .unwrap();
+    assert_eq!(a.entry.wallet, tw("id-Alice"));
+    assert_eq!(a.balance, 200);
+    assert_eq!(p.balance(&yt("id-AliceYT")), 200);
+    assert_eq!(
+        p.book.balance(&yt("id-AliceYT")),
+        0,
+        "nothing on the YouTube side"
+    );
+}
+
+#[test]
+fn zero_negative_and_over_the_per_call_cap_are_refused() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    let w = tw("id-Alice");
+    let max = PointsConfig::default().award_max;
+    for n in [0, max + 1, MAX_AMOUNT] {
+        assert!(
+            matches!(
+                p.award(&w, n, GAME, "x", None, T0),
+                Err(PointsError::Invalid(m)) if m.contains("award_max")
+            ),
+            "{n}"
+        );
+    }
+    assert!(matches!(
+        p.award(&w, 10, GAME, "  ", None, T0),
+        Err(PointsError::Invalid(m)) if m.contains("reason")
+    ));
+    assert!(matches!(
+        p.award(&w, 10, GAME, &"x".repeat(MAX_NOTE + 1), None, T0),
+        Err(PointsError::Invalid(_))
+    ));
+    assert!(matches!(
+        p.award(&tw(""), 10, GAME, "x", None, T0),
+        Err(PointsError::Invalid(_))
+    ));
+    // Exactly the cap is fine.
+    assert_eq!(p.award(&w, max, GAME, "x", None, T0).unwrap().balance, max);
+    assert_eq!(
+        p.ledger(None, None, 100).len(),
+        1,
+        "only the good one landed"
+    );
+}
+
+#[test]
+fn the_rolling_hourly_cap_is_per_plugin_and_ages_out() {
+    let d = TempDir::new();
+    let mut p = Points::open(
+        d.ledger(),
+        PointsConfig {
+            award_max: 100,
+            award_per_hour: 250,
+            ..on()
+        },
+        Rates::default(),
+    )
+    .unwrap();
+    let w = tw("id-Alice");
+    p.award(&w, 100, GAME, "a", None, T0).unwrap();
+    p.award(&w, 100, GAME, "b", None, T0 + 10 * MIN).unwrap();
+    match p.award(&yt("UCbob"), 100, GAME, "c", None, T0 + 20 * MIN) {
+        Err(PointsError::Cap {
+            used: 200,
+            cap: 250,
+            left: 50,
+            retry_in_ms,
+            ..
+        }) => assert_eq!(retry_in_ms, 40 * MIN),
+        other => panic!("{other:?}"),
+    }
+    // What's left still goes out.
+    p.award(&w, 50, GAME, "d", None, T0 + 20 * MIN).unwrap();
+    assert!(matches!(
+        p.award(&w, 1, GAME, "e", None, T0 + 30 * MIN),
+        Err(PointsError::Cap { left: 0, .. })
+    ));
+    // Another plugin has its own cap.
+    p.award(&w, 100, "plugin:questwright", "quest", None, T0 + 30 * MIN)
+        .unwrap();
+    // A rolled-back award still counts: the cap is about what the plugin tried to print.
+    let last = p.ledger(None, None, 1)[0].id;
+    p.rollback(last, "api", T0 + 31 * MIN).unwrap();
+    assert_eq!(p.awarded("plugin:questwright", T0 + 31 * MIN).0, 100);
+    // An hour after the first award, it's out of the window.
+    let e = p
+        .award(&w, 100, GAME, "f", None, T0 + 60 * MIN + 1)
+        .unwrap();
+    assert_eq!(e.balance, 100 + 100 + 50 + 100 + 100 - 100);
+    // And it survives a restart: the cap is read from the ledger.
+    drop(p);
+    let mut p = Points::open(
+        d.ledger(),
+        PointsConfig {
+            award_max: 100,
+            award_per_hour: 250,
+            ..on()
+        },
+        Rates::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        p.award(&w, 100, GAME, "g", None, T0 + 60 * MIN + 2),
+        Err(PointsError::Cap { used: 250, .. })
+    ));
+}
+
+#[test]
+fn awards_are_off_while_points_are_or_a_cap_is_zero() {
+    let d = TempDir::new();
+    let mut p = Points::open(d.ledger(), PointsConfig::default(), Rates::default()).unwrap();
+    assert!(matches!(
+        p.award(&tw("id-Alice"), 10, GAME, "x", None, T0),
+        Err(PointsError::Off(_))
+    ));
+    assert!(!d.ledger().exists(), "nothing written while off");
+    for c in [
+        PointsConfig {
+            award_max: 0,
+            ..on()
+        },
+        PointsConfig {
+            award_per_hour: 0,
+            ..on()
+        },
+    ] {
+        let d = TempDir::new();
+        let mut p = Points::open(d.ledger(), c, Rates::default()).unwrap();
+        assert!(matches!(
+            p.award(&tw("id-Alice"), 10, GAME, "x", None, T0),
+            Err(PointsError::Off(m)) if m.contains("awards are off")
+        ));
+    }
+    let t: toml::Table = "[points]\nenabled = true\naward_max = 50\naward_per_hour = 500\n"
+        .parse()
+        .unwrap();
+    let (c, problems) = PointsConfig::from_config(&t);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!((c.award_max, c.award_per_hour), (50, 500));
+    let (c, problems) = PointsConfig::from_config(
+        &"[points]\nenabled = true\naward_max = 2000000\n"
+            .parse()
+            .unwrap(),
+    );
+    assert!(!c.enabled && problems.len() == 1);
+}
+
+#[test]
+fn an_award_retried_with_its_ref_pays_once() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    let w = tw("id-Alice");
+    let a = p
+        .award(&w, 30, GAME, "round 4", Some("round-4"), T0)
+        .unwrap();
+    let b = p
+        .award(&w, 30, GAME, "round 4", Some("round-4"), T0 + 1)
+        .unwrap();
+    assert!(b.duplicate);
+    assert_eq!((b.entry.id, b.balance), (a.entry.id, 30));
+    assert_eq!(
+        a.entry.key.as_deref(),
+        Some("award:plugin:spritewright:round-4")
+    );
+    // The same ref from another plugin is its own award.
+    let c = p
+        .award(&w, 30, "plugin:questwright", "q", Some("round-4"), T0 + 2)
+        .unwrap();
+    assert!(!c.duplicate);
+    assert_eq!(p.balance(&w), 60);
+}
+
+#[test]
+fn an_award_rolls_back_once_and_never_below_zero() {
+    let d = TempDir::new();
+    let mut p = open(&d);
+    let w = tw("id-Alice");
+    let a = p.award(&w, 500, GAME, "bug", None, T0).unwrap();
+    p.spend(&w, 200, "plugin:shop", None, None, T0 + 1).unwrap();
+    let back = p.rollback(a.entry.id, "api", T0 + 2).unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].undoes, Some(a.entry.id));
+    assert_eq!(back[0].delta, -300, "only what's left comes back");
+    assert_eq!(p.balance(&w), 0);
+    assert!(matches!(
+        p.rollback(a.entry.id, "api", T0 + 3),
+        Err(PointsError::AlreadyRolledBack(_))
+    ));
+
+    // Linked: an award to the YouTube side rolls back out of the shared wallet.
+    let d = TempDir::new();
+    let mut p = linked_alice(&d);
+    let a = p
+        .award(&yt("id-AliceYT"), 70, GAME, "quest", None, T0 + MIN)
+        .unwrap();
+    assert_eq!(p.balance(&tw("id-Alice")), 210);
+    let back = p.rollback(a.entry.id, "api", T0 + 2 * MIN).unwrap();
+    assert_eq!(back[0].wallet, tw("id-Alice"));
+    assert_eq!(p.balance(&tw("id-Alice")), 140);
+}

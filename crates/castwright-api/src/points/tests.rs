@@ -615,3 +615,168 @@ async fn linking_by_hand_is_admin_and_says_why_it_cant() {
         0
     );
 }
+
+fn award(user: &str, amount: u64, r#ref: Option<&str>) -> Value {
+    let mut p = json!({"platform": "twitch", "user_id": format!("id-{user}"), "amount": amount,
+                       "reason": "won the slime race"});
+    if let Some(r) = r#ref {
+        p["ref"] = json!(r);
+    }
+    p
+}
+
+#[tokio::test]
+async fn plugins_award_with_their_own_scope_inside_the_caps() {
+    let r = rig(PointsConfig {
+        award_max: 100,
+        award_per_hour: 250,
+        ..on()
+    });
+    seed(&r.api, "twitch", "Alice", 10);
+    let game = role("spritewright", &["points:read", "points:award"]);
+    let got = rpc(
+        &r.api,
+        &game,
+        "points.award",
+        award("Alice", 100, Some("r1")),
+    )
+    .await;
+    assert_eq!(got["result"]["balance"], 110, "{got}");
+    assert_eq!(got["result"]["entry"]["reason"], "award");
+    assert_eq!(got["result"]["entry"]["by"], "token:spritewright");
+    assert_eq!(got["result"]["entry"]["note"], "won the slime race");
+    let again = rpc(
+        &r.api,
+        &game,
+        "points.award",
+        award("Alice", 100, Some("r1")),
+    )
+    .await;
+    assert_eq!(again["result"]["duplicate"], true, "{again}");
+
+    // Someone new gets a wallet.
+    let new = rpc(&r.api, &game, "points.award", award("Newbie", 100, None)).await;
+    assert_eq!(new["result"]["balance"], 100, "{new}");
+
+    // Per call, then the rolling hour.
+    let big = rpc(&r.api, &game, "points.award", award("Alice", 101, None)).await;
+    assert_eq!(big["error"]["code"], 400, "{big}");
+    for zero in [json!(0), json!(-5)] {
+        let mut p = award("Alice", 1, None);
+        p["amount"] = zero;
+        let bad = rpc(&r.api, &game, "points.award", p).await;
+        assert_eq!(bad["error"]["code"], 400, "{bad}");
+    }
+    let mut no_reason = award("Alice", 1, None);
+    no_reason.as_object_mut().unwrap().remove("reason");
+    let bad = rpc(&r.api, &game, "points.award", no_reason).await;
+    assert_eq!(bad["error"]["code"], 400, "{bad}");
+    let over = rpc(&r.api, &game, "points.award", award("Alice", 100, None)).await;
+    assert_eq!(over["error"]["code"], 429, "{over}");
+    assert_eq!(over["error"]["data"]["left"], 50, "{over}");
+    assert_eq!(over["error"]["data"]["cap"], 250);
+    assert!(
+        over["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("over the award cap"),
+        "{over}"
+    );
+
+    // Spending and reading don't award; awarding doesn't spend.
+    for who in [
+        role("shop", &["points:read", "points:spend"]),
+        Role::overlay(false),
+    ] {
+        let no = rpc(&r.api, &who, "points.award", award("Alice", 1, None)).await;
+        assert_eq!(no["error"]["code"], 403, "{no}");
+    }
+    let no = rpc(
+        &r.api,
+        &game,
+        "points.spend",
+        json!({"platform": "twitch", "user_id": "id-Alice", "amount": 1}),
+    )
+    .await;
+    assert_eq!(no["error"]["code"], 403, "{no}");
+}
+
+#[tokio::test]
+async fn an_award_to_a_linked_account_lands_home_and_rolls_back_over_http() {
+    let r = rig(on());
+    seed(&r.api, "twitch", "Alice", 100);
+    seed(&r.api, "youtube", "AliceYT", 40);
+    let admin = Role::admin();
+    let pair = json!({
+        "a": {"platform": "youtube", "user_id": "id-AliceYT"},
+        "b": {"platform": "twitch", "user_id": "id-Alice"}
+    });
+    rpc(&r.api, &admin, "points.link", pair).await;
+
+    let app = r.api.router();
+    let post = |uri: &str, body: Value| {
+        Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let json_of = |res: axum::response::Response| async move {
+        let status = res.status();
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let (status, got) = json_of(
+        app.clone()
+            .oneshot(post(
+                "/points/award",
+                json!({"platform": "youtube", "user_id": "id-AliceYT", "amount": 60,
+                       "reason": "quest: the lost capacitor"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["result"], Value::Null, "HTTP answers the result itself");
+    assert_eq!(got["balance"], 200, "{got}");
+    assert_eq!(got["entry"]["wallet"]["platform"], "twitch");
+    assert_eq!(got["entry"]["by"], "api");
+    let id = got["entry"]["id"].as_u64().unwrap();
+
+    let (status, back) = json_of(
+        app.clone()
+            .oneshot(post("/points/rollback", json!({"id": id})))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert_eq!(back["entries"][0]["delta"], -60);
+    assert_eq!(back["entries"][0]["undoes"], id);
+    let p = r.api.state.points.as_ref().unwrap().lock().unwrap();
+    assert_eq!(
+        p.balance(&Wallet::new(
+            castwright_core::chat::Platform::Youtube,
+            "id-AliceYT"
+        )),
+        140
+    );
+}
+
+#[tokio::test]
+async fn awards_are_refused_while_points_are_off() {
+    let r = rig(PointsConfig::default());
+    let game = role("spritewright", &["points:award"]);
+    let got = rpc(&r.api, &game, "points.award", award("Alice", 10, None)).await;
+    assert_eq!(got["error"]["code"], 409, "{got}");
+    assert!(
+        got["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("points are off"),
+        "{got}"
+    );
+}

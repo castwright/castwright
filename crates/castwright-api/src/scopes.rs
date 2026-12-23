@@ -13,6 +13,7 @@
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the points leaderboard; overlay pages and the active theme's stylesheet |
 //! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
+//! | `points:award` | award viewers new points, within `[points]` `award_max` and `award_per_hour` |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
@@ -67,6 +68,7 @@ const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
 const POINTS_READ: &str = "points:read";
 const POINTS_SPEND: &str = "points:spend";
+const POINTS_AWARD: &str = "points:award";
 
 /// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
 pub const SCOPES: &[&str] = &[
@@ -81,6 +83,7 @@ pub const SCOPES: &[&str] = &[
     ACTIONS_INVOKE,
     POINTS_READ,
     POINTS_SPEND,
+    POINTS_AWARD,
     "sources:provide",
     "docks:provide",
     SCENES_SWITCH,
@@ -188,6 +191,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/points/balances/{platform}/{user_id}", POINTS_READ),
     ("GET", "/points/leaderboard", EVENTS_READ),
     ("POST", "/points/spend", POINTS_SPEND),
+    ("POST", "/points/award", POINTS_AWARD),
     ("GET", "/points/ledger", ADMIN),
     ("POST", "/points/rollback", ADMIN),
     ("GET", "/points/export", ADMIN),
@@ -317,6 +321,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("points.balances", POINTS_READ),
     ("points.leaderboard", EVENTS_READ),
     ("points.spend", POINTS_SPEND),
+    ("points.award", POINTS_AWARD),
     ("points.ledger", ADMIN),
     ("points.rollback", ADMIN),
     ("points.export", ADMIN),
