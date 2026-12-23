@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.123](https://github.com/castwright/castwright/compare/v0.1.122...v0.1.123) (2026-12-23)
+
+
+### Features
+
+* **api:** say recorded and paused time in /live and the record event ([2237a80](https://github.com/castwright/castwright/commit/2237a8038dd0cd68fb329052952a99e829386dad))
+* **api:** say recorded and paused time in /live and the record event ([73ccc17](https://github.com/castwright/castwright/commit/73ccc17723057725ae9daa2e1c1e4e9ab994d338))
+
 ## [0.1.122](https://github.com/castwright/castwright/compare/v0.1.121...v0.1.122) (2026-12-23)
 
 
