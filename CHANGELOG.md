@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.117](https://github.com/castwright/castwright/compare/v0.1.116...v0.1.117) (2026-12-23)
+
+
+### Features
+
+* **clips:** render a kept trim into its own files ([f19dfd0](https://github.com/castwright/castwright/commit/f19dfd0b36812f367fdb0c82797a9eba90b0a6af))
+
 ## [0.1.116](https://github.com/castwright/castwright/compare/v0.1.115...v0.1.116) (2026-12-23)
 
 
