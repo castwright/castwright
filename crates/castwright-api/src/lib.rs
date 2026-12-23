@@ -37,6 +37,7 @@ pub mod stats;
 mod stream_events;
 mod stream_type;
 mod tokens;
+mod treat_queue;
 pub mod treats;
 pub mod ws;
 
@@ -725,6 +726,8 @@ pub(crate) struct AppState {
     clips_run: clips::ClipsRun,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
+    /// Treats waiting to be ordered ([`treat_queue`], booth#93).
+    treat_queue: Option<treat_queue::SharedQueue>,
     /// Viewer points ([`points`], #684).
     points: Option<points::SharedPoints>,
     /// Chat replies points sent, for tests to read.
@@ -1871,6 +1874,7 @@ impl Api {
                 clips_config: controls.clips_config,
                 clips_run: Arc::default(),
                 treats: None,
+                treat_queue: None,
                 points: controls.points,
                 #[cfg(test)]
                 points_said: Arc::default(),
@@ -1893,6 +1897,12 @@ impl Api {
 
     /// Keeps extra tokens ([`tokens`]) in `path` (ids, scopes and hashes, mode 0600), reading
     /// the ones already there. Without it they live in memory and are gone at the next start.
+    /// Keeps the treats waiting to be ordered ([`treat_queue`]).
+    pub fn with_treat_queue(mut self, q: castwright_core::treat_queue::TreatQueue) -> Self {
+        self.state.treat_queue = Some(Arc::new(std::sync::Mutex::new(q)));
+        self
+    }
+
     /// Keeps the treat menu ([`treats`]) the booth edits and castwright-relay serves.
     pub fn with_treat_menu(mut self, menu: treats::TreatMenu) -> Self {
         self.state.treats = Some(menu);
@@ -2511,6 +2521,7 @@ fn native_router(state: AppState) -> Router {
         .merge(credits::routes())
         .merge(recap::routes())
         .merge(treats::routes())
+        .merge(treat_queue::routes())
         .merge(import_obs::routes())
         .merge(scene_still::routes())
         .merge(tokens::routes())

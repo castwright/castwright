@@ -399,6 +399,33 @@ on [Polls](polls.md).
 
 ### Treats
 
+Two tabs: **Queue**, the treats that still have to be ordered, and **Menu**, what viewers can
+pick from.
+
+#### Queue
+
+Waiting treats are pooled by restaurant, so one delivery fee covers several. Each pool says
+whether it's worth ordering yet:
+
+- **Order at…** sets an amount for that restaurant. The pool is ready when its treats reach it.
+  Prices are the menu's rough prices with delivery, so the total is an estimate.
+- **Set food run** picks a time. When it comes, everything waiting is ready, whatever it adds up
+  to. It's a one-off, not a daily time, and a treat added after it waits for its own reason.
+
+Placing the order is up to you, on the delivery app. Then press **Ordered**. If a place is closed
+or something's sold out, **Can't order** sets that treat aside: **Swap…** it for something else,
+or **Keep as tip**. **Undo** puts a treat back in the queue.
+
+**Add treat** puts one in by hand, from the menu or typed in. That's the only way in for now:
+reading gift cards from the treats inbox isn't built yet (#470). Treats added by hand set off no
+alert and count toward no total.
+
+The engine keeps the queue in `treat-queue.json`, beside its tokens, and saves it before it
+confirms a change. Closing the booth or restarting the engine loses nothing. An engine without
+the queue turns this tab off and says so.
+
+#### Menu
+
 The admin side of the treat menu: what viewers can send as a delivery-app gift card. The menu
 goes from here to the engine, and on to the relay's public `/treats` page. Nothing here touches
 money.
