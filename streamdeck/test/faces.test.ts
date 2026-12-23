@@ -255,3 +255,72 @@ describe("marker key", () => {
     expect(f.bg).toBe(C.redDark);
   });
 });
+
+describe("prediction keys", () => {
+  const p = (state: string, over: Record<string, unknown> = {}) => ({
+    id: 1,
+    question: "Will it live?",
+    state,
+    totals: { yes: 1500, no: 100 },
+    bettors: { yes: 2, no: 1 },
+    pot: 1600,
+    ...over,
+  });
+  const withList = (data: unknown) => reduce(online(), { event: "predictions.list", data });
+  const going = (state: string) => withList({ prediction: p(state), recent: [], available: true });
+
+  it("open/lock: opens when there's none, locks while open, waits once locked", () => {
+    const none = withList({ prediction: null, recent: [], available: true });
+    expect(faces.prediction(none).lines).toEqual(["PREDICT", "OPEN"]);
+    expect(faces.predictionNext(none)).toBe("open");
+    const open = going("open");
+    expect(faces.prediction(open)).toMatchObject({ bg: C.green, lines: ["BETS OPEN", "1,600 PTS", "PRESS: LOCK"] });
+    expect(faces.predictionNext(open)).toBe("lock");
+    const locked = going("closed");
+    expect(faces.prediction(locked).lines).toEqual(["LOCKED", "1,600 PTS", "RESOLVE"]);
+    expect(faces.predictionNext(locked)).toBeUndefined();
+  });
+
+  it("says how the last one went", () => {
+    const won = withList({ prediction: null, recent: [p("resolved", { outcome: "no" })], available: true });
+    expect(faces.prediction(won, "Bet").lines).toEqual(["Bet", "OPEN", "LAST: NO"]);
+    // Nobody on the winning side: everyone got their stake back.
+    const nobody = withList({ prediction: null, recent: [p("resolved", { outcome: "no", bettors: { yes: 2, no: 0 } })], available: true });
+    expect(faces.prediction(nobody).lines[2]).toBe("LAST: REFUND");
+    const cancelled = withList({ prediction: null, recent: [p("cancelled")], available: true });
+    expect(faces.prediction(cancelled).lines[2]).toBe("LAST: REFUND");
+  });
+
+  it("knows nothing until asked, and says when points are off", () => {
+    expect(faces.prediction(online()).lines).toEqual(["PREDICT", "—"]);
+    expect(faces.predictionNext(online())).toBeUndefined();
+    const off = withList({ available: false, prediction: null });
+    expect(faces.prediction(off).lines).toEqual(["PREDICT", "NO POINTS"]);
+    expect(faces.resolve(off, "yes").lines).toEqual(["YES WINS", "NO POINTS"]);
+    expect(faces.prediction(disconnected("offline")).lines).toEqual(["PREDICT", "OFFLINE"]);
+    expect(faces.resolve(disconnected("offline"), "refund").lines).toEqual(["REFUND", "OFFLINE"]);
+  });
+
+  it("resolve keys show their side's points, fill while held, and say what they did", () => {
+    expect(faces.resolve(going("open"), "yes")).toMatchObject({ lines: ["YES WINS", "1,500 PTS", "HOLD"], border: C.green });
+    expect(faces.resolve(going("closed"), "no")).toMatchObject({ lines: ["NO WINS", "100 PTS", "HOLD"], border: C.red });
+    expect(faces.resolve(going("closed"), "refund").lines).toEqual(["REFUND", "1,600 PTS", "HOLD"]);
+    const held = faces.resolve(going("closed"), "yes", "Lived", { hold: 0.4 });
+    expect(held.lines).toEqual(["Lived", "1,500 PTS", "HOLD…"]);
+    expect(held.bar).toBe(0.4);
+    expect(faces.resolve(going("closed"), "yes", undefined, { done: "PAID 1,600" }).lines).toEqual(["PAID 1,600"]);
+    expect(faces.resolve(going("closed"), "yes", undefined, { error: "NO SCOPE" }).lines).toEqual(["YES WINS", "NO SCOPE"]);
+    const done = withList({ prediction: null, recent: [p("resolved", { outcome: "yes" })], available: true });
+    expect(faces.resolve(done, "yes").lines).toEqual(["YES WINS", "NONE"]);
+  });
+
+  it("shortens big pots", () => {
+    expect([faces.pts(950), faces.pts(9999), faces.pts(12_345), faces.pts(250_000), faces.pts(1_200_000)]).toEqual([
+      "950",
+      "9,999",
+      "12.3K",
+      "250K",
+      "1.2M",
+    ]);
+  });
+});

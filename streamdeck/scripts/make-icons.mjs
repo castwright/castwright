@@ -20,6 +20,8 @@ const glyphs = {
   data: `<text x="72" y="88" font-family="Helvetica" font-weight="700" font-size="44" fill="#f2f2f7" text-anchor="middle">123</text><rect x="30" y="104" width="84" height="8" rx="4" fill="#0a5bd6"/>`,
   "plugin-action": `<path d="M52 30v22h-6a6 6 0 0 0-6 6v24a32 32 0 0 0 64 0V58a6 6 0 0 0-6-6h-6V30M80 30v22" fill="none" stroke="#f2f2f7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><line x1="72" y1="114" x2="72" y2="126" stroke="#0a5bd6" stroke-width="8" stroke-linecap="round"/>`,
   marker: `<path d="M44 24v96" stroke="#f2f2f7" stroke-width="8" stroke-linecap="round"/><path d="M48 28h56l-14 20 14 20H48z" fill="#d0021b"/>`,
+  prediction: `<circle cx="72" cy="72" r="44" fill="none" stroke="#f2f2f7" stroke-width="8"/><text x="72" y="90" font-family="Helvetica" font-weight="700" font-size="52" fill="#1e7a3a" text-anchor="middle">?</text>`,
+  "prediction-resolve": `<rect x="22" y="40" width="44" height="64" rx="8" fill="#1e7a3a"/><rect x="78" y="40" width="44" height="64" rx="8" fill="#d0021b"/><path d="M33 72l7 8 15-17" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M90 60l20 24M110 60l-20 24" stroke="#fff" stroke-width="7" stroke-linecap="round"/>`,
   profile: `<rect x="30" y="36" width="84" height="18" rx="4" fill="#f2f2f7"/><rect x="30" y="64" width="84" height="18" rx="4" fill="#8e8e93"/><rect x="30" y="92" width="84" height="18" rx="4" fill="#8e8e93"/>`,
 };
 

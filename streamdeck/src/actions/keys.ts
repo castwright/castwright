@@ -13,7 +13,7 @@ import streamDeck, {
 import type { JsonObject, JsonValue } from "../json.js";
 
 import { CallError, type EngineClient } from "../engine/client.js";
-import { type EngineState, nextUp } from "../engine/model.js";
+import { type EngineState, going, nextUp } from "../engine/model.js";
 import type { Face } from "../keys/face.js";
 import { stepVolume } from "../keys/face.js";
 import * as faces from "../keys/faces.js";
@@ -620,6 +620,198 @@ export class Marker extends EngineAction<MarkerSettings> {
       const why = code === 409 ? "OFF AIR" : code === 400 ? "NOTE TOO LONG" : code === 403 ? "NO SCOPE" : code === 404 ? "NO MARKERS" : `FAILED ${code}`;
       this.show(id, { error: why }, MARKER_SHOWN_MS);
       void ev.action.showAlert().catch(() => {});
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Will it live?" (#686): the bench's prediction, paid in viewer points.
+
+const PREDICTION_SHOWN_MS = 3_000;
+
+/** Why a prediction call failed, short enough for a key. */
+function predictionWhy(e: unknown): string {
+  const code = e instanceof CallError ? e.code : 500;
+  return code === 409 ? "NOT NOW" : code === 403 ? "NO SCOPE" : code === 404 ? "NO POINTS" : code === 503 ? "OFFLINE" : `FAILED ${code}`;
+}
+
+/** Shared by the prediction keys: the prediction comes in `hello` and then the `prediction`
+ * event. When `hello` doesn't carry it (an older engine, or a token without `events:read`), the
+ * keys ask `predictions.get`, which says why. Running one needs `predictions:write` (or the API
+ * token). */
+abstract class PredictionKey<T extends JsonObject, V extends { error?: string }> extends EngineAction<T> {
+  protected view = new Map<string, V>();
+  /** Why the plugin can't read the prediction (a token without `events:read`), till it can. */
+  protected unreadable?: string;
+  private fetching?: ReturnType<typeof setTimeout>;
+
+  constructor(engine: EngineClient) {
+    super(engine);
+    engine.onEvent((e) => {
+      if (e.event === "hello") this.refetch();
+    });
+  }
+
+  protected override appeared(_id: string): void {
+    this.refetch();
+  }
+
+  protected override disappeared(id: string): void {
+    this.view.delete(id);
+  }
+
+  /** Ask `predictions.get`, unless `hello` already said. `force`: ask anyway. */
+  protected refetch(force = false): void {
+    if (this.visible.size === 0 || this.engine.state.conn !== "online") return;
+    if (!force && this.engine.state.predictions !== undefined) return;
+    clearTimeout(this.fetching);
+    this.fetching = setTimeout(() => {
+      this.engine
+        .call("predictions.get")
+        .then((r) => {
+          this.unreadable = undefined;
+          this.engine.inject({ event: "predictions.list", data: r });
+        })
+        .catch((e) => {
+          const code = e instanceof CallError ? e.code : 500;
+          // No points on this engine: nothing to open, and the key says so.
+          if (code === 404) {
+            this.unreadable = undefined;
+            this.engine.inject({ event: "predictions.list", data: { available: false, prediction: null } });
+            return;
+          }
+          this.unreadable = code === 403 ? "NO SCOPE" : undefined;
+          this.drawAll();
+          streamDeck.logger.warn(`predictions.get: ${(e as Error).message}`);
+        });
+    }, 100);
+  }
+
+  /** The view to draw: a read problem shows like an error, until the read works. */
+  protected viewOf(id: string): V {
+    const v = this.view.get(id) ?? ({} as V);
+    return this.unreadable && !v.error ? { ...v, error: this.unreadable } : v;
+  }
+
+  protected show(id: string, v: V, forMs?: number): void {
+    this.view.set(id, v);
+    this.draw(id);
+    if (forMs) {
+      setTimeout(() => {
+        if (this.view.get(id) === v) {
+          this.view.delete(id);
+          this.draw(id);
+        }
+      }, forMs);
+    }
+  }
+}
+
+type PredictionSettings = { label?: string };
+
+/** The prediction key: a press opens the bench's prediction (the `[bench.prediction]`
+ * question, on the job on the bench); the next press locks it, so no more bets go in. Locked,
+ * it waits for a resolve key or the job's own fixed / dead. */
+@action({ UUID: "com.castwright.streamdeck.prediction" })
+export class PredictionAction extends PredictionKey<PredictionSettings, faces.PredictionView> {
+  protected face(s: EngineState, settings: PredictionSettings, id: string): Face {
+    return faces.prediction(s, settings.label, this.viewOf(id));
+  }
+
+  override async onKeyDown(ev: KeyDownEvent<PredictionSettings>): Promise<void> {
+    const id = ev.action.id;
+    if (this.view.get(id)?.pending) return;
+    const next = faces.predictionNext(this.engine.state);
+    if (!next) {
+      // Locked, unknown, or no points: nothing for this key to do.
+      if (this.engine.state.conn === "online" && !this.engine.state.predictions) this.refetch();
+      return void ev.action.showAlert();
+    }
+    this.show(id, { pending: true });
+    try {
+      const r = await this.engine.call(next === "open" ? "predictions.open" : "predictions.close");
+      // The `prediction` event says the same; this keeps a key on a slow event honest.
+      this.engine.inject({ event: "prediction", data: r });
+      this.view.delete(id);
+      this.draw(id);
+      void ev.action.showOk().catch(() => {});
+    } catch (e) {
+      streamDeck.logger.warn(`${next} prediction failed: ${(e as Error).message}`);
+      this.show(id, { error: predictionWhy(e) }, PREDICTION_SHOWN_MS);
+      void ev.action.showAlert().catch(() => {});
+      this.refetch(true);
+    }
+  }
+}
+
+type ResolveSettings = { outcome?: faces.ResolveMode; label?: string; holdMs?: number };
+
+const resolveMode = (s: ResolveSettings): faces.ResolveMode => (s.outcome === "no" || s.outcome === "refund" ? s.outcome : "yes");
+
+/** A resolve key: hold to settle the going prediction (open or locked) as yes or no, paying
+ * the winners, or to refund every stake. A hold, not a tap: paying out can't be taken back. */
+@action({ UUID: "com.castwright.streamdeck.prediction-resolve" })
+export class PredictionResolve extends PredictionKey<ResolveSettings, faces.ResolveView> {
+  private holds = new Map<string, Hold>();
+
+  protected face(s: EngineState, settings: ResolveSettings, id: string): Face {
+    return faces.resolve(s, resolveMode(settings), settings.label, this.viewOf(id));
+  }
+
+  protected override disappeared(id: string): void {
+    super.disappeared(id);
+    this.holds.get(id)?.cancel();
+    this.holds.delete(id);
+  }
+
+  override onKeyDown(ev: KeyDownEvent<ResolveSettings>): void {
+    const id = ev.action.id;
+    const s = this.engine.state;
+    const v = this.view.get(id);
+    // Nothing going (none, or already settled): nothing to settle.
+    if (s.conn !== "online" || v?.pending || !going(s.predictions?.current)) return void ev.action.showAlert();
+    const ms = Math.min(5000, Math.max(300, Number(ev.payload.settings.holdMs) || 1000));
+    const h = new Hold(
+      ms,
+      () => void this.fire(id),
+      (p) => {
+        const cur = this.view.get(id);
+        if (cur?.pending) return;
+        this.view.set(id, p === undefined ? {} : { hold: p });
+        this.draw(id);
+      },
+    );
+    this.holds.get(id)?.cancel();
+    this.holds.set(id, h);
+    h.down();
+  }
+
+  override onKeyUp(ev: KeyUpEvent<ResolveSettings>): void {
+    const id = ev.action.id;
+    const h = this.holds.get(id);
+    this.holds.delete(id);
+    h?.up();
+  }
+
+  private async fire(id: string): Promise<void> {
+    const mode = resolveMode(this.settingsOf(id) ?? {});
+    this.show(id, { pending: true });
+    try {
+      const r = (await (mode === "refund"
+        ? this.engine.call("predictions.cancel")
+        : this.engine.call("predictions.resolve", { outcome: mode }))) as { prediction?: { pot?: number } };
+      this.engine.inject({ event: "prediction", data: r });
+      const pot = r.prediction?.pot ?? 0;
+      const c = this.engine.state.predictions?.current;
+      const refunded = mode === "refund" || !(c?.outcome && c.bettors[c.outcome] > 0);
+      this.show(id, { done: refunded ? "REFUNDED" : `PAID ${faces.pts(pot)}` }, PREDICTION_SHOWN_MS);
+      const key = this.visible.get(id)?.action;
+      if (key?.isKey()) void key.showOk().catch(() => {});
+    } catch (e) {
+      streamDeck.logger.warn(`${mode === "refund" ? "refund" : `resolve ${mode}`} failed: ${(e as Error).message}`);
+      this.show(id, { error: predictionWhy(e) }, PREDICTION_SHOWN_MS);
+      void this.visible.get(id)?.action.showAlert().catch(() => {});
+      this.refetch(true);
     }
   }
 }

@@ -26,8 +26,14 @@ const METHOD_SCOPES = {
   "plugins.invoke": "actions:invoke",
   "plugins.actions": "actions:invoke",
   "markers.add": "markers:write",
+  "predictions.get": "events:read",
+  "predictions.open": "predictions:write",
+  "predictions.close": "predictions:write",
+  "predictions.resolve": "predictions:write",
+  "predictions.cancel": "predictions:write",
 };
 const STATE_EVENTS = new Set(["status", "program.scene", "live", "record", "audio.strip", "preflight", "marker"]);
+const EVENTS_READ = new Set(["prediction"]);
 
 export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs = 1000, scenes, tokens = {} } = {}) {
   const st = {
@@ -55,6 +61,11 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     // Stream markers (#687): this stream's, and what the fake Twitch says about each.
     markers: [],
     twitchMarker: "created",
+    // "Will it live?" (#686): the one going, the settled ones (newest first), and whether
+    // points are on. Bets come from `bet()`, standing in for `!bet` in chat.
+    prediction: null,
+    recentPredictions: [],
+    pointsOn: true,
     // The alert box (#223): no timers here; an alert stays on until skipped.
     alerts: { paused: false, waiting: [], current: null },
     // The data channel: key → value. `viewers.*` is null off air, like the engine's.
@@ -96,7 +107,18 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
     return { problems: st.problems, refuse: st.refuse, ok: st.problems.length === 0, clear: !st.refuse || !fatal };
   };
   const status = () => ({ units: st.units, stats: {} });
-  const scopedHello = (scopes) => (may(scopes, "state:read") ? hello() : { version: "0.0.0-fake" });
+  const predictionsNow = () =>
+    st.pointsOn
+      ? { prediction: predJson(st.prediction), recent: st.recentPredictions.map(predJson), available: true, limits: { min_bet: 10, max_bet: 10000, question: "Will it live?" } }
+      : null;
+  // Like the engine's: the state with `state:read`, the prediction (and polls, goals…) with
+  // `events:read`.
+  const scopedHello = (scopes) => {
+    const h = may(scopes, "state:read") ? hello() : { version: "0.0.0-fake" };
+    if (!may(scopes, "events:read")) delete h.predictions;
+    else h.predictions = predictionsNow();
+    return h;
+  };
   const hello = () => ({
     version: "0.0.0-fake",
     catalog: { scenes: st.scenes, units: [{ id: "program", name: "Program", role: "core" }, { id: "mic", name: "Mic", role: "source" }] },
@@ -152,7 +174,7 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
   const emit = (event, data) => {
     if (paused) return;
     const text = JSON.stringify({ event, data });
-    const need = STATE_EVENTS.has(event) ? "state:read" : "admin";
+    const need = STATE_EVENTS.has(event) ? "state:read" : EVENTS_READ.has(event) ? "events:read" : "admin";
     for (const c of clients) if (may(scopesOf.get(c) ?? [], need)) c.send(text);
   };
   /** Just enough JSON Schema for the fake's actions: required keys, string types, maxLength. */
@@ -173,6 +195,39 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
       .map((p) => ({ id: p.id, name: p.name, actions: p.actions })),
   });
   const now = () => Math.floor(Date.now() / 1000);
+  /** A prediction as crates/castwright-api sends it: totals, not every bet. */
+  const predJson = (p) => {
+    if (!p) return null;
+    const sum = (side) => p.bets.filter((b) => b.side === side).reduce((n, b) => n + b.amount, 0);
+    const count = (side) => p.bets.filter((b) => b.side === side).length;
+    const { bets: _bets, ...rest } = p;
+    return { ...rest, totals: { yes: sum("yes"), no: sum("no") }, bettors: { yes: count("yes"), no: count("no") }, pot: sum("yes") + sum("no") };
+  };
+  const predictionChanged = () => {
+    const data = { prediction: predJson(st.prediction) };
+    emit("prediction", data);
+    return data;
+  };
+  function settle(state, outcome) {
+    const p = st.prediction;
+    if (!p) throw new Err(409, "no prediction is going");
+    p.state = state;
+    p.settled_ms = Date.now();
+    if (outcome) p.outcome = outcome;
+    p.settled_by = "deck";
+    const data = predictionChanged();
+    st.recentPredictions.unshift(p);
+    st.prediction = null;
+    return data;
+  }
+  /** A viewer's `!bet`. */
+  function bet(user, side, amount) {
+    const p = st.prediction;
+    if (!p || p.state !== "open") return false;
+    p.bets.push({ user, side, amount });
+    predictionChanged();
+    return true;
+  }
   class Err extends Error {
     constructor(code, message) {
       super(message);
@@ -295,6 +350,24 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         emit("marker", { marker: m });
         return { marker: m };
       }
+      case "predictions.get":
+        if (!st.pointsOn) throw new Err(404, "predictions aren't set up on this engine: they need viewer points");
+        return predictionsNow();
+      case "predictions.open":
+        if (!st.pointsOn) throw new Err(404, "predictions aren't set up on this engine: they need viewer points");
+        if (st.prediction) throw new Err(409, "a prediction is already going");
+        st.prediction = { id: Date.now(), question: p.question ?? "Will it live?", device: "iPhone 12", state: "open", bets: [] };
+        return predictionChanged();
+      case "predictions.close":
+        if (st.prediction?.state !== "open") throw new Err(409, "no prediction is open");
+        st.prediction.state = "closed";
+        st.prediction.closed_ms = Date.now();
+        return predictionChanged();
+      case "predictions.resolve":
+        if (p.outcome !== "yes" && p.outcome !== "no") throw new Err(400, "outcome is yes or no");
+        return settle("resolved", p.outcome);
+      case "predictions.cancel":
+        return settle("cancelled");
       case "data.get":
         return dataValues(p.keys ?? []);
       case "data.set":
@@ -412,6 +485,8 @@ export function startFakeEngine({ port = 0, token = "test-token", statusEveryMs 
         resume: () => (paused = false),
         /** Start or stop a plugin. */
         setPluginRunning,
+        /** A viewer's `!bet` on the open prediction; false when none is open. */
+        bet,
         /** Drop every connection (the engine restarting). */
         kick: () => {
           for (const c of clients) c.terminate();
