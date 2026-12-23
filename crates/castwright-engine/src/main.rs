@@ -1190,6 +1190,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    // `[dj]` (#685): now playing off the CDJs on DJ streams, `!id`, and the set's tracklist,
+    // kept beside the stream events like the markers.
+    let (dj, problems) = castwright_core::dj::DjConfig::from_config(&config.extra);
+    for p in problems {
+        warn!("dj: {p}");
+    }
+    let dj_tracklists = stream_events_dir().filter(|_| events_on).and_then(|dir| {
+        match castwright_core::dj::Store::open(dir.join("tracklists")) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(e) => {
+                warn!("dj tracklists are off: {e}");
+                None
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     // Plugins (#234): found and checked here, started by the plugin supervisor (#235) once
@@ -1262,6 +1277,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             plugins: Some(plugins.clone()),
             points,
             bench,
+            dj: dj.clone(),
+            dj_tracklists,
             predictions,
         },
     )
@@ -1286,6 +1303,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 every.tick().await;
                 api.points_tick();
+            }
+        });
+    }
+    // Who chatted this stream (#688): the counts go to disk every 15 s when they changed,
+    // never once per message. The first tick also hands points who chatted lately after a
+    // restart mid-stream (#684).
+    {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                every.tick().await;
+                api.chatters_tick();
             }
         });
     }
@@ -1338,6 +1368,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             poll_platforms,
             Arc::new(move || chat.lock().unwrap().as_ref().and_then(|r| r.live_chat_id())),
         )));
+    }
+    // The CDJ listener (#685): idle until a DJ stream is on.
+    if dj.enabled {
+        tokio::spawn(castwright_engine::dj::run(api.clone(), dj));
     }
     // Stream markers (#687): Twitch's own beside ours.
     api.set_marker_platforms(marker_platforms);
@@ -2814,6 +2848,7 @@ fn mixer_unit(
     }
     impl castwright_api::Audio for Mixer {
         fn strips(&self) -> Vec<castwright_api::StripInfo> {
+            let config = self.1.read().unwrap().clone();
             self.0
                 .status()
                 .into_iter()
@@ -2821,9 +2856,45 @@ fn mixer_unit(
                 .map(|mut s| {
                     s.battery = self.5.battery(&s.source);
                     s.input = self.5.input(&s.source);
+                    s.kind = config
+                        .sources
+                        .iter()
+                        .find(|c| c.id.as_str() == s.source)
+                        .and_then(|c| source_kind(&c.kind));
                     s
                 })
                 .collect()
+        }
+        fn set_bus(
+            &self,
+            bus: &str,
+            c: castwright_api::BusChange,
+        ) -> Result<castwright_api::BusInfo, String> {
+            use castwright_media::{guest::GUEST_BUS, mixer::MONITOR_BUS};
+            // The built-in buses have their own calls, scopes and places in the show file.
+            if bus == MONITOR_BUS || bus == GUEST_BUS {
+                return Err(format!("no bus `{bus}`; use audio.{bus}.set"));
+            }
+            self.0.set_bus(bus, c.volume, c.mute)?;
+            let b = castwright_api::Audio::buses(self)
+                .into_iter()
+                .find(|b| b.id == bus)
+                .ok_or_else(|| format!("no bus `{bus}`"))?;
+            let mut keep = Vec::new();
+            if c.volume.is_some() {
+                keep.push(Patch::BusVolume {
+                    bus: bus.into(),
+                    volume: b.volume,
+                });
+            }
+            if c.mute.is_some() {
+                keep.push(Patch::BusMute {
+                    bus: bus.into(),
+                    mute: b.mute,
+                });
+            }
+            self.keep(keep);
+            Ok(b)
         }
         fn duck(
             &self,
@@ -3097,6 +3168,8 @@ fn mixer_unit(
             trimmed_ms,
             battery: None,
             input: None,
+            gate_open: s.gate_open,
+            kind: None,
             source: s.strip.source,
             volume: s.strip.volume,
             mute: s.strip.mute,
@@ -3145,6 +3218,13 @@ fn mixer_unit(
     )
 }
 
+/// A source's `kind` as the show file writes it (`pipewire-audio`, `app-audio`, …).
+#[cfg(media)]
+fn source_kind(kind: &castwright_core::model::SourceKind) -> Option<String> {
+    let v = serde_json::to_value(kind).ok()?;
+    Some(v.get("kind")?.as_str()?.to_string())
+}
+
 /// The mixer's view of the config's buses, with the built-in guest send (when there is one)
 /// and monitor last.
 #[cfg(media)]
@@ -3173,8 +3253,8 @@ fn bus_specs(config: &Config) -> Vec<castwright_media::mixer::BusSpec> {
                 .iter()
                 .map(|(source, point)| (source.as_str().into(), *point))
                 .collect(),
-            volume: 1.0,
-            mute: false,
+            volume: b.volume,
+            mute: b.mute,
         })
         .chain(guest)
         .chain(std::iter::once(BusSpec {
@@ -3394,6 +3474,15 @@ impl castwright_core::clips::Renderer for ClipMedia {
         stop: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         castwright_media::clips::render(job, media_context().caps, stop)
+    }
+
+    fn render_with_progress(
+        &self,
+        job: &castwright_core::clips::RenderJob,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(), String> {
+        castwright_media::clips::render_with_progress(job, media_context().caps, stop, progress)
     }
 }
 

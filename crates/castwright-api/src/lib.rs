@@ -14,6 +14,7 @@ mod chat;
 pub mod clips;
 mod credits;
 pub mod device_controls;
+mod dj;
 mod event_actions;
 mod goals;
 pub mod import_obs;
@@ -303,6 +304,12 @@ pub trait Audio: Send + Sync {
     fn buses(&self) -> Vec<BusInfo> {
         Vec::new()
     }
+    /// Change a `[[bus]]`'s master level or mute (booth#143). `Err` when there's no such bus;
+    /// the monitor and the guest send have their own calls.
+    fn set_bus(&self, bus: &str, change: BusChange) -> Result<BusInfo, String> {
+        let _ = change;
+        Err(format!("no bus `{bus}`"))
+    }
     /// The monitor bus (#480): where it plays and how loud.
     fn monitor(&self) -> Option<MonitorInfo> {
         None
@@ -445,6 +452,14 @@ pub struct BusInfo {
     pub peak_db: Option<f64>,
 }
 
+/// `audio.bus.set` / `POST /buses/{bus}`: `None` leaves a setting as it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusChange {
+    pub volume: Option<f64>,
+    pub mute: Option<bool>,
+}
+
 /// The monitor bus: the headphones (#480).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MonitorInfo {
@@ -537,6 +552,15 @@ pub struct StripInfo {
     /// for strips whose source isn't an input, and until the engine knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<&'static str>,
+    /// Whether its noise gate is letting sound through right now (booth#143). Left out when
+    /// the strip has no noise gate running; with more than one, the first in the chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_open: Option<bool>,
+    /// Its source's `kind`, as the show file has it: `pipewire-audio` (a mic, or what an
+    /// output plays), `app-audio`, `audio-input`, `browser`, `media`, … (booth#143). Left out
+    /// when the strip's source isn't in the config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// A strip's battery, from whatever reports it: UPower or BlueZ for a Bluetooth mic (#611).
@@ -681,6 +705,8 @@ pub(crate) struct AppState {
     stream_events: Option<stream_events::SharedStore>,
     /// Post-stream recaps, beside the stream events ([`recap`]).
     recaps: Option<recap::SharedRecaps>,
+    /// The open stream's chatter counts (#688): who and how many, never what.
+    chatters: recap::SharedChatters,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     /// Twitch's own goals, as it last reported them (#279).
@@ -752,6 +778,11 @@ pub(crate) struct AppState {
     /// Chat replies the meter commands sent, for tests to read.
     #[cfg(test)]
     bench_said: Arc<std::sync::Mutex<Vec<castwright_core::bench::Reply>>>,
+    /// DJ streams ([`dj`], #685): now playing off the CDJs, `!id` and the tracklist.
+    dj: dj::SharedDj,
+    /// Chat replies `!id` sent, for tests to read.
+    #[cfg(test)]
+    dj_said: Arc<std::sync::Mutex<Vec<castwright_core::bench::Reply>>>,
     /// "Will it live?" ([`predictions`], #686).
     predictions: Option<predictions::SharedPredictions>,
     /// What predictions said in chat, for tests to read.
@@ -917,6 +948,10 @@ pub struct Controls {
     pub points: Option<points::SharedPoints>,
     /// `[bench]` (#686): the meter commands and their title gate.
     pub bench: castwright_core::bench::BenchConfig,
+    /// `[dj]` (#685): the CDJ listener's gate, `!id` and the tracklist.
+    pub dj: castwright_core::dj::DjConfig,
+    /// Where DJ sets' tracklists are kept, one file per stream; only with stream events.
+    pub dj_tracklists: Option<Arc<castwright_core::dj::Store>>,
     /// "Will it live?" predictions ([`predictions`], #686); only with `points`.
     pub predictions: Option<predictions::SharedPredictions>,
 }
@@ -1360,6 +1395,17 @@ impl AppState {
         Ok(data)
     }
 
+    fn set_bus(&self, bus: &str, change: BusChange) -> Reply {
+        let a = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no mixer running"))?;
+        let b = a.set_bus(bus, change).map_err(ApiError::not_found)?;
+        let data = serde_json::to_value(b).unwrap_or_default();
+        self.emit("audio.bus", data.clone());
+        Ok(data)
+    }
+
     fn set_guest(&self, change: GuestChange) -> Reply {
         let a = self
             .audio
@@ -1420,7 +1466,7 @@ impl AppState {
     }
 
     /// Everything a client needs to draw itself, sent when it connects.
-    fn snapshot(&self) -> serde_json::Value {
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "version": castwright_core::VERSION,
             "catalog": self.get_catalog(),
@@ -1433,17 +1479,20 @@ impl AppState {
             "stream_events": self.stream_snapshot(&auth::Role::admin()),
             "goals": self.goals_get().ok(),
             "polls": self.polls_get().ok(),
+            "predictions": self.predictions_get().ok(),
         })
     }
 
     /// What a token less than `admin` gets on connecting: the parts its scopes cover. The
-    /// overlay token's (`events:read`) is `version`, `stream_events`, `goals` and `polls`.
-    fn snapshot_for(&self, role: &auth::Role) -> serde_json::Value {
+    /// overlay token's (`events:read`) is `version`, `stream_events`, `goals`, `polls` and
+    /// `predictions` (`null` when predictions aren't set up).
+    pub(crate) fn snapshot_for(&self, role: &auth::Role) -> serde_json::Value {
         let mut v = serde_json::json!({ "version": castwright_core::VERSION });
         if role.allow(scopes::EVENTS_READ) {
             v["stream_events"] = self.stream_snapshot(role).into();
             v["goals"] = self.goals_get().ok().into();
             v["polls"] = self.polls_get().ok().into();
+            v["predictions"] = self.predictions_get().ok().into();
         }
         if role.allow(scopes::STATE_READ) {
             v["catalog"] = serde_json::to_value(self.get_catalog()).unwrap_or_default();
@@ -1784,16 +1833,65 @@ impl AppState {
             .into_response())
     }
 
-    /// Peaks only, for meters.
+    /// The meter push: each strip's peak by source id, and the rest of the mix's levels
+    /// under [`castwright_core::audio::METERS_MIX_KEY`] (booth#143).
     fn meters(&self) -> Option<serde_json::Value> {
         let a = self.audio.as_ref()?;
-        let peaks: serde_json::Map<String, serde_json::Value> = a
-            .strips()
-            .into_iter()
-            .map(|s| (s.source, s.peak_db.into()))
+        let strips = a.strips();
+        let mut out: serde_json::Map<String, serde_json::Value> = strips
+            .iter()
+            .map(|s| (s.source.clone(), s.peak_db.into()))
             .collect();
-        Some(peaks.into())
+        out.insert(
+            castwright_core::audio::METERS_MIX_KEY.into(),
+            mix_levels(a.as_ref(), &strips),
+        );
+        Some(out.into())
     }
+}
+
+/// Everything in the meter push beside the strips' peaks: the buses', the monitor's, the guest
+/// send's and Program's levels, how far each strip is ducked, and whether each gate is open.
+/// `monitor` and `guest` are left out where there's no such bus, `program` where there's no
+/// master section; a `null` level is silence.
+fn mix_levels(a: &dyn Audio, strips: &[StripInfo]) -> serde_json::Value {
+    use serde_json::{Map, Value, json};
+    let mut mix = Map::new();
+    if let Some(p) = a.program() {
+        mix.insert(
+            "program".into(),
+            json!({
+                "momentary_lufs": p.momentary_lufs,
+                "short_term_lufs": p.short_term_lufs,
+                "true_peak_db": p.true_peak_db,
+                "auto_gain_db": p.auto_gain_db,
+                "limiter_db": p.limiter_db,
+            }),
+        );
+    }
+    let buses: Map<String, Value> = a
+        .buses()
+        .into_iter()
+        .map(|b| (b.id, b.peak_db.into()))
+        .collect();
+    mix.insert("buses".into(), buses.into());
+    if let Some(m) = a.monitor() {
+        mix.insert("monitor".into(), m.peak_db.into());
+    }
+    if let Some(g) = a.guest() {
+        mix.insert("guest".into(), g.peak_db.into());
+    }
+    let ducked: Map<String, Value> = strips
+        .iter()
+        .map(|s| (s.source.clone(), s.ducked_db.into()))
+        .collect();
+    mix.insert("ducked_db".into(), ducked.into());
+    let gates: Map<String, Value> = strips
+        .iter()
+        .filter_map(|s| Some((s.source.clone(), s.gate_open?.into())))
+        .collect();
+    mix.insert("gate_open".into(), gates.into());
+    mix.into()
 }
 
 /// The engine's HTTP router with nothing to report beyond health.
@@ -1869,6 +1967,7 @@ impl Api {
                     .stream_events
                     .as_ref()
                     .and_then(|s| recap::open(&s.lock().unwrap())),
+                chatters: Arc::default(),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
@@ -1922,6 +2021,13 @@ impl Api {
                 }),
                 #[cfg(test)]
                 bench_said: Arc::default(),
+                dj: Arc::new(dj::Dj {
+                    config: controls.dj,
+                    store: controls.dj_tracklists,
+                    ..Default::default()
+                }),
+                #[cfg(test)]
+                dj_said: Arc::default(),
                 predictions: controls.predictions,
                 #[cfg(test)]
                 predictions_said: Arc::default(),
@@ -2034,7 +2140,10 @@ impl Api {
     /// Hands the API what cuts clips from the recordings ([`clips`]). Only the first call
     /// counts; without one, there are no clips.
     pub fn set_clip_cutter(&self, c: Arc<dyn clips::ClipCutter>) {
-        let _ = self.state.clip_cutter.set(c);
+        if self.state.clip_cutter.set(c).is_ok() {
+            // A trim an earlier run left queued or mid-render picks up now, unless live.
+            self.state.kick_clips();
+        }
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
@@ -2199,6 +2308,25 @@ impl Api {
         self.state.points_tick();
     }
 
+    /// Whether the CDJ listener ([`dj`], #685) should run now: `[dj] enabled`, on air, and a
+    /// DJ title that isn't a bench one.
+    pub async fn dj_should_run(&self) -> bool {
+        self.state.dj_should_run().await
+    }
+
+    /// What the CDJ listener sees, about once a second: the deck now playing (`None` for
+    /// nothing) and whether it's running. Sets the `dj.*` keys and logs the tracklist.
+    pub fn dj_update(&self, np: Option<castwright_core::dj::NowPlaying>, running: bool) {
+        self.state.dj_update(np, running);
+    }
+
+    /// Keeps the open stream's chatter counts on disk (#688): follows the open stream (and,
+    /// on the first call after a start mid-stream, hands viewer points who chatted lately)
+    /// and writes the counts when they changed. The engine calls it every few seconds.
+    pub fn chatters_tick(&self) {
+        self.state.chatters_tick();
+    }
+
     /// Applies a moderator's removal from one of the engine's own platform clients: that
     /// user's events leave the hit list and overlays (`stream.removed`). Returns
     /// `{"hidden": [id…], "messages": [id…]}`.
@@ -2274,6 +2402,16 @@ fn native_router(state: AppState) -> Router {
             post(
                 |State(s): State<AppState>, Json(change): Json<MonitorChange>| async move {
                     s.set_monitor(change).map(Json)
+                },
+            ),
+        )
+        .route(
+            "/buses/{bus}",
+            post(
+                |State(s): State<AppState>,
+                 axum::extract::Path(bus): axum::extract::Path<String>,
+                 Json(change): Json<BusChange>| async move {
+                    s.set_bus(&bus, change).map(Json)
                 },
             ),
         )
@@ -2567,6 +2705,7 @@ fn native_router(state: AppState) -> Router {
         .merge(clips::routes())
         .merge(points::routes())
         .merge(bench::routes())
+        .merge(dj::routes())
         .merge(predictions::routes())
         .merge(credits::routes())
         .merge(recap::routes())
@@ -3118,6 +3257,8 @@ name = "Overhead"
             trimmed_ms: None,
             battery,
             input,
+            gate_open: None,
+            kind: None,
         };
         let plain = serde_json::to_value(strip(None, None)).unwrap();
         assert!(plain.get("battery").is_none() && plain.get("input").is_none());
@@ -3168,6 +3309,121 @@ name = "Overhead"
         assert_eq!(scopes::event("audio.alert"), Some(scopes::STATE_READ));
     }
 
+    /// A whole mix for the meter push: a ducked strip with a gate, one without, a bus, the
+    /// monitor, the guest send and Program.
+    struct FakeMix;
+    impl Audio for FakeMix {
+        fn strips(&self) -> Vec<StripInfo> {
+            let strip = |source: &str, peak_db, ducked_db, gate_open| StripInfo {
+                source: source.into(),
+                volume: 1.0,
+                mute: false,
+                offset_ms: 0,
+                peak_db,
+                sends: Default::default(),
+                ducking: None,
+                ducked_db,
+                filters: Vec::new(),
+                filters_off: Vec::new(),
+                filters_dropped: Vec::new(),
+                monitor: Default::default(),
+                buffered_ms: None,
+                trimmed_ms: None,
+                battery: None,
+                input: None,
+                gate_open,
+                kind: None,
+            };
+            vec![
+                strip("mic", Some(-12.0), 0.0, Some(false)),
+                strip("music", None, -9.5, None),
+            ]
+        }
+        fn set(&self, source: &str, _: StripChange) -> Result<StripInfo, String> {
+            Err(format!("no audio strip `{source}`"))
+        }
+        fn buses(&self) -> Vec<BusInfo> {
+            vec![BusInfo {
+                id: "phones".into(),
+                name: "Headphones".into(),
+                device: None,
+                volume: 1.0,
+                mute: false,
+                peak_db: Some(-30.0),
+            }]
+        }
+        fn monitor(&self) -> Option<MonitorInfo> {
+            Some(MonitorInfo {
+                device: None,
+                volume: 1.0,
+                mute: false,
+                peak_db: None,
+            })
+        }
+        fn guest(&self) -> Option<GuestInfo> {
+            Some(GuestInfo {
+                device: None,
+                volume: 1.0,
+                mute: false,
+                peak_db: Some(-15.5),
+            })
+        }
+        fn program(&self) -> Option<ProgramInfo> {
+            FakeMaster::default().program()
+        }
+    }
+
+    #[test]
+    fn the_meter_push_carries_the_whole_mix_beside_the_strips() {
+        let api = Api::new(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                audio: Some(Arc::new(FakeMix)),
+                ..Default::default()
+            },
+        );
+        let m = api.state.meters().unwrap();
+        // The strips' peaks are where they always were.
+        assert_eq!(
+            (m["mic"].clone(), m["music"].clone()),
+            ((-12.0).into(), serde_json::Value::Null)
+        );
+        assert_eq!(
+            m["@mix"],
+            serde_json::json!({
+                "program": {"momentary_lufs": -14.2, "short_term_lufs": null,
+                            "true_peak_db": null, "auto_gain_db": 0.0, "limiter_db": 0.0},
+                "buses": {"phones": -30.0},
+                "monitor": null,
+                "guest": -15.5,
+                "ducked_db": {"mic": 0.0, "music": -9.5},
+                "gate_open": {"mic": false},
+            })
+        );
+        assert_eq!(castwright_core::audio::METERS_MIX_KEY, "@mix");
+    }
+
+    #[tokio::test]
+    async fn a_bus_without_set_bus_is_not_found() {
+        let app = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                audio: Some(Arc::new(FakeMix)),
+                ..Default::default()
+            },
+        );
+        let (code, json) = call(
+            app,
+            post("/buses/phones", serde_json::json!({"mute": true})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(json["error"], "no bus `phones`");
+        assert_eq!(scopes::method("audio.bus.set"), Some("audio:write"));
+        assert_eq!(scopes::route("POST", "/buses/{bus}"), Some("audio:write"));
+        assert_eq!(scopes::event("audio.bus"), Some(scopes::STATE_READ));
+    }
+
     #[tokio::test]
     async fn without_a_guest_send_its_settings_say_how_to_add_one() {
         let app = || {
@@ -3216,6 +3472,8 @@ name = "Overhead"
             trimmed_ms: None,
             battery: None,
             input: None,
+            gate_open: None,
+            kind: None,
         }])));
         let app = || {
             router_with(

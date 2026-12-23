@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The stream recap (#688), read only: followers, subs, gifters, raiders, tips, goals and the
-// VOD chapters of one stream, from `recaps.get`. Editing the drafts and posting the chapters
-// to YouTube are the booth's (admin only); this page never does either.
+// The stream recap (#688), read only: followers, subs, gifters, raiders, tips, goals, top
+// chatters and the VOD chapters of one stream, from `recaps.get`. Editing the drafts and
+// posting the chapters to YouTube are the booth's (admin only); this page never does either.
 //
 // Options (checked by the engine, listed at GET /overlays): session (a stream's id; 0, the
 // default, is the newest), drafts (show the Twitch and Discord text).
@@ -77,11 +77,13 @@
       row(dl, `Tips (${PLATFORM[t.platform] || t.platform})`,
         `${money(t.money) || t.count}${n ? ` — ${n}` : ""}`);
     }
+    row(dl, "Top chatters", (s.top_chatters || [])
+      .map((c) => `${c.display} (${c.messages})`).join(", "));
     for (const g of s.goals || []) {
       row(dl, `Goal: ${g.label || g.preset}`,
         `${g.progress} / ${g.target}${g.reached ? " — reached" : ""}`);
     }
-    if (!dl.children.length) row(dl, "Nothing", "no follows, subs, raids or tips this stream");
+    if (!dl.children.length) row(dl, "Nothing", "no follows, subs, raids, tips or chat this stream");
     summary.replaceChildren(dl);
 
     const list = (r.chapters || []).map((c) => {

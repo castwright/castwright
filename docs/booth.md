@@ -321,7 +321,8 @@ headphones asks first — hearing yourself late is worse than not hearing yourse
 
 **Filters** opens the strip's own chain: noise gate, noise suppression, compressor. It works
 like the scene editor's [Filters](#filters), and the button counts what's on (**Filters · 2**).
-With a noise gate on, two marks on the meter show where it closes and opens. If the engine
+With a noise gate on, two marks on the meter show where it closes and opens, and **Gate open** or
+**Gate shut** beside it says which it is right now (booth 0.1.17 and engine 0.1.116 or later). If the engine
 can't run a filter, the strip plays on without it and says **Filter not running:** and why. For
 what each one does, see [Mic filters](audio.md#mic-filters).
 
@@ -332,11 +333,14 @@ and how fast, and press **Save**. **Clear** takes it off. Once it's set, the str
 
 Under the strips:
 
+- **Program** — what goes out: a true-peak meter, with the loudness in LUFS, the peak and how hard
+  the limiter is working. It's read-only. Needs booth 0.1.17 and engine 0.1.116 or later.
 - **Headphones** — which output the headphone mix plays on, with its level, mute and meter.
   **↻** looks for outputs again. **Plays nowhere** is an option, and it's what you get until you
   pick one. See [Headphones](audio.md#headphones-the-monitor).
-- **Buses** — each `[[bus]]` in the show, with where it plays and its meter. Level and mute are
-  greyed out: this booth only shows them, so set them in the show file.
+- **Buses** — each `[[bus]]` in the show, with where it plays, its level, mute and meter. Changing
+  the level and mute needs booth 0.1.17 and engine 0.1.116 or later. Before that they're greyed
+  out, so set them in the show file.
 - **Guest send** — level, mute and meter for what a guest on a call hears, the Discord settings
   to change, and which strips are left out. The booth can't create one; add `[audio.guest]` to
   the show file first. See [Setting up a co-stream](audio.md#setting-up-a-co-stream).
@@ -484,7 +488,8 @@ If there was a job on the bench when you opened it, marking that job fixed or de
 prediction by itself, unless `auto_resolve` is off. The last few results stay under the form.
 
 Needs booth 0.1.14 or later, engine 0.1.107 or later, and viewer points on. With points off,
-the panel says so. The rules and config are on [Bench streams](bench.md).
+the panel says so. The rules, the config, the on-stream overlay and the Stream Deck keys are on
+[Bench streams](bench.md).
 
 ### Treats
 
@@ -516,7 +521,7 @@ Needs booth 0.1.13 or later and engine 0.1.114 or later. An older engine turns t
 says so.
 
 If **Add treat** or **Swap…** opens a form too squashed to use, make the panel taller. It happens at
-the panel's default size on booth 0.1.13 and 0.1.14.
+the panel's default size on booth 0.1.13 and 0.1.14, and booth 0.1.15 fixes it.
 
 #### Menu
 

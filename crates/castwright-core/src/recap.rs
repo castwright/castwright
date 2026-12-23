@@ -18,8 +18,9 @@
 //! - Names follow the credits' rules: test events, refunds, hidden events (a moderator's
 //!   removal, #259) and gift recipients never earn a name. Amounts follow the totals: a
 //!   removed user's money stays counted, because it was real.
-//! - **Top chatters aren't in it.** Chat never touches the disk ([`crate::chat`]), so there's
-//!   nothing per stream to count. [`NOT_RECORDED`] says so in every recap.
+//! - Top chatters: the [`Rules::top_chatters`] who sent the most messages, from the stream's
+//!   chatter counts ([`crate::chatters`]: who and how many, never what they said). The
+//!   broadcaster and anyone [`Rules::ignore_chatters`] names (bots) are left out.
 //!
 //! **Chapters** ([`build_chapters`]) come from program scene changes, stream markers and (on
 //! DJ streams, later) the tracklist, with YouTube's rules applied so the description is
@@ -28,6 +29,10 @@
 //! anything shorter is a hop and folds into its neighbour (see [`build_chapters`]). Markers
 //! and tracks outrank scenes: when one of them and a scene change are too close, the scene
 //! change goes.
+//!
+//! **A stop that keeps the broadcast** leaves a gap each platform's VOD treats its own way:
+//! [`split`] gives each VOD its own chapter list from `0:00` (see the `vods` module for what
+//! is measured and what is assumed). The recap's `chapters` are the first YouTube VOD's.
 //!
 //! **Drafts.** Every recap has three: the chapter lines for the YouTube VOD description, and
 //! copy-ready text for Twitch chat and for Discord. Any of them can be edited; an edit sticks
@@ -42,9 +47,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chatters::{Chatters, TopChatter};
 use crate::credits::Name;
 use crate::goals::{GoalView, Preset, Window};
 use crate::stream_events::{Amount, Gifter, Kind, Platform, Raid, Session, StreamEvent};
+
+mod vods;
+pub use vods::{
+    Basis, DEFAULT_TWITCH_NEW_VOD_SECS, Gap, Vod, VodGap, VodInputs, VodPosition, VodRules, split,
+};
 
 /// YouTube's shortest chapter.
 pub const YOUTUBE_MIN_SECS: u64 = 10;
@@ -65,7 +76,12 @@ pub const BLOCK_START: &str = "--- Chapters ---";
 /// The last line of the chapters block.
 pub const BLOCK_END: &str = "--- End of chapters ---";
 /// What a recap would hold but the engine doesn't record, so it's left out.
-pub const NOT_RECORDED: &[&str] = &["top_chatters"];
+/// Empty since top chatters are counted (#688); kept so the recap's shape doesn't change.
+pub const NOT_RECORDED: &[&str] = &[];
+/// How many top chatters a recap names, unless the config says otherwise.
+pub const DEFAULT_TOP_CHATTERS: usize = 10;
+/// The most top chatters a recap may name.
+pub const MAX_TOP_CHATTERS: usize = 50;
 
 // ---------- summary ----------
 
@@ -147,6 +163,9 @@ pub struct Summary {
     /// Per platform, Twitch then YouTube then the rest.
     pub tips: Vec<Tips>,
     pub goals: Vec<GoalResult>,
+    /// Who sent the most chat messages, most first ([`Rules::top_chatters`] of them).
+    #[serde(default)]
+    pub top_chatters: Vec<TopChatter>,
 }
 
 /// Whether an event earns a name (the credits' rule).
@@ -268,11 +287,20 @@ impl Summary {
                 })
                 .collect(),
             goals: Vec::new(),
+            top_chatters: Vec::new(),
         }
     }
 
     pub fn with_goals(mut self, goals: Vec<GoalResult>) -> Self {
         self.goals = goals;
+        self
+    }
+
+    /// The top chatters from the stream's chatter counts, by `rules`.
+    pub fn with_chatters(mut self, chatters: Option<&Chatters>, rules: &Rules) -> Self {
+        self.top_chatters = chatters
+            .map(|c| c.top(rules.top_chatters, &rules.ignore_chatters))
+            .unwrap_or_default();
         self
     }
 }
@@ -317,6 +345,11 @@ pub struct Rules {
     /// Whether the auto switcher's scene changes make chapters. Off by default: it flips
     /// cameras as the scope arm moves, which is camera work, not a new part of the show.
     pub auto_switches: bool,
+    /// How many top chatters to name; 0 names none.
+    pub top_chatters: usize,
+    /// Chatters never named as top chatters (bots): logins, display names or user ids,
+    /// ignoring case. [`crate::chatters::DEFAULT_IGNORE`] unless the config sets its own.
+    pub ignore_chatters: Vec<String>,
 }
 
 impl Default for Rules {
@@ -324,13 +357,15 @@ impl Default for Rules {
         Self {
             min_scene_secs: DEFAULT_SCENE_SECS,
             auto_switches: false,
+            top_chatters: DEFAULT_TOP_CHATTERS,
+            ignore_chatters: crate::chatters::default_ignore(),
         }
     }
 }
 
 impl Rules {
-    /// From the config's `[recap]` table: `min_chapter_secs`, `auto_switch_chapters`. Bad
-    /// values keep the default and are reported.
+    /// From the config's `[recap]` table: `min_chapter_secs`, `auto_switch_chapters`,
+    /// `top_chatters`, `ignore_chatters`. Bad values keep the default and are reported.
     pub fn from_config(extra: &toml::Table) -> (Self, Vec<String>) {
         let mut r = Self::default();
         let mut problems = Vec::new();
@@ -355,6 +390,29 @@ impl Rules {
             Some(toml::Value::Boolean(b)) => r.auto_switches = *b,
             Some(v) => problems.push(format!(
                 "[recap] auto_switch_chapters = {v}: must be true or false"
+            )),
+        }
+        match t.get("top_chatters") {
+            None => {}
+            Some(toml::Value::Integer(n)) if (0..=MAX_TOP_CHATTERS as i64).contains(n) => {
+                r.top_chatters = *n as usize
+            }
+            Some(v) => problems.push(format!(
+                "[recap] top_chatters = {v}: must be a whole number from 0 to {MAX_TOP_CHATTERS}"
+            )),
+        }
+        match t.get("ignore_chatters") {
+            None => {}
+            Some(toml::Value::Array(a)) if a.iter().all(|v| v.is_str()) => {
+                r.ignore_chatters = a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+            Some(v) => problems.push(format!(
+                "[recap] ignore_chatters = {v}: must be a list of names"
             )),
         }
         (r, problems)
@@ -706,6 +764,25 @@ impl Timeline {
             .collect()
     }
 
+    /// The YouTube videos recorded since the last go-live: a go-live records each of its
+    /// videos once, even one an earlier go-live went to, so the recap can tell a reused
+    /// broadcast from a new one.
+    pub fn videos_since_live(&self) -> Vec<String> {
+        let from = self
+            .marks
+            .iter()
+            .rposition(|m| matches!(m, Mark::Live { .. }))
+            .unwrap_or(0);
+        let mut seen = HashSet::new();
+        self.marks[from..]
+            .iter()
+            .filter_map(|m| match m {
+                Mark::Video { id, .. } if seen.insert(id.clone()) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The scene changes as chapter points, titled by `names` (scene id → name; the id when
     /// it has none). The auto switcher's are left out unless `rules` takes them.
     pub fn scene_points(&self, names: &BTreeMap<String, String>, rules: &Rules) -> Vec<Point> {
@@ -835,6 +912,11 @@ pub struct Recap {
     /// Every post of the chapters, oldest first.
     #[serde(default)]
     pub posted: Vec<Posted>,
+    /// Each platform's VODs with their own chapters from `0:00` ([`split`]): one per platform
+    /// unless a stop that kept the broadcast made the platform start a new one. `chapters`,
+    /// `youtube_ok` and the `youtube` draft are YouTube's first.
+    #[serde(default)]
+    pub vods: Vec<Vod>,
 }
 
 /// What a recap is worked out from.
@@ -846,11 +928,17 @@ pub struct Inputs<'a> {
     pub markers: Vec<Point>,
     /// A DJ set's tracklist (#685), as chapter points.
     pub tracks: Vec<Point>,
+    /// The stream's chatter counts, if any were kept.
+    pub chatters: Option<&'a Chatters>,
     /// Scene id → name.
     pub scene_names: &'a BTreeMap<String, String>,
     pub rules: &'a Rules,
     /// Now, for a stream that hasn't ended.
     pub now_ms: u64,
+    /// How each platform's VOD treats a stop that kept the broadcast.
+    pub vod_rules: &'a VodRules,
+    /// Where Twitch placed the stream's markers in its VOD.
+    pub twitch_positions: Vec<VodPosition>,
 }
 
 impl Recap {
@@ -863,9 +951,12 @@ impl Recap {
             goals,
             markers,
             tracks,
+            chatters,
             scene_names,
             rules,
             now_ms,
+            vod_rules,
+            twitch_positions,
         } = inputs;
         let started_ms = timeline.started_ms().unwrap_or(session.id);
         let ended_ms = timeline.ended_ms();
@@ -873,8 +964,19 @@ impl Recap {
         let mut points = timeline.scene_points(scene_names, rules);
         points.extend(markers);
         points.extend(tracks);
-        let built = build_chapters(started_ms, end, points, rules);
-        let summary = Summary::of(session).with_goals(goals);
+        let vods = split(VodInputs {
+            timeline,
+            started_ms,
+            end_ms: end,
+            points: &points,
+            rules,
+            vod_rules,
+            twitch_positions: &twitch_positions,
+        });
+        let built = first_youtube(&vods);
+        let summary = Summary::of(session)
+            .with_goals(goals)
+            .with_chatters(chatters, rules);
         let duration_secs = (end - started_ms) / 1000;
         let generated = generate_drafts(&summary, &built, duration_secs);
         let edits = previous.map(|p| p.edits.clone()).unwrap_or_default();
@@ -893,7 +995,25 @@ impl Recap {
             drafts: edits.apply(generated),
             edits,
             posted: previous.map(|p| p.posted.clone()).unwrap_or_default(),
+            vods,
         }
+    }
+
+    /// The chapter lines to write to YouTube video `id`: the `youtube` draft (edited or not)
+    /// for the first YouTube VOD's videos and any video the recap doesn't know, else the
+    /// generated lines of the VOD that went to it. `Err` when that VOD's chapters don't meet
+    /// YouTube's rules.
+    pub fn youtube_text_for(&self, id: &str) -> Result<String, String> {
+        let later = self
+            .vods
+            .iter()
+            .filter(|v| v.platform == Platform::Youtube && v.part > 1)
+            .find(|v| v.video_ids.iter().any(|v| v == id));
+        let text = match later {
+            Some(v) => v.text.trim().to_owned(),
+            None => self.drafts.youtube.trim().to_owned(),
+        };
+        parse_chapters(&text).map(|_| text)
     }
 
     /// Sets (or, with `None` in an [`Edits`] field left out, keeps) the edits, and the drafts
@@ -931,6 +1051,18 @@ impl Recap {
             self.duration_secs,
         )
     }
+}
+
+/// The first YouTube VOD's chapters, as the recap's own.
+fn first_youtube(vods: &[Vod]) -> Built {
+    vods.iter()
+        .find(|v| v.platform == Platform::Youtube)
+        .map(|v| Built {
+            chapters: v.chapters.clone(),
+            notes: v.chapter_notes.clone(),
+            youtube_ok: v.youtube_ok,
+        })
+        .unwrap_or_default()
 }
 
 // ---------- drafts ----------
@@ -1040,6 +1172,15 @@ pub fn generate_drafts(s: &Summary, built: &Built, duration_secs: u64) -> Drafts
     if !reached.is_empty() {
         bits.push(format!("goals hit: {}", reached.join(", ")));
     }
+    if !s.top_chatters.is_empty() {
+        let top: Vec<&str> = s
+            .top_chatters
+            .iter()
+            .take(3)
+            .map(|c| c.display.as_str())
+            .collect();
+        bits.push(format!("most chatty: {}", top.join(", ")));
+    }
     let mut twitch = format!("Stream recap: {} live", duration(duration_secs));
     if !bits.is_empty() {
         twitch.push_str(" — ");
@@ -1107,6 +1248,14 @@ pub fn generate_drafts(s: &Summary, built: &Built, duration_secs: u64) -> Drafts
     if !reached.is_empty() {
         d.push(format!("Goals reached: {}", reached.join(", ")));
     }
+    if !s.top_chatters.is_empty() {
+        let c: Vec<String> = s
+            .top_chatters
+            .iter()
+            .map(|c| format!("{} ({})", c.display, c.messages))
+            .collect();
+        d.push(format!("Top chatters: {}", c.join(", ")));
+    }
     if !built.chapters.is_empty() && built.youtube_ok {
         d.push(String::new());
         d.push("**Chapters**".into());
@@ -1160,8 +1309,9 @@ impl Listing {
 }
 
 /// Recaps and timelines on disk: `<dir>/<session>.timeline.jsonl` (appended as the stream
-/// goes) and `<dir>/<session>.json` (the recap, written whole when the stream ends and on
-/// every edit or post).
+/// goes), `<dir>/<session>.chatters.json` (who chatted and how much, never what: see
+/// [`crate::chatters`]; written whole on a timer while live) and `<dir>/<session>.json` (the
+/// recap, written whole when the stream ends and on every edit or post).
 #[derive(Debug, Clone)]
 pub struct Recaps {
     dir: PathBuf,
@@ -1185,6 +1335,27 @@ impl Recaps {
 
     fn recap_path(&self, session: u64) -> PathBuf {
         self.dir.join(format!("{session}.json"))
+    }
+
+    /// Where a stream's chatter counts are kept.
+    pub fn chatters_path(&self, session: u64) -> PathBuf {
+        self.dir.join(format!("{session}.chatters.json"))
+    }
+
+    /// Writes a stream's chatter counts whole, through a temporary file, and marks them saved.
+    pub fn save_chatters(&self, c: &mut Chatters) -> std::io::Result<()> {
+        let path = self.chatters_path(c.session());
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, c.to_bytes())?;
+        std::fs::rename(&tmp, &path)?;
+        c.mark_saved();
+        Ok(())
+    }
+
+    /// A stream's saved chatter counts, if there are any this engine can read.
+    pub fn load_chatters(&self, session: u64) -> Option<Chatters> {
+        let bytes = std::fs::read(self.chatters_path(session)).ok()?;
+        Chatters::from_bytes(&bytes).filter(|c| c.session() == session)
     }
 
     /// Adds `mark` to the stream's timeline.
@@ -1266,6 +1437,7 @@ mod tests {
             &Rules {
                 min_scene_secs: min,
                 auto_switches: false,
+                ..Rules::default()
             },
         )
     }

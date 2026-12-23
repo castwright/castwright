@@ -1,0 +1,4 @@
+# dbserver answer to a metadata request: type 4000, tx 1, args 2002 and 3 items.
+11 87 23 49 ae 11 00 00 00 01 10 40 00 0f 02 14
+00 00 00 0c 06 06 00 00 00 00 00 00 00 00 00 00
+11 00 00 20 02 11 00 00 00 03

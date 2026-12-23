@@ -3,7 +3,7 @@
   "Name": "Castwright",
   "Version": "0.1.4.0",
   "Author": "Castwright",
-  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts, live counts, stream markers and plugin actions.",
+  "Description": "Drive the Castwright broadcast engine: go live, scenes, mic, music, slates, recording, health, the hit list, alerts, live counts, stream markers, \"Will it live?\" predictions and plugin actions.",
   "URL": "https://github.com/castwright/castwright",
   "UUID": "com.castwright.streamdeck",
   "Icon": "imgs/plugin/marketplace",
@@ -210,7 +210,7 @@
       "Name": "Data value",
       "UUID": "com.castwright.streamdeck.data",
       "Icon": "imgs/actions/data/icon",
-      "Tooltip": "Shows a data channel value: viewers.total, subs.twitch, session.bits, \u2026",
+      "Tooltip": "Shows a data channel value: viewers.total, subs.twitch, session.bits, …",
       "PropertyInspectorPath": "ui/pi.html",
       "Controllers": [
         "Keypad"
@@ -253,6 +253,40 @@
       "States": [
         {
           "Image": "imgs/actions/marker/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Prediction",
+      "UUID": "com.castwright.streamdeck.prediction",
+      "Icon": "imgs/actions/prediction/icon",
+      "Tooltip": "Opens the bench's \"Will it live?\" prediction, then locks it so no more bets go in. Needs viewer points.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/prediction/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "Name": "Resolve prediction",
+      "UUID": "com.castwright.streamdeck.prediction-resolve",
+      "Icon": "imgs/actions/prediction-resolve/icon",
+      "Tooltip": "Hold to settle the prediction: yes wins, no wins, or refund every stake. Paying out can't be undone.",
+      "PropertyInspectorPath": "ui/pi.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "States": [
+        {
+          "Image": "imgs/actions/prediction-resolve/key",
           "ShowTitle": false
         }
       ]

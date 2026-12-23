@@ -23,6 +23,12 @@
 //!   its slot is cropped around its centre to fit.
 //! - **Nothing uploads.** A clip's review decision (keep, trim with new in/out points, drop)
 //!   is saved in the stream's `clips.json`, next to the clip files, and that's all.
+//! - **A kept trim gets its own file**, landscape and vertical when the clip has both, cut
+//!   again from the recording so it's encoded once, not twice. Only when the recording can't
+//!   hold the trim any more (moved, deleted) is the cut clip re-encoded instead. A trim's
+//!   render goes queued → rendering → ready or failed ([`TrimRender`]); a new trim replaces
+//!   the old files only once its own are whole (`.part` then rename), and keep or drop
+//!   removes them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -533,6 +539,17 @@ pub trait Renderer {
     /// Renders `job`, checking `stop` as it goes: once it says true, the render gives up
     /// promptly with an error (the stream went live, say).
     fn render(&self, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String>;
+    /// [`Renderer::render`], telling `progress` how many ms of the output are written as it
+    /// goes. A renderer that can't tell just renders.
+    fn render_with_progress(
+        &self,
+        job: &RenderJob,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(), String> {
+        let _ = progress;
+        self.render(job, stop)
+    }
 }
 
 // ---------- clips and decisions ----------
@@ -596,8 +613,77 @@ pub struct Clip {
     /// The review's decision; absent until there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
+    /// A trim decision's own files and how their render stands; absent unless trimmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<TrimRender>,
     /// When it was cut, ms since the Unix epoch.
     pub cut_ms: u64,
+}
+
+/// Where a trim's render stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderState {
+    /// Waiting its turn: for the stream to end, or for a cut or another render to finish.
+    Queued,
+    Rendering,
+    /// `file` (and `vertical`, when the clip has one) are written.
+    Ready,
+    /// Nothing usable; `error` says why. Saving the trim again tries again.
+    Failed,
+}
+
+/// What a trim's files were cut from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderFrom {
+    /// The original recording: one encode, like the clip itself.
+    Recording,
+    /// The cut clip, re-encoded: the recording no longer holds the trim.
+    Clip,
+}
+
+/// A trim decision rendered into its own files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrimRender {
+    pub state: RenderState,
+    /// The trim this render is of, from the clip's start.
+    pub in_ms: u64,
+    pub out_ms: u64,
+    /// The trimmed clip's file in the stream's folder, once ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The trimmed vertical clip's file, once ready, when the clip has a vertical one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical: Option<String>,
+    /// Once ready: what the files were cut from. `clip` when either one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RenderFrom>,
+    /// Why it failed, or why a ready render has no vertical file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// When `state` last changed, ms since the Unix epoch.
+    pub at_ms: u64,
+}
+
+impl TrimRender {
+    pub fn queued(in_ms: u64, out_ms: u64, now_ms: u64) -> Self {
+        Self {
+            state: RenderState::Queued,
+            in_ms,
+            out_ms,
+            file: None,
+            vertical: None,
+            from: None,
+            error: None,
+            at_ms: now_ms,
+        }
+    }
+
+    /// Whether this render is of the trim `in_ms..out_ms`.
+    pub fn is_of(&self, in_ms: u64, out_ms: u64) -> bool {
+        (self.in_ms, self.out_ms) == (in_ms, out_ms)
+    }
 }
 
 /// Checks a review decision for `clip`: a trim needs `in_ms < out_ms`, at least
@@ -734,10 +820,13 @@ impl ClipStore {
     /// The path of `file` in `stream`'s folder, if it's a clip file the index names (so a
     /// request can't reach anything else).
     pub fn file(&self, stream: u64, file: &str) -> Option<PathBuf> {
-        let known = self
-            .list(stream)
-            .iter()
-            .any(|c| c.file.as_deref() == Some(file) || c.vertical.as_deref() == Some(file));
+        let known = self.list(stream).iter().any(|c| {
+            let r = c.render.as_ref();
+            c.file.as_deref() == Some(file)
+                || c.vertical.as_deref() == Some(file)
+                || r.and_then(|r| r.file.as_deref()) == Some(file)
+                || r.and_then(|r| r.vertical.as_deref()) == Some(file)
+        });
         (known && !file.contains(['/', '\\']) && !file.starts_with('.'))
             .then(|| self.stream_dir(stream).join(file))
     }
@@ -748,6 +837,14 @@ pub fn file_names(marker: u64) -> (String, String) {
     (
         format!("marker-{marker}.mp4"),
         format!("marker-{marker}-vertical.mp4"),
+    )
+}
+
+/// The trimmed files' names for marker `id`.
+pub fn trim_names(marker: u64) -> (String, String) {
+    (
+        format!("marker-{marker}-trim.mp4"),
+        format!("marker-{marker}-vertical-trim.mp4"),
     )
 }
 
@@ -912,8 +1009,11 @@ pub fn cut_stream(
             outcome.stopped = true;
             break;
         };
+        let decision = previous.and_then(|p| clips[p].decision.clone());
         let clip = Clip {
-            decision: previous.and_then(|p| clips[p].decision.clone()),
+            // The trim's points are from the clip's start: a new cut means a new render.
+            render: trim_points(decision.as_ref()).map(|(a, b)| TrimRender::queued(a, b, i.now_ms)),
+            decision,
             ..clip
         };
         match previous {
@@ -954,6 +1054,7 @@ fn cut_one(
         vertical: None,
         error: None,
         decision: None,
+        render: None,
         cut_ms: i.now_ms,
     };
     let window = Window::around(m.at_ms, i.config.before_ms(), i.config.after_ms());
@@ -976,7 +1077,7 @@ fn cut_one(
     // Both render into `.part` files and only take their names once both are done, so a
     // stop between them leaves the clip as it was.
     let flat = job(&name, None);
-    if let Err(e) = render_part(r, &flat, stop) {
+    if let Err(e) = render_part(r, &flat, stop, &|_| {}) {
         if stop() {
             return None;
         }
@@ -995,7 +1096,7 @@ fn cut_one(
                         placements: place(&layout.regions, i.canvas, (p.width, p.height), VERTICAL),
                     }),
                 );
-                match render_part(r, &v, stop) {
+                match render_part(r, &v, stop, &|_| {}) {
                     Ok(()) => vertical_part = Some(v.out),
                     Err(_) if stop() => {
                         let _ = std::fs::remove_file(&flat.out);
@@ -1025,11 +1126,344 @@ fn part_name(name: &str) -> String {
 }
 
 /// Renders `job` (whose `out` is a `.part`), removing the part on failure.
-fn render_part(r: &dyn Renderer, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String> {
+fn render_part(
+    r: &dyn Renderer,
+    job: &RenderJob,
+    stop: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64),
+) -> Result<(), String> {
     let _ = std::fs::remove_file(&job.out);
-    r.render(job, stop).inspect_err(|_| {
-        let _ = std::fs::remove_file(&job.out);
-    })
+    r.render_with_progress(job, stop, progress)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&job.out);
+        })
+}
+
+// ---------- rendering a trim ----------
+
+/// A decision's trim points, when it's a trim.
+pub fn trim_points(d: Option<&Decision>) -> Option<(u64, u64)> {
+    match d {
+        Some(Decision {
+            action: Action::Trim,
+            in_ms: Some(a),
+            out_ms: Some(b),
+            ..
+        }) => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+/// Removes a clip's trimmed files from `dir`, whatever state its render is in.
+fn remove_trim_files(dir: &Path, marker: u64) {
+    let (a, b) = trim_names(marker);
+    let _ = std::fs::remove_file(dir.join(&a));
+    let _ = std::fs::remove_file(dir.join(&b));
+}
+
+/// Saves a review decision on `clip` (in `dir`, its stream's folder) and moves its trim
+/// render along:
+/// - a trim that's new, or different, or failed last time: queued;
+/// - the same trim again, queued or rendering or ready: left alone;
+/// - keep or drop: the trimmed files go, and so does the render.
+pub fn apply_decision(dir: &Path, clip: &mut Clip, d: Decision) {
+    match trim_points(Some(&d)) {
+        Some((a, b)) => {
+            let same = clip
+                .render
+                .as_ref()
+                .is_some_and(|r| r.is_of(a, b) && r.state != RenderState::Failed);
+            if !same {
+                // The old files stay until the new ones replace them whole.
+                clip.render = Some(TrimRender::queued(a, b, d.at_ms));
+            }
+        }
+        None => {
+            remove_trim_files(dir, clip.marker);
+            clip.render = None;
+        }
+    }
+    clip.decision = Some(d);
+}
+
+/// The first clip in `clips` with a trim to render: queued, or left rendering by an engine
+/// that stopped mid-way.
+pub fn next_trim(clips: &[Clip]) -> Option<u64> {
+    clips
+        .iter()
+        .find(|c| {
+            let Some((a, b)) = trim_points(c.decision.as_ref()) else {
+                return false;
+            };
+            c.render.as_ref().is_some_and(|r| {
+                r.is_of(a, b) && matches!(r.state, RenderState::Queued | RenderState::Rendering)
+            })
+        })
+        .map(|c| c.marker)
+}
+
+/// What [`render_trim`] needs, besides the clip.
+pub struct TrimInputs<'a> {
+    pub config: &'a ClipsConfig,
+    /// The canvas the vertical regions are in.
+    pub canvas: (u32, u32),
+    pub recording_dirs: &'a [PathBuf],
+    /// The clip's stream folder.
+    pub dir: &'a Path,
+}
+
+/// A trim rendered into `.part` files, for [`settle_trim`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimParts {
+    pub in_ms: u64,
+    pub out_ms: u64,
+    pub flat: PathBuf,
+    pub vertical: Option<PathBuf>,
+    pub from: RenderFrom,
+    /// Why there's no vertical part when the clip has a vertical version.
+    pub error: Option<String>,
+}
+
+/// What [`render_trim`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trimmed {
+    Parts(TrimParts),
+    /// The trim `in_ms..out_ms` couldn't render.
+    Failed {
+        in_ms: u64,
+        out_ms: u64,
+        error: String,
+    },
+    /// `stop` said so; nothing of it is left on disk.
+    Stopped {
+        in_ms: u64,
+        out_ms: u64,
+    },
+}
+
+/// Renders `clip`'s trim (its render's points) into `.part` files beside the clip: cut again
+/// from the recording when one still holds the whole trim, else re-encoded from the cut
+/// clip. A vertical one too when the clip has one — from the recording through the scene's
+/// layout as it stands, else from the vertical clip. `progress` hears 0–100 across both.
+/// Touches nothing the index names: [`settle_trim`] puts the parts in place.
+pub fn render_trim(
+    i: &TrimInputs<'_>,
+    clip: &Clip,
+    r: &dyn Renderer,
+    stop: &dyn Fn() -> bool,
+    progress: &dyn Fn(u8),
+) -> Trimmed {
+    let Some((a, b)) = clip.render.as_ref().map(|t| (t.in_ms, t.out_ms)) else {
+        return Trimmed::Failed {
+            in_ms: 0,
+            out_ms: 0,
+            error: "there's no trim to render".into(),
+        };
+    };
+    let failed = |error: String| Trimmed::Failed {
+        in_ms: a,
+        out_ms: b,
+        error,
+    };
+    let (Some(file), Some(covers)) = (clip.file.as_deref(), clip.covers) else {
+        return failed("there's no clip to trim".into());
+    };
+    if b > clip.duration_ms || b < a + MIN_CLIP_MS {
+        return failed(format!(
+            "the trim {a}..{b} ms doesn't fit the {} ms clip; trim it again",
+            clip.duration_ms
+        ));
+    }
+    if stop() {
+        return Trimmed::Stopped {
+            in_ms: a,
+            out_ms: b,
+        };
+    }
+    // The trim in wall time, and the recording that still holds all of it.
+    let window = Window {
+        from_ms: covers.from_ms + a,
+        to_ms: covers.from_ms + b,
+    };
+    let cut = locate(
+        &recordings(i.recording_dirs, window, r),
+        window,
+        window.from_ms,
+    )
+    .filter(|c| !c.clamped);
+    let (name, vname) = trim_names(clip.marker);
+    let mut from = RenderFrom::Recording;
+    let flat = match &cut {
+        Some(c) => RenderJob {
+            source: c.source.clone(),
+            in_ms: c.in_ms,
+            out_ms: c.out_ms,
+            out: i.dir.join(part_name(&name)),
+            vertical: None,
+        },
+        None => {
+            from = RenderFrom::Clip;
+            RenderJob {
+                source: i.dir.join(file),
+                in_ms: a,
+                out_ms: b,
+                out: i.dir.join(part_name(&name)),
+                vertical: None,
+            }
+        }
+    };
+    let vertical = clip.vertical.as_deref().map(|vfile| {
+        let layout = i.config.layout_for(clip.scene.as_deref());
+        let from_recording = cut.as_ref().zip(layout).and_then(|(c, l)| {
+            let p = r.probe(&c.source).ok()?;
+            Some(RenderJob {
+                vertical: Some(Vertical {
+                    size: VERTICAL,
+                    placements: place(&l.regions, i.canvas, (p.width, p.height), VERTICAL),
+                }),
+                out: i.dir.join(part_name(&vname)),
+                ..flat.clone()
+            })
+        });
+        from_recording.unwrap_or_else(|| {
+            from = RenderFrom::Clip;
+            RenderJob {
+                source: i.dir.join(vfile),
+                in_ms: a,
+                out_ms: b,
+                out: i.dir.join(part_name(&vname)),
+                vertical: None,
+            }
+        })
+    });
+    let parts = 1 + u64::from(vertical.is_some());
+    let len = (b - a).max(1);
+    let report = |k: u64| {
+        move |done: u64| {
+            let pct = (k * 100 + done.min(len) * 100 / len) / parts;
+            progress(pct.min(100) as u8);
+        }
+    };
+    progress(0);
+    if let Err(e) = render_part(r, &flat, stop, &report(0)) {
+        if stop() {
+            return Trimmed::Stopped {
+                in_ms: a,
+                out_ms: b,
+            };
+        }
+        return failed(format!("the trim didn't render: {e}"));
+    }
+    let mut out = TrimParts {
+        in_ms: a,
+        out_ms: b,
+        flat: flat.out.clone(),
+        vertical: None,
+        from,
+        error: None,
+    };
+    if let Some(v) = vertical {
+        match render_part(r, &v, stop, &report(1)) {
+            Ok(()) => out.vertical = Some(v.out),
+            Err(_) if stop() => {
+                let _ = std::fs::remove_file(&flat.out);
+                return Trimmed::Stopped {
+                    in_ms: a,
+                    out_ms: b,
+                };
+            }
+            Err(e) => out.error = Some(format!("the vertical trim didn't render: {e}")),
+        }
+    }
+    progress(100);
+    Trimmed::Parts(out)
+}
+
+/// Marks `clip`'s trim as rendering, when it has one queued.
+pub fn start_trim(clip: &mut Clip, now_ms: u64) {
+    if let Some(r) = clip.render.as_mut() {
+        r.state = RenderState::Rendering;
+        r.error = None;
+        r.at_ms = now_ms;
+    }
+}
+
+/// Puts a [`render_trim`]'s outcome on `clip`, re-read from the index: the parts take their
+/// names (replacing an earlier trim's files whole) and the render is ready; or it failed, and
+/// the earlier files go; or it stopped, and it's queued again for after the stream. A render
+/// the review has moved on from — another trim, keep or drop since — is thrown away, parts
+/// and all. Returns whether `clip` changed.
+pub fn settle_trim(dir: &Path, clip: &mut Clip, t: Trimmed, now_ms: u64) -> bool {
+    let (a, b) = match &t {
+        Trimmed::Parts(p) => (p.in_ms, p.out_ms),
+        Trimmed::Failed { in_ms, out_ms, .. } | Trimmed::Stopped { in_ms, out_ms } => {
+            (*in_ms, *out_ms)
+        }
+    };
+    let current = trim_points(clip.decision.as_ref()) == Some((a, b))
+        && clip.render.as_ref().is_some_and(|r| {
+            r.is_of(a, b) && matches!(r.state, RenderState::Rendering | RenderState::Queued)
+        });
+    if !current {
+        if let Trimmed::Parts(p) = &t {
+            let _ = std::fs::remove_file(&p.flat);
+            if let Some(v) = &p.vertical {
+                let _ = std::fs::remove_file(v);
+            }
+        }
+        return false;
+    }
+    let Some(r) = clip.render.as_mut() else {
+        return false;
+    };
+    r.at_ms = now_ms;
+    match t {
+        Trimmed::Stopped { .. } => r.state = RenderState::Queued,
+        Trimmed::Failed { error, .. } => {
+            remove_trim_files(dir, clip.marker);
+            r.state = RenderState::Failed;
+            r.file = None;
+            r.vertical = None;
+            r.from = None;
+            r.error = Some(error);
+        }
+        Trimmed::Parts(p) => {
+            let (name, vname) = trim_names(clip.marker);
+            if let Err(e) = std::fs::rename(&p.flat, dir.join(&name)) {
+                let _ = std::fs::remove_file(&p.flat);
+                if let Some(v) = &p.vertical {
+                    let _ = std::fs::remove_file(v);
+                }
+                remove_trim_files(dir, clip.marker);
+                r.state = RenderState::Failed;
+                r.file = None;
+                r.vertical = None;
+                r.from = None;
+                r.error = Some(format!("the trim didn't save: {e}"));
+                return true;
+            }
+            r.state = RenderState::Ready;
+            r.file = Some(name);
+            r.from = Some(p.from);
+            r.error = p.error;
+            r.vertical = None;
+            match p.vertical {
+                Some(v) => match std::fs::rename(&v, dir.join(&vname)) {
+                    Ok(()) => r.vertical = Some(vname),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&v);
+                        let _ = std::fs::remove_file(dir.join(&vname));
+                        r.error = Some(format!("the vertical trim didn't save: {e}"));
+                    }
+                },
+                // No vertical this time: an earlier trim's vertical file is stale.
+                None => {
+                    let _ = std::fs::remove_file(dir.join(&vname));
+                }
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

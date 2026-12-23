@@ -11,11 +11,13 @@ pub mod bench;
 #[cfg(unix)]
 pub mod browser_gpu;
 pub mod chat;
+pub mod chatters;
 pub mod clips;
 pub mod config;
 pub mod credits;
 pub mod data;
 pub mod device_controls;
+pub mod dj;
 pub mod edit;
 pub mod event_actions;
 pub mod frame_shm;

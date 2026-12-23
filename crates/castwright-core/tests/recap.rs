@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use castwright_core::recap::{
     BLOCK_END, BLOCK_START, Edits, Inputs, Mark, Point, Recap, Recaps, Rules, Source, Summary,
-    parse_chapters, set_block,
+    VodRules, parse_chapters, set_block,
 };
 use castwright_core::stream_events::{Platform, Store};
 
@@ -131,16 +131,23 @@ fn a_recap_from_the_fixtures_has_youtube_ready_chapters_and_drafts() {
             goals: Vec::new(),
             markers: vec![marker],
             tracks: Vec::new(),
+            chatters: None,
             scene_names: &names,
             rules: &rules,
             now_ms: 0,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         None,
     );
     assert!(!r.live);
     assert_eq!(r.duration_secs, 5095);
     assert_eq!(r.youtube_videos, ["vod123"]);
-    assert_eq!(r.not_recorded, ["top_chatters"]);
+    assert!(r.not_recorded.is_empty());
+    assert!(
+        r.summary.top_chatters.is_empty(),
+        "no chatters kept: none named"
+    );
     assert!(r.youtube_ok, "{:?}", r.chapter_notes);
     // Starting soon (85 s) stays; the auto switches are camera work; the 20 s overhead hop
     // folds into the bench; the marker is its own chapter.
@@ -181,9 +188,12 @@ fn a_recap_from_the_fixtures_has_youtube_ready_chapters_and_drafts() {
             goals: Vec::new(),
             markers: Vec::new(),
             tracks: Vec::new(),
+            chatters: None,
             scene_names: &names,
             rules: &rules,
             now_ms: 0,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         Some(&saved),
     );
@@ -206,9 +216,12 @@ fn the_youtube_draft_round_trips_through_a_description() {
             goals: Vec::new(),
             markers: Vec::new(),
             tracks: Vec::new(),
+            chatters: None,
             scene_names: &names,
             rules: &Rules::default(),
             now_ms: 0,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         None,
     );
@@ -248,9 +261,12 @@ fn a_live_recap_runs_to_now_and_a_go_live_after_a_stop_continues() {
             goals: Vec::new(),
             markers: Vec::new(),
             tracks: Vec::new(),
+            chatters: None,
             scene_names: &scene_names(),
             rules: &Rules::default(),
             now_ms: SESSION + 600_000,
+            vod_rules: &VodRules::default(),
+            twitch_positions: Vec::new(),
         },
         None,
     );
@@ -261,4 +277,192 @@ fn a_live_recap_runs_to_now_and_a_go_live_after_a_stop_continues() {
     assert_eq!(titles, ["Bench", "Scope"]);
     assert!(!r.youtube_ok);
     assert!(r.drafts.youtube.is_empty());
+}
+
+/// The fixture stream with its chatter counts on disk, as the API leaves them.
+fn with_chatters(dir: &TempDir) -> (Store, Recaps, castwright_core::recap::Timeline) {
+    let store = store(dir);
+    let (recaps, t) = timeline(dir);
+    let name = format!("{SESSION}.chatters.json");
+    std::fs::copy(fixture(&name), recaps.dir().join(&name)).unwrap();
+    (store, recaps, t)
+}
+
+fn compose_with(
+    store: &Store,
+    t: &castwright_core::recap::Timeline,
+    chatters: Option<&castwright_core::chatters::Chatters>,
+    rules: &Rules,
+) -> Recap {
+    let names = scene_names();
+    Recap::compose(
+        Inputs {
+            session: store.session().unwrap(),
+            timeline: t,
+            goals: Vec::new(),
+            markers: Vec::new(),
+            tracks: Vec::new(),
+            chatters,
+            scene_names: &names,
+            rules,
+            now_ms: 0,
+            vod_rules: &castwright_core::recap::VodRules::default(),
+            twitch_positions: Vec::new(),
+        },
+        None,
+    )
+}
+
+#[test]
+fn top_chatters_from_the_counts_most_first_without_bots_or_the_broadcaster() {
+    let dir = TempDir::new("chatters");
+    let (store, recaps, t) = with_chatters(&dir);
+    let counts = recaps.load_chatters(SESSION).expect("the fixture reads");
+    assert_eq!(counts.len(), 7);
+    let r = compose_with(&store, &t, Some(&counts), &Rules::default());
+    let top: Vec<(&str, u64)> = r
+        .summary
+        .top_chatters
+        .iter()
+        .map(|c| (c.display.as_str(), c.messages))
+        .collect();
+    // Nightbot and StreamElements are on the default ignore list; the broadcaster is never
+    // named. Bo and Pat tie at 17: Pat started chatting first.
+    assert_eq!(top, [("Sam", 42), ("Pat", 17), ("Bo", 17), ("Ana", 3)]);
+    assert!(r.not_recorded.is_empty());
+    assert!(
+        r.drafts.twitch.contains("most chatty: Sam, Pat, Bo"),
+        "{}",
+        r.drafts.twitch
+    );
+    assert!(
+        r.drafts
+            .discord
+            .contains("Top chatters: Sam (42), Pat (17), Bo (17), Ana (3)"),
+        "{}",
+        r.drafts.discord
+    );
+
+    // Saved and read back with the recap.
+    recaps.save(&r).unwrap();
+    assert_eq!(
+        recaps.load(SESSION).unwrap().summary.top_chatters,
+        r.summary.top_chatters
+    );
+    // The chatters file isn't mistaken for a recap.
+    assert_eq!(recaps.list().len(), 1);
+
+    // Top 2, and an ignore list of our own (which replaces the defaults).
+    let rules = Rules {
+        top_chatters: 2,
+        ignore_chatters: vec!["sam".into()],
+        ..Rules::default()
+    };
+    let r = compose_with(&store, &t, Some(&counts), &rules);
+    let top: Vec<&str> = r
+        .summary
+        .top_chatters
+        .iter()
+        .map(|c| c.display.as_str())
+        .collect();
+    assert_eq!(top, ["Nightbot", "StreamElements"]);
+    // 0 names nobody, and the drafts say nothing about chat.
+    let none = Rules {
+        top_chatters: 0,
+        ..Rules::default()
+    };
+    let r = compose_with(&store, &t, Some(&counts), &none);
+    assert!(r.summary.top_chatters.is_empty());
+    assert!(!r.drafts.discord.contains("Top chatters"));
+    // No counts kept (a stream from before #688): none named.
+    let r = compose_with(&store, &t, None, &Rules::default());
+    assert!(r.summary.top_chatters.is_empty());
+}
+
+#[test]
+fn saved_chatter_counts_hold_no_message_text() {
+    use castwright_core::chat::{ChatMessage, Kind, Part, Platform as ChatPlatform, User};
+    let dir = TempDir::new("chatters-text");
+    let recaps = Recaps::open(dir.0.join("recaps")).unwrap();
+    let mut c = castwright_core::chatters::Chatters::new(SESSION);
+    for (i, text) in ["the cap is C412, 470uF", "secret: hunter2"]
+        .iter()
+        .enumerate()
+    {
+        c.record(
+            &ChatMessage {
+                id: format!("msg-id-{i}"),
+                at: "2026-12-20T20:00:00Z".into(),
+                platform: ChatPlatform::Twitch,
+                channel: "iammrcupp".into(),
+                user: User {
+                    id: "201".into(),
+                    display: "Sam".into(),
+                    login: Some("sam".into()),
+                    color: Some("#ff0000".into()),
+                    roles: vec!["subscriber".into()],
+                },
+                parts: vec![
+                    Part::Text {
+                        text: (*text).into(),
+                    },
+                    Part::Emote {
+                        url: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/1.0".into(),
+                        alt: "Kappa".into(),
+                    },
+                ],
+                kind: Kind::Chat,
+                provider: "duplexchat".into(),
+            },
+            SESSION + i as u64,
+        );
+    }
+    recaps.save_chatters(&mut c).unwrap();
+    assert!(!c.dirty());
+    let on_disk = std::fs::read_to_string(recaps.chatters_path(SESSION)).unwrap();
+    for never in [
+        "C412",
+        "470uF",
+        "hunter2",
+        "Kappa",
+        "jtvnw",
+        "msg-id",
+        "#ff0000",
+        "2026-12-20",
+    ] {
+        assert!(!on_disk.contains(never), "{never} on disk: {on_disk}");
+    }
+    let back = recaps.load_chatters(SESSION).unwrap();
+    assert_eq!(back.iter().next().unwrap().messages, 2);
+    // Another stream's id in the file isn't this stream's counts.
+    assert!(recaps.load_chatters(SESSION + 1).is_none());
+}
+
+#[test]
+fn the_recap_config_takes_top_chatters_and_an_ignore_list() {
+    let t: toml::Table = toml::from_str(
+        "[recap]\ntop_chatters = 5\nignore_chatters = [\"Nightbot\", \" mybot \", \"\"]\n",
+    )
+    .unwrap();
+    let (r, problems) = Rules::from_config(&t);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(r.top_chatters, 5);
+    assert_eq!(r.ignore_chatters, ["Nightbot", "mybot"]);
+    assert_eq!(Rules::default().top_chatters, 10);
+    assert!(
+        Rules::default()
+            .ignore_chatters
+            .contains(&"nightbot".to_string())
+    );
+    for bad in [
+        "top_chatters = 51",
+        "top_chatters = -1",
+        "ignore_chatters = \"nightbot\"",
+        "ignore_chatters = [1]",
+    ] {
+        let t: toml::Table = toml::from_str(&format!("[recap]\n{bad}\n")).unwrap();
+        let (r, problems) = Rules::from_config(&t);
+        assert_eq!(problems.len(), 1, "{bad}");
+        assert_eq!(r, Rules::default(), "{bad} keeps the default");
+    }
 }

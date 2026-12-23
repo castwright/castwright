@@ -137,6 +137,9 @@ pub struct StripStatus {
     pub ducked_db: f64,
     /// Filters in its chain that couldn't run, and why: the strip plays on without them.
     pub filters_dropped: Vec<String>,
+    /// Whether its noise gate is letting sound through right now. `None` while the strip
+    /// isn't running or has no noise gate running; with more than one, the first in the chain.
+    pub gate_open: Option<bool>,
 }
 
 /// A bus beside Program, as the mixer gets it: its id and, for a bus new to the mixer, which
@@ -789,6 +792,7 @@ impl MixerControl {
                     .as_ref()
                     .map(|l| l.dropped.clone())
                     .unwrap_or_default(),
+                gate_open: e.live.as_ref().and_then(|l| gate_open(&l.chain)),
             })
             .collect()
     }
@@ -811,6 +815,17 @@ impl MixerControl {
             })
             .collect()
     }
+}
+
+/// Whether the first noise gate running in a chain is open; `None` when none runs.
+fn gate_open(chain: &[LiveFilter]) -> Option<bool> {
+    chain.iter().find_map(|l| {
+        let p = l.probed.as_ref()?.lock().unwrap();
+        match &p.1 {
+            ProbeDsp::Gate(g) => Some(g.is_open()),
+            ProbeDsp::Compressor(_) => None,
+        }
+    })
 }
 
 /// A strip's ducking as its probe sees it: the settings, its triggers' levels, and where the
@@ -1173,6 +1188,11 @@ pub struct Gate {
 const GATE_BLOCK: usize = 48;
 
 impl Gate {
+    /// Whether it's letting sound through: open, or still fading out after closing.
+    pub fn is_open(&self) -> bool {
+        self.open || self.gain > 0.0
+    }
+
     /// Gate interleaved stereo F32 in place by `settings` (a noise gate; anything else passes).
     pub fn process(&mut self, bytes: &mut [u8], settings: &AudioFilter) {
         let AudioFilter::NoiseGate {
@@ -2142,10 +2162,12 @@ mod tests {
         let mut b = stereo(0.003, 4800);
         g.process(&mut b, &settings);
         assert_eq!(peak_f32(&b), 0.0, "closed from the start");
+        assert!(!g.is_open());
         // Talking at -20: open within the attack.
         let mut b = stereo(0.1, 480);
         g.process(&mut b, &settings);
         assert!((peak_f32(&b) - 0.1).abs() < 1e-6, "{}", peak_f32(&b));
+        assert!(g.is_open());
         // Between the thresholds: stays open (hysteresis), however long.
         let mut b = stereo(0.02, 9600);
         g.process(&mut b, &settings);
@@ -2158,6 +2180,20 @@ mod tests {
         assert!(at(130) < 0.003 && at(130) > 0.0, "fading: {}", at(130));
         assert_eq!(at(98), 0.003);
         assert_eq!(at(160), 0.0, "shut");
+        assert!(!g.is_open(), "reads closed once it's faded out");
+    }
+
+    #[test]
+    fn a_strip_that_isnt_running_has_no_gate_reading() {
+        let gate = AudioFilter::NoiseGate {
+            open_db: -30.0,
+            close_db: -40.0,
+            attack_ms: 5,
+            hold_ms: 100,
+            release_ms: 50,
+        };
+        let ctl = MixerControl::new(vec![Strip::new("mic").with_filters(vec![gate])]);
+        assert_eq!(ctl.status()[0].gate_open, None);
     }
 
     #[test]

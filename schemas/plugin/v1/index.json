@@ -37,6 +37,10 @@
       "params": "points.schema.json#/$defs/spend",
       "result": "points.schema.json#/$defs/spend-result"
     },
+    "points.award": {
+      "params": "points.schema.json#/$defs/award",
+      "result": "points.schema.json#/$defs/spend-result"
+    },
     "points.leaderboard": {
       "params": "points.schema.json#/$defs/leaderboard",
       "result": "points.schema.json#/$defs/leaderboard-result"

@@ -6,13 +6,14 @@
 //! | Scope | Allows |
 //! |---|---|
 //! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
-//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686) |
+//! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686); what the CDJs play (#685) |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
 //! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the points leaderboard; overlay pages and the active theme's stylesheet |
 //! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
+//! | `points:award` | award viewers new points, within `[points]` `award_max` and `award_per_hour` |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
@@ -20,12 +21,13 @@
 //! | `live:control` | `live.set`, `live.preflight` |
 //! | `record:control` | `POST /record`; pausing and resuming it: `record.pause`, `record.resume` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
+//! | `predictions:run` | open, lock, resolve and cancel the bench's "Will it live?" prediction (#686), so a deck key can run one |
 //! | `stream-info:write` | `stream-info.set` |
-//! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
+//! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set`, `audio.bus.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, predictions, recap drafts and posting them, cutting clips and the review's decisions, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, recap drafts and posting them, cutting clips and the review's decisions, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -58,6 +60,7 @@ const SCENES_EDIT: &str = "scenes:edit";
 const LIVE: &str = "live:control";
 const RECORD: &str = "record:control";
 const MARKERS_WRITE: &str = "markers:write";
+const PREDICTIONS_RUN: &str = "predictions:run";
 const STREAM_INFO_WRITE: &str = "stream-info:write";
 const AUDIO_WRITE: &str = "audio:write";
 const AUDIO_DUCK: &str = "audio:duck";
@@ -67,6 +70,7 @@ const ACTIONS_PROVIDE: &str = "actions:provide";
 const ACTIONS_INVOKE: &str = "actions:invoke";
 const POINTS_READ: &str = "points:read";
 const POINTS_SPEND: &str = "points:spend";
+const POINTS_AWARD: &str = "points:award";
 
 /// Every scope a token can carry, except `events:publish:<platform>`, which takes a platform.
 pub const SCOPES: &[&str] = &[
@@ -81,6 +85,7 @@ pub const SCOPES: &[&str] = &[
     ACTIONS_INVOKE,
     POINTS_READ,
     POINTS_SPEND,
+    POINTS_AWARD,
     "sources:provide",
     "docks:provide",
     SCENES_SWITCH,
@@ -88,6 +93,7 @@ pub const SCOPES: &[&str] = &[
     LIVE,
     RECORD,
     MARKERS_WRITE,
+    PREDICTIONS_RUN,
     STREAM_INFO_WRITE,
     AUDIO_WRITE,
     AUDIO_DUCK,
@@ -128,6 +134,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/monitor", AUDIO_MONITOR),
     ("POST", "/program/audio", AUDIO_WRITE),
     ("POST", "/guest", AUDIO_WRITE),
+    ("POST", "/buses/{bus}", AUDIO_WRITE),
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
@@ -146,6 +153,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/data", DATA_WRITE_OWN),
     ("GET", "/data/{key}", DATA_READ),
     ("GET", "/bench/job", DATA_READ),
+    ("GET", "/dj", DATA_READ),
     ("GET", "/stream-events", EVENTS_READ),
     ("POST", "/stream-events", PER_PLATFORM),
     ("GET", "/stream-events/totals", EVENTS_READ),
@@ -189,6 +197,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/points/balances/{platform}/{user_id}", POINTS_READ),
     ("GET", "/points/leaderboard", EVENTS_READ),
     ("POST", "/points/spend", POINTS_SPEND),
+    ("POST", "/points/award", POINTS_AWARD),
     ("GET", "/points/ledger", ADMIN),
     ("POST", "/points/rollback", ADMIN),
     ("GET", "/points/export", ADMIN),
@@ -200,10 +209,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/polls", ADMIN),
     ("POST", "/polls/end", ADMIN),
     ("GET", "/predictions", EVENTS_READ),
-    ("POST", "/predictions", ADMIN),
-    ("POST", "/predictions/close", ADMIN),
-    ("POST", "/predictions/resolve", ADMIN),
-    ("POST", "/predictions/cancel", ADMIN),
+    ("POST", "/predictions", PREDICTIONS_RUN),
+    ("POST", "/predictions/close", PREDICTIONS_RUN),
+    ("POST", "/predictions/resolve", PREDICTIONS_RUN),
+    ("POST", "/predictions/cancel", PREDICTIONS_RUN),
     ("GET", "/markers", STATE_READ),
     ("POST", "/markers", MARKERS_WRITE),
     ("GET", "/clips", EVENTS_READ),
@@ -286,12 +295,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ("data.set", DATA_WRITE_OWN),
     ("data.watch", DATA_READ),
     ("bench.job", DATA_READ),
+    ("dj.get", DATA_READ),
     ("audio.get", STATE_READ),
     ("audio.devices", STATE_READ),
     ("audio.filters", STATE_READ),
     ("audio.set", AUDIO_WRITE),
     ("audio.program.set", AUDIO_WRITE),
     ("audio.guest.set", AUDIO_WRITE),
+    ("audio.bus.set", AUDIO_WRITE),
     ("audio.duck", AUDIO_DUCK),
     ("audio.monitor.set", AUDIO_MONITOR),
     ("audio.monitor.mode", AUDIO_MONITOR),
@@ -319,6 +330,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("points.balances", POINTS_READ),
     ("points.leaderboard", EVENTS_READ),
     ("points.spend", POINTS_SPEND),
+    ("points.award", POINTS_AWARD),
     ("points.ledger", ADMIN),
     ("points.rollback", ADMIN),
     ("points.export", ADMIN),
@@ -330,10 +342,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("polls.start", ADMIN),
     ("polls.end", ADMIN),
     ("predictions.get", EVENTS_READ),
-    ("predictions.open", ADMIN),
-    ("predictions.close", ADMIN),
-    ("predictions.resolve", ADMIN),
-    ("predictions.cancel", ADMIN),
+    ("predictions.open", PREDICTIONS_RUN),
+    ("predictions.close", PREDICTIONS_RUN),
+    ("predictions.resolve", PREDICTIONS_RUN),
+    ("predictions.cancel", PREDICTIONS_RUN),
     ("markers.get", STATE_READ),
     ("markers.add", MARKERS_WRITE),
     ("clips.list", EVENTS_READ),
@@ -398,8 +410,8 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
-        | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.program" | "status"
-        | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
+        | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.bus" | "audio.program"
+        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "prediction" | "credits" | "recap" | "clips"
         | "themes.active" => Some(EVENTS_READ),
@@ -409,7 +421,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "chat.youtube.delete-user"
         | "chat.youtube.feed" => Some(CHAT_FEED_YOUTUBE),
         n if n.starts_with("stream.") => Some(EVENTS_READ),
-        "data.changed" | "bench.job" => Some(DATA_READ),
+        "data.changed" | "bench.job" | "dj.track" => Some(DATA_READ),
         _ => None,
     }
 }
@@ -460,6 +472,7 @@ mod tests {
             include_str!("clips.rs"),
             include_str!("points.rs"),
             include_str!("bench.rs"),
+            include_str!("dj.rs"),
             include_str!("predictions.rs"),
             include_str!("credits.rs"),
             include_str!("recap.rs"),

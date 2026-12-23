@@ -12,7 +12,8 @@
 //! - Events `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear`, to `chat:read`
 //!   connections. `chat:read` is itself the request for chat text, so no `messages=1`.
 //!
-//! Chat is never written to disk or to a log, and never becomes a data key.
+//! Chat text is never written to disk or to a log, and never becomes a data key. Who chatted
+//! and how many times is, per stream, for the recap ([`crate::recap`], #688).
 
 use std::time::Instant;
 
@@ -69,10 +70,15 @@ impl AppState {
                         self.poll_chat(m);
                         // `!clip` from a mod or VIP (#687).
                         self.marker_chat(m);
+                        // Who chatted this stream, for the recap (#688). Before points, so a
+                        // restart's restore lands before this message's own activity.
+                        self.chatters_chat(m);
                         // Viewer points: activity and commands (#684).
                         self.points_chat(m);
                         // `!volts`, `!amps`, `!temp` on a bench stream (#686).
                         self.bench_chat(m);
+                        // `!id` on a DJ stream (#685).
+                        self.dj_chat(m);
                         // `!bet yes|no <points>` on "Will it live?" (#686).
                         self.predictions_chat(m);
                     }

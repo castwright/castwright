@@ -322,8 +322,14 @@ async fn a_stream_is_cut_on_demand_listed_and_decided() {
         json!({"stream": live_at, "marker": 2, "action": "drop"}),
     )
     .await;
+    // One event per decision (the trim's render adds its own as it goes).
     let decided: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
         .filter(|e| e.event == "clips")
+        .filter(|e| {
+            let c = &e.data["clip"];
+            (c["decision"]["action"] == "trim" && c["render"]["state"] == "queued")
+                || c["decision"]["action"] == "drop"
+        })
         .collect();
     assert_eq!(decided.len(), 2, "one event per decision");
 
@@ -571,4 +577,218 @@ async fn a_restart_inside_the_delay_skips_the_cut_and_the_next_end_catches_up() 
     let store = w.api.state.clip_store().unwrap();
     assert_eq!(store.list(first).len(), 3);
     assert_eq!(store.list(second).len(), 1);
+}
+
+/// Waits for a `clips` event that `f` picks, and returns its data.
+async fn event_where(
+    rx: &mut tokio::sync::broadcast::Receiver<crate::Event>,
+    f: impl Fn(&Value) -> bool,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let e = rx.recv().await.unwrap();
+            if e.event == "clips" && f(&e.data) {
+                return e.data;
+            }
+        }
+    })
+    .await
+    .expect("the event came")
+}
+
+fn render_state(d: &Value, state: &str) -> bool {
+    d["clip"]["render"]["state"] == state
+}
+
+/// A cut of one marker a minute in, 20 s before and 10 s after, with a vertical layout.
+async fn cut_one_with_vertical(name: &str) -> (World, u64) {
+    let live_at = 1_700_000_000_000;
+    let config: ClipsConfig = toml::from_str(
+        "before_s = 20\nafter_s = 10\nauto_delay_s = 0\n[[vertical]]\nregions = [{ x = 0, y = 0, w = 1080, h = 1080 }]",
+    )
+    .unwrap();
+    let w = world(name, config, live_at);
+    mark(&w, live_at, live_at + 60_000, None);
+    let mut rx = w.api.state.events.subscribe();
+    rpc(&w.api, "clips.cut", json!({})).await;
+    done(&mut rx).await;
+    w.cutter.jobs.lock().unwrap().clear();
+    (w, live_at)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trim_renders_into_its_own_files_in_the_background() {
+    let (w, live_at) = cut_one_with_vertical("trim").await;
+    let mut rx = w.api.state.events.subscribe();
+    let t = rpc(
+        &w.api,
+        "clips.decide",
+        json!({"stream": live_at, "marker": 1, "action": "trim", "in_ms": 5000, "out_ms": 25000}),
+    )
+    .await;
+    assert_eq!(t["result"]["clip"]["render"]["state"], "queued", "{t}");
+    event_where(&mut rx, |d| render_state(d, "rendering")).await;
+    let p = event_where(&mut rx, |d| d["progress"].is_u64()).await;
+    assert_eq!(
+        (p["stream"].as_u64(), p["marker"].as_u64()),
+        (Some(live_at), Some(1))
+    );
+    let ready = event_where(&mut rx, |d| render_state(d, "ready")).await;
+    let r = &ready["clip"]["render"];
+    assert_eq!(r["file"], "marker-1-trim.mp4", "{ready}");
+    assert_eq!(r["vertical"], "marker-1-vertical-trim.mp4");
+    assert_eq!(r["from"], "recording");
+    assert_eq!(
+        (r["in_ms"].as_u64(), r["out_ms"].as_u64()),
+        (Some(5000), Some(25000))
+    );
+
+    // Cut again from the recording: the clip starts 40 s into the file (the recording
+    // started at go-live), so the trim is 45..65 s of it, landscape and vertical.
+    let jobs = w.cutter.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    for j in &jobs {
+        assert!(j.source.ends_with(REC), "{j:?}");
+        assert_eq!((j.in_ms, j.out_ms), (45_000, 65_000));
+    }
+    assert!(jobs[1].vertical.is_some());
+
+    let l = rpc(&w.api, "clips.list", json!({})).await;
+    assert_eq!(l["result"]["clips"][0]["render"]["state"], "ready");
+    assert_eq!(l["result"]["rendering"], Value::Null);
+    // The trimmed file is served like the clip.
+    let res = w
+        .api
+        .router()
+        .oneshot(
+            Request::get(format!("/clips/{live_at}/marker-1-trim.mp4"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Drop takes the trimmed files away again.
+    rpc(
+        &w.api,
+        "clips.decide",
+        json!({"stream": live_at, "marker": 1, "action": "drop"}),
+    )
+    .await;
+    let dir = w.api.state.clip_store().unwrap().stream_dir(live_at);
+    assert!(!dir.join("marker-1-trim.mp4").exists());
+    assert!(!dir.join("marker-1-vertical-trim.mp4").exists());
+    assert!(dir.join("marker-1.mp4").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trim_waits_out_the_stream_and_going_live_stops_its_render() {
+    let (w, live_at) = cut_one_with_vertical("trim-live").await;
+    // Live: the trim is saved and queued, nothing renders.
+    *w.live.0.lock().unwrap() = true;
+    let t = rpc(
+        &w.api,
+        "clips.decide",
+        json!({"stream": live_at, "marker": 1, "action": "trim", "in_ms": 5000, "out_ms": 25000}),
+    )
+    .await;
+    assert_eq!(t["result"]["clip"]["render"]["state"], "queued", "{t}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(w.cutter.jobs.lock().unwrap().is_empty());
+    let l = rpc(&w.api, "clips.list", json!({})).await;
+    assert_eq!(l["result"]["clips"][0]["render"]["state"], "queued");
+
+    // The stream ends: the trim renders after the delay (nothing's missing to cut). Its
+    // vertical render (the fourth since the start) blocks until it's told to stop.
+    *w.cutter.block_on.lock().unwrap() = Some(3);
+    w.events
+        .lock()
+        .unwrap()
+        .open_session(crate::stream_events::now_ms())
+        .unwrap();
+    *w.live.0.lock().unwrap() = false;
+    let mut rx = w.api.state.events.subscribe();
+    w.api.state.stream_live_changed(false, true);
+    event_where(&mut rx, |d| render_state(d, "rendering")).await;
+    render_started(&w).await;
+    let l = rpc(&w.api, "clips.list", json!({})).await;
+    assert_eq!(l["result"]["rendering"]["marker"], 1, "{l}");
+
+    // Live again mid-render: it stops, queued for after this stream, the old files alone.
+    w.api.state.stream_live_changed(true, false);
+    let p = event_where(&mut rx, |d| d["paused"] == true).await;
+    assert_eq!(
+        (p["marker"].as_u64(), p["reason"].as_str()),
+        (Some(1), Some("live"))
+    );
+    let store = w.api.state.clip_store().unwrap();
+    let c = &store.list(live_at)[0];
+    assert_eq!(
+        c.render.as_ref().unwrap().state,
+        castwright_core::clips::RenderState::Queued
+    );
+    let parts: Vec<_> = std::fs::read_dir(store.stream_dir(live_at))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".part"))
+        .collect();
+    assert!(parts.is_empty(), "{parts:?}");
+    assert!(!store.stream_dir(live_at).join("marker-1-trim.mp4").exists());
+    // The worker is gone; a decision now doesn't start it while live.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while w.api.state.clips_run.worker.lock().unwrap().running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the worker stopped");
+
+    // Off air for good: the next end renders it.
+    *w.live.0.lock().unwrap() = false;
+    w.api.state.stream_live_changed(false, true);
+    let ready = event_where(&mut rx, |d| render_state(d, "ready")).await;
+    assert_eq!(ready["clip"]["render"]["file"], "marker-1-trim.mp4");
+    assert!(
+        store
+            .stream_dir(live_at)
+            .join("marker-1-trim.mp4")
+            .is_file()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_auto_off_a_trim_saved_while_live_still_renders_after_the_stream() {
+    let live_at = 1_700_000_000_000;
+    let config = ClipsConfig {
+        auto: Some(false),
+        auto_delay_s: Some(0),
+        ..Default::default()
+    };
+    let w = world("trim-auto-off", config, live_at);
+    mark(&w, live_at, live_at + 60_000, None);
+    mark(&w, live_at, live_at + 120_000, None);
+    let mut rx = w.api.state.events.subscribe();
+    rpc(&w.api, "clips.cut", json!({"marker": 1})).await;
+    done(&mut rx).await;
+    *w.live.0.lock().unwrap() = true;
+    rpc(
+        &w.api,
+        "clips.decide",
+        json!({"stream": live_at, "marker": 1, "action": "trim", "in_ms": 1000, "out_ms": 9000}),
+    )
+    .await;
+    w.events
+        .lock()
+        .unwrap()
+        .open_session(crate::stream_events::now_ms())
+        .unwrap();
+    *w.live.0.lock().unwrap() = false;
+    w.api.state.stream_live_changed(false, true);
+    let ready = event_where(&mut rx, |d| render_state(d, "ready")).await;
+    assert_eq!(ready["clip"]["render"]["file"], "marker-1-trim.mp4");
+    // Auto is off: marker 2 still has no clip.
+    let l = rpc(&w.api, "clips.list", json!({})).await;
+    assert_eq!(l["result"]["clips"].as_array().unwrap().len(), 1);
 }
