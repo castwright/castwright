@@ -39,7 +39,8 @@ modification time minus its length — close, but trust the sidecar more.
 
 A paused recording doesn't hold the paused stretch, so its sidecar lists each pause too, and
 the files are laid on wall time around them. A window that runs into a pause is cut short at
-it, and the clip says `clamped`.
+it, and the clip says `clamped`. Pausing needs engine 0.1.122 or later — see
+[Pausing a recording](streaming.md#pausing-a-recording).
 
 A recording is split into hour-long files. A window that runs past the edge of the file
 holding the marker is cut short at that edge, and the clip says `clamped`. Same if the

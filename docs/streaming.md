@@ -121,6 +121,9 @@ no gap, no frozen frame — and the audio stays in sync, because audio and video
 the same timestamps and everything after the cut moves back by exactly that much. Streaming
 doesn't notice: only the recording pauses.
 
+Needs engine 0.1.122 or later. It's been tested in CI, not yet on the bench with the VA encoder — do a
+short test recording before you count on it.
+
 - **API:** `POST /record/pause` and `POST /record/resume`, or `record.pause` and
   `record.resume` over the WebSocket. Both need `record:control`. Pausing a paused recording
   is fine and changes nothing (`"changed": false`); with nothing recording it's a 409.
