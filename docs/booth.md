@@ -100,8 +100,8 @@ can move (see [Docks and layouts](#docks-and-layouts)). The default layout is bu
 
 - **Left column:** **Program**, with **Scene editor** in a tab behind it.
 - **Right column, top to bottom:** **Scenes**, **Mixer**, and a tabbed stack of **Destinations**,
-  **Sources**, **Stats**, **Hit list**, **Stream totals**, **Credits**, **Polls**, **Treats**,
-  **Accounts** and **Chat**.
+  **Sources**, **Stats**, **Hit list**, **Stream totals**, **Credits**, **Polls**,
+  **Predictions**, **Treats**, **Accounts** and **Chat**.
 
 ### The top bar
 
@@ -113,6 +113,7 @@ From left to right:
   the engine to it; each profile brings its own dock layout. If the switch fails, the bar says
   *Couldn't switch profile:* and why.
 - **The preflight problems**, under the bar, while you're off air.
+- **Marker** and its note — see [Marking a moment](#marking-a-moment).
 - **The live button**, at the right.
 
 ### Going live and ending
@@ -144,6 +145,33 @@ Forcing can't fix a missing stream key, an unreachable destination or a disk pro
 button stays hidden for those. Booth 0.1.12 and older show it after any refusal.
 
 Any other failure shows as *Couldn't go live:* or *Couldn't end:* and the engine's reason.
+
+### Marking a moment
+
+Something good just happened and you'll want to find it later. While you're live, press
+**Marker** in the top bar, or ++ctrl+shift+m++ (++cmd+shift+m++ on macOS) from anywhere in the
+booth. Type a note first if you want one, up to 140 characters; ++enter++ in the note field
+drops the marker too.
+
+The line under the bar says where it landed and whether Twitch made one as well: *Marked at
+0:42:10: the cap blew. Twitch marked it too.* If Twitch didn't, it says why, and Castwright's
+own marker is saved either way. Off air the button is greyed out — there's no stream to mark.
+
+Needs a booth newer than 0.1.13 and engine 0.1.101 or later. For what happens to markers after
+the stream, see [Stream markers](markers.md).
+
+### When YouTube is stuck on its waiting screen
+
+Twitch can be live while YouTube viewers still see "starting soon". When that happens, a line
+under the top bar says **YouTube viewers are on the waiting screen.**, with the engine's reason
+for each YouTube destination. Hover it for the details: whether YouTube is getting video, its
+health, and what it refused.
+
+It often clears by itself — the engine keeps trying, and the booth checks every 5 seconds. **Go
+live on YouTube** asks YouTube again right now and says what came of it. The line goes away once
+every YouTube destination is live.
+
+Needs a booth newer than 0.1.13 and engine 0.1.60 or later.
 
 ### Program
 
@@ -438,6 +466,25 @@ The panel says why a platform is missing: *Twitch needs re-authorizing for polls
 Twitch again.* means a trip to [Accounts](#accounts); *YouTube isn't live* means there's no
 broadcast for the poll to go in. The rules, and how Twitch channels without Affiliate vote, are
 on [Polls](polls.md).
+
+### Predictions
+
+"Will it live?" on the job on the bench, paid in [viewer points](points.md), on Twitch and
+YouTube at once.
+
+1. Press **Open**. Leave the question blank for the one in the engine's config, or type your own
+   (up to 60 characters). The answers are always yes and no.
+2. Viewers bet in chat with `!bet yes <points>` or `!bet no <points>`. The totals, how many bet
+   and the pot update as they come in.
+3. **Lock bets** when it's too late to bet.
+4. Settle it: **Yes** or **No** pays the pot to whoever called it, and **Refund** gives every
+   stake back. All three ask first, because the booth can't undo them.
+
+If there was a job on the bench when you opened it, marking that job fixed or dead settles the
+prediction by itself, unless `auto_resolve` is off. The last few results stay under the form.
+
+Needs a booth newer than 0.1.13, engine 0.1.107 or later, and viewer points on. With points off,
+the panel says so. The rules and config are on [Bench streams](bench.md).
 
 ### Treats
 
@@ -750,6 +797,8 @@ item says *Connect to an engine first: the import runs there.*
 | ++alt+k++ | Anywhere | Open the **Docks** menu. |
 | ++space++ (hold) | Live button, focused | Go live or end, after 1.2 s. |
 | ++enter++ | Chat reply box | Send. |
+| ++ctrl+shift+m++ | Anywhere, while live | Drop a [marker](#marking-a-moment). ++cmd+shift+m++ on macOS. |
+| ++enter++ | Marker note | Drop a marker with that note. |
 | ++space++ | Hit list | Tick the selected row off, or back on. |
 | ++r++ | Hit list | Replay the selected row's alert. |
 | ++ctrl+z++ | Scene editor | Undo the last change, whoever made it. |
