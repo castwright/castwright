@@ -44,7 +44,10 @@
 //! `stream.totals`, and a test event sends `goals.test` instead.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Tokio's, so a test on a paused clock decides when each window ends.
+use tokio::time::Instant;
 
 use axum::http::StatusCode;
 use castwright_core::stream_events::{
@@ -603,5 +606,55 @@ impl AppState {
         }
         self.emit("stream.totals", v);
         self.goals_changed(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Let anything due now run, then note when (ms after `t0`) each `stream.totals` went out.
+    async fn settle(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::Event>,
+        t0: Instant,
+        sent: &mut Vec<u128>,
+    ) {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        while let Ok(e) = rx.try_recv() {
+            if e.event == "stream.totals" {
+                sent.push(t0.elapsed().as_millis());
+            }
+        }
+    }
+
+    /// The throttle on a paused clock (#556): ten changes 50 ms apart send `stream.totals`
+    /// at once, then once per 250 ms window, and a trailing one after the last change. Only
+    /// the test moves the clock, so the count is exact however slow the runner is.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_changes_sends_totals_at_once_then_once_per_window() {
+        let dir = std::env::temp_dir().join(format!("cw-api-throttle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let api = crate::Api::new(
+            Arc::new(|| json!({"units": {}})),
+            crate::Controls {
+                stream_events: Some(Arc::new(Mutex::new(Store::open(&dir).unwrap()))),
+                ..crate::Controls::default()
+            },
+        );
+        let mut rx = api.state.events.subscribe();
+        let t0 = Instant::now();
+        let mut sent = Vec::new();
+        for _ in 0..10 {
+            api.state.totals_changed();
+            settle(&mut rx, t0, &mut sent).await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+            settle(&mut rx, t0, &mut sent).await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle(&mut rx, t0, &mut sent).await;
+        assert_eq!(sent, [0, 250, 500], "ms after the first change");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

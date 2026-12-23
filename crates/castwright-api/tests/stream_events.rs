@@ -316,8 +316,9 @@ async fn totals_are_coalesced_and_the_session_keys_follow_them() {
     let s = serve("totals").await;
     go_live(&s, true, true).await;
     let (mut ws, _) = connect(s.addr, &format!("token={TOKEN}")).await;
-    // The burst goes in all at once, so it spans as few throttle windows as the runner allows.
-    let started = std::time::Instant::now();
+    // How many `stream.totals` a burst makes depends on how long the runner takes over it, so
+    // the window count is checked on a paused clock in `stream_events::tests` (#556). Here:
+    // the totals go out, and the last one carries all ten.
     let posts = (0..10).map(|n| {
         let mut e = gift(1, "Max");
         e["platform_id"] = format!("burst-{n}").into();
@@ -326,31 +327,11 @@ async fn totals_are_coalesced_and_the_session_keys_follow_them() {
     for (code, body) in futures_util::future::join_all(posts).await {
         assert_eq!(code, 200, "{body}");
     }
-    let is_totals = |v: &Value| v["event"] == "stream.totals";
-    let mut frames = drain(&mut ws, Duration::from_millis(700)).await;
-    // A slow runner: keep reading until the trailing one (all ten) is in.
-    while frames
-        .iter()
-        .rfind(|v| is_totals(v))
-        .is_none_or(|v| v["data"]["totals"]["gifts"] != 10)
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "no totals for all ten"
-        );
-        frames.extend(drain(&mut ws, Duration::from_millis(250)).await);
-    }
-    let elapsed = started.elapsed();
-    let totals: Vec<&Value> = frames.iter().filter(|v| is_totals(v)).collect();
-    // At most one per 250 ms throttle window over the time this actually took: four in the
-    // ~750 ms a quick runner needs, more only if the runner stretched the burst out.
-    let most = (elapsed.as_millis() / 250) as usize + 1;
-    assert!(
-        !totals.is_empty() && totals.len() <= most,
-        "{} stream.totals for 10 events in {elapsed:?} (at most {most})",
-        totals.len()
-    );
-    assert_eq!(totals.last().unwrap()["data"]["totals"]["gifts"], 10);
+    let last = next(&mut ws, |v| {
+        v["event"] == "stream.totals" && v["data"]["totals"]["gifts"] == 10
+    })
+    .await;
+    assert_eq!(last["data"]["totals"]["gifts"], 10);
 
     let gifts = s.data.get(keys::SESSION_GIFTS).unwrap();
     assert_eq!(gifts.value, 10);
