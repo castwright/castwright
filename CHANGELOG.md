@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.113](https://github.com/castwright/castwright/compare/v0.1.112...v0.1.113) (2026-12-23)
+
+
+### Features
+
+* **bench:** restart the engine after a GPU hang the kernel recovered, at most twice in six hours ([8078087](https://github.com/castwright/castwright/commit/807808722a506d49ca12a4b618b1651c1319155c))
+* **bench:** restart the engine after a GPU hang the kernel recovered, at most twice in six hours ([#756](https://github.com/castwright/castwright/issues/756)) ([69f934a](https://github.com/castwright/castwright/commit/69f934ad2e4681c24d3bbb8a6d646958ad8541c7))
+
 ## [0.1.112](https://github.com/castwright/castwright/compare/v0.1.111...v0.1.112) (2026-12-22)
 
 
