@@ -510,6 +510,47 @@ pub const PAGES: &[Page] = &[
         html: include_str!("../ui/overlays/job.html"),
     },
     Page {
+        name: "predictions",
+        title: "Prediction",
+        description: "\"Will it live?\" on the job on the bench (#686): the question, the points \
+                      on yes and no and how many bet each way while bets are open, then \
+                      locked, then the result for a few seconds. Hidden when there's none. \
+                      Run it from the deck or the API (predictions.*).",
+        options: &[
+            PageOption {
+                name: "hold",
+                kind: OptionKind::Int { min: 0, max: 120 },
+                default: "15",
+                label: "Hold result",
+                help: "Seconds the result stays up after it's settled.",
+            },
+            PageOption {
+                name: "numbers",
+                kind: OptionKind::Choice {
+                    choices: &["points", "percent", "both"],
+                },
+                default: "both",
+                label: "Numbers",
+                help: "Points on each side, a share of the pot, or both.",
+            },
+            PageOption {
+                name: "bettors",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Bettors",
+                help: "How many viewers bet each way.",
+            },
+            PageOption {
+                name: "device",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Device",
+                help: "The job's device under the question, when it was opened on one.",
+            },
+        ],
+        html: include_str!("../ui/overlays/predictions.html"),
+    },
+    Page {
         name: "recap",
         title: "Stream recap",
         description: "A read-only page, not an on-air overlay: one stream's new followers, \
@@ -676,6 +717,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "poll.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/poll.css"),
+    ),
+    (
+        "predictions.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/overlays/assets/predictions.js"),
+    ),
+    (
+        "predictions.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/overlays/assets/predictions.css"),
     ),
     (
         "recap.js",
@@ -1094,6 +1145,55 @@ mod tests {
         }
         for s in castwright_core::bench::JobStatus::ALL {
             assert!(js.contains(s.as_str()), "job.js knows {}", s.as_str());
+        }
+        assert!(!js.contains("innerHTML"), "text only, never markup");
+    }
+
+    #[test]
+    fn the_prediction_card_reads_what_the_engine_sends() {
+        let p = page("predictions").unwrap();
+        assert!(
+            p.check(&q(&[
+                ("hold", "0"),
+                ("numbers", "percent"),
+                ("bettors", "off"),
+                ("device", "on")
+            ]))
+            .is_ok()
+        );
+        assert!(p.check(&q(&[("hold", "121")])).is_err());
+        assert!(p.check(&q(&[("numbers", "count")])).is_err());
+        assert!(p.check(&q(&[("bettors", "maybe")])).is_err());
+        let js = ASSETS
+            .iter()
+            .find(|(n, _, _)| *n == "predictions.js")
+            .unwrap()
+            .2;
+        // The `hello` key and the event the API uses (see crate::predictions).
+        assert!(js.contains("d.predictions") && js.contains("prediction(d) {"));
+        assert!(js.contains("d.prediction") && js.contains("r.recent"));
+        for field in [
+            "question",
+            "device",
+            "state",
+            "settled_ms",
+            "outcome",
+            "totals",
+            "bettors",
+            "pot",
+        ] {
+            assert!(js.contains(field), "predictions.js reads {field}");
+        }
+        // Every state the core has, and both sides.
+        for s in [
+            "open",
+            "closed",
+            "resolved",
+            "cancelled",
+            "\"yes\"",
+            "\"no\"",
+        ] {
+            assert!(js.contains(s), "predictions.js knows {s}");
         }
         assert!(!js.contains("innerHTML"), "text only, never markup");
     }

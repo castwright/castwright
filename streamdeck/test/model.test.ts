@@ -111,3 +111,49 @@ describe("plugin actions in the model", () => {
     expect(disconnected("offline").plugins).toBeUndefined();
   });
 });
+
+describe("predictions in the model", () => {
+  const pred = (state: string, over: Record<string, unknown> = {}) => ({
+    id: 7,
+    question: "Will it live?",
+    state,
+    totals: { yes: 300, no: 100 },
+    bettors: { yes: 1, no: 1 },
+    pot: 400,
+    ...over,
+  });
+
+  it("is unknown until a key asks, and a new connection forgets it", () => {
+    expect(online().predictions).toBeUndefined();
+    const s = reduce(online(), { event: "predictions.list", data: { prediction: pred("open"), recent: [], available: true } });
+    expect(s.predictions?.current?.state).toBe("open");
+    expect(reduce(s, { event: "hello", data: {} }).predictions).toBeUndefined();
+  });
+
+  it("takes it from hello when the engine sends it; null there means not set up", () => {
+    const s = online({ predictions: { prediction: pred("closed"), recent: [], available: true } });
+    expect(s.predictions?.current).toMatchObject({ state: "closed", pot: 400 });
+    expect(online({ predictions: null }).predictions).toEqual({ available: false });
+    expect(online().predictions).toBeUndefined();
+  });
+
+  it("falls back to the newest settled one, and keeps `available`", () => {
+    const s = reduce(online(), {
+      event: "predictions.list",
+      data: { prediction: null, recent: [pred("resolved", { outcome: "yes" }), pred("cancelled", { id: 6 })], available: false },
+    });
+    expect(s.predictions).toEqual({
+      available: false,
+      current: { id: 7, question: "Will it live?", state: "resolved", outcome: "yes", totals: { yes: 300, no: 100 }, bettors: { yes: 1, no: 1 }, pot: 400 },
+    });
+  });
+
+  it("follows the prediction event, and ignores junk", () => {
+    let s = reduce(online(), { event: "prediction", data: { prediction: pred("open") } });
+    expect(s.predictions).toMatchObject({ available: true, current: { state: "open", pot: 400 } });
+    s = reduce(s, { event: "prediction", data: { prediction: pred("closed", { pot: 500 }) } });
+    expect(s.predictions?.current).toMatchObject({ state: "closed", pot: 500 });
+    expect(reduce(s, { event: "prediction", data: { prediction: { id: 1, state: "maybe" } } })).toBe(s);
+    expect(reduce(s, { event: "prediction", data: { prediction: null } })).toBe(s);
+  });
+});

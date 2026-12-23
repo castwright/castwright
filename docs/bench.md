@@ -145,22 +145,37 @@ Replies go out through the platform's chat plugin (its `chat.send` action), the 
 
 A prediction on the job on the bench, paid in viewer points, on Twitch and YouTube at the same
 time. Not Twitch's own predictions: those spend Twitch channel points and don't exist on
-YouTube. Needs `[points] enabled = true` and engine 0.1.107 or later. It's been
-tested in CI only — not yet in real chat or on the bench.
+YouTube. Needs `[points] enabled = true` and engine 0.1.107 or later (the overlay, the deck
+keys and `predictions:run` need a release after 0.1.114). It's been tested in CI only — not yet in real
+chat, on stream or on a real deck.
 
 ### Running one
 
-Use the booth's [Predictions panel](booth.md#predictions), or open, close and settle it over the
-API with an `admin` token — from a script, say. There's no deck key or overlay for it yet:
+From the booth's [Predictions panel](booth.md#predictions), or from the Stream Deck: the
+**Prediction** key opens it, and its next press locks it — no more bets. **Resolve prediction**
+keys settle it: one set to *Yes wins*, one to *No wins*, one to *Refund every stake*. They're
+holds, not taps (1 s by default), because paying out can't be undone. See the
+[Stream Deck README](https://github.com/castwright/castwright/tree/main/streamdeck) for what each
+key shows.
+
+Or over the API — from a script, say — with a token that has `predictions:run` (the deck's) or
+the API token:
 
 ```text
-predictions.open {question?}                 POST /predictions            admin
-predictions.close                            POST /predictions/close      admin
-predictions.resolve {outcome: "yes" | "no"}  POST /predictions/resolve    admin
-predictions.cancel                           POST /predictions/cancel     admin
+predictions.open {question?}                 POST /predictions            predictions:run
+predictions.close                            POST /predictions/close      predictions:run
+predictions.resolve {outcome: "yes" | "no"}  POST /predictions/resolve    predictions:run
+predictions.cancel                           POST /predictions/cancel     predictions:run
 predictions.get                              GET /predictions             events:read
 event prediction                             after every change           events:read
 ```
+
+`hello` carries it too, under `predictions` — the same as `predictions.get` gives, or `null`
+when points are off on this engine — so a client doesn't need to ask on every connect.
+
+`predictions:run` runs the prediction and nothing else. A deck token for the prediction keys
+is `{"id": "deck", "scopes": ["predictions:run", "events:read"]}` — `events:read` so the keys
+can see where it stands.
 
 Opening one ties it to the job on the bench right then (`job.id`). From there, **the job
 settles it**: that job going **fixed** resolves it `yes` (it lived), going **dead** resolves
@@ -169,6 +184,24 @@ cancel it yourself any time.
 
 Chat hears each step on both platforms — opened, bets closed, the result — unless
 `announce = false`.
+
+### On stream
+
+`/overlays/predictions?token=<overlay token>` — add it as a browser source. While bets are open
+it shows the question, the job's device, the points on yes and no, and how many viewers bet
+each way, with the `!bet` line under it. Locked, it says so. Settled, it lights the winning
+side (or says every stake went back) for `hold` seconds, then hides. Nothing going, it's
+hidden.
+
+| Option | Default | |
+|---|---|---|
+| `hold` | `15` | Seconds the result stays up, 0–120. |
+| `numbers` | `both` | `points`, `percent` (a share of the pot) or `both`. |
+| `bettors` | `on` | How many viewers bet each way. |
+| `device` | `on` | The job's device under the question. |
+
+It's text only and wears the active theme like the other overlay pages. A theme can set
+`--cw-pred-yes` and `--cw-pred-no` for the two bars.
 
 ### Betting
 

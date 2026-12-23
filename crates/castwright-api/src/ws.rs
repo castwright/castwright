@@ -131,16 +131,18 @@
 //!
 //! **Scopes** ([`crate::scopes`], #233): each method needs its scope, and a connection hears
 //! only the events its token's scopes cover; the API token (`admin`) has them all. With
-//! anything less, `hello` has `version`, plus `stream_events` and `goals` with
-//! `events:read`, plus the state (`catalog`, `profiles`, `stream_type`, `program`, `live`,
+//! anything less, `hello` has `version`, plus `stream_events`, `goals`, `polls` and
+//! `predictions` (the reply `predictions.get` would give; `null` when predictions aren't set
+//! up) with `events:read`, plus the state (`catalog`, `profiles`, `stream_type`, `program`, `live`,
 //! `audio`, `status`) with `state:read`; `status`, `stats` and `audio.meters` come only with
 //! `state:read`, as do `stream-type`, `record`, `profile.*` and `themes.changed`;
 //! `scene.edited` needs `scenes:edit`; `data.changed` only for keys it may read (on air, or its own).
 //!
 //! **The overlay token** ([`crate::auth`]) is `events:read` + `data:read`: it may call
-//! `stream-events.get`, `goals.get`, `credits.get`, `recaps.list`, `recaps.get`, `data.get`,
-//! `data.watch` (on-air keys only) and `bench.job`, and it hears only `stream.*`, `goals*`,
-//! `credits` and `recap` events, on-air `data.changed`, `bench.job`
+//! `stream-events.get`, `goals.get`, `polls.get`, `predictions.get`, `credits.get`,
+//! `recaps.list`, `recaps.get`, `data.get`, `data.watch` (on-air keys only) and `bench.job`, and
+//! it hears only `stream.*`, `goals*`, `poll`, `prediction`, `credits` and `recap` events,
+//! on-air `data.changed`, `bench.job`
 //! and `themes.active` (fetch `/themes/active.css` again). Viewers' message text is left out
 //! for any token but the API token unless it connected with `messages=1`. Rotating the
 //! overlay token closes every overlay connection; revoking or replacing an extra token closes

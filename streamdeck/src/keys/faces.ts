@@ -2,7 +2,7 @@
 // What each key shows for an engine state. Every face handles "not online" first, so no key can
 // show a live, lit or recording state while the engine isn't vouching for it.
 
-import { type EngineState, type HitEvent, nextUp, sceneName, troubled } from "../engine/model.js";
+import { type EngineState, type HitEvent, going, nextUp, sceneName, troubled } from "../engine/model.js";
 import { C, type Face, clip, db, elapsed } from "./face.js";
 
 /** The face for any key while the engine isn't online. */
@@ -340,4 +340,91 @@ export function marker(s: EngineState, label?: string, v: MarkerView = {}): Face
   }
   if (!s.live) return { bg: C.off, fg: C.dim, lines: [name, "OFF AIR"] };
   return { bg: C.off, fg: C.text, lines: [name, "DROP"], border: C.blue };
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Will it live?" (#686).
+
+/** Points, short enough for a key: 950, 1,700, 12.3K, 1.2M. */
+export function pts(n: number): string {
+  if (n < 10_000) return n.toLocaleString("en-US");
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 100_000 ? 1 : 0).replace(/\.0$/, "")}K`;
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+}
+
+export interface PredictionView {
+  /** A call is in flight. */
+  pending?: boolean;
+  /** A failure to show for a few seconds. */
+  error?: string;
+}
+
+/** What the open/lock key does next, from the engine's word: open one, lock the open one, or
+ * nothing (locked: settling is the resolve keys'). */
+export function predictionNext(s: EngineState): "open" | "lock" | undefined {
+  const p = s.predictions;
+  if (s.conn !== "online" || !p || !p.available) return undefined;
+  if (p.current?.state === "open") return "lock";
+  if (p.current?.state === "closed") return undefined;
+  return "open";
+}
+
+/** The last settled prediction, in a few letters. */
+function lastWord(p: EngineState["predictions"]): string {
+  const c = p?.current;
+  if (!c || c.state === "open" || c.state === "closed") return "";
+  if (c.state === "cancelled" || !(c.outcome && c.bettors[c.outcome] > 0)) return "LAST: REFUND";
+  return `LAST: ${c.outcome === "no" ? "NO" : "YES"}`;
+}
+
+/** The prediction key: opens the bench's prediction, then locks it. Green while bets are open,
+ * amber once locked, waiting on a resolve key. */
+export function prediction(s: EngineState, label?: string, v: PredictionView = {}): Face {
+  const name = clip(label || "PREDICT");
+  if (s.conn !== "online") return notOnline(s, name);
+  if (v.pending) return { bg: C.grey, fg: C.text, lines: [name, "…"] };
+  if (v.error) return { bg: C.redDark, fg: C.text, lines: [name, clip(v.error)], border: C.red };
+  const p = s.predictions;
+  if (!p) return { bg: C.off, fg: C.dim, lines: [name, "—"] };
+  if (!p.available) return { bg: C.off, fg: C.dim, lines: [name, "NO POINTS"] };
+  const c = p.current;
+  if (c?.state === "open") return { bg: C.green, fg: "#fff", lines: ["BETS OPEN", `${pts(c.pot)} PTS`, "PRESS: LOCK"] };
+  if (c?.state === "closed") return { bg: C.slate, fg: "#fff", lines: ["LOCKED", `${pts(c.pot)} PTS`, "RESOLVE"], border: C.amber };
+  return { bg: C.off, fg: C.text, lines: [name, "OPEN", lastWord(p)].filter(Boolean), border: C.blue };
+}
+
+export type ResolveMode = "yes" | "no" | "refund";
+
+export interface ResolveView {
+  /** 0–1 while the key is held. */
+  hold?: number;
+  pending?: boolean;
+  /** Just settled: what it did. */
+  done?: string;
+  error?: string;
+}
+
+const RESOLVE_NAMES: Record<ResolveMode, string> = { yes: "YES WINS", no: "NO WINS", refund: "REFUND" };
+
+/** A resolve key: hold to settle the going prediction as yes, as no, or refund every stake. */
+export function resolve(s: EngineState, mode: ResolveMode, label?: string, v: ResolveView = {}): Face {
+  const name = clip(label || RESOLVE_NAMES[mode]);
+  if (s.conn !== "online") return notOnline(s, name);
+  if (v.pending) return { bg: C.grey, fg: C.text, lines: [name, "…"] };
+  if (v.error) return { bg: C.redDark, fg: C.text, lines: [name, clip(v.error)], border: C.red };
+  if (v.done) return { bg: C.green, fg: "#fff", lines: [clip(v.done)] };
+  const p = s.predictions;
+  if (!p) return { bg: C.off, fg: C.dim, lines: [name, "—"] };
+  if (!p.available) return { bg: C.off, fg: C.dim, lines: [name, "NO POINTS"] };
+  const c = p.current;
+  if (!going(c)) return { bg: C.off, fg: C.dim, lines: [name, "NONE"] };
+  const amount = mode === "refund" ? c.pot : c.totals[mode];
+  return {
+    bg: C.off,
+    fg: C.text,
+    lines: [name, `${pts(amount)} PTS`, v.hold !== undefined ? "HOLD…" : "HOLD"],
+    border: mode === "yes" ? C.green : mode === "no" ? C.red : C.amber,
+    bar: v.hold,
+    barColor: mode === "yes" ? C.green : mode === "no" ? C.red : C.amber,
+  };
 }

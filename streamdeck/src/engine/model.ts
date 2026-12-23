@@ -84,6 +84,36 @@ export interface EngineState {
   data: Record<string, unknown>;
   /** Running plugins' actions (`plugins.actions`); `undefined` until the plugin asks. */
   plugins?: PluginInfo[];
+  /** The bench's "Will it live?" prediction (`predictions.get`, the `prediction` event);
+   * `undefined` until a prediction key asks. */
+  predictions?: Predictions;
+}
+
+export type Side = "yes" | "no";
+export type PredictionState = "open" | "closed" | "resolved" | "cancelled";
+
+/** One prediction, as much of it as a key shows. */
+export interface Prediction {
+  id: number;
+  question: string;
+  state: PredictionState;
+  outcome?: Side;
+  totals: Record<Side, number>;
+  bettors: Record<Side, number>;
+  pot: number;
+}
+
+export interface Predictions {
+  /** Points are on, so a prediction can open. */
+  available: boolean;
+  /** The one going (open or locked), else the last settled one; `undefined` when there's
+   * been none. */
+  current?: Prediction;
+}
+
+/** Open or locked: something to lock, resolve or refund. */
+export function going(p: Prediction | undefined): p is Prediction {
+  return p?.state === "open" || p?.state === "closed";
 }
 
 /** One action a running plugin offers. */
@@ -290,6 +320,38 @@ function profiles(v: unknown): Profiles {
   return { active: str(p.active), list: named(p.profiles) };
 }
 
+const STATES: PredictionState[] = ["open", "closed", "resolved", "cancelled"];
+
+function sides(v: unknown): Record<Side, number> {
+  const o = obj(v);
+  return { yes: num(o.yes) ?? 0, no: num(o.no) ?? 0 };
+}
+
+/** A `<p>` from crates/castwright-api's predictions; `undefined` for null or malformed. */
+function prediction(v: unknown): Prediction | undefined {
+  const o = obj(v);
+  const id = num(o.id);
+  const state = STATES.find((x) => x === o.state);
+  if (id === undefined || !state) return undefined;
+  const outcome = o.outcome === "yes" || o.outcome === "no" ? o.outcome : undefined;
+  return {
+    id,
+    question: str(o.question) ?? "",
+    state,
+    outcome,
+    totals: sides(o.totals),
+    bettors: sides(o.bettors),
+    pot: num(o.pot) ?? 0,
+  };
+}
+
+/** `predictions.get`'s reply: the one going, else the newest settled one. */
+function predictionsReply(v: unknown): Predictions {
+  const d = obj(v);
+  const recent = Array.isArray(d.recent) ? d.recent : [];
+  return { available: d.available !== false, current: prediction(d.prediction) ?? prediction(recent[0]) };
+}
+
 /** Fold one engine event into the state. Only `hello` brings a connection online. */
 export function reduce(s: EngineState, e: EngineEvent): EngineState {
   const d = obj(e.data);
@@ -321,6 +383,9 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       data: {},
       // Nor has it asked what plugins run; the plugin action key does.
       plugins: undefined,
+      // The prediction, when the engine sends it (newer engines, with `events:read`); `null`
+      // there means predictions aren't set up. Without it, the prediction keys ask.
+      predictions: !("predictions" in d) ? undefined : d.predictions === null ? { available: false } : predictionsReply(d.predictions),
     };
   }
   // Nothing an offline engine says is trusted; events only arrive online anyway.
@@ -348,6 +413,13 @@ export function reduce(s: EngineState, e: EngineEvent): EngineState {
       return { ...s, ...eventList(e.data) };
     case "data.values":
       return { ...s, data: { ...s.data, ...dataValues(e.data) } };
+    case "predictions.list":
+      return { ...s, predictions: predictionsReply(e.data) };
+    case "prediction": {
+      const p = prediction(d.prediction);
+      if (!p) return s;
+      return { ...s, predictions: { available: s.predictions?.available ?? true, current: p } };
+    }
     case "stream.event": {
       const ev = hitEvent(e.data);
       // Off air a test event isn't kept, so there'd be nothing to tick: leave it off.
