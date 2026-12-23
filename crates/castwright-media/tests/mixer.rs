@@ -804,6 +804,21 @@ fn tone_level(samples: &[f32], freq: f64) -> f64 {
     2.0 * power.sqrt() / left.len() as f64
 }
 
+/// [`tone_level`] in the middling 50 ms of `samples`: how loud a tone plays, whatever its phase
+/// does. A starved machine loses or pads a 25 ms `interaudiosrc` period now and then. Each slip
+/// turns a 661.7 Hz tone half a cycle over, so measured across a whole second it cancels itself,
+/// while 440 Hz moves by whole cycles and doesn't show it (#556).
+fn steady_tone_level(samples: &[f32], freq: f64) -> f64 {
+    let mut blocks: Vec<f64> = samples
+        .as_chunks::<{ 2 * 2_400 }>()
+        .0
+        .iter()
+        .map(|b| tone_level(b, freq))
+        .collect();
+    blocks.sort_by(f64::total_cmp);
+    blocks[blocks.len() / 2]
+}
+
 /// About a second of what a bus's channel carries, as a bus output would hear it.
 fn bus_samples(sink: &gstreamer_app::AppSink) -> Vec<f32> {
     let mut out = Vec::new();
@@ -815,6 +830,28 @@ fn bus_samples(sink: &gstreamer_app::AppSink) -> Vec<f32> {
         out.extend(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
     }
     out
+}
+
+#[test]
+fn a_lost_period_does_not_hide_a_steady_tone() {
+    // A second of a 0.2 sine that loses one 25 ms period halfway.
+    let slipped = |freq: f64| -> Vec<f32> {
+        (0..48_000)
+            .map(|n| if n < 24_000 { n } else { n + 1_200 })
+            .map(|n| 0.2 * (2.0 * std::f64::consts::PI * freq * f64::from(n) / 48_000.0).sin())
+            .flat_map(|v| [v as f32; 2])
+            .collect()
+    };
+    let (mic, music) = (slipped(440.0), slipped(661.7));
+    assert!(
+        tone_level(&music, 661.7) < 0.05,
+        "it cancels across a second"
+    );
+    for (s, freq) in [(&mic, 440.0), (&music, 661.7)] {
+        let level = steady_tone_level(s, freq);
+        assert!((level - 0.2).abs() < 0.01, "{freq} Hz: {level}");
+    }
+    assert!(steady_tone_level(&mic, 661.7) < 0.02, "another tone isn't");
 }
 
 #[test]
@@ -883,8 +920,8 @@ fn the_guest_send_carries_the_mic_and_music_and_never_the_guest() {
         let s = bus_samples(&sink);
         assert!(s.len() >= 48_000, "{} samples", s.len());
         let d = tone_level(&s, 553.3);
-        m = m.max(tone_level(&s, 440.0));
-        mu = mu.max(tone_level(&s, 661.7));
+        m = m.max(steady_tone_level(&s, 440.0));
+        mu = mu.max(steady_tone_level(&s, 661.7));
         eprintln!("guest send, second {second}: mic {m:.3}, music {mu:.3}, guest {d:.4}");
         assert!(d < 0.01, "the guest is in their own send: {d}");
         if m > 0.15 && mu > 0.15 {
