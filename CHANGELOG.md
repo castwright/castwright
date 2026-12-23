@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.115](https://github.com/castwright/castwright/compare/v0.1.114...v0.1.115) (2026-12-23)
+
+
+### Bug Fixes
+
+* **media:** keep each stream's FLV DTS rising when a stalled encode outlasts the mux latency ([db58973](https://github.com/castwright/castwright/commit/db589733b11345513188b42ae1ab5057205e99dd))
+
 ## [0.1.114](https://github.com/castwright/castwright/compare/v0.1.113...v0.1.114) (2026-12-23)
 
 
