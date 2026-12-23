@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.122](https://github.com/castwright/castwright/compare/v0.1.121...v0.1.122) (2026-12-23)
+
+
+### Features
+
+* pause and resume recording (PauseRecord, ResumeRecord, ToggleRecordPause) ([a3e0da8](https://github.com/castwright/castwright/commit/a3e0da8c2762ecc69a0b2c1e07dd0f581535496b))
+
 ## [0.1.121](https://github.com/castwright/castwright/compare/v0.1.120...v0.1.121) (2026-12-23)
 
 
