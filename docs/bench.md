@@ -146,8 +146,8 @@ Replies go out through the platform's chat plugin (its `chat.send` action), the 
 A prediction on the job on the bench, paid in viewer points, on Twitch and YouTube at the same
 time. Not Twitch's own predictions: those spend Twitch channel points and don't exist on
 YouTube. Needs `[points] enabled = true` and engine 0.1.107 or later (the overlay, the deck
-keys and `predictions:run` need a release after 0.1.114). It's been tested in CI only — not yet in real
-chat, on stream or on a real deck.
+keys and `predictions:run` need an engine newer than 0.1.116). It's been tested in CI only —
+not yet in real chat, on stream or on a real deck.
 
 ### Running one
 

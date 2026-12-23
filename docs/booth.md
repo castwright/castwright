@@ -488,7 +488,8 @@ If there was a job on the bench when you opened it, marking that job fixed or de
 prediction by itself, unless `auto_resolve` is off. The last few results stay under the form.
 
 Needs booth 0.1.14 or later, engine 0.1.107 or later, and viewer points on. With points off,
-the panel says so. The rules and config are on [Bench streams](bench.md).
+the panel says so. The rules, the config, the on-stream overlay and the Stream Deck keys are on
+[Bench streams](bench.md).
 
 ### Treats
 
