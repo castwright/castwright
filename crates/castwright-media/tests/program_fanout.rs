@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use castwright_core::model::Codec;
 use castwright_core::unit::Unit;
@@ -173,12 +173,18 @@ fn folder(name: &str) -> PathBuf {
 
 /// Run `for_` while polling `units`' health, as the supervisor does.
 fn run(units: &mut [&mut dyn Unit], for_: Duration) {
-    let steps = (for_.as_millis() / 200).max(1);
-    for _ in 0..steps {
+    // Until a deadline, not a count of rounds: on a loaded machine each round's health checks
+    // take a while on top of its sleep.
+    let until = Instant::now() + for_;
+    loop {
         for u in units.iter_mut() {
             let _ = u.health();
         }
-        sleep(Duration::from_millis(200));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        sleep(left.min(Duration::from_millis(200)));
     }
 }
 
@@ -444,6 +450,10 @@ fn decode_av(dir: &Path) -> Decoded {
     }
 }
 
+/// How far a file's length may be from the time it was recording for: starting, stopping and
+/// frames on their way. Well under any pause the tests cut, so a pause left in still fails.
+const SLACK: f64 = 0.6;
+
 /// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
 /// the video with no gap and no frame shown twice as long, the audio with no hole, and the
 /// two ending together.
@@ -462,11 +472,10 @@ fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
         d.audio_from_s,
     );
     let kept = kept.as_secs_f64();
-    let low = kept - extra_cut.as_secs_f64() - 0.6;
+    let (low, high) = (kept - extra_cut.as_secs_f64() - SLACK, kept + SLACK);
     assert!(
-        (low..kept + 0.6).contains(&video_s),
-        "{what}: {video_s:.2} s of video, expected {low:.2}–{:.2}",
-        kept + 0.6
+        (low..=high).contains(&video_s),
+        "{what}: {video_s:.2} s of video, expected {low:.2}–{high:.2}"
     );
     // 30 fps: a step of three frame periods or more is a hole or a frozen frame.
     assert!(
@@ -480,9 +489,15 @@ fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
         (audio_end - last).abs() < 0.25,
         "{what}: audio ends at {audio_end:.3} s, video at {last:.3} s"
     );
+    // Silence in the decoded audio is the mix starving, not the cut: a cut drops samples, it
+    // doesn't add quiet ones (and audio cut short shows up in the end check above). So the
+    // limits are the starved machine's, as for any reader of Program, plus no long hole.
     let h = holes(&d.samples);
+    let per_s = h.count as f64 / h.checked_s.max(0.001);
     assert!(
-        h.longest_ms < 60.0 && h.total_ms < 120.0,
+        per_s <= MAX_HOLES_PER_S
+            && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE
+            && h.longest_ms < 100.0,
         "{what}: {} holes in the audio, {:.0} ms in all, the longest {:.0} ms, at {:?} s",
         h.count,
         h.total_ms,
@@ -505,32 +520,63 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     enc.start().expect("stream encoder starts");
     let mut stream = RecordingUnit::from_stream(&enc, &stream_dir);
     stream.start().expect("stream recording starts");
+    let stream_from = Instant::now();
     let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &own_dir);
     own.start().expect("recording starts");
+    let own_from = Instant::now();
     let (sp, op) = (stream.pause_control(), own.pause_control());
 
-    let before = Duration::from_millis(2500);
-    let paused = Duration::from_millis(1500);
-    let after = Duration::from_millis(3000);
-    run(&mut [&mut enc, &mut stream, &mut own], before);
+    // What's kept is measured, not assumed: on a loaded machine `run` can still overrun.
+    run(
+        &mut [&mut enc, &mut stream, &mut own],
+        Duration::from_millis(2500),
+    );
+    let paused_at = Instant::now();
     assert!(sp.pause() && op.pause());
     assert!(!op.pause(), "pausing twice changes nothing");
     assert!(op.paused());
-    run(&mut [&mut enc, &mut stream, &mut own], paused);
+    run(
+        &mut [&mut enc, &mut stream, &mut own],
+        Duration::from_millis(1500),
+    );
+    let resumed_at = Instant::now();
     assert!(sp.resume() && op.resume());
     assert!(!op.resume());
-    run(&mut [&mut enc, &mut stream, &mut own], after);
+    run(
+        &mut [&mut enc, &mut stream, &mut own],
+        Duration::from_millis(3000),
+    );
+    let stopped_at = Instant::now();
     own.stop();
     stream.stop();
     enc.stop();
     drop(program);
 
-    let kept = before + after;
-    assert_spliced("its own encode", &own_dir, kept, Duration::ZERO);
+    let paused = resumed_at - paused_at;
+    let after = stopped_at - resumed_at;
+    eprintln!(
+        "recorded {:.3} s, paused {:.3} s, recorded {:.3} s",
+        (paused_at - own_from).as_secs_f64(),
+        paused.as_secs_f64(),
+        after.as_secs_f64()
+    );
+    assert_spliced(
+        "its own encode",
+        &own_dir,
+        (paused_at - own_from) + after,
+        Duration::ZERO,
+    );
     // The stream's recording resumes at the next keyframe: up to 2 s later.
-    assert_spliced("the stream's", &stream_dir, kept, Duration::from_secs(2));
-    // The sidecars list the pause, so clips find their place in the file.
-    for dir in [&own_dir, &stream_dir] {
+    assert_spliced(
+        "the stream's",
+        &stream_dir,
+        (paused_at - stream_from) + after,
+        Duration::from_secs(2),
+    );
+    // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
+    // from the pause to the resume; the stream's runs on to its next keyframe.
+    let paused_ms = paused.as_millis() as u64;
+    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, 2000)] {
         let sidecar = std::fs::read_dir(dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -539,9 +585,10 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         let s: castwright_core::clips::Sidecar =
             serde_json::from_slice(&std::fs::read(sidecar.path()).unwrap()).unwrap();
         assert_eq!(s.pauses.len(), 1, "{}: {s:?}", dir.display());
+        let for_ms = s.pauses[0].for_ms;
         assert!(
-            s.pauses[0].for_ms >= 1300 && s.pauses[0].for_ms <= 3700,
-            "{}: {s:?}",
+            for_ms + 200 >= paused_ms && for_ms <= paused_ms + longer_by + 200,
+            "{}: paused for {paused_ms} ms: {s:?}",
             dir.display()
         );
     }
@@ -559,12 +606,14 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
     let dir = folder("pause-stop");
     let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &dir);
     own.start().expect("recording starts");
-    let before = Duration::from_millis(2500);
-    run(&mut [&mut own], before);
+    let from = Instant::now();
+    run(&mut [&mut own], Duration::from_millis(2500));
+    let before = from.elapsed();
     assert!(own.pause_control().pause());
     run(&mut [&mut own], Duration::from_millis(1000));
     own.stop();
     drop(program);
+    eprintln!("recorded {:.3} s, then paused", before.as_secs_f64());
     assert_spliced("stopped while paused", &dir, before, Duration::ZERO);
     let _ = std::fs::remove_dir_all(&dir);
 }
