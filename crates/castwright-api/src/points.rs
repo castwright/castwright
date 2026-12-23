@@ -314,6 +314,8 @@ impl AppState {
         let Some(points) = &self.points else {
             return;
         };
+        // After a start mid-stream, who chatted lately comes back before the first minute.
+        self.chatters_sync();
         let live = self.live.as_ref().is_some_and(|l| l.live_since().is_some());
         if let Err(e) = points.lock().unwrap().tick(now_ms(), live) {
             tracing::warn!("points: {e}");

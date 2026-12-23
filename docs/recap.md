@@ -17,12 +17,41 @@ Everything comes from what the engine already recorded. Nothing's invented.
 - **Bits**, and **tips by platform**: Super Chats and Stickers, donations, and money per
   currency, never converted.
 - **Goals**, each as it stood when the stream ended, and whether it reached its target.
+- **Top chatters** — who sent the most chat messages, most first. See below.
 
 Names follow the credits' rules: test events, refunds, events a moderator removed and gift
 recipients don't earn a name. Money a removed viewer sent still counts — it was real.
 
-**Top chatters aren't in it.** Chat is never written to disk, so there's nothing to count.
-Every recap says so under `not_recorded`.
+## Top chatters
+
+Chat text is never written to disk. What is, per stream, is a count: platform, user id,
+display name, how many messages, and when the first and last were. Never the message itself,
+not even its id. System lines (raid notices, mode changes) don't count.
+
+- **Ten by default**, most messages first. A tie goes to whoever started chatting first.
+- **The broadcaster is never one** — it's your own chat.
+- **Bots are left out** by an ignore list, matched against login, display name or user id,
+  case doesn't matter. The default covers Nightbot, StreamElements, Streamlabs, Moobot,
+  Fossabot, WizeBot, SoundAlerts and Sery_Bot. Setting your own list replaces the default, so
+  copy those in if you still want them gone.
+- **Everyone is counted**, bots included; the ignore list applies when the recap is worked
+  out. Change it mid-stream and the live recap follows. A recap already saved keeps what it
+  had.
+
+```toml
+[recap]
+top_chatters = 10   # 0 to 50; 0 leaves them out
+ignore_chatters = ["nightbot", "streamelements", "streamlabs", "moobot", "fossabot",
+                   "wizebot", "soundalerts", "sery_bot"]
+```
+
+Only chat while a stream's open counts — from go-live to the end that ends the broadcast.
+The counts are saved every 15 seconds while they change and at the end, not once per message,
+so a crash costs a few seconds of counting. [Points](points.md) read the same counts after an
+engine restart, so viewers keep earning without having to chat again.
+
+The Twitch draft names the top three ("most chatty"); the Discord draft lists them all with
+their counts. Streams from before this have no counts and no top chatters.
 
 ## Chapters
 
@@ -103,8 +132,22 @@ chapters, if it wouldn't (`youtube_check`). `recaps.post` writes to each of the 
 YouTube videos, or just `video_id`. The `recap` event goes out when a recap is saved, edited
 or posted.
 
-Each stream's timeline is in `<stream events>/recaps/<session>.timeline.jsonl`, and its recap
-in `<session>.json` beside it, saved when the stream ends and before goals start over.
+Each stream's timeline is in `<stream events>/recaps/<session>.timeline.jsonl`, its chatter
+counts in `<session>.chatters.json`, and its recap in `<session>.json` beside them, saved when
+the stream ends and before goals start over.
+
+The chatter counts file:
+
+```json
+{"version": 1, "session": 1765051200000, "chatters": [
+  {"platform": "twitch", "user_id": "1234", "display": "Fen", "login": "fen",
+   "messages": 42, "first_ms": 1765051260000, "last_ms": 1765054000000}
+]}
+```
+
+`broadcaster: true` marks your own account. `summary.top_chatters` in a recap is
+`[{platform, display, messages}]` — no user ids, no times. `not_recorded` is empty now; it
+stays in the shape for older clients.
 
 ## Not yet
 

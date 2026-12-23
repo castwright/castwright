@@ -225,7 +225,8 @@ async fn a_stream_gets_a_recap_that_only_an_explicit_post_writes_to_youtube() {
     let r = ok(&s, "GET", &format!("/recaps/{session}"), None).await;
     assert_eq!(r["recap"]["summary"]["followers"]["count"], 1);
     assert_eq!(r["recap"]["summary"]["raiders"][0]["from"], "felix");
-    assert_eq!(r["recap"]["not_recorded"], json!(["top_chatters"]));
+    assert_eq!(r["recap"]["not_recorded"], json!([]));
+    assert_eq!(r["recap"]["summary"]["top_chatters"], json!([]));
     assert_eq!(r["recap"]["youtube_videos"], json!([VIDEO]));
     // The marker (#687) is a chapter, outranking the scene changes around it. When go-live
     // and the marker fall either side of a second boundary, the marker is a 0-second last

@@ -18,8 +18,9 @@
 //! - Names follow the credits' rules: test events, refunds, hidden events (a moderator's
 //!   removal, #259) and gift recipients never earn a name. Amounts follow the totals: a
 //!   removed user's money stays counted, because it was real.
-//! - **Top chatters aren't in it.** Chat never touches the disk ([`crate::chat`]), so there's
-//!   nothing per stream to count. [`NOT_RECORDED`] says so in every recap.
+//! - Top chatters: the [`Rules::top_chatters`] who sent the most messages, from the stream's
+//!   chatter counts ([`crate::chatters`]: who and how many, never what they said). The
+//!   broadcaster and anyone [`Rules::ignore_chatters`] names (bots) are left out.
 //!
 //! **Chapters** ([`build_chapters`]) come from program scene changes, stream markers and (on
 //! DJ streams, later) the tracklist, with YouTube's rules applied so the description is
@@ -42,6 +43,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chatters::{Chatters, TopChatter};
 use crate::credits::Name;
 use crate::goals::{GoalView, Preset, Window};
 use crate::stream_events::{Amount, Gifter, Kind, Platform, Raid, Session, StreamEvent};
@@ -65,7 +67,12 @@ pub const BLOCK_START: &str = "--- Chapters ---";
 /// The last line of the chapters block.
 pub const BLOCK_END: &str = "--- End of chapters ---";
 /// What a recap would hold but the engine doesn't record, so it's left out.
-pub const NOT_RECORDED: &[&str] = &["top_chatters"];
+/// Empty since top chatters are counted (#688); kept so the recap's shape doesn't change.
+pub const NOT_RECORDED: &[&str] = &[];
+/// How many top chatters a recap names, unless the config says otherwise.
+pub const DEFAULT_TOP_CHATTERS: usize = 10;
+/// The most top chatters a recap may name.
+pub const MAX_TOP_CHATTERS: usize = 50;
 
 // ---------- summary ----------
 
@@ -147,6 +154,9 @@ pub struct Summary {
     /// Per platform, Twitch then YouTube then the rest.
     pub tips: Vec<Tips>,
     pub goals: Vec<GoalResult>,
+    /// Who sent the most chat messages, most first ([`Rules::top_chatters`] of them).
+    #[serde(default)]
+    pub top_chatters: Vec<TopChatter>,
 }
 
 /// Whether an event earns a name (the credits' rule).
@@ -268,11 +278,20 @@ impl Summary {
                 })
                 .collect(),
             goals: Vec::new(),
+            top_chatters: Vec::new(),
         }
     }
 
     pub fn with_goals(mut self, goals: Vec<GoalResult>) -> Self {
         self.goals = goals;
+        self
+    }
+
+    /// The top chatters from the stream's chatter counts, by `rules`.
+    pub fn with_chatters(mut self, chatters: Option<&Chatters>, rules: &Rules) -> Self {
+        self.top_chatters = chatters
+            .map(|c| c.top(rules.top_chatters, &rules.ignore_chatters))
+            .unwrap_or_default();
         self
     }
 }
@@ -317,6 +336,11 @@ pub struct Rules {
     /// Whether the auto switcher's scene changes make chapters. Off by default: it flips
     /// cameras as the scope arm moves, which is camera work, not a new part of the show.
     pub auto_switches: bool,
+    /// How many top chatters to name; 0 names none.
+    pub top_chatters: usize,
+    /// Chatters never named as top chatters (bots): logins, display names or user ids,
+    /// ignoring case. [`crate::chatters::DEFAULT_IGNORE`] unless the config sets its own.
+    pub ignore_chatters: Vec<String>,
 }
 
 impl Default for Rules {
@@ -324,13 +348,15 @@ impl Default for Rules {
         Self {
             min_scene_secs: DEFAULT_SCENE_SECS,
             auto_switches: false,
+            top_chatters: DEFAULT_TOP_CHATTERS,
+            ignore_chatters: crate::chatters::default_ignore(),
         }
     }
 }
 
 impl Rules {
-    /// From the config's `[recap]` table: `min_chapter_secs`, `auto_switch_chapters`. Bad
-    /// values keep the default and are reported.
+    /// From the config's `[recap]` table: `min_chapter_secs`, `auto_switch_chapters`,
+    /// `top_chatters`, `ignore_chatters`. Bad values keep the default and are reported.
     pub fn from_config(extra: &toml::Table) -> (Self, Vec<String>) {
         let mut r = Self::default();
         let mut problems = Vec::new();
@@ -355,6 +381,29 @@ impl Rules {
             Some(toml::Value::Boolean(b)) => r.auto_switches = *b,
             Some(v) => problems.push(format!(
                 "[recap] auto_switch_chapters = {v}: must be true or false"
+            )),
+        }
+        match t.get("top_chatters") {
+            None => {}
+            Some(toml::Value::Integer(n)) if (0..=MAX_TOP_CHATTERS as i64).contains(n) => {
+                r.top_chatters = *n as usize
+            }
+            Some(v) => problems.push(format!(
+                "[recap] top_chatters = {v}: must be a whole number from 0 to {MAX_TOP_CHATTERS}"
+            )),
+        }
+        match t.get("ignore_chatters") {
+            None => {}
+            Some(toml::Value::Array(a)) if a.iter().all(|v| v.is_str()) => {
+                r.ignore_chatters = a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+            Some(v) => problems.push(format!(
+                "[recap] ignore_chatters = {v}: must be a list of names"
             )),
         }
         (r, problems)
@@ -846,6 +895,8 @@ pub struct Inputs<'a> {
     pub markers: Vec<Point>,
     /// A DJ set's tracklist (#685), as chapter points.
     pub tracks: Vec<Point>,
+    /// The stream's chatter counts, if any were kept.
+    pub chatters: Option<&'a Chatters>,
     /// Scene id → name.
     pub scene_names: &'a BTreeMap<String, String>,
     pub rules: &'a Rules,
@@ -863,6 +914,7 @@ impl Recap {
             goals,
             markers,
             tracks,
+            chatters,
             scene_names,
             rules,
             now_ms,
@@ -874,7 +926,9 @@ impl Recap {
         points.extend(markers);
         points.extend(tracks);
         let built = build_chapters(started_ms, end, points, rules);
-        let summary = Summary::of(session).with_goals(goals);
+        let summary = Summary::of(session)
+            .with_goals(goals)
+            .with_chatters(chatters, rules);
         let duration_secs = (end - started_ms) / 1000;
         let generated = generate_drafts(&summary, &built, duration_secs);
         let edits = previous.map(|p| p.edits.clone()).unwrap_or_default();
@@ -1040,6 +1094,15 @@ pub fn generate_drafts(s: &Summary, built: &Built, duration_secs: u64) -> Drafts
     if !reached.is_empty() {
         bits.push(format!("goals hit: {}", reached.join(", ")));
     }
+    if !s.top_chatters.is_empty() {
+        let top: Vec<&str> = s
+            .top_chatters
+            .iter()
+            .take(3)
+            .map(|c| c.display.as_str())
+            .collect();
+        bits.push(format!("most chatty: {}", top.join(", ")));
+    }
     let mut twitch = format!("Stream recap: {} live", duration(duration_secs));
     if !bits.is_empty() {
         twitch.push_str(" — ");
@@ -1107,6 +1170,14 @@ pub fn generate_drafts(s: &Summary, built: &Built, duration_secs: u64) -> Drafts
     if !reached.is_empty() {
         d.push(format!("Goals reached: {}", reached.join(", ")));
     }
+    if !s.top_chatters.is_empty() {
+        let c: Vec<String> = s
+            .top_chatters
+            .iter()
+            .map(|c| format!("{} ({})", c.display, c.messages))
+            .collect();
+        d.push(format!("Top chatters: {}", c.join(", ")));
+    }
     if !built.chapters.is_empty() && built.youtube_ok {
         d.push(String::new());
         d.push("**Chapters**".into());
@@ -1160,8 +1231,9 @@ impl Listing {
 }
 
 /// Recaps and timelines on disk: `<dir>/<session>.timeline.jsonl` (appended as the stream
-/// goes) and `<dir>/<session>.json` (the recap, written whole when the stream ends and on
-/// every edit or post).
+/// goes), `<dir>/<session>.chatters.json` (who chatted and how much, never what: see
+/// [`crate::chatters`]; written whole on a timer while live) and `<dir>/<session>.json` (the
+/// recap, written whole when the stream ends and on every edit or post).
 #[derive(Debug, Clone)]
 pub struct Recaps {
     dir: PathBuf,
@@ -1185,6 +1257,27 @@ impl Recaps {
 
     fn recap_path(&self, session: u64) -> PathBuf {
         self.dir.join(format!("{session}.json"))
+    }
+
+    /// Where a stream's chatter counts are kept.
+    pub fn chatters_path(&self, session: u64) -> PathBuf {
+        self.dir.join(format!("{session}.chatters.json"))
+    }
+
+    /// Writes a stream's chatter counts whole, through a temporary file, and marks them saved.
+    pub fn save_chatters(&self, c: &mut Chatters) -> std::io::Result<()> {
+        let path = self.chatters_path(c.session());
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, c.to_bytes())?;
+        std::fs::rename(&tmp, &path)?;
+        c.mark_saved();
+        Ok(())
+    }
+
+    /// A stream's saved chatter counts, if there are any this engine can read.
+    pub fn load_chatters(&self, session: u64) -> Option<Chatters> {
+        let bytes = std::fs::read(self.chatters_path(session)).ok()?;
+        Chatters::from_bytes(&bytes).filter(|c| c.session() == session)
     }
 
     /// Adds `mark` to the stream's timeline.
@@ -1266,6 +1359,7 @@ mod tests {
             &Rules {
                 min_scene_secs: min,
                 auto_switches: false,
+                ..Rules::default()
             },
         )
     }
