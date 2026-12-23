@@ -156,7 +156,10 @@ async fn now_playing_reaches_data_keys_events_and_dj_get() {
     let a = np(1, 10, "Drum Machine Ballet", "Señora Bassline");
     r.api.dj_update(Some(a.clone()), true);
 
-    assert_eq!(r.data.on_air("dj.title"), Some(json!("Drum Machine Ballet")));
+    assert_eq!(
+        r.data.on_air("dj.title"),
+        Some(json!("Drum Machine Ballet"))
+    );
     assert_eq!(
         r.data.on_air("dj.line"),
         Some(json!("Señora Bassline – Drum Machine Ballet"))
@@ -276,7 +279,10 @@ async fn the_tracklist_becomes_recap_chapters() {
             &Role::admin(),
         )
         .await;
-    let chapters = got["result"]["recap"]["chapters"].as_array().unwrap().clone();
+    let chapters = got["result"]["recap"]["chapters"]
+        .as_array()
+        .unwrap()
+        .clone();
     let tracks: Vec<(&str, &str)> = chapters
         .iter()
         .filter(|c| c["source"] == "track")
@@ -289,7 +295,9 @@ async fn the_tracklist_becomes_recap_chapters() {
     );
     // The first track is close enough to the start to take 0:00.
     assert_eq!(chapters[0]["at_secs"], 0, "{got}");
-    let draft = got["result"]["recap"]["drafts"]["youtube"].as_str().unwrap();
+    let draft = got["result"]["recap"]["drafts"]["youtube"]
+        .as_str()
+        .unwrap();
     assert!(draft.contains("Second – Peak"), "{draft}");
 }
 
@@ -312,9 +320,16 @@ async fn the_listener_runs_on_dj_streams_only_while_live() {
 #[tokio::test]
 async fn id_in_chat_answers_on_dj_streams() {
     let r = rig("id", "DJ set", on(30));
-    r.api
-        .dj_update(Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")), true);
-    let said = r.api.state.dj_command(&message("twitch", "!id")).await.unwrap();
+    r.api.dj_update(
+        Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")),
+        true,
+    );
+    let said = r
+        .api
+        .state
+        .dj_command(&message("twitch", "!id"))
+        .await
+        .unwrap();
     assert_eq!(
         said.text,
         "@ravefan now playing: Señora Bassline – Drum Machine Ballet (126 BPM)"

@@ -92,7 +92,10 @@ impl DjConfig {
         match v.clone().try_into::<DjConfig>() {
             Ok(c) => match c.check() {
                 Ok(()) => (c, Vec::new()),
-                Err(e) => (Self::default(), vec![format!("[dj] {e}; DJ streams are off")]),
+                Err(e) => (
+                    Self::default(),
+                    vec![format!("[dj] {e}; DJ streams are off")],
+                ),
             },
             Err(e) => (
                 Self::default(),
@@ -210,7 +213,12 @@ impl Decks {
 
     /// Device numbers heard from, keep-alives included.
     pub fn seen(&self) -> Vec<u8> {
-        let mut v: Vec<u8> = self.decks.keys().chain(self.addrs.keys()).copied().collect();
+        let mut v: Vec<u8> = self
+            .decks
+            .keys()
+            .chain(self.addrs.keys())
+            .copied()
+            .collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -480,6 +488,152 @@ impl Store {
             .filter(|l| !l.is_empty())
             .filter_map(|l| serde_json::from_slice(l).ok())
             .collect())
+    }
+}
+
+// ---- the listener's state ---------------------------------------------------------------
+
+/// A dbserver question the engine should ask, off the async runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lookup {
+    pub track: TrackRef,
+    /// The source player's address, from its keep-alive.
+    pub ip: Ipv4Addr,
+    /// The player number to ask as ([`dbserver::asking_number`]).
+    pub asking: u8,
+}
+
+/// What a tick of the listener says to do.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Step {
+    /// Ask the dbserver this, then hand the answer to [`Listener::metadata`].
+    pub lookup: Option<Lookup>,
+    /// What's playing now. Only meaningful when `hold` is false.
+    pub now_playing: Option<NowPlaying>,
+    /// The track now playing is waiting on its title: keep showing the last one.
+    pub hold: bool,
+}
+
+/// Something worth logging about a packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// A device first heard from (its first keep-alive).
+    Device(packets::KeepAlive),
+    /// Another device announces the player number this listener uses.
+    Clash(Ipv4Addr),
+}
+
+/// The CDJ listener without its sockets: packets in, now playing and dbserver questions out.
+#[derive(Debug)]
+pub struct Listener {
+    ours: u8,
+    our_ip: Option<Ipv4Addr>,
+    decks: Decks,
+    current: Option<u8>,
+    cache: HashMap<TrackRef, TrackInfo>,
+    pending: std::collections::HashSet<TrackRef>,
+}
+
+impl Listener {
+    /// Announcing as player `ours` from `our_ip` (its own keep-alives come back to it on the
+    /// broadcast and are ignored).
+    pub fn new(ours: u8, our_ip: Option<Ipv4Addr>) -> Self {
+        Self {
+            ours,
+            our_ip,
+            decks: Decks::default(),
+            current: None,
+            cache: HashMap::new(),
+            pending: Default::default(),
+        }
+    }
+
+    pub fn set_our_ip(&mut self, ip: Ipv4Addr) {
+        self.our_ip = Some(ip);
+    }
+
+    pub fn decks(&self) -> &Decks {
+        &self.decks
+    }
+
+    /// A packet that came in on `port` from `from`.
+    pub fn on_packet(&mut self, port: u16, from: Ipv4Addr, b: &[u8], now_ms: u64) -> Option<Heard> {
+        match packets::parse(port, b)? {
+            packets::Packet::KeepAlive(k) => {
+                if Some(from) == self.our_ip || Some(k.ip) == self.our_ip {
+                    return None;
+                }
+                if k.device == self.ours {
+                    return Some(Heard::Clash(k.ip));
+                }
+                let new = self.decks.ip(k.device).is_none();
+                self.decks.address(k.device, k.ip, now_ms);
+                new.then_some(Heard::Device(k))
+            }
+            packets::Packet::Status(s) => {
+                self.decks.status(s, now_ms);
+                None
+            }
+            packets::Packet::Beat(_) => None,
+        }
+    }
+
+    /// The dbserver's answer for `track`. A failure is remembered as no title, so it isn't
+    /// asked again every second.
+    pub fn metadata(&mut self, track: TrackRef, info: Result<TrackInfo, String>) {
+        self.pending.remove(&track);
+        self.cache.insert(track, info.unwrap_or_default());
+    }
+
+    /// Call about once a second.
+    pub fn tick(&mut self, now_ms: u64) -> Step {
+        self.decks.expire(now_ms);
+        self.current = pick(&self.decks, self.current);
+        let Some(deck) = self.current.and_then(|d| self.decks.get(d)) else {
+            return Step::default();
+        };
+        let s = deck.status.clone();
+        let Some(track) = s.track else {
+            return Step::default();
+        };
+        if !has_metadata(&track) {
+            return Step {
+                now_playing: Some(NowPlaying::from_status(&s, track, &TrackInfo::default())),
+                ..Default::default()
+            };
+        }
+        if let Some(info) = self.cache.get(&track) {
+            return Step {
+                now_playing: Some(NowPlaying::from_status(&s, track, info)),
+                ..Default::default()
+            };
+        }
+        if self.pending.contains(&track) {
+            return Step {
+                hold: true,
+                ..Default::default()
+            };
+        }
+        let seen = self.decks.seen();
+        let ask = self.decks.ip(track.player).zip(dbserver::asking_number(
+            self.ours,
+            track.player,
+            &seen,
+        ));
+        let Some((ip, asking)) = ask else {
+            // Nowhere to ask: no keep-alive from the source player yet, or no number to use.
+            self.cache.insert(track, TrackInfo::default());
+            return Step {
+                now_playing: Some(NowPlaying::from_status(&s, track, &TrackInfo::default())),
+                ..Default::default()
+            };
+        };
+        self.pending.insert(track);
+        Step {
+            lookup: Some(Lookup { track, ip, asking }),
+            hold: true,
+            ..Default::default()
+        }
     }
 }
 

@@ -345,9 +345,7 @@ fn a_quiet_deck_expires() {
 fn np(name: &str, md: &FakeMetadata) -> NowPlaying {
     let s = status(name);
     let t = s.track.unwrap();
-    let info = md
-        .lookup(&t, Ipv4Addr::LOCALHOST, 1)
-        .unwrap_or_default();
+    let info = md.lookup(&t, Ipv4Addr::LOCALHOST, 1).unwrap_or_default();
     NowPlaying::from_status(&s, t, &info)
 }
 
@@ -367,7 +365,7 @@ fn now_playing_keys_for_the_overlay() {
     assert_eq!(keys["dj.bpm"], 130.0);
     assert_eq!(keys["dj.deck"], 1);
     assert_eq!(keys["dj.playing"], true);
-    for (k, _) in &keys {
+    for k in keys.keys() {
         assert!(crate::data::valid_key(k), "{k}");
         assert!(crate::data::Whitelist::default().allows(k), "{k} is on air");
     }
@@ -400,7 +398,10 @@ fn a_track_joins_the_tracklist_after_min_play() {
     let first = t.observe(Some(&a), T0 + 30_000, min).unwrap();
     assert_eq!(first.at_ms, T0);
     assert_eq!(first.line(), "Señora Bassline – Drum Machine Ballet");
-    assert_eq!((first.rekordbox_id, first.player, first.deck), (0x1234, 1, 1));
+    assert_eq!(
+        (first.rekordbox_id, first.player, first.deck),
+        (0x1234, 1, 1)
+    );
     // Logged once.
     assert_eq!(t.observe(Some(&a), T0 + 60_000, min), None);
     // A cue check on deck 2 for ten seconds never makes it.
@@ -438,7 +439,14 @@ fn the_store_keeps_each_stream_s_tracklist() {
         .unwrap()
         .write_all(b"{\"at_ms\":\n")
         .unwrap();
-    s.add(1, &Played { at_ms: T0 + 1, ..p.clone() }).unwrap();
+    s.add(
+        1,
+        &Played {
+            at_ms: T0 + 1,
+            ..p.clone()
+        },
+    )
+    .unwrap();
     assert_eq!(s.list(1).unwrap().len(), 2);
     assert_eq!(s.list(2).unwrap(), vec![]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -508,18 +516,38 @@ fn id_answers_with_the_track_and_its_bpm() {
         Err(Quiet::Cooldown)
     );
     let yt = chat(Platform::Youtube, "yt", "!track", &[]);
-    assert!(ids.on_chat(&on(), "BENCH", &yt, Some("DJ set"), Some(&n), T0 + 1000).is_ok());
+    assert!(
+        ids.on_chat(&on(), "BENCH", &yt, Some("DJ set"), Some(&n), T0 + 1000)
+            .is_ok()
+    );
     // A moderator skips it.
     let mod_ = chat(Platform::Twitch, "mod", "!song", &["moderator"]);
-    assert!(ids.on_chat(&on(), "BENCH", &mod_, Some("DJ set"), Some(&n), T0 + 2000).is_ok());
+    assert!(
+        ids.on_chat(&on(), "BENCH", &mod_, Some("DJ set"), Some(&n), T0 + 2000)
+            .is_ok()
+    );
     // The moderator's answer started the cooldown again; after it, anyone.
     assert_eq!(
-        ids.on_chat(&on(), "BENCH", &again, Some("DJ set"), Some(&n), T0 + 21_999),
+        ids.on_chat(
+            &on(),
+            "BENCH",
+            &again,
+            Some("DJ set"),
+            Some(&n),
+            T0 + 21_999
+        ),
         Err(Quiet::Cooldown)
     );
     assert!(
-        ids.on_chat(&on(), "BENCH", &again, Some("DJ set"), Some(&n), T0 + 22_000)
-            .is_ok()
+        ids.on_chat(
+            &on(),
+            "BENCH",
+            &again,
+            Some("DJ set"),
+            Some(&n),
+            T0 + 22_000
+        )
+        .is_ok()
     );
 }
 
@@ -540,7 +568,9 @@ fn id_stays_quiet_off_dj_streams_and_says_when_nothing_plays() {
         ids.on_chat(&on(), "BENCH", &hi, Some("DJ"), None, T0),
         Err(Quiet::NotACommand)
     );
-    let r = ids.on_chat(&on(), "BENCH", &m, Some("DJ"), None, T0).unwrap();
+    let r = ids
+        .on_chat(&on(), "BENCH", &m, Some("DJ"), None, T0)
+        .unwrap();
     assert_eq!(r.text, "@a nothing's playing on the decks right now.");
 }
 
@@ -562,7 +592,10 @@ fn dj_config_from_toml() {
     assert!(problems.is_empty(), "{problems:?}");
     assert!(c.enabled);
     assert_eq!(c.title_keyword, "DJ");
-    assert_eq!(c.interface_ip().unwrap(), Some(Ipv4Addr::new(169, 254, 20, 5)));
+    assert_eq!(
+        c.interface_ip().unwrap(),
+        Some(Ipv4Addr::new(169, 254, 20, 5))
+    );
     assert_eq!(c.mac_bytes().unwrap(), Some([0xa4, 0x83, 0xe7, 1, 2, 3]));
     assert_eq!(
         default_broadcast(Ipv4Addr::new(169, 254, 20, 5)),
@@ -587,4 +620,157 @@ fn dj_config_from_toml() {
         assert_eq!(problems.len(), 1, "{bad}");
         assert!(!c.enabled);
     }
+}
+
+// ---- the listener -----------------------------------------------------------------------
+
+const CDJ1: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 101);
+const CDJ2: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 102);
+const US: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 50);
+
+fn keepalive_from(device: u8, ip: Ipv4Addr) -> Vec<u8> {
+    let mut b = bytes("keepalive_cdj");
+    b[0x24] = device;
+    b[0x2c..0x30].copy_from_slice(&ip.octets());
+    b
+}
+
+#[test]
+fn the_listener_asks_the_source_player_then_shows_the_track() {
+    let mut l = Listener::new(7, Some(US));
+    assert_eq!(
+        l.on_packet(50000, CDJ1, &keepalive_from(1, CDJ1), T0),
+        Some(Heard::Device(
+            match packets::parse(50000, &keepalive_from(1, CDJ1)) {
+                Some(Packet::KeepAlive(k)) => k,
+                _ => unreachable!(),
+            }
+        ))
+    );
+    // Heard before: nothing new.
+    assert_eq!(l.on_packet(50000, CDJ1, &keepalive_from(1, CDJ1), T0), None);
+    // Our own keep-alive coming back on the broadcast.
+    let ours = packets::keepalive("castwright", 7, packets::mac_for(US), US);
+    assert_eq!(l.on_packet(50000, US, &ours, T0), None);
+    // Nothing playing yet.
+    assert_eq!(l.tick(T0), Step::default());
+
+    l.on_packet(50002, CDJ1, &bytes("status_master_on_air"), T0);
+    let step = l.tick(T0);
+    assert!(step.hold);
+    let ask = step.lookup.unwrap();
+    assert_eq!(ask.ip, CDJ1);
+    assert_eq!(ask.track.id, 0x1234);
+    // Player 1 is on the network, so ask as 2.
+    assert_eq!(ask.asking, 2);
+    // Asked once: the next tick holds without asking again.
+    assert_eq!(
+        l.tick(T0 + 1000),
+        Step {
+            hold: true,
+            ..Default::default()
+        }
+    );
+
+    let md = metadata();
+    l.metadata(ask.track, md.lookup(&ask.track, ask.ip, ask.asking));
+    let step = l.tick(T0 + 2000);
+    assert!(!step.hold && step.lookup.is_none());
+    assert_eq!(
+        step.now_playing.unwrap().line(),
+        "Señora Bassline – Drum Machine Ballet"
+    );
+}
+
+#[test]
+fn a_failed_lookup_is_unknown_and_not_asked_again() {
+    let mut l = Listener::new(7, Some(US));
+    l.on_packet(50000, CDJ1, &keepalive_from(1, CDJ1), T0);
+    l.on_packet(50002, CDJ1, &bytes("status_master_on_air"), T0);
+    let ask = l.tick(T0).lookup.unwrap();
+    l.metadata(ask.track, Err("connection refused".into()));
+    let step = l.tick(T0 + 1000);
+    assert_eq!(step.lookup, None);
+    assert_eq!(step.now_playing.unwrap().line(), UNKNOWN);
+}
+
+#[test]
+fn with_no_keep_alive_from_the_source_player_there_s_nowhere_to_ask() {
+    // Deck 2 plays from player 3's SD, and player 3 hasn't announced itself.
+    let mut l = Listener::new(7, Some(US));
+    l.on_packet(50000, CDJ2, &keepalive_from(2, CDJ2), T0);
+    l.on_packet(
+        50002,
+        CDJ2,
+        &status_with("status_cdj3000_off_air", 2, ON),
+        T0,
+    );
+    let step = l.tick(T0);
+    assert_eq!(step.lookup, None);
+    assert_eq!(step.now_playing.unwrap().deck, 2);
+}
+
+#[test]
+fn a_clash_on_our_player_number_is_reported() {
+    let mut l = Listener::new(2, Some(US));
+    assert_eq!(
+        l.on_packet(50000, CDJ2, &keepalive_from(2, CDJ2), T0),
+        Some(Heard::Clash(CDJ2))
+    );
+}
+
+#[test]
+fn the_listener_follows_the_master_across_decks() {
+    let mut l = Listener::new(7, Some(US));
+    let md = metadata();
+    for (d, ip) in [(1, CDJ1), (2, CDJ2), (3, Ipv4Addr::new(192, 168, 1, 103))] {
+        l.on_packet(50000, ip, &keepalive_from(d, ip), T0);
+    }
+    l.on_packet(
+        50002,
+        CDJ1,
+        &status_with("status_master_on_air", 1, MASTER_ON),
+        T0,
+    );
+    l.on_packet(
+        50002,
+        CDJ2,
+        &status_with("status_cdj3000_off_air", 2, ON),
+        T0,
+    );
+    let ask = l.tick(T0).lookup.unwrap();
+    l.metadata(ask.track, md.lookup(&ask.track, ask.ip, ask.asking));
+    assert_eq!(l.tick(T0).now_playing.unwrap().deck, 1);
+    // The DJ hands master to deck 2.
+    l.on_packet(
+        50002,
+        CDJ1,
+        &status_with("status_master_on_air", 1, ON),
+        T0 + 500,
+    );
+    l.on_packet(
+        50002,
+        CDJ2,
+        &status_with("status_cdj3000_off_air", 2, MASTER_ON),
+        T0 + 500,
+    );
+    let ask = l.tick(T0 + 1000).lookup.unwrap();
+    assert_eq!(
+        (ask.track.player, ask.track.id, ask.ip.octets()[3]),
+        (3, 77, 103)
+    );
+    l.metadata(ask.track, md.lookup(&ask.track, ask.ip, ask.asking));
+    let n = l.tick(T0 + 1000).now_playing.unwrap();
+    assert_eq!(
+        (n.deck, n.line().as_str()),
+        (2, "The Subs – Low End Theory")
+    );
+    // Deck 2's player goes quiet: back to deck 1, from the cache.
+    l.on_packet(
+        50002,
+        CDJ1,
+        &status_with("status_master_on_air", 1, ON),
+        T0 + 6000,
+    );
+    assert_eq!(l.tick(T0 + 6000).now_playing.unwrap().deck, 1);
 }

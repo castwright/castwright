@@ -117,7 +117,7 @@ impl Field {
         let Some(&tag) = b.first() else {
             return Ok(None);
         };
-        let need = |n: usize| b.len() >= 1 + n;
+        let need = |n: usize| b.len() > n;
         Ok(Some(match tag {
             0x0f if need(1) => (Field::U8(b[1]), 2),
             0x10 if need(2) => (Field::U16(u16::from_be_bytes([b[1], b[2]])), 3),
@@ -136,8 +136,10 @@ impl Field {
                     Field::Blob(body.to_vec())
                 } else {
                     let units: Vec<u16> = body
-                        .chunks_exact(2)
-                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
                         .take_while(|&u| u != 0)
                         .collect();
                     Field::Str(String::from_utf16_lossy(&units))
@@ -244,10 +246,7 @@ pub fn metadata_request(tx: u32, asking: u8, slot: u8, track_type: u8, id: u32) 
     Message::new(
         tx,
         kind::METADATA,
-        vec![
-            Field::U32(dmst(asking, slot, track_type)),
-            Field::U32(id),
-        ],
+        vec![Field::U32(dmst(asking, slot, track_type)), Field::U32(id)],
     )
 }
 

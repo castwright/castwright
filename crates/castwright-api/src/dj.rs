@@ -29,7 +29,9 @@
 use std::sync::{Arc, Mutex};
 
 use castwright_core::chat::{ChatMessage, Platform};
-use castwright_core::dj::{DjConfig, Ids, NowPlaying, Played, Quiet, Store, Tracklist, is_id_command};
+use castwright_core::dj::{
+    DjConfig, Ids, NowPlaying, Played, Quiet, Store, Tracklist, is_id_command,
+};
 use serde_json::json;
 
 use crate::bench::now_ms;
@@ -49,7 +51,9 @@ pub(crate) struct Dj {
 pub(crate) type SharedDj = Arc<Dj>;
 
 /// The deck and track a now playing is about: a change of either is a `dj.track` event.
-fn ident(np: &Option<NowPlaying>) -> Option<(u8, castwright_core::dj::packets::TrackRef, Option<String>)> {
+fn ident(
+    np: &Option<NowPlaying>,
+) -> Option<(u8, castwright_core::dj::packets::TrackRef, Option<String>)> {
     np.as_ref().map(|n| (n.deck, n.track, n.title.clone()))
 }
 
@@ -140,9 +144,7 @@ impl AppState {
     /// A chat message a chat plugin published: `!id` gets its answer, in the background (the
     /// title may need reading first).
     pub(crate) fn dj_chat(&self, m: &ChatMessage) {
-        if !self.dj.config.enabled
-            || !is_id_command(&castwright_core::bench::message_text(m))
-        {
+        if !self.dj.config.enabled || !is_id_command(&castwright_core::bench::message_text(m)) {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {

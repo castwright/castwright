@@ -1183,6 +1183,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    // `[dj]` (#685): now playing off the CDJs on DJ streams, `!id`, and the set's tracklist,
+    // kept beside the stream events like the markers.
+    let (dj, problems) = castwright_core::dj::DjConfig::from_config(&config.extra);
+    for p in problems {
+        warn!("dj: {p}");
+    }
+    let dj_tracklists = stream_events_dir().filter(|_| events_on).and_then(|dir| {
+        match castwright_core::dj::Store::open(dir.join("tracklists")) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(e) => {
+                warn!("dj tracklists are off: {e}");
+                None
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let themes_dir = castwright_engine::themes::dir();
     // Plugins (#234): found and checked here, started by the plugin supervisor (#235) once
@@ -1255,6 +1270,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             plugins: Some(plugins.clone()),
             points,
             bench,
+            dj: dj.clone(),
+            dj_tracklists,
             predictions,
         },
     )
@@ -1330,6 +1347,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             poll_platforms,
             Arc::new(move || chat.lock().unwrap().as_ref().and_then(|r| r.live_chat_id())),
         )));
+    }
+    // The CDJ listener (#685): idle until a DJ stream is on.
+    if dj.enabled {
+        tokio::spawn(castwright_engine::dj::run(api.clone(), dj));
     }
     // Stream markers (#687): Twitch's own beside ours.
     api.set_marker_platforms(marker_platforms);
