@@ -37,6 +37,7 @@ struct FakeLive {
     live: Mutex<Option<std::time::SystemTime>>,
     /// When, and whether going live started it.
     record: Mutex<Option<(std::time::SystemTime, bool)>>,
+    paused: Mutex<bool>,
 }
 impl Live for FakeLive {
     fn live_since(&self) -> Option<std::time::SystemTime> {
@@ -57,7 +58,27 @@ impl Live for FakeLive {
     }
     fn set_recording(&self, on: bool) -> Result<Option<String>, String> {
         *self.record.lock().unwrap() = on.then(|| (std::time::SystemTime::now(), false));
+        *self.paused.lock().unwrap() = false;
         Ok(Some("/rec/castwright-1.mkv".into()))
+    }
+    fn recording_paused(&self) -> bool {
+        *self.paused.lock().unwrap()
+    }
+    fn recording_paused_for(&self) -> Duration {
+        // Paused since the recording started, as far as the duration is concerned.
+        match (*self.paused.lock().unwrap(), *self.record.lock().unwrap()) {
+            (true, Some((t, _))) => t.elapsed().unwrap_or_default(),
+            _ => Duration::ZERO,
+        }
+    }
+    fn pause_recording(&self, paused: bool) -> Result<bool, String> {
+        if self.record.lock().unwrap().is_none() {
+            return Err("not recording".into());
+        }
+        let mut p = self.paused.lock().unwrap();
+        let changed = *p != paused;
+        *p = paused;
+        Ok(changed)
     }
 }
 
@@ -453,10 +474,10 @@ async fn stream_inputs_stats_and_unknown_requests() {
         r["responseData"]["supportedImageFormats"],
         json!(["png", "jpg", "jpeg"])
     );
-    let r = request(&mut ws, "PauseRecord", json!({})).await;
+    let r = request(&mut ws, "SplitRecordFile", json!({})).await;
     assert_eq!(
         r["requestStatus"]["code"], 204,
-        "no pausing: OBS's answer for an unknown request"
+        "not here: OBS's answer for an unknown request"
     );
 
     ws.send(Message::text(
@@ -1165,4 +1186,133 @@ async fn a_stream_deck_tunes_and_toggles_filters_and_edits_an_input() {
     );
     let bad = json!({"inputName": "Chat", "inputSettings": {"width": "wide"}});
     assert_eq!(code(&request(&mut ws, "SetInputSettings", bad).await), 400);
+}
+
+#[tokio::test]
+async fn pausing_a_recording_answers_and_announces_like_obs() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let code = |r: &Value| r["requestStatus"]["code"].clone();
+    let status = |r: &Value| {
+        (
+            r["responseData"]["outputActive"].clone(),
+            r["responseData"]["outputPaused"].clone(),
+        )
+    };
+
+    // Nothing recording: every pause request is OutputNotRunning.
+    for kind in ["PauseRecord", "ResumeRecord", "ToggleRecordPause"] {
+        let r = request(&mut ws, kind, json!({})).await;
+        assert_eq!(code(&r), 501, "{kind}: {r}");
+    }
+
+    request(&mut ws, "StartRecord", json!({})).await;
+    next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    let r = request(&mut ws, "ResumeRecord", json!({})).await;
+    assert_eq!(code(&r), 503, "not paused: {r}");
+
+    let r = request(&mut ws, "PauseRecord", json!({})).await;
+    assert_eq!(code(&r), 100, "{r}");
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(ev["eventData"]["outputActive"], true);
+    assert_eq!(
+        ev["eventData"]["outputState"],
+        "OBS_WEBSOCKET_OUTPUT_PAUSED"
+    );
+    assert_eq!(ev["eventData"]["outputPath"], Value::Null);
+    let r = request(&mut ws, "GetRecordStatus", json!({})).await;
+    assert_eq!(status(&r), (json!(true), json!(true)));
+    // Time paused isn't recorded: the fake has been paused all along.
+    assert!(
+        r["responseData"]["outputDuration"].as_u64().unwrap() < 50,
+        "{r}"
+    );
+    let r = request(&mut ws, "PauseRecord", json!({})).await;
+    assert_eq!(code(&r), 502, "already paused: {r}");
+
+    let r = request(&mut ws, "ResumeRecord", json!({})).await;
+    assert_eq!(code(&r), 100, "{r}");
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(
+        ev["eventData"]["outputState"],
+        "OBS_WEBSOCKET_OUTPUT_RESUMED"
+    );
+    assert_eq!(ev["eventData"]["outputActive"], true);
+
+    let r = request(&mut ws, "ToggleRecordPause", json!({})).await;
+    assert_eq!(r["responseData"]["outputPaused"], true, "{r}");
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(
+        ev["eventData"]["outputState"],
+        "OBS_WEBSOCKET_OUTPUT_PAUSED"
+    );
+    let r = request(&mut ws, "ToggleRecordPause", json!({})).await;
+    assert_eq!(r["responseData"]["outputPaused"], false, "{r}");
+    next_op(&mut ws, 5, |d| {
+        d["eventData"]["outputState"] == "OBS_WEBSOCKET_OUTPUT_RESUMED"
+    })
+    .await;
+
+    // Stopping while paused stops, and says so.
+    request(&mut ws, "PauseRecord", json!({})).await;
+    next_op(&mut ws, 5, |d| {
+        d["eventData"]["outputState"] == "OBS_WEBSOCKET_OUTPUT_PAUSED"
+    })
+    .await;
+    let r = request(&mut ws, "StopRecord", json!({})).await;
+    assert_eq!(code(&r), 100, "{r}");
+    let ev = next_op(&mut ws, 5, |d| d["eventType"] == "RecordStateChanged").await;
+    assert_eq!(
+        ev["eventData"]["outputState"],
+        "OBS_WEBSOCKET_OUTPUT_STOPPED"
+    );
+    let r = request(&mut ws, "GetRecordStatus", json!({})).await;
+    assert_eq!(status(&r), (json!(false), json!(false)));
+}
+
+/// One HTTP request to the API (no token configured), and its status and JSON body.
+async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out);
+    let code = text[9..12].parse().unwrap();
+    let json = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    (code, json)
+}
+
+#[tokio::test]
+async fn the_api_pauses_and_resumes_a_recording() {
+    let (api, _) = serve().await;
+    let (code, body) = http(api, "POST", "/record/pause", "").await;
+    assert_eq!(code, 409, "not recording: {body}");
+    assert_eq!(body["error"], "not recording");
+
+    http(api, "POST", "/record", r#"{"recording": true}"#).await;
+    let (code, body) = http(api, "POST", "/record/pause", "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        (body["recording_paused"].clone(), body["changed"].clone()),
+        (json!(true), json!(true))
+    );
+    // Pausing again is fine and changes nothing.
+    let (code, body) = http(api, "POST", "/record/pause", "").await;
+    assert_eq!((code, body["changed"].clone()), (200, json!(false)));
+    let (_, live) = http(api, "GET", "/live", "").await;
+    assert_eq!(live["recording_paused"], true, "{live}");
+    let (code, body) = http(api, "POST", "/record/resume", "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["recording_paused"], false);
+    assert_eq!(body["changed"], true);
 }

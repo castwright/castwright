@@ -18,7 +18,7 @@
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
 //! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
 //! | `live:control` | `live.set`, `live.preflight` |
-//! | `record:control` | `POST /record` |
+//! | `record:control` | `POST /record`; pausing and resuming it: `record.pause`, `record.resume` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `stream-info:write` | `stream-info.set` |
 //! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
@@ -135,6 +135,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/stream-info", STATE_READ),
     ("POST", "/stream-info", STREAM_INFO_WRITE),
     ("POST", "/record", RECORD),
+    ("POST", "/record/pause", RECORD),
+    ("POST", "/record/resume", RECORD),
     ("GET", "/edit", SCENES_EDIT),
     ("POST", "/edit", SCENES_EDIT),
     ("GET", "/edit/config", SCENES_EDIT),
@@ -263,6 +265,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("live.set", LIVE),
     ("live.preflight", LIVE),
     ("live.youtube-retry", LIVE),
+    ("record.pause", RECORD),
+    ("record.resume", RECORD),
     ("stream-info.get", STATE_READ),
     ("stream-info.set", STREAM_INFO_WRITE),
     ("accounts.sign-in", ADMIN),

@@ -110,6 +110,20 @@ pub trait Live: Send + Sync {
         let _ = on;
         Err("recording isn't available".into())
     }
+    /// Whether the running recording is paused (#71).
+    fn recording_paused(&self) -> bool {
+        false
+    }
+    /// How long the running recording has been paused in all, a pause still running included.
+    fn recording_paused_for(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    /// Pause or resume the running recording: the paused stretch is left out of its files.
+    /// `Ok(false)` when it was that way already; an error when nothing is recording.
+    fn pause_recording(&self, paused: bool) -> Result<bool, String> {
+        let _ = paused;
+        Err("recording isn't available".into())
+    }
     /// More about the go-live, merged into `/live` (e.g. `{"youtube": {…}}`).
     fn details(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -1254,6 +1268,30 @@ impl AppState {
         Ok(data)
     }
 
+    /// Pause or resume the running recording (#71). Pausing a paused recording, or resuming a
+    /// running one, changes nothing and says nothing; with no recording running it's a 409.
+    /// A change is announced as a `record` event whose `state` is `paused` or `resumed`.
+    async fn pause_recording(&self, paused: bool) -> Reply {
+        let l = self
+            .live
+            .clone()
+            .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
+        let done = tokio::task::spawn_blocking(move || {
+            l.pause_recording(paused)
+                .map(|changed| (changed, live_json(l.as_ref())))
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (changed, mut data) = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+        if changed {
+            let mut event = data.clone();
+            event["state"] = serde_json::json!(if paused { "paused" } else { "resumed" });
+            self.emit("record", event);
+        }
+        data["changed"] = serde_json::json!(changed);
+        Ok(data)
+    }
+
     /// A scene's items. `Err` when there are no scene items or no such scene.
     fn scene_items(&self, scene: &str) -> Result<Vec<SceneItemInfo>, ApiError> {
         let items = self
@@ -2311,6 +2349,18 @@ fn native_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/record/pause",
+            post(
+                |State(s): State<AppState>| async move { s.pause_recording(true).await.map(Json) },
+            ),
+        )
+        .route(
+            "/record/resume",
+            post(
+                |State(s): State<AppState>| async move { s.pause_recording(false).await.map(Json) },
+            ),
+        )
+        .route(
             "/edit",
             get(|State(s): State<AppState>| async move { s.get_edit().map(Json) }).post(
                 |State(s): State<AppState>, Json(op): Json<castwright_core::edit::Op>| async move {
@@ -2586,6 +2636,7 @@ fn live_json(l: &dyn Live) -> serde_json::Value {
         "since_unix": since,
         "recording": recording.is_some(),
         "recording_since_unix": recording,
+        "recording_paused": recording.is_some() && l.recording_paused(),
     });
     if let (Some(v), serde_json::Value::Object(more)) = (v.as_object_mut(), l.details()) {
         v.extend(more);
