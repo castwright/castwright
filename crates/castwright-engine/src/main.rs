@@ -1113,6 +1113,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(w) = warning {
         warn!("treats: {w}");
     }
+    // Treats waiting to be ordered (castwright/booth#93).
+    let (treat_queue, warning) = castwright_core::treat_queue::TreatQueue::open(
+        tokens_path().with_file_name("treat-queue.json"),
+    );
+    if let Some(w) = warning {
+        warn!("treats: {w}");
+    }
     // Goals (#224) live beside the stream events they count, in `goals.json`.
     let goals = stream_events_dir().filter(|_| events_on).map(|dir| {
         let (rates, problems) = castwright_core::goals::Rates::from_config(&config.extra);
@@ -1260,6 +1267,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_tokens_file(tokens_path())
     .with_treat_menu(treat_menu.clone())
+    .with_treat_queue(treat_queue)
     .with_providers_file(providers_path());
     for p in problems {
         warn!("providers: {p}");
