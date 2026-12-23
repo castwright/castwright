@@ -14,6 +14,7 @@ mod chat;
 pub mod clips;
 mod credits;
 pub mod device_controls;
+mod dj;
 mod event_actions;
 mod goals;
 pub mod import_obs;
@@ -763,6 +764,11 @@ pub(crate) struct AppState {
     /// Chat replies the meter commands sent, for tests to read.
     #[cfg(test)]
     bench_said: Arc<std::sync::Mutex<Vec<castwright_core::bench::Reply>>>,
+    /// DJ streams ([`dj`], #685): now playing off the CDJs, `!id` and the tracklist.
+    dj: dj::SharedDj,
+    /// Chat replies `!id` sent, for tests to read.
+    #[cfg(test)]
+    dj_said: Arc<std::sync::Mutex<Vec<castwright_core::bench::Reply>>>,
     /// "Will it live?" ([`predictions`], #686).
     predictions: Option<predictions::SharedPredictions>,
     /// What predictions said in chat, for tests to read.
@@ -928,6 +934,10 @@ pub struct Controls {
     pub points: Option<points::SharedPoints>,
     /// `[bench]` (#686): the meter commands and their title gate.
     pub bench: castwright_core::bench::BenchConfig,
+    /// `[dj]` (#685): the CDJ listener's gate, `!id` and the tracklist.
+    pub dj: castwright_core::dj::DjConfig,
+    /// Where DJ sets' tracklists are kept, one file per stream; only with stream events.
+    pub dj_tracklists: Option<Arc<castwright_core::dj::Store>>,
     /// "Will it live?" predictions ([`predictions`], #686); only with `points`.
     pub predictions: Option<predictions::SharedPredictions>,
 }
@@ -1973,6 +1983,13 @@ impl Api {
                 }),
                 #[cfg(test)]
                 bench_said: Arc::default(),
+                dj: Arc::new(dj::Dj {
+                    config: controls.dj,
+                    store: controls.dj_tracklists,
+                    ..Default::default()
+                }),
+                #[cfg(test)]
+                dj_said: Arc::default(),
                 predictions: controls.predictions,
                 #[cfg(test)]
                 predictions_said: Arc::default(),
@@ -2251,6 +2268,18 @@ impl Api {
     /// every few seconds; it pays only while live, and only once a minute.
     pub fn points_tick(&self) {
         self.state.points_tick();
+    }
+
+    /// Whether the CDJ listener ([`dj`], #685) should run now: `[dj] enabled`, on air, and a
+    /// DJ title that isn't a bench one.
+    pub async fn dj_should_run(&self) -> bool {
+        self.state.dj_should_run().await
+    }
+
+    /// What the CDJ listener sees, about once a second: the deck now playing (`None` for
+    /// nothing) and whether it's running. Sets the `dj.*` keys and logs the tracklist.
+    pub fn dj_update(&self, np: Option<castwright_core::dj::NowPlaying>, running: bool) {
+        self.state.dj_update(np, running);
     }
 
     /// Keeps the open stream's chatter counts on disk (#688): follows the open stream (and,
@@ -2626,6 +2655,7 @@ fn native_router(state: AppState) -> Router {
         .merge(clips::routes())
         .merge(points::routes())
         .merge(bench::routes())
+        .merge(dj::routes())
         .merge(predictions::routes())
         .merge(credits::routes())
         .merge(recap::routes())
