@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.121](https://github.com/castwright/castwright/compare/v0.1.120...v0.1.121) (2026-12-23)
+
+
+### Features
+
+* **dj:** now playing off the CDJs over Pro DJ Link, !id and tracklist chapters ([336df74](https://github.com/castwright/castwright/commit/336df74a59b2b4e1f5e87cada0fa8de955211ce6))
+* **points:** plugins award points with a capped points:award scope ([f129bdf](https://github.com/castwright/castwright/commit/f129bdffa7367932f3352f3c282aad30b9f8b5d8))
+
 ## [0.1.120](https://github.com/castwright/castwright/compare/v0.1.119...v0.1.120) (2026-12-23)
 
 
