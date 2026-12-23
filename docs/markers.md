@@ -5,14 +5,16 @@ and you want to find it later. Drop a marker. Castwright saves the moment with t
 and Twitch gets one of its own too.
 
 Markers are the raw material for clips and VOD chapters after the stream: each one gets a
-clip cut from the recording when the stream ends ([Clips](clips.md)). Needs engine 0.1.101
+clip cut from the recording when the stream ends ([Clips](clips.md)) and a chapter in the
+[recap](recap.md). Needs engine 0.1.101
 or later.
 
 ## Dropping one
 
+- **The booth.** **Marker** in the top bar, or ++ctrl+shift+m++, with a note if you want one
+  ([Marking a moment](booth.md#marking-a-moment)). Needs booth 0.1.14 or later.
 - **A Stream Deck key.** The **Marker** key drops one with the note set on the key, if any.
-- **Anything with a token**, over the API (below) — a script, a plugin. The booth has no
-  marker button yet.
+- **Anything with a token**, over the API (below) — a script, a plugin.
 - **`!clip` in chat**, from the broadcaster, a moderator or a VIP, on Twitch or YouTube:
   `!clip` on its own, or `!clip the cap blew` with a note. Anyone else's `!clip` is ignored.
   It needs a chat plugin relaying that platform's chat ([Chatwright](https://github.com/castwright/chatwright)).
@@ -83,8 +85,3 @@ The `marker` event goes out when a marker is dropped and again when Twitch answe
 
 `markers:write` drops markers and does nothing else. The deck's Marker key on a scoped token
 also wants `state:read`, so it knows when it's on air.
-
-## Not yet
-
-- A marker button in the booth.
-- YouTube VOD chapters from markers (#688).

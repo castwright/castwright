@@ -151,13 +151,15 @@ chat, on stream or on a real deck.
 
 ### Running one
 
-From the Stream Deck: the **Prediction** key opens it, and its next press locks it — no more
-bets. **Resolve prediction** keys settle it: one set to *Yes wins*, one to *No wins*, one to
-*Refund every stake*. They're holds, not taps (1 s by default), because paying out can't be
-undone. See the [Stream Deck README](https://github.com/castwright/castwright/tree/main/streamdeck)
-for what each key shows.
+From the booth's [Predictions panel](booth.md#predictions), or from the Stream Deck: the
+**Prediction** key opens it, and its next press locks it — no more bets. **Resolve prediction**
+keys settle it: one set to *Yes wins*, one to *No wins*, one to *Refund every stake*. They're
+holds, not taps (1 s by default), because paying out can't be undone. See the
+[Stream Deck README](https://github.com/castwright/castwright/tree/main/streamdeck) for what each
+key shows.
 
-Or over the API, with a token that has `predictions:run` (the deck's) or the API token:
+Or over the API — from a script, say — with a token that has `predictions:run` (the deck's) or
+the API token:
 
 ```text
 predictions.open {question?}                 POST /predictions            predictions:run

@@ -100,8 +100,8 @@ can move (see [Docks and layouts](#docks-and-layouts)). The default layout is bu
 
 - **Left column:** **Program**, with **Scene editor** in a tab behind it.
 - **Right column, top to bottom:** **Scenes**, **Mixer**, and a tabbed stack of **Destinations**,
-  **Sources**, **Stats**, **Hit list**, **Stream totals**, **Credits**, **Polls**, **Treats**,
-  **Accounts** and **Chat**.
+  **Sources**, **Stats**, **Hit list**, **Stream totals**, **Credits**, **Polls**,
+  **Predictions**, **Treats**, **Accounts** and **Chat**.
 
 ### The top bar
 
@@ -113,6 +113,7 @@ From left to right:
   the engine to it; each profile brings its own dock layout. If the switch fails, the bar says
   *Couldn't switch profile:* and why.
 - **The preflight problems**, under the bar, while you're off air.
+- **Marker** and its note — see [Marking a moment](#marking-a-moment).
 - **The live button**, at the right.
 
 ### Going live and ending
@@ -125,6 +126,7 @@ works with the mouse, a touchscreen, or the ++space++ bar while the button has f
 |---|---|---|
 | **Hold to go live** | Off air, ready. | Goes live. |
 | **LIVE 0:12:34** / **hold to end** | On air, with the time since you went live. | Ends the stream. |
+| **Connecting…** | The engine hasn't said hello yet. | Greyed out. |
 | **No outputs to go live on** | The engine has reported nothing to go live with. | Greyed out. |
 | **Starting…** or **Ending…** | Waiting for the engine's answer. | Greyed out. |
 
@@ -137,11 +139,39 @@ live with them. Amber lines are warnings — a [bandwidth test](getting-started.
 shows as one — and don't stop you.
 
 If you hold the button and the engine refuses, the bar says **Not going live until the problems
-are fixed.** and a **Go live anyway** button shows beside it. That one is a plain click, and
-it asks the engine to go live despite the problems. Read the red lines first — they're what
-would make the stream fail or go out broken.
+are fixed.** If every red line is a source that's offline, a **Go live anyway** button shows
+beside it. That one is a plain click, and it asks the engine to go live with the source still offline.
+Forcing can't fix a missing stream key, an unreachable destination or a disk problem, so the
+button stays hidden for those. Booth 0.1.12 and older show it after any refusal.
 
 Any other failure shows as *Couldn't go live:* or *Couldn't end:* and the engine's reason.
+
+### Marking a moment
+
+Something good just happened and you'll want to find it later. While you're live, press
+**Marker** in the top bar, or ++ctrl+shift+m++ (++cmd+shift+m++ on macOS) from anywhere in the
+booth. Type a note first if you want one, up to 140 characters; ++enter++ in the note field
+drops the marker too.
+
+The line under the bar says where it landed and whether Twitch made one as well: *Marked at
+0:42:10: the cap blew. Twitch marked it too.* If Twitch didn't, it says why, and Castwright's
+own marker is saved either way. Off air the button is greyed out — there's no stream to mark.
+
+Needs booth 0.1.14 or later and engine 0.1.101 or later. For what happens to markers after
+the stream, see [Stream markers](markers.md).
+
+### When YouTube is stuck on its waiting screen
+
+Twitch can be live while YouTube viewers still see "starting soon". When that happens, a line
+under the top bar says **YouTube viewers are on the waiting screen.**, with the engine's reason
+for each YouTube destination. Hover it for the details: whether YouTube is getting video, its
+health, and what it refused.
+
+It often clears by itself — the engine keeps trying, and the booth checks every 5 seconds. **Go
+live on YouTube** asks YouTube again right now and says what came of it. The line goes away once
+every YouTube destination is live.
+
+Needs booth 0.1.14 or later and engine 0.1.60 or later.
 
 ### Program
 
@@ -261,7 +291,9 @@ One strip per audio source in the show. Each strip has:
   colour. Click it again to unmute.
 - **A peak meter**. It runs green, then amber past 70 %, then red past 88 % of its width. The
   meter bottoms out at −60 dBFS.
-- **A fader**, from silent to double (+6 dB), with the level in dB beside it.
+- **A fader** in dB, with the level beside it: off at the bottom, then −60 to −20 dB in 1 dB
+  steps and on up to +6 dB in 0.5 dB steps.
+- **A headphones button**, a **Filters** button and a **Ducking** button, below.
 
 Faders send a moment after you stop moving them, not every pixel, and a fader you're holding
 isn't pulled out from under you by updates. If the engine refuses a change, the strip simply
@@ -273,10 +305,47 @@ restart. See [Changes stick](audio.md#changes-stick).
 
 With no audio sources, the panel says **No audio sources in this show.**
 
-!!! note "Buses, headphones, ducking, mic filters and loudness"
-    The booth's mixer has volume and mute only. Buses, the headphone monitor, ducking, mic
-    filters and Program's loudness are set in the config or over the API — see
-    [Audio](audio.md). The scene editor's filters are picture filters, not audio ones.
+Everything from here down needs booth 0.1.13 or later. The booth's side is covered by automated
+tests, but nobody's checked it by ear yet.
+
+**Headphones, per strip.** The button says where the strip goes. Click it to change that:
+
+| The button reads | Headphones | Stream |
+|---|---|---|
+| **Phones off** | no | yes |
+| **Phones only** (red) | yes | no |
+| **Phones + stream** | yes | yes |
+
+**Phones only takes the strip off the stream**, which is why it's red. Putting a mic in the
+headphones asks first — hearing yourself late is worse than not hearing yourself.
+
+**Filters** opens the strip's own chain: noise gate, noise suppression, compressor. It works
+like the scene editor's [Filters](#filters), and the button counts what's on (**Filters · 2**).
+With a noise gate on, two marks on the meter show where it closes and opens. If the engine
+can't run a filter, the strip plays on without it and says **Filter not running:** and why. For
+what each one does, see [Mic filters](audio.md#mic-filters).
+
+**Ducking** drops this strip while others talk. Tick the strips that trigger it, set how far
+and how fast, and press **Save**. **Clear** takes it off. Once it's set, the strip gets a
+**Duck on** / **Duck off** button, and reads *Ducking now −8.0 dB* while it's down. See
+[Ducking](audio.md#ducking).
+
+Under the strips:
+
+- **Headphones** — which output the headphone mix plays on, with its level, mute and meter.
+  **↻** looks for outputs again. **Plays nowhere** is an option, and it's what you get until you
+  pick one. See [Headphones](audio.md#headphones-the-monitor).
+- **Buses** — each `[[bus]]` in the show, with where it plays and its meter. Level and mute are
+  greyed out: this booth only shows them, so set them in the show file.
+- **Guest send** — level, mute and meter for what a guest on a call hears, the Discord settings
+  to change, and which strips are left out. The booth can't create one; add `[audio.guest]` to
+  the show file first. See [Setting up a co-stream](audio.md#setting-up-a-co-stream).
+- **Routing** — strips down the side, buses across the top. Each cell is **—**, **Pre** (before
+  the fader) or **Post** (after the fader, mute and ducking). In the guest column, off reads
+  **Left out**. Keep the guest's own strip that way, or they'll hear themselves come back late.
+
+Program's loudness is still set in the config or over the API — see
+[Program loudness](audio.md#program-loudness).
 
 !!! tip "A quiet stream: master gain first"
     If viewers say the stream is quiet, raise Program's master gain before switching on the
@@ -295,8 +364,9 @@ Each row has a tick box, the platform, the kind of event, the name, how much, an
 with the viewer's message under it. A gift's recipients fold under the gift's row — hover it to
 see who got one. A hype train is one row that updates as it goes.
 
-**Ticking off.** Click a row, or press ++space++ on it, to tick it off or back on. Right-click a
-row for **Tick off** (or **Untick**) and **Replay alert**. Ticks go through the engine, so every
+**Ticking off.** Click a row's tick box, or press ++space++ on the row, to tick it off or back
+on. A click anywhere else only selects the row. Right-click a row for **Tick off** (or
+**Untick**) and **Replay alert**. Ticks go through the engine, so every
 booth, the tablet and the Stream Deck see them. The count over the list says **3 to thank**, or
 **All thanked**.
 
@@ -326,9 +396,9 @@ waiting*, or *On screen:* and the alert showing now. It has three buttons:
 The strip only shows when the engine has an alert queue. For the alert box itself — which
 events make an alert, and the page's options — see [Alerts](alerts.md).
 
-!!! tip
-    A left click ticks a row as it selects it. To pick a row for **Replay** without ticking
-    it, right-click it and use **Replay alert**, or move to it with the arrow keys.
+!!! note
+    On booth 0.1.12 and older, a left click anywhere on a row ticks it. To pick one for
+    **Replay** without ticking it, right-click it or use the arrow keys.
 
 ### Stream totals
 
@@ -397,6 +467,25 @@ Twitch again.* means a trip to [Accounts](#accounts); *YouTube isn't live* means
 broadcast for the poll to go in. The rules, and how Twitch channels without Affiliate vote, are
 on [Polls](polls.md).
 
+### Predictions
+
+"Will it live?" on the job on the bench, paid in [viewer points](points.md), on Twitch and
+YouTube at once.
+
+1. Press **Open**. Leave the question blank for the one in the engine's config, or type your own
+   (up to 60 characters). The answers are always yes and no.
+2. Viewers bet in chat with `!bet yes <points>` or `!bet no <points>`. The totals, how many bet
+   and the pot update as they come in.
+3. **Lock bets** when it's too late to bet.
+4. Settle it: **Yes** or **No** pays the pot to whoever called it, and **Refund** gives every
+   stake back. All three ask first, because the booth can't undo them.
+
+If there was a job on the bench when you opened it, marking that job fixed or dead settles the
+prediction by itself, unless `auto_resolve` is off. The last few results stay under the form.
+
+Needs booth 0.1.14 or later, engine 0.1.107 or later, and viewer points on. With points off,
+the panel says so. The rules and config are on [Bench streams](bench.md).
+
 ### Treats
 
 Two tabs: **Queue**, the treats that still have to be ordered, and **Menu**, what viewers can
@@ -421,8 +510,13 @@ reading gift cards from the treats inbox isn't built yet (#470). Treats added by
 alert and count toward no total.
 
 The engine keeps the queue in `treat-queue.json`, beside its tokens, and saves it before it
-confirms a change. Closing the booth or restarting the engine loses nothing. An engine without
-the queue turns this tab off and says so.
+confirms a change. Closing the booth or restarting the engine loses nothing.
+
+Needs booth 0.1.13 or later and engine 0.1.114 or later. An older engine turns this tab off and
+says so.
+
+If **Add treat** or **Swap…** opens a form too squashed to use, make the panel taller. It happens at
+the panel's default size on booth 0.1.13 and 0.1.14.
 
 #### Menu
 
@@ -702,10 +796,12 @@ item says *Connect to an engine first: the import runs there.*
 | Keys | Where | What it does |
 |---|---|---|
 | ++ctrl+q++ | Anywhere | Quit the booth. |
-| ++alt+b++ | Anywhere | Open the **Booth** menu. |
+| ++alt+b++ | Anywhere | Open the **Booth** menu. Then ++e++ Engine, ++t++ Theme, ++i++ Import from OBS, ++p++ Plugins, ++k++ API tokens, ++q++ Quit. |
 | ++alt+k++ | Anywhere | Open the **Docks** menu. |
 | ++space++ (hold) | Live button, focused | Go live or end, after 1.2 s. |
 | ++enter++ | Chat reply box | Send. |
+| ++ctrl+shift+m++ | Anywhere, while live | Drop a [marker](#marking-a-moment). ++cmd+shift+m++ on macOS. |
+| ++enter++ | Marker note | Drop a marker with that note. |
 | ++space++ | Hit list | Tick the selected row off, or back on. |
 | ++r++ | Hit list | Replay the selected row's alert. |
 | ++ctrl+z++ | Scene editor | Undo the last change, whoever made it. |
