@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.116](https://github.com/castwright/castwright/compare/v0.1.115...v0.1.116) (2026-12-23)
+
+
+### Features
+
+* **api:** bus level and mute, the whole mix in the meter push, gate state and strip kind ([7b83073](https://github.com/castwright/castwright/commit/7b83073d75b97e39e634fe55531cca6b860540e1))
+
 ## [0.1.115](https://github.com/castwright/castwright/compare/v0.1.114...v0.1.115) (2026-12-23)
 
 
