@@ -319,6 +319,7 @@ fn a_recap_with_two_youtube_vods_posts_each_its_own_chapters() {
             goals: Vec::new(),
             markers: vec![marker(NEW, 40 * 60, "Smoke test")],
             tracks: Vec::new(),
+            chatters: None,
             scene_names: &names,
             rules: &Rules::default(),
             now_ms: 0,

@@ -237,6 +237,94 @@ fn nobody_earns_off_air_or_for_missed_minutes_and_the_broadcaster_never_does() {
 }
 
 #[test]
+fn who_chatted_comes_back_after_a_restart_and_downtime_never_pays() {
+    use crate::chatters::Chatters;
+    let d = TempDir::new();
+    let mut counts = Chatters::new(T0);
+    let mut p = open(&d);
+    p.tick(T0, true).unwrap();
+    // What the API does with every message: the chatter counts, then points.
+    let mut heard = |p: &mut Points, m: ChatMessage, at: u64| {
+        counts.record(&m, at);
+        p.on_chat(&m, at).unwrap();
+    };
+    heard(
+        &mut p,
+        chat(Platform::Twitch, "Alice", "hi", &[]),
+        T0 + 1_000,
+    );
+    heard(
+        &mut p,
+        chat(Platform::Twitch, "Bob", "hey", &[]),
+        T0 + 2_000,
+    );
+    heard(
+        &mut p,
+        chat(Platform::Twitch, "IamMrCupp", "welcome", &["broadcaster"]),
+        T0 + 3_000,
+    );
+    assert_eq!(p.tick(T0 + MIN, true).unwrap(), 2);
+    // Alice talks once more at 5:00; Bob is quiet from 0:02.
+    heard(
+        &mut p,
+        chat(Platform::Twitch, "Alice", "brb", &[]),
+        T0 + 5 * MIN,
+    );
+    for m in 2..=5 {
+        p.tick(T0 + m * MIN, true).unwrap();
+    }
+    let watch_lines = |p: &Points| {
+        p.ledger(None, None, 10_000)
+            .iter()
+            .filter(|e| e.reason == Reason::Watch)
+            .count()
+    };
+    let paid_before = watch_lines(&p);
+    assert_eq!(p.balance(&tw("id-Alice")), 50);
+    assert_eq!(p.balance(&tw("id-Bob")), 50);
+    // The engine dies at 5:30 and is back at 9:30, with the counts it saved.
+    drop(p);
+    let saved = Chatters::from_bytes(&counts.to_bytes()).unwrap();
+    let back = T0 + 9 * MIN + 30_000;
+    let mut p = open(&d);
+    assert_eq!(p.balance(&tw("id-Alice")), 50, "the ledger replays");
+    // Without the restore nobody earns: who chatted was memory only.
+    let mut forgetful = open(&TempDir::new());
+    forgetful.tick(back, true).unwrap();
+    assert_eq!(forgetful.tick(back + MIN, true).unwrap(), 0);
+    p.restore_chatters(saved.iter().map(|c| {
+        (
+            Wallet::new(c.platform, &c.user_id),
+            c.last_ms,
+            c.broadcaster,
+        )
+    }));
+    // The first tick after the start only sets the minute: the four minutes down pay nothing.
+    assert_eq!(p.tick(back, true).unwrap(), 0);
+    assert_eq!(watch_lines(&p), paid_before, "no catch-up for the downtime");
+    // 10:30: Alice (last chatted 5:00) is in the window; Bob (0:02) is out, because the
+    // downtime counted against his window; the broadcaster never earns.
+    assert_eq!(p.tick(back + MIN, true).unwrap(), 1);
+    assert_eq!(p.balance(&tw("id-Alice")), 60);
+    assert_eq!(p.balance(&tw("id-Bob")), 50);
+    assert_eq!(p.balance(&tw("id-IamMrCupp")), 0);
+    assert_eq!(watch_lines(&p), paid_before + 1);
+    // A newer message seen live wins over an older restored time.
+    p.on_chat(&chat(Platform::Twitch, "Bob", "back", &[]), back + MIN + 1)
+        .unwrap();
+    p.restore_chatters([(tw("id-Bob"), T0, false)]);
+    assert_eq!(p.tick(back + 2 * MIN, true).unwrap(), 2);
+}
+
+#[test]
+fn restoring_chatters_does_nothing_while_points_are_off() {
+    let d = TempDir::new();
+    let mut p = Points::open(d.ledger(), PointsConfig::default(), Rates::default()).unwrap();
+    p.restore_chatters([(tw("id-Alice"), T0, false)]);
+    assert!(p.seen.is_empty());
+}
+
+#[test]
 fn a_minute_is_one_line_and_replays_to_the_same_balances() {
     let d = TempDir::new();
     let mut p = open(&d);

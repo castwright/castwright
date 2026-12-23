@@ -22,7 +22,7 @@
 //! `subs`, `patrons`: {count, names: [{platform, display, anonymous?}]}, `gifters`:
 //! [{platform, display, count, …}], `raiders`: [{platform, from, viewers}], `cheers`: {bits,
 //! names}, `tips`: [{platform, count, money: {"USD": micros}, names}], `goals`: [{id, label?,
-//! preset, window, unit, target, progress, reached}]}, `not_recorded` (`["top_chatters"]`),
+//! preset, window, unit, target, progress, reached}], `top_chatters`}, `not_recorded` (`[]`),
 //! `chapters` [{at_secs, title, source: scene | marker | track}], `chapter_notes`,
 //! `youtube_ok`, `youtube_videos`, `drafts` {youtube, twitch, discord}, `edits` (the same
 //! keys, only those edited), `posted` [{at_ms, video_id, changed}], `vods` [{platform:
@@ -30,6 +30,14 @@
 //! youtube_ok, text, gaps?: [{at_secs, off_secs, counted: kept | cut, basis: measured |
 //! assumed}]}] (each platform's VODs with their own chapters from 0:00; see
 //! [`castwright_core::recap::split`]).
+//!
+//! `summary.top_chatters` is `[{platform, display, messages}]`, most messages first, from the
+//! stream's chatter counts (`<session>.chatters.json` beside the recap: who and how many, never
+//! what they said; see [`castwright_core::chatters`]). Every chat message a chat plugin
+//! publishes while a stream session is open is counted ([`AppState::chatters_chat`]); the
+//! counts are written by [`crate::Api::chatters_tick`] when they changed, and at the end. On
+//! the first tick after an engine start mid-stream, viewer points pick up who chatted
+//! lately from them ([`castwright_core::points::Points::restore_chatters`], #684).
 //!
 //! Chapters come from the timeline's scene changes and the stream's markers ([`crate::markers`],
 //! #687): each marker at the time it was dropped, titled with its note. The DJ tracklist
@@ -57,6 +65,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
+use castwright_core::chat::ChatMessage;
+use castwright_core::chatters::Chatters;
+use castwright_core::points::Wallet;
 use castwright_core::recap::{
     DISCORD_MAX, Edits, GoalResult, Inputs, Listing, MAX_DESCRIPTION, Mark, Point, Posted, Recap,
     Recaps, Rules, Source, TWITCH_MAX, VodPosition, VodRules, parse_chapters,
@@ -70,6 +81,9 @@ use crate::{ApiError, AppState, Reply};
 
 /// The recaps on disk, beside the stream events.
 pub(crate) type SharedRecaps = Arc<Mutex<Recaps>>;
+
+/// The open stream's chatter counts, in memory between writes.
+pub(crate) type SharedChatters = Arc<Mutex<Option<Chatters>>>;
 
 /// Opens the recaps folder inside the stream events' folder. `None` (and recaps are off)
 /// when it can't be made.
@@ -321,6 +335,7 @@ impl AppState {
         let timeline = recaps.timeline(session.id);
         let previous = recaps.load(session.id);
         drop(recaps);
+        let chatters = self.recap_chatters(session.id);
         let (names, rules) = self.recap_config();
         let now = now_ms();
         let from = timeline.started_ms().unwrap_or(session.id);
@@ -332,6 +347,7 @@ impl AppState {
                 goals: self.recap_goals(store),
                 markers: self.recap_markers(session.id, from, to),
                 tracks: self.recap_tracks(session.id, from, to),
+                chatters: chatters.as_ref(),
                 scene_names: &names,
                 rules: &rules,
                 now_ms: now,
@@ -349,6 +365,7 @@ impl AppState {
             return;
         };
         self.recap_mark(session.id, &Mark::End { at_ms: now_ms() });
+        self.chatters_save(Some(session.id));
         let Some(r) = self.recap_compose(store, session) else {
             return;
         };
@@ -359,6 +376,93 @@ impl AppState {
                 json!({ "error": format!("recap not saved: {e}") }),
             ),
         }
+    }
+
+    // ---- chatters (#688, #684) ----
+
+    /// The stream `session`'s chatter counts: the live ones in memory, else what's on disk.
+    fn recap_chatters(&self, session: u64) -> Option<Chatters> {
+        if let Some(c) = self
+            .chatters
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.session() == session)
+        {
+            return Some(c.clone());
+        }
+        self.recaps.as_ref()?.lock().unwrap().load_chatters(session)
+    }
+
+    /// Makes the counts in memory the open stream's. When the open stream changed: the old
+    /// counts are saved if they changed, and the new stream's are read from disk (an engine
+    /// start mid-stream) or start empty. Counts read from disk also tell viewer points who
+    /// chatted lately, so they keep earning after a restart. Never holds the stream events'
+    /// lock while it takes the counts', and lets go of the counts before it takes the points'.
+    pub(crate) fn chatters_sync(&self) {
+        let Some(recaps) = &self.recaps else { return };
+        let open = self.open_session_id();
+        let restored = {
+            let mut cur = self.chatters.lock().unwrap();
+            if cur.as_ref().map(Chatters::session) == open {
+                return;
+            }
+            if let Some(old) = cur.as_mut().filter(|c| c.dirty())
+                && let Err(e) = recaps.lock().unwrap().save_chatters(old)
+            {
+                tracing::warn!("chatters not saved: {e}");
+            }
+            let loaded = open.and_then(|id| recaps.lock().unwrap().load_chatters(id));
+            let restored = loaded.as_ref().map(|c| {
+                c.iter()
+                    .map(|c| {
+                        (
+                            Wallet::new(c.platform, &c.user_id),
+                            c.last_ms,
+                            c.broadcaster,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            *cur = loaded.or_else(|| open.map(Chatters::new));
+            restored
+        };
+        if let (Some(list), Some(points)) = (restored, &self.points) {
+            points.lock().unwrap().restore_chatters(list);
+        }
+    }
+
+    /// Counts a chat message for the open stream: who sent it, never what it said.
+    pub(crate) fn chatters_chat(&self, m: &ChatMessage) {
+        if self.recaps.is_none() {
+            return;
+        }
+        self.chatters_sync();
+        if let Some(c) = self.chatters.lock().unwrap().as_mut() {
+            c.record(m, now_ms());
+        }
+    }
+
+    /// Writes the counts if they changed: those of `session`, or with `None` whichever are in
+    /// memory.
+    pub(crate) fn chatters_save(&self, session: Option<u64>) {
+        let Some(recaps) = &self.recaps else { return };
+        let mut cur = self.chatters.lock().unwrap();
+        let Some(c) = cur
+            .as_mut()
+            .filter(|c| c.dirty() && session.is_none_or(|s| s == c.session()))
+        else {
+            return;
+        };
+        if let Err(e) = recaps.lock().unwrap().save_chatters(c) {
+            tracing::warn!("chatters not saved: {e}");
+        }
+    }
+
+    /// The timer: follows the open stream, and writes the counts if they changed.
+    pub(crate) fn chatters_tick(&self) {
+        self.chatters_sync();
+        self.chatters_save(None);
     }
 
     /// The open stream's recap, worked out now, if `session` is it.

@@ -3,8 +3,9 @@
 //! it. A provider plugin (duplexchat by default) publishes [`ChatEvent`]s, and the engine
 //! keeps the last [`RING`] messages in memory for clients that connect late.
 //!
-//! **Chat never touches the disk or a log.** Nothing here implements `Display`, the ring
-//! lives in memory only, and a restart forgets it. Chat text isn't a data key either, so no
+//! **Chat text never touches the disk or a log.** Nothing here implements `Display`, the ring
+//! lives in memory only, and a restart forgets it. Who chatted and how many times is counted
+//! per stream, never what they said ([`crate::chatters`], #688). Chat text isn't a data key either, so no
 //! native on-air source can show it.
 //!
 //! Limits, per message: [`MAX_TEXT`] bytes of text across its parts and [`MAX_PARTS`] parts.

@@ -27,8 +27,12 @@
 //! - **A rollback is an entry too**, never an edit: it reverses the entry it names (both sides
 //!   of a give), at most once. A balance never goes below zero, so a rollback takes back what's
 //!   still there and the entry says how much that was.
-//! - **Who chatted is memory only.** Watch points go to wallets that chatted in the last
-//!   `chat_window_minutes`, counted from messages this engine saw; a restart starts that over.
+//! - **Who chatted survives a restart within a stream.** Watch points go to wallets that
+//!   chatted in the last `chat_window_minutes`. The engine keeps that in memory and the API
+//!   keeps per-stream chatter counts on disk ([`crate::chatters`]); after a restart mid-stream
+//!   it hands them back through [`Points::restore_chatters`]. The window still counts from
+//!   each viewer's last message, so the time the engine was down eats into it, and the first
+//!   minute after a restart is due a minute after the first tick: downtime never pays.
 //! - **Points are off by default**: nothing earns, no command answers and no ledger is written
 //!   until `[points] enabled = true`. The spend API and the routes still read what's there.
 
@@ -801,6 +805,27 @@ impl Points {
     }
 
     // ---- earning ----------------------------------------------------------------------
+
+    /// Who chatted, from the stream's chatter counts after an engine restart: each wallet,
+    /// when it last chatted, and whether it's the broadcaster. A newer time already in memory
+    /// wins. Pays nothing by itself; the window and the minute work as for a message seen live.
+    pub fn restore_chatters(&mut self, chatters: impl IntoIterator<Item = (Wallet, u64, bool)>) {
+        if !self.config.enabled {
+            return;
+        }
+        for (wallet, at_ms, broadcaster) in chatters {
+            let s = self
+                .seen
+                .entry(wallet)
+                .or_insert(Seen { at_ms, broadcaster });
+            if at_ms > s.at_ms {
+                *s = Seen {
+                    at_ms,
+                    broadcaster: broadcaster || s.broadcaster,
+                };
+            }
+        }
+    }
 
     /// Pays a minute of watch points when one is due: `live` says whether the stream is on air.
     /// The first minute is due a minute after going live; a minute missed (a stall) isn't paid
