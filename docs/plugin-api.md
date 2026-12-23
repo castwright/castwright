@@ -226,7 +226,7 @@ PR.
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
 | `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
-| `record:control` | Starting and stopping recording. |
+| `record:control` | Starting, stopping, pausing and resuming recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
 | `stream-info:write` | Setting the title, category and tags. |
 | `audio:write` | Volume, mute, sync offset, bus sends, ducking settings, mic filters, and Program's master gain, loudness and limiter. |
@@ -258,6 +258,7 @@ read them. They stay in the keyring.
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
 | `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
+| `record:control` | `record.pause`, `record.resume` |
 | `markers:write` | `markers.add` |
 | `stream-info:write` | `stream-info.set` |
 | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
@@ -288,7 +289,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
 | `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
-| `record:control` | `POST /record` |
+| `record:control` | `POST /record`, `POST /record/pause`, `POST /record/resume` |
 | `markers:write` | `POST /markers` |
 | `stream-info:write` | `POST /stream-info` |
 | `audio:write` | `POST /audio/{source}`, `POST /program/audio`, `POST /guest` |

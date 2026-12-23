@@ -37,6 +37,10 @@ when it starts (`castwright-<started>.json`, beside its `.mkv` files) with the e
 time. A recording from before this change has no sidecar, so it's placed by its first file's
 modification time minus its length — close, but trust the sidecar more.
 
+A paused recording doesn't hold the paused stretch, so its sidecar lists each pause too, and
+the files are laid on wall time around them. A window that runs into a pause is cut short at
+it, and the clip says `clamped`.
+
 A recording is split into hour-long files. A window that runs past the edge of the file
 holding the marker is cut short at that edge, and the clip says `clamped`. Same if the
 recording started after the moment you wanted.
