@@ -32,6 +32,29 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   SRC_REF: ${{ inputs.tag || github.sha }}
+  # Shared by the publish jobs: uploads dist/'s package, rewrites SHA256SUMS over every
+  # package in the release, and adds the package's NOTE under "### Packages" once.
+  ATTACH: |
+    set -euo pipefail
+    shopt -s nullglob
+    cd dist
+    ls -l
+    files=(*.deb *.tar.gz)
+    gh release upload "$TAG" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
+    mkdir ../all
+    cd ../all
+    gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.deb' -p '*.tar.gz'
+    all=(*.deb *.tar.gz)
+    sha256sum "${all[@]}" > SHA256SUMS
+    cat SHA256SUMS
+    gh release upload "$TAG" SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
+    notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body)
+    if grep -qF -- "$NOTE" <<<"$notes"; then exit 0; fi
+    if ! grep -q "^### Packages" <<<"$notes"; then
+      notes=$(printf '%s\n\n### Packages\n' "$notes")
+    fi
+    printf '%s\n%s\n' "$notes" "$NOTE" > notes.md
+    gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md
 
 jobs:
   deb:
@@ -274,11 +297,17 @@ jobs:
           test ! -e /Library/Frameworks/GStreamer.framework
           packaging/macos/smoke-test.sh "$top"
 
-  publish:
-    name: attach to the release
-    needs: [deb, macos-universal, macos-intel-smoke]
+  # Each package is attached on its own, as soon as it's built and checked: a macOS runner
+  # that never turns up (0.1.114 to 0.1.124 waited on one) no longer holds back the .deb.
+  # The two jobs take turns, and each rewrites SHA256SUMS over every package the release has.
+  publish-deb:
+    name: attach the .deb to the release
+    needs: deb
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    concurrency:
+      group: engine-packages-attach-${{ inputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -286,30 +315,33 @@ jobs:
         with:
           name: engine-deb
           path: dist
+      - name: Upload the package, SHA256SUMS and its line in the notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          NOTE: "- `castwright-engine_*_amd64.deb`: the full engine for Ubuntu 26.04, with the browser-source helper and RNNoise."
+        run: ${{ env.ATTACH }}
+        shell: bash
+
+  publish-macos:
+    name: attach the macOS bundle to the release
+    needs: [macos-universal, macos-intel-smoke]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: engine-packages-attach-${{ inputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
       - uses: actions/download-artifact@v4
         with:
           name: engine-macos-universal
           path: dist
-      - name: Upload the packages and SHA256SUMS
+      - name: Upload the package, SHA256SUMS and its line in the notes
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: |
-          cd dist
-          ls -l
-          files=(*.deb *.tar.gz)
-          sha256sum "${files[@]}" > SHA256SUMS
-          cat SHA256SUMS
-          gh release upload "$TAG" "${files[@]}" SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
-      - name: Say what the packages are in the release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          notes=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body)
-          if grep -q "^### Packages" <<<"$notes"; then exit 0; fi
-          printf '%s\n\n%s\n' "$notes" "### Packages
-
-          - \`castwright-engine_*_amd64.deb\`: the full engine for Ubuntu 26.04, with the browser-source helper and RNNoise.
-          - \`castwright-engine-*-macos-universal.tar.gz\`: the full engine for macOS 15 or later (Apple silicon and Intel), signed and notarized, with GStreamer inside. Browser sources aren't on macOS yet (#367)." > notes.md
-          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md
+          NOTE: "- `castwright-engine-*-macos-universal.tar.gz`: the full engine for macOS 15 or later (Apple silicon and Intel), signed and notarized, with GStreamer inside. Browser sources aren't on macOS yet (#367)."
+        run: ${{ env.ATTACH }}
+        shell: bash
