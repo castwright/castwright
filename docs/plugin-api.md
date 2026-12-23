@@ -245,7 +245,7 @@ read them. They stay in the keyring.
 |---|---|
 | none: a plugin token | `plugin.hello` |
 | `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get` |
-| `data:read` | `data.get`, `data.watch`, `bench.job` |
+| `data:read` | `data.get`, `data.watch`, `bench.job`, `dj.get` |
 | `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
 | `chat:read` | `chat.get` |
@@ -277,7 +277,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
 | `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /audio/devices`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls`, `GET /markers` |
-| `data:read` | `GET /data`, `GET /data/{key}`, `GET /bench/job` |
+| `data:read` | `GET /data`, `GET /data/{key}`, `GET /bench/job`, `GET /dj` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
 | `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
@@ -307,7 +307,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 |---|---|
 | `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.program`, `audio.meters`, `source.controls`, `marker` |
 | `scenes:edit` | `scene.edited` |
-| `data:read` | `data.changed` (for keys it watches and may read), `bench.job` |
+| `data:read` | `data.changed` (for keys it watches and may read), `bench.job`, `dj.track` |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
 | `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
 | `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `stream.error`), `goals`, `goals.test`, `poll`, `prediction`, `credits`, `recap`, `clips`, `themes.active` |
