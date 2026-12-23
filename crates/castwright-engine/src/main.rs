@@ -3441,6 +3441,15 @@ impl castwright_core::clips::Renderer for ClipMedia {
     ) -> Result<(), String> {
         castwright_media::clips::render(job, media_context().caps, stop)
     }
+
+    fn render_with_progress(
+        &self,
+        job: &castwright_core::clips::RenderJob,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(), String> {
+        castwright_media::clips::render_with_progress(job, media_context().caps, stop, progress)
+    }
 }
 
 #[cfg(media)]

@@ -18,6 +18,7 @@
 //! otherwise.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,15 @@ impl Renderer for GstRenderer {
 
     fn render(&self, job: &RenderJob, stop: &dyn Fn() -> bool) -> Result<(), String> {
         render(job, self.caps, stop)
+    }
+
+    fn render_with_progress(
+        &self,
+        job: &RenderJob,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(), String> {
+        render_with_progress(job, self.caps, stop, progress)
     }
 }
 
@@ -273,8 +283,13 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
 }
 
 /// Moves one stream's buffers from the decode side to the encode side, stamped with their
-/// running time in the cut, then ends the stream.
-fn pump(sink: gst_app::AppSink, src: gst_app::AppSrc) -> std::thread::JoinHandle<()> {
+/// running time in the cut, then ends the stream. `at` follows the last buffer's time in the
+/// cut, in ms, for progress.
+fn pump(
+    sink: gst_app::AppSink,
+    src: gst_app::AppSrc,
+    at: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut caps_set = false;
         let mut last: Option<gst::ClockTime> = None;
@@ -300,6 +315,7 @@ fn pump(sink: gst_app::AppSink, src: gst_app::AppSrc) -> std::thread::JoinHandle
                 continue;
             }
             last = Some(running);
+            at.store(running.mseconds(), Ordering::Relaxed);
             {
                 let b = buf.make_mut();
                 b.set_pts(running);
@@ -321,6 +337,17 @@ pub const STOPPED: &str = "stopped: the stream comes first";
 /// both pipelines are torn down and the render fails with [`STOPPED`]. On failure the output
 /// may be left half written; [`castwright_core::clips`] renders into a `.part` and removes it.
 pub fn render(job: &RenderJob, caps: MediaCaps, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    render_with_progress(job, caps, stop, &|_| {})
+}
+
+/// [`render`], telling `progress` how far into the cut the video is, in ms, about every
+/// 100 ms while it runs.
+pub fn render_with_progress(
+    job: &RenderJob,
+    caps: MediaCaps,
+    stop: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64),
+) -> Result<(), String> {
     if job.out_ms <= job.in_ms {
         return Err("the cut is empty".into());
     }
@@ -370,9 +397,10 @@ pub fn render(job: &RenderJob, caps: MediaCaps, stop: &dyn Fn() -> bool) -> Resu
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
             .ok_or_else(|| format!("no appsrc `{n}`"))
     };
-    let mut pumps = vec![pump(video, appsrc("v")?)];
+    let video_at = Arc::new(AtomicU64::new(0));
+    let mut pumps = vec![pump(video, appsrc("v")?, video_at.clone())];
     if let Some(a) = d.audio.clone() {
-        pumps.push(pump(a, appsrc("a")?));
+        pumps.push(pump(a, appsrc("a")?, Arc::new(AtomicU64::new(0))));
     }
     encode
         .0
@@ -392,6 +420,7 @@ pub fn render(job: &RenderJob, caps: MediaCaps, stop: &dyn Fn() -> bool) -> Resu
         if stop() {
             break Err(STOPPED.to_string());
         }
+        progress(video_at.load(Ordering::Relaxed));
         if let Some(m) = dbus.pop_filtered(&[gst::MessageType::Error])
             && let Some(e) = error_of(&m)
         {

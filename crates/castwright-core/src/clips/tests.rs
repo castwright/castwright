@@ -434,6 +434,7 @@ fn decisions_are_checked() {
         vertical: None,
         error: None,
         decision: None,
+        render: None,
         cut_ms: 0,
     };
     let keep = decide(&clip, Action::Keep, None, None, 7).unwrap();
@@ -704,6 +705,7 @@ fn only_indexed_clip_files_are_served() {
         vertical: Some("marker-1-vertical.mp4".into()),
         error: None,
         decision: None,
+        render: None,
         cut_ms: 0,
     };
     store.save(LIVE, &[clip]).unwrap();
@@ -854,4 +856,369 @@ fn a_stop_mid_clip_removes_its_parts_and_leaves_its_old_clip_alone() {
         std::fs::read(sd.join("marker-2-vertical.mp4")).unwrap(),
         b"clip"
     );
+}
+
+// ---------- rendering a trim ----------
+
+/// Marker 1 at a minute in, cut with a vertical layout for every scene: 30 s before and 15 s
+/// after, so the clip is 25..70 s into the first recording file (it started 5 s in).
+fn cut_for_trim(d: &TempDir) -> (Fake, ClipStore, ClipsConfig, PathBuf) {
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let fake = recording_fixture(&rec, true);
+    let store = ClipStore::new(d.0.join("clips"));
+    let config: ClipsConfig =
+        toml::from_str("[[vertical]]\nregions = [{ x = 0, y = 0, w = 608, h = 1080 }]").unwrap();
+    let markers = [marker(1, 60_000, None)];
+    let dirs = [rec.clone()];
+    cut_stream(
+        &inputs(&markers, &[], &config, &dirs, &store),
+        &fake,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    fake.jobs.borrow_mut().clear();
+    (fake, store, config, rec)
+}
+
+fn trim(clip: &Clip, a: u64, b: u64, at: u64) -> Decision {
+    decide(clip, Action::Trim, Some(a), Some(b), at).unwrap()
+}
+
+/// Saves a decision on marker 1 the way the API does.
+fn apply(store: &ClipStore, d: impl FnOnce(&Clip) -> Decision) -> Clip {
+    let mut clips = store.list(LIVE);
+    let dir = store.stream_dir(LIVE);
+    let d = d(&clips[0]);
+    apply_decision(&dir, &mut clips[0], d);
+    store.save(LIVE, &clips).unwrap();
+    clips.remove(0)
+}
+
+/// Claims, renders and settles marker 1's trim; what `render_trim` came to.
+fn run_trim(
+    store: &ClipStore,
+    config: &ClipsConfig,
+    rec: &Path,
+    fake: &Fake,
+    stop: &dyn Fn() -> bool,
+    heard: &RefCell<Vec<u8>>,
+) -> Trimmed {
+    let mut clips = store.list(LIVE);
+    assert_eq!(next_trim(&clips), Some(1));
+    start_trim(&mut clips[0], 1);
+    store.save(LIVE, &clips).unwrap();
+    let dir = store.stream_dir(LIVE);
+    let dirs = [rec.to_path_buf()];
+    let t = render_trim(
+        &TrimInputs {
+            config,
+            canvas: (1920, 1080),
+            recording_dirs: &dirs,
+            dir: &dir,
+        },
+        &clips[0],
+        fake,
+        stop,
+        &|p| heard.borrow_mut().push(p),
+    );
+    let mut clips = store.list(LIVE);
+    settle_trim(&dir, &mut clips[0], t.clone(), 2);
+    store.save(LIVE, &clips).unwrap();
+    t
+}
+
+fn parts_in(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".part"))
+        .collect()
+}
+
+#[test]
+fn a_kept_trim_is_cut_again_from_the_recording_into_its_own_files() {
+    let d = TempDir::new();
+    let (fake, store, config, rec) = cut_for_trim(&d);
+    let c = apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    let r = c.render.as_ref().unwrap();
+    assert_eq!(r.state, RenderState::Queued);
+    assert_eq!((r.in_ms, r.out_ms, r.at_ms), (5_000, 25_000, 7));
+
+    let heard = RefCell::new(Vec::new());
+    let t = run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+    assert!(matches!(t, Trimmed::Parts(_)), "{t:?}");
+    let jobs = fake.jobs.borrow();
+    assert_eq!(jobs.len(), 2, "landscape and vertical");
+    for j in jobs.iter() {
+        assert!(
+            j.source.ends_with("castwright-20261220-190000-000.mkv"),
+            "{j:?}"
+        );
+        // 25 s into the file is the clip's start; the trim is 5..25 s of the clip.
+        assert_eq!((j.in_ms, j.out_ms), (30_000, 50_000));
+    }
+    assert!(jobs[0].vertical.is_none());
+    assert_eq!(jobs[1].vertical.as_ref().unwrap().size, VERTICAL);
+    assert!(jobs[1].out.ends_with("marker-1-vertical-trim.mp4.part"));
+    drop(jobs);
+
+    let c = &store.list(LIVE)[0];
+    let r = c.render.as_ref().unwrap();
+    assert_eq!(r.state, RenderState::Ready);
+    assert_eq!(r.file.as_deref(), Some("marker-1-trim.mp4"));
+    assert_eq!(r.vertical.as_deref(), Some("marker-1-vertical-trim.mp4"));
+    assert_eq!(r.from, Some(RenderFrom::Recording));
+    assert!(r.error.is_none());
+    let sd = store.stream_dir(LIVE);
+    assert_eq!(
+        std::fs::read(sd.join("marker-1-trim.mp4")).unwrap(),
+        b"clip"
+    );
+    assert!(sd.join("marker-1-vertical-trim.mp4").is_file());
+    assert!(parts_in(&sd).is_empty());
+    // The originals stay, and both trims are served.
+    assert!(sd.join("marker-1.mp4").is_file());
+    assert!(store.file(LIVE, "marker-1-trim.mp4").is_some());
+    assert!(store.file(LIVE, "marker-1-vertical-trim.mp4").is_some());
+    // Progress runs 0 to 100 without going back.
+    let h = heard.borrow();
+    assert_eq!((h.first(), h.last()), (Some(&0), Some(&100)));
+    assert!(h.windows(2).all(|w| w[0] <= w[1]), "{h:?}");
+    // Nothing left to render.
+    assert_eq!(next_trim(&store.list(LIVE)), None);
+}
+
+#[test]
+fn the_same_trim_again_is_left_alone_and_a_new_one_replaces_the_files() {
+    let d = TempDir::new();
+    let (fake, store, config, rec) = cut_for_trim(&d);
+    apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    let heard = RefCell::new(Vec::new());
+    run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+
+    let c = apply(&store, |c| trim(c, 5_000, 25_000, 8));
+    assert_eq!(c.render.as_ref().unwrap().state, RenderState::Ready);
+    assert_eq!(next_trim(&store.list(LIVE)), None, "no second render");
+
+    // A new trim: queued, and the old files stay whole until the new ones replace them.
+    let c = apply(&store, |c| trim(c, 10_000, 40_000, 9));
+    let r = c.render.as_ref().unwrap();
+    assert_eq!((r.state, r.file.as_deref()), (RenderState::Queued, None));
+    let sd = store.stream_dir(LIVE);
+    assert_eq!(
+        std::fs::read(sd.join("marker-1-trim.mp4")).unwrap(),
+        b"clip"
+    );
+    fake.jobs.borrow_mut().clear();
+    run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+    assert_eq!(
+        (fake.jobs.borrow()[0].in_ms, fake.jobs.borrow()[0].out_ms),
+        (35_000, 65_000)
+    );
+    let r = store.list(LIVE)[0].render.clone().unwrap();
+    assert_eq!(
+        (r.state, r.in_ms, r.out_ms),
+        (RenderState::Ready, 10_000, 40_000)
+    );
+    assert!(parts_in(&sd).is_empty());
+
+    // Keep (the whole clip) takes the trimmed files away; so would drop.
+    let c = apply(&store, |c| decide(c, Action::Keep, None, None, 10).unwrap());
+    assert!(c.render.is_none());
+    assert!(!sd.join("marker-1-trim.mp4").exists());
+    assert!(!sd.join("marker-1-vertical-trim.mp4").exists());
+    assert!(sd.join("marker-1.mp4").is_file(), "the clip itself stays");
+}
+
+#[test]
+fn without_the_recording_the_cut_clip_is_re_encoded() {
+    let d = TempDir::new();
+    let (fake, store, config, rec) = cut_for_trim(&d);
+    apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    // The recording was moved off the machine.
+    std::fs::remove_dir_all(&rec).unwrap();
+    let heard = RefCell::new(Vec::new());
+    run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+    let sd = store.stream_dir(LIVE);
+    let jobs = fake.jobs.borrow();
+    assert_eq!(jobs[0].source, sd.join("marker-1.mp4"));
+    assert_eq!(jobs[1].source, sd.join("marker-1-vertical.mp4"));
+    for j in jobs.iter() {
+        assert_eq!((j.in_ms, j.out_ms), (5_000, 25_000));
+        assert!(
+            j.vertical.is_none(),
+            "the vertical clip is already vertical"
+        );
+    }
+    let r = store.list(LIVE)[0].render.clone().unwrap();
+    assert_eq!(
+        (r.state, r.from),
+        (RenderState::Ready, Some(RenderFrom::Clip))
+    );
+}
+
+#[test]
+fn a_trim_the_recording_holds_only_part_of_comes_from_the_clip() {
+    let d = TempDir::new();
+    let (fake, store, config, rec) = cut_for_trim(&d);
+    apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    // The recording now seems to start mid-trim (say its sidecar was rewritten): the
+    // recording can't hold all of it, so it isn't cut from there short.
+    std::fs::write(
+        rec.join("castwright-20261220-190000.json"),
+        serde_json::to_vec(&Sidecar {
+            started_ms: LIVE + 45_000,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let heard = RefCell::new(Vec::new());
+    run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+    let jobs = fake.jobs.borrow();
+    assert!(jobs[0].source.ends_with("marker-1.mp4"), "{:?}", jobs[0]);
+}
+
+#[test]
+fn going_live_mid_trim_queues_it_again_and_leaves_the_old_files() {
+    let d = TempDir::new();
+    let (mut fake, store, config, rec) = cut_for_trim(&d);
+    apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    let heard = RefCell::new(Vec::new());
+    run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+    apply(&store, |c| trim(c, 10_000, 40_000, 9));
+    fake.jobs.borrow_mut().clear();
+    // Live during the vertical render, after the landscape one finished.
+    fake.live_after = Some(1);
+    let t = run_trim(
+        &store,
+        &config,
+        &rec,
+        &fake,
+        &|| fake.stop_now.get(),
+        &heard,
+    );
+    assert_eq!(
+        t,
+        Trimmed::Stopped {
+            in_ms: 10_000,
+            out_ms: 40_000
+        }
+    );
+    let sd = store.stream_dir(LIVE);
+    assert!(parts_in(&sd).is_empty(), "{:?}", parts_in(&sd));
+    let c = &store.list(LIVE)[0];
+    let r = c.render.as_ref().unwrap();
+    assert_eq!((r.state, r.in_ms), (RenderState::Queued, 10_000));
+    // The first trim's files are whole, untouched by the stopped render.
+    assert_eq!(
+        std::fs::read(sd.join("marker-1-trim.mp4")).unwrap(),
+        b"clip"
+    );
+    assert_eq!(
+        std::fs::read(sd.join("marker-1-vertical-trim.mp4")).unwrap(),
+        b"clip"
+    );
+    assert_eq!(
+        next_trim(&store.list(LIVE)),
+        Some(1),
+        "rendered after the stream"
+    );
+    // Told before it starts: nothing renders at all.
+    fake.jobs.borrow_mut().clear();
+    let t = run_trim(&store, &config, &rec, &fake, &|| true, &heard);
+    assert!(matches!(t, Trimmed::Stopped { .. }));
+    assert!(fake.jobs.borrow().is_empty());
+}
+
+#[test]
+fn a_render_the_review_moved_on_from_is_thrown_away() {
+    let d = TempDir::new();
+    let (fake, store, config, rec) = cut_for_trim(&d);
+    apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    let mut clips = store.list(LIVE);
+    start_trim(&mut clips[0], 1);
+    let sd = store.stream_dir(LIVE);
+    let dirs = [rec.clone()];
+    let t = render_trim(
+        &TrimInputs {
+            config: &config,
+            canvas: (1920, 1080),
+            recording_dirs: &dirs,
+            dir: &sd,
+        },
+        &clips[0],
+        &fake,
+        &|| false,
+        &|_| {},
+    );
+    assert_eq!(parts_in(&sd).len(), 2);
+    // Dropped while it rendered.
+    store.save(LIVE, &clips).unwrap();
+    let mut now = apply(&store, |c| decide(c, Action::Drop, None, None, 8).unwrap());
+    assert!(!settle_trim(&sd, &mut now, t, 9));
+    assert!(now.render.is_none());
+    assert!(parts_in(&sd).is_empty());
+    assert!(!sd.join("marker-1-trim.mp4").exists());
+}
+
+#[test]
+fn a_failed_trim_says_why_and_saving_it_again_retries() {
+    let d = TempDir::new();
+    let (mut fake, store, config, rec) = cut_for_trim(&d);
+    apply(&store, |c| trim(c, 5_000, 40_000, 7));
+    // Cut again shorter: the trim no longer fits, and the re-cut queues it again.
+    let shorter = ClipsConfig {
+        before_s: Some(10),
+        ..config.clone()
+    };
+    let markers = [marker(1, 60_000, None)];
+    let dirs = [rec.clone()];
+    let clips = cut_stream(
+        &inputs(&markers, &[], &shorter, &dirs, &store),
+        &fake,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .clips;
+    assert_eq!(clips[0].render.as_ref().unwrap().state, RenderState::Queued);
+    fake.jobs.borrow_mut().clear();
+    let heard = RefCell::new(Vec::new());
+    let t = run_trim(&store, &shorter, &rec, &fake, &|| false, &heard);
+    assert!(matches!(t, Trimmed::Failed { .. }), "{t:?}");
+    assert!(fake.jobs.borrow().is_empty());
+    let r = store.list(LIVE)[0].render.clone().unwrap();
+    assert_eq!(r.state, RenderState::Failed);
+    assert!(r.error.unwrap().contains("doesn't fit"));
+    assert_eq!(
+        next_trim(&store.list(LIVE)),
+        None,
+        "failed isn't retried by itself"
+    );
+
+    // A trim that fits; the vertical fails but the landscape one is ready, and says so.
+    fake.fail_vertical = true;
+    let c = apply(&store, |c| trim(c, 0, 20_000, 10));
+    assert_eq!(c.render.as_ref().unwrap().state, RenderState::Queued);
+    run_trim(&store, &shorter, &rec, &fake, &|| false, &heard);
+    let r = store.list(LIVE)[0].render.clone().unwrap();
+    assert_eq!(r.state, RenderState::Ready);
+    assert_eq!(r.file.as_deref(), Some("marker-1-trim.mp4"));
+    assert_eq!(r.vertical, None);
+    assert!(r.error.unwrap().contains("no encoder"));
+    assert!(parts_in(&store.stream_dir(LIVE)).is_empty());
+}
+
+#[test]
+fn the_index_reads_without_a_render_and_writes_one_only_when_trimmed() {
+    let d = TempDir::new();
+    let (_fake, store, _config, _rec) = cut_for_trim(&d);
+    let raw = std::fs::read_to_string(store.stream_dir(LIVE).join(INDEX)).unwrap();
+    assert!(!raw.contains("\"render\""), "{raw}");
+    apply(&store, |c| trim(c, 5_000, 25_000, 7));
+    let raw = std::fs::read_to_string(store.stream_dir(LIVE).join(INDEX)).unwrap();
+    assert!(raw.contains("\"state\": \"queued\""), "{raw}");
 }
