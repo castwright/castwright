@@ -160,6 +160,23 @@ own marker is saved either way. Off air the button is greyed out — there's no 
 Needs booth 0.1.14 or later and engine 0.1.101 or later. For what happens to markers after
 the stream, see [Stream markers](markers.md).
 
+### Pausing the recording
+
+While something's recording, the top bar shows how long — **REC 0:12:34** — with **Pause
+recording** beside it. Paused, it reads **Paused 0:12:34** in amber, the time stops, and the button
+says **Resume recording**. The paused stretch is left out of the file, and the stream carries on.
+
+- The booth can't start or stop a recording by itself. This works on one started by going live, a
+  deck key or another client.
+- A pause from somewhere else — a Stream Deck, or anything that speaks obs-websocket — shows up
+  here too.
+- If the booth connects while a recording's already paused, its time can run ahead of the real
+  one. The file isn't affected.
+
+With nothing recording the button's greyed out, and on an older engine it isn't there. Needs booth
+BOOTHVER and engine 0.1.122 or later. It hasn't been tried on a real recording yet. What happens to the
+file is in [Pausing a recording](streaming.md#pausing-a-recording).
+
 ### When YouTube is stuck on its waiting screen
 
 Twitch can be live while YouTube viewers still see "starting soon". When that happens, a line
@@ -260,7 +277,7 @@ The numbers OBS's Stats dock shows, for the whole engine:
 | Row | What it is |
 |---|---|
 | **On air** | Time since you went live, or *off air*. |
-| **Recording** | Time since the recording started, or *not recording*. |
+| **Recording** | Time since the recording started, or *not recording*. From booth BOOTHVER, paused time is left out. |
 | **CPU** | The engine's CPU use. |
 | **Memory** | The engine's memory use. |
 | **Disk free** | Free space where the recording goes. Shown only while recording: amber under 10 GB, red under 2 GB. |
