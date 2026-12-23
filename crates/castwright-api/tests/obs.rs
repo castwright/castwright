@@ -154,6 +154,11 @@ const PASSWORD: &str = "bench-password";
 
 /// Both listeners over one set of controls; returns (native, obs) addresses.
 async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
+    serve_with(Arc::new(FakeLive::default())).await
+}
+
+/// The API and obs-websocket listeners, over `live`.
+async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::SocketAddr) {
     let named = |id: &str, name: &str| Named {
         id: id.into(),
         name: name.into(),
@@ -164,7 +169,7 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
         ),
         Controls {
             program: Some(Arc::new(FakeProgram(Mutex::new("scope".into())))),
-            live: Some(Arc::new(FakeLive::default())),
+            live: Some(live),
             audio: Some(Arc::new(FakeAudio(Mutex::new(StripInfo {
                 source: "mic".into(),
                 volume: 1.0,
@@ -1319,4 +1324,146 @@ async fn the_api_pauses_and_resumes_a_recording() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["recording_paused"], false);
     assert_eq!(body["changed"], true);
+}
+
+/// Recording on a clock the test moves by hand, with the engine's own pause count.
+struct ClockLive {
+    wall: std::time::SystemTime,
+    mono: std::time::Instant,
+    /// How far the test has moved the clock.
+    moved: Mutex<Duration>,
+    record: Mutex<Option<std::time::SystemTime>>,
+    pause: Mutex<castwright_api::PauseClock>,
+}
+impl ClockLive {
+    fn new() -> Self {
+        Self {
+            wall: std::time::SystemTime::now(),
+            mono: std::time::Instant::now(),
+            moved: Mutex::new(Duration::ZERO),
+            record: Mutex::new(None),
+            pause: Mutex::new(Default::default()),
+        }
+    }
+    fn advance(&self, by: Duration) {
+        *self.moved.lock().unwrap() += by;
+    }
+    fn mono_now(&self) -> std::time::Instant {
+        self.mono + *self.moved.lock().unwrap()
+    }
+}
+impl Live for ClockLive {
+    fn live_since(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+    fn set_live(&self, _live: bool, _end: bool) -> Result<(), String> {
+        Err("not in this test".into())
+    }
+    fn now(&self) -> std::time::SystemTime {
+        self.wall + *self.moved.lock().unwrap()
+    }
+    fn recording_since(&self) -> Option<std::time::SystemTime> {
+        *self.record.lock().unwrap()
+    }
+    fn set_recording(&self, on: bool) -> Result<Option<String>, String> {
+        *self.record.lock().unwrap() = on.then(|| self.now());
+        *self.pause.lock().unwrap() = Default::default();
+        Ok(Some("/rec/castwright-1.mkv".into()))
+    }
+    fn recording_paused(&self) -> bool {
+        self.pause.lock().unwrap().paused()
+    }
+    fn recording_paused_for(&self) -> Duration {
+        self.pause.lock().unwrap().total(self.mono_now())
+    }
+    fn pause_recording(&self, paused: bool) -> Result<bool, String> {
+        if self.record.lock().unwrap().is_none() {
+            return Err("not recording".into());
+        }
+        let now = self.mono_now();
+        let mut p = self.pause.lock().unwrap();
+        Ok(if paused { p.pause(now) } else { p.resume(now) })
+    }
+}
+
+/// `/live`, the `record` event and `GetRecordStatus` agree on the recorded time, and `/live`
+/// says how long the recording has been paused, a running pause included.
+#[tokio::test]
+async fn live_says_recorded_and_paused_time_as_get_record_status_does() {
+    let live = Arc::new(ClockLive::new());
+    let (api, obs) = serve_with(live.clone()).await;
+    let (mut events, _) = tokio_tungstenite::connect_async(format!("ws://{api}/ws"))
+        .await
+        .unwrap();
+    let mut deck = identify(obs, PASSWORD, None).await;
+    next_op(&mut deck, 2, |_| true).await;
+    let times = |v: &Value| (v["recording_ms"].clone(), v["recording_paused_ms"].clone());
+    let record_event = async |ws: &mut Socket| loop {
+        let Message::Text(t) = recv(ws).await else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v["event"] == "record" {
+            break v["data"].clone();
+        }
+    };
+    // `/live` and `GetRecordStatus` at the same moment: the two times, and the duration.
+    let mut check = async |recorded: u64, paused: u64| {
+        let (_, l) = http(api, "GET", "/live", "").await;
+        assert_eq!(times(&l), (json!(recorded), json!(paused)), "{l}");
+        let r = request(&mut deck, "GetRecordStatus", json!({})).await;
+        assert_eq!(r["responseData"]["outputDuration"], recorded, "{r}");
+        assert_eq!(l["recording_ms"], r["responseData"]["outputDuration"]);
+    };
+
+    // Not recording: the fields are left out.
+    let (_, l) = http(api, "GET", "/live", "").await;
+    assert!(l.get("recording_ms").is_none(), "{l}");
+    assert!(l.get("recording_paused_ms").is_none(), "{l}");
+
+    http(api, "POST", "/record", r#"{"recording": true}"#).await;
+    let ev = record_event(&mut events).await;
+    assert_eq!(times(&ev), (json!(0), json!(0)), "{ev}");
+    live.advance(Duration::from_secs(10));
+    check(10_000, 0).await;
+
+    // After a pause, nothing's been paused yet.
+    let (_, body) = http(api, "POST", "/record/pause", "").await;
+    assert_eq!(times(&body), (json!(10_000), json!(0)), "{body}");
+    let ev = record_event(&mut events).await;
+    assert_eq!(ev["state"], "paused");
+    assert_eq!(times(&ev), (json!(10_000), json!(0)), "{ev}");
+
+    // During it, the paused time grows and the recorded time holds.
+    live.advance(Duration::from_millis(4_250));
+    check(10_000, 4_250).await;
+
+    // After the resume, the recorded time grows again and the paused time holds.
+    let (_, body) = http(api, "POST", "/record/resume", "").await;
+    assert_eq!(times(&body), (json!(10_000), json!(4_250)), "{body}");
+    let ev = record_event(&mut events).await;
+    assert_eq!(ev["state"], "resumed");
+    assert_eq!(times(&ev), (json!(10_000), json!(4_250)), "{ev}");
+    live.advance(Duration::from_secs(5));
+    check(15_000, 4_250).await;
+
+    // A second pause adds to the first.
+    http(api, "POST", "/record/pause", "").await;
+    live.advance(Duration::from_secs(2));
+    check(15_000, 6_250).await;
+
+    // Stopped: left out again, from the reply, the event and `/live`.
+    let (_, body) = http(api, "POST", "/record", r#"{"recording": false}"#).await;
+    assert!(body.get("recording_ms").is_none(), "{body}");
+    let ev = loop {
+        let ev = record_event(&mut events).await;
+        if ev["recording"] == false {
+            break ev;
+        }
+    };
+    assert!(ev.get("recording_paused_ms").is_none(), "{ev}");
+    let (_, l) = http(api, "GET", "/live", "").await;
+    assert!(l.get("recording_ms").is_none(), "{l}");
+    let r = request(&mut deck, "GetRecordStatus", json!({})).await;
+    assert_eq!(r["responseData"]["outputDuration"], 0, "{r}");
 }

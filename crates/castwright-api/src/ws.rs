@@ -12,7 +12,7 @@
 //! [`crate::stats`]), `catalog.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `record.pause` and `record.resume` (pause the
-//! running recording and resume it, #71; `live.get` says `recording_paused`), `stream-info.get`, `stream-info.set`
+//! running recording and resume it, #71; `live.get` says `recording_paused`, and while recording `recording_ms` and `recording_paused_ms`), `stream-info.get`, `stream-info.set`
 //! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
 //! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null},
 //! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null,

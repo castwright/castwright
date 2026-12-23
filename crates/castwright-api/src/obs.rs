@@ -492,15 +492,12 @@ impl AppState {
 
     /// The recording's state. Its duration is what the files hold: time paused doesn't count.
     fn record_status(&self) -> Value {
-        let live = self.live.as_ref();
-        let since = live
-            .and_then(|l| l.recording_since())
-            .and_then(|t| t.elapsed().ok());
-        let paused = since.is_some() && live.is_some_and(|l| l.recording_paused());
-        let paused_for = live.map_or(std::time::Duration::ZERO, |l| l.recording_paused_for());
-        let ms = since.map_or(0, |d| d.saturating_sub(paused_for).as_millis() as u64);
+        let live = self.live.as_deref();
+        let time = live.and_then(crate::recording_time);
+        let paused = time.is_some() && live.is_some_and(|l| l.recording_paused());
+        let ms = time.map_or(0, |t| t.recorded.as_millis() as u64);
         json!({
-            "outputActive": since.is_some(),
+            "outputActive": time.is_some(),
             "outputPaused": paused,
             "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
             "outputDuration": ms,
