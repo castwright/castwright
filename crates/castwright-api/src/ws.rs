@@ -363,6 +363,13 @@ impl AppState {
             "recaps.post" => self.recaps_post(params(p)?).await,
             "treats.menu.get" => self.treats_menu_get(),
             "treats.menu.set" => self.treats_menu_set(params(p)?),
+            "treats.queue.get" => self.treats_queue_get(),
+            "treats.queue.add" => self.treats_queue_add(params(p)?),
+            "treats.queue.mark" => self.treats_queue_mark(params(p)?),
+            "treats.queue.swap" => self.treats_queue_swap(params(p)?),
+            "treats.queue.remove" => self.treats_queue_remove(params(p)?),
+            "treats.queue.threshold" => self.treats_queue_threshold(params(p)?),
+            "treats.queue.food-run" => self.treats_queue_food_run(params(p)?),
             "tokens.list" => self.tokens_list(),
             "tokens.revoke" => {
                 let IdParams { id } = params(p)?;

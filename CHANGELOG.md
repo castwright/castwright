@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.114](https://github.com/castwright/castwright/compare/v0.1.113...v0.1.114) (2026-12-23)
+
+
+### Features
+
+* **api:** a treat queue the engine keeps, pooled by restaurant (castwright/booth[#93](https://github.com/castwright/castwright/issues/93)) ([eee38e5](https://github.com/castwright/castwright/commit/eee38e5e2ae52bb1a01b235b64a7872bbe7c24dc))
+* **api:** a treat queue the engine keeps, pooled by restaurant (castwright/booth[#93](https://github.com/castwright/castwright/issues/93)) ([4c3a85a](https://github.com/castwright/castwright/commit/4c3a85a6468eb22234fe4fcd7f1b671408355c18))
+
 ## [0.1.113](https://github.com/castwright/castwright/compare/v0.1.112...v0.1.113) (2026-12-23)
 
 
