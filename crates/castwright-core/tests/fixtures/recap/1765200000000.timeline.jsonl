@@ -1,0 +1,11 @@
+{"t":"live","scene":"bench","at_ms":1765200000000}
+{"t":"video","id":"yt-first","at_ms":1765200002000}
+{"t":"scene","scene":"scope","at_ms":1765200600000}
+{"t":"scene","scene":"overhead","at_ms":1765200900000}
+{"t":"off","at_ms":1765201200000}
+{"t":"scene","scene":"starting","at_ms":1765201320000}
+{"t":"live","scene":"bench","at_ms":1765201500000}
+{"t":"video","id":"yt-second","at_ms":1765201502000}
+{"t":"scene","scene":"scope","at_ms":1765202100000}
+{"t":"scene","scene":"outro","at_ms":1765202700000}
+{"t":"end","at_ms":1765203000000}
