@@ -40,8 +40,13 @@ nothing rather than a guess.
 
 - **Watching while chatting.** Each minute the stream is live, everyone who chatted in the
   last `chat_window_minutes` gets `per_minute`. The broadcaster doesn't pay themselves.
-  Who chatted is kept in memory, so after an engine restart people need to say something
-  again before they earn.
+  Who chatted survives an engine restart mid-stream — it comes back from the stream's chatter
+  counts (the same ones the [recap](recap.md#top-chatters) uses: who and how many, never what
+  they said). The window still counts from each viewer's last message, so the time the
+  engine was down eats into it, and the first minute after a restart pays a minute after the
+  engine is back: downtime never earns. The counts are saved every 15 seconds, so a crash
+  can forget the last few seconds of who chatted. Needs stream events on (they are by
+  default).
 - **Bonuses** come from the stream events the engine already records. A redelivered event
   (EventSub resending, a YouTube reconnect) pays once, across restarts too. Test events,
   refunds, anonymous gifts and the people who *received* a gifted sub earn nothing; the

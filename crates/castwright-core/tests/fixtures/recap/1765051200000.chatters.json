@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "session": 1765051200000,
+  "chatters": [
+    {"platform": "twitch", "user_id": "100", "display": "IamMrCupp", "login": "iammrcupp", "messages": 80, "first_ms": 1765051210000, "last_ms": 1765056000000, "broadcaster": true},
+    {"platform": "twitch", "user_id": "19264788", "display": "Nightbot", "login": "nightbot", "messages": 60, "first_ms": 1765051220000, "last_ms": 1765056000000},
+    {"platform": "twitch", "user_id": "201", "display": "Sam", "login": "sam", "messages": 42, "first_ms": 1765051300000, "last_ms": 1765055000000},
+    {"platform": "youtube", "user_id": "UCbo", "display": "Bo", "messages": 17, "first_ms": 1765051500000, "last_ms": 1765055500000},
+    {"platform": "twitch", "user_id": "202", "display": "Pat", "login": "pat", "messages": 17, "first_ms": 1765051400000, "last_ms": 1765054000000},
+    {"platform": "twitch", "user_id": "203", "display": "StreamElements", "login": "streamelements", "messages": 30, "first_ms": 1765051230000, "last_ms": 1765056000000},
+    {"platform": "twitch", "user_id": "204", "display": "Ana", "login": "ana", "messages": 3, "first_ms": 1765052000000, "last_ms": 1765052100000}
+  ]
+}

@@ -691,6 +691,8 @@ pub(crate) struct AppState {
     stream_events: Option<stream_events::SharedStore>,
     /// Post-stream recaps, beside the stream events ([`recap`]).
     recaps: Option<recap::SharedRecaps>,
+    /// The open stream's chatter counts (#688): who and how many, never what.
+    chatters: recap::SharedChatters,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     /// Twitch's own goals, as it last reported them (#279).
@@ -1927,6 +1929,7 @@ impl Api {
                     .stream_events
                     .as_ref()
                     .and_then(|s| recap::open(&s.lock().unwrap())),
+                chatters: Arc::default(),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
@@ -2277,6 +2280,13 @@ impl Api {
     /// nothing) and whether it's running. Sets the `dj.*` keys and logs the tracklist.
     pub fn dj_update(&self, np: Option<castwright_core::dj::NowPlaying>, running: bool) {
         self.state.dj_update(np, running);
+    }
+
+    /// Keeps the open stream's chatter counts on disk (#688): follows the open stream (and,
+    /// on the first call after a start mid-stream, hands viewer points who chatted lately)
+    /// and writes the counts when they changed. The engine calls it every few seconds.
+    pub fn chatters_tick(&self) {
+        self.state.chatters_tick();
     }
 
     /// Applies a moderator's removal from one of the engine's own platform clients: that

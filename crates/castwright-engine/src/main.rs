@@ -1306,6 +1306,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    // Who chatted this stream (#688): the counts go to disk every 15 s when they changed,
+    // never once per message. The first tick also hands points who chatted lately after a
+    // restart mid-stream (#684).
+    {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                every.tick().await;
+                api.chatters_tick();
+            }
+        });
+    }
     // Mic batteries (#611): read every 30 s, onto the strips, with an alert to swap one.
     #[cfg(media)]
     {

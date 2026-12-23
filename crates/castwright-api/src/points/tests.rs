@@ -58,7 +58,11 @@ struct Rig {
 }
 
 fn rig(config: PointsConfig) -> Rig {
-    let dir = TempDir::new();
+    rig_in(TempDir::new(), config)
+}
+
+/// The engine over `dir`: what an engine start finds there (a restart, when it's been used).
+fn rig_in(dir: TempDir, config: PointsConfig) -> Rig {
     let points = Points::open(
         castwright_core::points::ledger_path(&dir.0),
         config,
@@ -66,6 +70,7 @@ fn rig(config: PointsConfig) -> Rig {
     )
     .unwrap();
     let mut store = ev::Store::open(dir.0.join("events")).unwrap();
+    // A restart finds the session still open and carries on with it.
     store.open_session(1_000).unwrap();
     let api = Api::new(
         Arc::new(|| json!({})),
@@ -277,6 +282,75 @@ async fn the_tick_pays_chatters_while_live() {
             "id-Alice"
         )),
         10
+    );
+}
+
+#[tokio::test]
+async fn who_chatted_is_saved_without_text_and_points_pick_it_up_after_a_restart() {
+    let r = rig(on());
+    say(&r.api, "twitch", "Alice", "the secret word is xyzzy", &[]).await;
+    say(&r.api, "twitch", "Alice", "plugh", &[]).await;
+    say(&r.api, "youtube", "Yuki", "hello from YouTube", &[]).await;
+    say(
+        &r.api,
+        "twitch",
+        "Nightbot",
+        "join the discord",
+        &["moderator"],
+    )
+    .await;
+    // Nothing's on disk until the timer runs: no write per message.
+    let file = r._dir.0.join("events/recaps/1000.chatters.json");
+    assert!(!file.exists());
+    r.api.chatters_tick();
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    for never in ["xyzzy", "plugh", "hello from", "discord"] {
+        assert!(!on_disk.contains(never), "{never}: {on_disk}");
+    }
+    // The live recap names them, the bot left out.
+    let got = rpc(
+        &r.api,
+        &Role::admin(),
+        "recaps.get",
+        json!({"session": 1000}),
+    )
+    .await;
+    assert_eq!(
+        got["result"]["recap"]["summary"]["top_chatters"],
+        json!([
+            {"platform": "twitch", "display": "Alice", "messages": 2},
+            {"platform": "youtube", "display": "Yuki", "messages": 1},
+        ]),
+        "{got}"
+    );
+    assert_eq!(got["result"]["recap"]["not_recorded"], json!([]));
+
+    // The engine restarts mid-stream.
+    let Rig { api, _dir: dir } = r;
+    drop(api);
+    let r = rig_in(dir, on());
+    let points = r.api.state.points.as_ref().unwrap().clone();
+    // The engine's first tick: who chatted comes back, and the minute starts now.
+    r.api.points_tick();
+    let now = super::now_ms();
+    assert_eq!(
+        points.lock().unwrap().tick(now + 60_000, true).unwrap(),
+        3,
+        "Alice, Yuki and the bot (points pay bots as before)"
+    );
+    // New messages add to the saved counts.
+    say(&r.api, "twitch", "Alice", "back again", &[]).await;
+    r.api.chatters_tick();
+    let got = rpc(
+        &r.api,
+        &Role::admin(),
+        "recaps.get",
+        json!({"session": 1000}),
+    )
+    .await;
+    assert_eq!(
+        got["result"]["recap"]["summary"]["top_chatters"][0]["messages"],
+        3
     );
 }
 

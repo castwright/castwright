@@ -989,9 +989,22 @@ impl Api {
         kick: &std::sync::atomic::AtomicBool,
         progress: &mut dyn FnMut(&Progress),
     ) -> Result<Progress, OnAirEnd> {
+        self.bring_on_air_on(&SystemClock, b, pace, keep_going, kick, progress)
+    }
+
+    /// [`Self::bring_on_air`] on `clock`, which paces its polls and retries. A test hands in
+    /// a clock it moves itself, so the schedule doesn't depend on how fast the runner is.
+    pub fn bring_on_air_on(
+        &self,
+        clock: &dyn Clock,
+        b: &Broadcast,
+        pace: &Pace,
+        keep_going: &dyn Fn() -> bool,
+        kick: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(&Progress),
+    ) -> Result<Progress, OnAirEnd> {
         use std::sync::atomic::Ordering;
-        use std::time::Instant;
-        let start = Instant::now();
+        let start = clock.now();
         let mut p = Progress::default();
         // What's been logged at WARN: each distinct reason once, the rest at DEBUG.
         let mut logged = std::collections::HashSet::new();
@@ -1004,7 +1017,7 @@ impl Api {
             if !keep_going() {
                 return Err(OnAirEnd::Stopped(Box::new(p)));
             }
-            let now = Instant::now();
+            let now = clock.now();
             match self.life_cycle(&b.id) {
                 Err(e) => {
                     if once(format!("read:{e}")) {
@@ -1090,22 +1103,22 @@ impl Api {
             }
             forced = false;
             progress(&p);
-            let due = Instant::now() + gap;
-            while Instant::now() < due {
+            let due = clock.now() + gap;
+            while clock.now() < due {
                 if !keep_going() {
                     return Err(OnAirEnd::Stopped(Box::new(p)));
                 }
                 if kick.swap(false, Ordering::SeqCst) {
                     tracing::info!(broadcast = %b.id, "youtube: retrying now");
                     forced = true;
-                    next_try = Instant::now();
+                    next_try = clock.now();
                     retry = pace.retry;
                     gap = pace.poll;
                     break;
                 }
-                std::thread::sleep(pace.tick.min(due.saturating_duration_since(Instant::now())));
+                clock.sleep(pace.tick.min(due.saturating_duration_since(clock.now())));
             }
-            if start.elapsed() >= pace.fast_for {
+            if clock.now().saturating_duration_since(start) >= pace.fast_for {
                 gap = (gap * 2).min(pace.poll_max);
             }
         }
@@ -1154,6 +1167,24 @@ impl Api {
             }
         }
         last
+    }
+}
+
+/// Where [`Api::bring_on_air_on`] reads the time and waits.
+pub trait Clock {
+    fn now(&self) -> std::time::Instant;
+    fn sleep(&self, d: Duration);
+}
+
+/// The real time: [`std::time::Instant::now`] and [`std::thread::sleep`].
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d)
     }
 }
 
@@ -1848,14 +1879,30 @@ impl HeldPush {
     /// Start the push after `wait` if nothing released it sooner: a slow or hung YouTube API
     /// delays the YouTube output by at most `wait`, never for good. `on_timeout` runs only if
     /// this is what started it.
-    pub fn release_after(&self, wait: Duration, on_timeout: impl FnOnce() + Send + 'static) {
+    pub fn release_after(
+        &self,
+        wait: Duration,
+        on_timeout: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        self.release_when(move || std::thread::sleep(wait), on_timeout)
+    }
+
+    /// [`Self::release_after`] with the wait handed in: the push starts once `wait` returns,
+    /// if nothing released it sooner. A test passes a wait it ends itself, so it decides
+    /// which comes first instead of racing a timer. The handle joins once the wait has ended
+    /// and the push (or nothing) has started.
+    pub fn release_when(
+        &self,
+        wait: impl FnOnce() + Send + 'static,
+        on_timeout: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
         let me = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(wait);
+            wait();
             if me.release() {
                 on_timeout();
             }
-        });
+        })
     }
 }
 
