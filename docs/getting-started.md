@@ -44,6 +44,13 @@ in a browser and skip the download line.
     `sha256sum` should print `OK` next to the `.deb`. If it says `FAILED`, stop — the download
     is broken or isn't what was published.
 
+    !!! tip "If it says `no assets to download`"
+        The newest release doesn't have its files — they're built after it's published, and some
+        releases never got them. Find the newest one with a `.deb` on the
+        [releases page](https://github.com/castwright/castwright/releases) and put its tag after
+        `download`: `gh release download v0.1.113 --repo castwright/castwright …`. The booth's
+        download in step 2 works the same way.
+
 3. Check it's there:
 
     ```bash
