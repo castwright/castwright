@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.120](https://github.com/castwright/castwright/compare/v0.1.119...v0.1.120) (2026-12-23)
+
+
+### Features
+
+* **recap:** top chatters from per-stream chatter counts; points activity survives a restart ([8329398](https://github.com/castwright/castwright/commit/8329398c7dc4006ae3ad89106a5dd4a8279b0cf0))
+
 ## [0.1.119](https://github.com/castwright/castwright/compare/v0.1.118...v0.1.119) (2026-12-23)
 
 
