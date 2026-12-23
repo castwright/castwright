@@ -25,7 +25,11 @@
 //! preset, window, unit, target, progress, reached}], `top_chatters`}, `not_recorded` (`[]`),
 //! `chapters` [{at_secs, title, source: scene | marker | track}], `chapter_notes`,
 //! `youtube_ok`, `youtube_videos`, `drafts` {youtube, twitch, discord}, `edits` (the same
-//! keys, only those edited), `posted` [{at_ms, video_id, changed}].
+//! keys, only those edited), `posted` [{at_ms, video_id, changed}], `vods` [{platform:
+//! youtube | twitch, part, started_ms, duration_secs, video_ids?, chapters, chapter_notes?,
+//! youtube_ok, text, gaps?: [{at_secs, off_secs, counted: kept | cut, basis: measured |
+//! assumed}]}] (each platform's VODs with their own chapters from 0:00; see
+//! [`castwright_core::recap::split`]).
 //!
 //! `summary.top_chatters` is `[{platform, display, messages}]`, most messages first, from the
 //! stream's chatter counts (`<session>.chatters.json` beside the recap: who and how many, never
@@ -48,7 +52,8 @@
 //! - While live, `recaps.get` works it out fresh each time; edits are saved and kept.
 //! - **Nothing posts by itself.** `recaps.post` is the only call that writes anywhere: it puts
 //!   the `youtube` draft, checked against YouTube's chapter rules, into each of the stream's
-//!   YouTube videos' descriptions (or the `video_id` given) through the engine
+//!   YouTube videos' descriptions (or the `video_id` given; a video from a later YouTube VOD
+//!   after a stop gets that VOD's own chapters) through the engine
 //!   ([`crate::StreamInfo::write_vod_chapters`]), inside a marked block that replaces the
 //!   last one and leaves the rest of the description alone. It's refused while the stream is
 //!   live. Twitch and Discord drafts are copy-ready text only.
@@ -65,7 +70,7 @@ use castwright_core::chatters::Chatters;
 use castwright_core::points::Wallet;
 use castwright_core::recap::{
     DISCORD_MAX, Edits, GoalResult, Inputs, Listing, MAX_DESCRIPTION, Mark, Point, Posted, Recap,
-    Recaps, Rules, Source, TWITCH_MAX, parse_chapters,
+    Recaps, Rules, Source, TWITCH_MAX, VodPosition, VodRules, parse_chapters,
 };
 use castwright_core::stream_events::{Session, Store};
 use serde::Deserialize;
@@ -200,6 +205,30 @@ impl AppState {
             .collect()
     }
 
+    /// How each platform's VOD treats a stop that kept the broadcast, from `[recap]`.
+    fn recap_vod_rules(&self) -> VodRules {
+        self.editor.as_ref().map_or_else(VodRules::default, |e| {
+            VodRules::from_config(&e.config().extra).0
+        })
+    }
+
+    /// Where Twitch placed the stream's markers in its VOD (#687): Twitch's own word on the
+    /// VOD's timeline after a stop that kept the broadcast.
+    fn recap_twitch_positions(&self, session: u64) -> Vec<VodPosition> {
+        let Some(store) = &self.markers else {
+            return Vec::new();
+        };
+        let list = store.lock().unwrap().list(session).unwrap_or_default();
+        list.into_iter()
+            .filter_map(|m| {
+                Some(VodPosition {
+                    at_ms: m.at_ms,
+                    position_s: m.twitch?.position_s?,
+                })
+            })
+            .collect()
+    }
+
     /// A DJ set's tracklist (#685) as chapter points (`Source::Track`): the slot for it, empty
     /// until there's a tracklist to read.
     fn recap_tracks(&self, session: u64, from_ms: u64, to_ms: u64) -> Vec<Point> {
@@ -273,7 +302,7 @@ impl AppState {
         };
         let known = self.recaps().map_or_else(
             |_| Vec::new(),
-            |r| r.lock().unwrap().timeline(session).videos(),
+            |r| r.lock().unwrap().timeline(session).videos_since_live(),
         );
         for id in ids.iter().filter(|id| !known.contains(id)) {
             self.recap_mark(
@@ -322,6 +351,8 @@ impl AppState {
                 scene_names: &names,
                 rules: &rules,
                 now_ms: now,
+                vod_rules: &self.recap_vod_rules(),
+                twitch_positions: self.recap_twitch_positions(session.id),
             },
             previous.as_ref(),
         ))
@@ -543,9 +574,6 @@ impl AppState {
             ));
         }
         let mut r = self.recap(p.session)?;
-        let chapters = r.drafts.youtube.trim().to_owned();
-        parse_chapters(&chapters)
-            .map_err(|e| conflict(format!("YouTube wouldn't take these chapters: {e}")))?;
         let videos = match &p.video_id {
             Some(id) if valid_video_id(id) => vec![id.clone()],
             Some(id) => return Err(bad(format!("`{id}` isn't a YouTube video id"))),
@@ -560,11 +588,30 @@ impl AppState {
             .stream_info
             .clone()
             .ok_or_else(|| ApiError::not_found("no platforms: YouTube isn't available"))?;
+        // Each video gets the chapters of its own VOD: a new broadcast after a stop that kept
+        // the old one starts again at 0:00.
+        let texts: Vec<(String, Result<String, String>)> = videos
+            .into_iter()
+            .map(|v| {
+                let t = r.youtube_text_for(&v);
+                (v, t)
+            })
+            .collect();
+        // Nothing YouTube would take: refused before anything is written.
+        if let Some(e) = texts.iter().find_map(|(_, t)| t.as_ref().err())
+            && texts.iter().all(|(_, t)| t.is_err())
+        {
+            return Err(conflict(format!(
+                "YouTube wouldn't take these chapters: {e}"
+            )));
+        }
         let results = tokio::task::spawn_blocking(move || {
-            videos
+            texts
                 .into_iter()
-                .map(|v| {
-                    let r = si.write_vod_chapters(&v, &chapters);
+                .map(|(v, t)| {
+                    let r = t
+                        .map_err(|e| format!("YouTube wouldn't take this VOD's chapters: {e}"))
+                        .and_then(|t| si.write_vod_chapters(&v, &t));
                     (v, r)
                 })
                 .collect::<Vec<_>>()

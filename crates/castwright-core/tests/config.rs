@@ -979,6 +979,46 @@ sends = { mic = "post", discord = "post" }
     );
 }
 
+#[test]
+fn no_source_can_take_the_meters_mix_key() {
+    let p = problems(
+        r#"schema_version = 1
+[[source]]
+id = "@mix"
+name = "Mix"
+kind = "pipewire-audio"
+node = "alsa_input.usb-mic"
+"#,
+    );
+    let words: Vec<_> = p.iter().map(|p| p.to_string()).collect();
+    assert_eq!(words.len(), 1, "{words:?}");
+    assert!(
+        words[0].contains("`@mix` is kept for the mixer's meters"),
+        "{words:?}"
+    );
+}
+
+#[test]
+fn a_bus_reads_its_level_and_mute() {
+    let c = Config::from_toml(
+        r#"schema_version = 1
+[[bus]]
+id = "phones"
+name = "Headphones"
+volume = 0.5
+mute = true
+
+[[bus]]
+id = "stage"
+name = "Stage"
+"#,
+    )
+    .unwrap();
+    assert_eq!((c.buses[0].volume, c.buses[0].mute), (0.5, true));
+    assert_eq!((c.buses[1].volume, c.buses[1].mute), (1.0, false));
+    assert!(c.buses[0].extra.is_empty(), "{:?}", c.buses[0].extra);
+}
+
 fn app_audio(app: &str) -> String {
     format!(
         "schema_version = 1\n[[source]]\nid = \"music\"\nname = \"Music\"\nkind = \"app-audio\"\napp = {app}\n"

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.118](https://github.com/castwright/castwright/compare/v0.1.117...v0.1.118) (2026-12-23)
+
+
+### Features
+
+* prediction overlay and Stream Deck keys ([187089e](https://github.com/castwright/castwright/commit/187089ef16b4669a919c7b649b58199fde50f397))
+
+## [0.1.117](https://github.com/castwright/castwright/compare/v0.1.116...v0.1.117) (2026-12-23)
+
+
+### Features
+
+* **clips:** render a kept trim into its own files ([f19dfd0](https://github.com/castwright/castwright/commit/f19dfd0b36812f367fdb0c82797a9eba90b0a6af))
+
+## [0.1.116](https://github.com/castwright/castwright/compare/v0.1.115...v0.1.116) (2026-12-23)
+
+
+### Features
+
+* **api:** bus level and mute, the whole mix in the meter push, gate state and strip kind ([7b83073](https://github.com/castwright/castwright/commit/7b83073d75b97e39e634fe55531cca6b860540e1))
+
 ## [0.1.115](https://github.com/castwright/castwright/compare/v0.1.114...v0.1.115) (2026-12-23)
 
 

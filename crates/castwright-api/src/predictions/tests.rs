@@ -346,7 +346,7 @@ async fn refusals_and_scopes() {
     let got = rpc(&r.api, &Role::admin(), "predictions.open", json!({})).await;
     assert_eq!(got["error"]["code"], 409, "one at a time");
 
-    // The overlay reads it and hears it; only admin runs it.
+    // The overlay reads it and hears it; `predictions:run` (or admin) runs it.
     let overlay = role("overlay", &["events:read", "data:read"]);
     let got = rpc(&r.api, &overlay, "predictions.get", json!({})).await;
     assert_eq!(got["result"]["prediction"]["state"], "open");
@@ -359,10 +359,51 @@ async fn refusals_and_scopes() {
         let got = rpc(&r.api, &overlay, m, json!({})).await;
         assert_eq!(got["error"]["code"], 403, "{m}");
     }
+    // A deck token: `predictions:run` runs it, and nothing else.
+    let deck = role("deck", &["predictions:run", "events:read"]);
+    let got = rpc(&r.api, &deck, "predictions.close", json!({})).await;
+    assert_eq!(got["result"]["prediction"]["state"], "closed", "{got}");
+    let got = rpc(&r.api, &deck, "predictions.cancel", json!({})).await;
+    assert_eq!(got["result"]["prediction"]["state"], "cancelled", "{got}");
+    let got = rpc(&r.api, &deck, "predictions.open", json!({})).await;
+    assert_eq!(got["result"]["prediction"]["state"], "open", "{got}");
+    let got = rpc(
+        &r.api,
+        &deck,
+        "predictions.resolve",
+        json!({"outcome": "no"}),
+    )
+    .await;
+    assert_eq!(got["result"]["prediction"]["state"], "resolved", "{got}");
+    for m in ["points.import", "polls.start", "program.switch"] {
+        let got = rpc(&r.api, &deck, m, json!({})).await;
+        assert_eq!(got["error"]["code"], 403, "{m}: {got}");
+    }
     let e = crate::Event {
         event: "prediction",
         data: json!({"prediction": null}),
     };
     assert!(crate::ws::for_role(&e, &overlay).is_some());
     assert!(crate::ws::for_role(&e, &role("x", &["state:read"])).is_none());
+}
+
+#[tokio::test]
+async fn hello_carries_the_prediction_for_events_read() {
+    let r = rig(true);
+    admin(&r.api, "predictions.open", json!({})).await;
+    let full = r.api.state.snapshot();
+    assert_eq!(full["predictions"]["prediction"]["state"], "open", "{full}");
+    let overlay = r
+        .api
+        .state
+        .snapshot_for(&role("overlay", &["events:read", "data:read"]));
+    assert_eq!(overlay["predictions"]["prediction"]["state"], "open");
+    assert_eq!(overlay["predictions"]["available"], true);
+    let state_only = r.api.state.snapshot_for(&role("x", &["state:read"]));
+    assert!(state_only.get("predictions").is_none(), "{state_only}");
+
+    // No predictions on this engine: there, and null.
+    let api = Api::new(Arc::new(|| json!({})), Controls::default());
+    let v = api.state.snapshot();
+    assert!(v.get("predictions").is_some_and(Value::is_null), "{v}");
 }

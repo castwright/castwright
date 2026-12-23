@@ -30,6 +30,10 @@
 //! and tracks outrank scenes: when one of them and a scene change are too close, the scene
 //! change goes.
 //!
+//! **A stop that keeps the broadcast** leaves a gap each platform's VOD treats its own way:
+//! [`split`] gives each VOD its own chapter list from `0:00` (see the `vods` module for what
+//! is measured and what is assumed). The recap's `chapters` are the first YouTube VOD's.
+//!
 //! **Drafts.** Every recap has three: the chapter lines for the YouTube VOD description, and
 //! copy-ready text for Twitch chat and for Discord. Any of them can be edited; an edit sticks
 //! until it's cleared. **Nothing posts by itself**: the only thing that writes anywhere is
@@ -47,6 +51,11 @@ use crate::chatters::{Chatters, TopChatter};
 use crate::credits::Name;
 use crate::goals::{GoalView, Preset, Window};
 use crate::stream_events::{Amount, Gifter, Kind, Platform, Raid, Session, StreamEvent};
+
+mod vods;
+pub use vods::{
+    Basis, DEFAULT_TWITCH_NEW_VOD_SECS, Gap, Vod, VodGap, VodInputs, VodPosition, VodRules, split,
+};
 
 /// YouTube's shortest chapter.
 pub const YOUTUBE_MIN_SECS: u64 = 10;
@@ -755,6 +764,25 @@ impl Timeline {
             .collect()
     }
 
+    /// The YouTube videos recorded since the last go-live: a go-live records each of its
+    /// videos once, even one an earlier go-live went to, so the recap can tell a reused
+    /// broadcast from a new one.
+    pub fn videos_since_live(&self) -> Vec<String> {
+        let from = self
+            .marks
+            .iter()
+            .rposition(|m| matches!(m, Mark::Live { .. }))
+            .unwrap_or(0);
+        let mut seen = HashSet::new();
+        self.marks[from..]
+            .iter()
+            .filter_map(|m| match m {
+                Mark::Video { id, .. } if seen.insert(id.clone()) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The scene changes as chapter points, titled by `names` (scene id → name; the id when
     /// it has none). The auto switcher's are left out unless `rules` takes them.
     pub fn scene_points(&self, names: &BTreeMap<String, String>, rules: &Rules) -> Vec<Point> {
@@ -884,6 +912,11 @@ pub struct Recap {
     /// Every post of the chapters, oldest first.
     #[serde(default)]
     pub posted: Vec<Posted>,
+    /// Each platform's VODs with their own chapters from `0:00` ([`split`]): one per platform
+    /// unless a stop that kept the broadcast made the platform start a new one. `chapters`,
+    /// `youtube_ok` and the `youtube` draft are YouTube's first.
+    #[serde(default)]
+    pub vods: Vec<Vod>,
 }
 
 /// What a recap is worked out from.
@@ -902,6 +935,10 @@ pub struct Inputs<'a> {
     pub rules: &'a Rules,
     /// Now, for a stream that hasn't ended.
     pub now_ms: u64,
+    /// How each platform's VOD treats a stop that kept the broadcast.
+    pub vod_rules: &'a VodRules,
+    /// Where Twitch placed the stream's markers in its VOD.
+    pub twitch_positions: Vec<VodPosition>,
 }
 
 impl Recap {
@@ -918,6 +955,8 @@ impl Recap {
             scene_names,
             rules,
             now_ms,
+            vod_rules,
+            twitch_positions,
         } = inputs;
         let started_ms = timeline.started_ms().unwrap_or(session.id);
         let ended_ms = timeline.ended_ms();
@@ -925,7 +964,16 @@ impl Recap {
         let mut points = timeline.scene_points(scene_names, rules);
         points.extend(markers);
         points.extend(tracks);
-        let built = build_chapters(started_ms, end, points, rules);
+        let vods = split(VodInputs {
+            timeline,
+            started_ms,
+            end_ms: end,
+            points: &points,
+            rules,
+            vod_rules,
+            twitch_positions: &twitch_positions,
+        });
+        let built = first_youtube(&vods);
         let summary = Summary::of(session)
             .with_goals(goals)
             .with_chatters(chatters, rules);
@@ -947,7 +995,25 @@ impl Recap {
             drafts: edits.apply(generated),
             edits,
             posted: previous.map(|p| p.posted.clone()).unwrap_or_default(),
+            vods,
         }
+    }
+
+    /// The chapter lines to write to YouTube video `id`: the `youtube` draft (edited or not)
+    /// for the first YouTube VOD's videos and any video the recap doesn't know, else the
+    /// generated lines of the VOD that went to it. `Err` when that VOD's chapters don't meet
+    /// YouTube's rules.
+    pub fn youtube_text_for(&self, id: &str) -> Result<String, String> {
+        let later = self
+            .vods
+            .iter()
+            .filter(|v| v.platform == Platform::Youtube && v.part > 1)
+            .find(|v| v.video_ids.iter().any(|v| v == id));
+        let text = match later {
+            Some(v) => v.text.trim().to_owned(),
+            None => self.drafts.youtube.trim().to_owned(),
+        };
+        parse_chapters(&text).map(|_| text)
     }
 
     /// Sets (or, with `None` in an [`Edits`] field left out, keeps) the edits, and the drafts
@@ -985,6 +1051,18 @@ impl Recap {
             self.duration_secs,
         )
     }
+}
+
+/// The first YouTube VOD's chapters, as the recap's own.
+fn first_youtube(vods: &[Vod]) -> Built {
+    vods.iter()
+        .find(|v| v.platform == Platform::Youtube)
+        .map(|v| Built {
+            chapters: v.chapters.clone(),
+            notes: v.chapter_notes.clone(),
+            youtube_ok: v.youtube_ok,
+        })
+        .unwrap_or_default()
 }
 
 // ---------- drafts ----------

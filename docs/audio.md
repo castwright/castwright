@@ -61,6 +61,8 @@ it from before its fader (`pre`) or after (`post`).
 id = "phones"
 name = "Headphones"
 device = "alsa_output.usb-Apple_EarPods-00.analog-stereo"
+volume = 0.8     # master level, linear, 0–4 (default 1)
+mute = false
 sends = { music = "post", mic = "pre" }
 ```
 
@@ -77,6 +79,14 @@ sends = { music = "post", mic = "pre" }
 Over the API, `audio.get` / `GET /audio` lists the buses (with `peak_db`) and each strip's
 `sends`. `peak_db` here and on strips is the loudest sample over the last 300–600 ms
 (the current window and the one before), so a steady tone doesn't flicker to silence. `audio.set` / `POST /audio/{source}` takes `sends: {bus: "pre" | "post" | null}`.
+
+A bus's master level and mute: `audio.bus.set` / `POST /buses/{bus}` `{volume?, mute?}`
+(scope `audio:write`). Over the WebSocket the bus goes beside them: `{"bus": "phones",
+"volume": 0.5}`. It answers with the bus as `audio.get` lists it, and every client hears it
+as `audio.bus`. A field it doesn't know is a 400, a bus it doesn't have a 404. The monitor and
+the guest send aren't `[[bus]]`es — they keep their own calls, `audio.monitor.set` and
+`audio.guest.set`. Level and mute are saved to the `[[bus]]` like the faders. Needs engine
+0.1.116 or later.
 
 ## Headphones (the monitor)
 
@@ -307,6 +317,44 @@ limiter back on automatic) and needs the `audio:write` scope. Changes made there
 To check a recording: `ffmpeg -i recording.mkv -af ebur128=peak=true -f null -` prints the
 integrated loudness and true peak at the end.
 
+## Meters
+
+Every WebSocket client with `state:read` gets `audio.meters` ten times a second. Each strip's
+peak sits under its source id, as it always has. The rest of the mix — enough to draw a whole
+mixer without polling `audio.get` — sits beside them under `@mix`, from engine 0.1.116:
+
+```json
+{
+  "mic": -12.4,
+  "music": null,
+  "@mix": {
+    "program": {"momentary_lufs": -15.1, "short_term_lufs": -14.6, "true_peak_db": -2.3,
+                "auto_gain_db": 1.5, "limiter_db": -0.4},
+    "buses": {"phones": -18.0},
+    "monitor": -20.2,
+    "guest": null,
+    "ducked_db": {"mic": 0.0, "music": -11.8},
+    "gate_open": {"mic": true}
+  }
+}
+```
+
+- **Levels are dBFS peaks, `null` for silence** — the same `peak_db` `audio.get` reports.
+  Program's readings are the ones under `program` in `audio.get`.
+- **`monitor` and `guest` are left out** when there's no such bus, `program` when there's no
+  master section. `null` means silent, not missing.
+- **`ducked_db`** is how far ducking has each strip down right now, 0 when it isn't.
+- **`gate_open`** names only strips with a noise gate running: `true` while it lets sound
+  through (fading out counts), `false` while it's shut. `audio.get` has the same reading as
+  each strip's `gate_open`.
+- **`@mix` is taken.** No source can have it as its id — a show file that tries is refused,
+  so a strip can never land on top of the mix.
+
+`audio.get` also gives each strip its source's `kind`, as the show file writes it:
+`pipewire-audio` (a mic, or what an output plays — its `node` tells which), `app-audio`,
+`audio-input`, `browser`, `media` and so on. A desk can sort mics from apps without reading
+the config.
+
 ## Changes stick
 
 A fader moved in the booth or over the API goes back into the show file the engine loaded,
@@ -317,7 +365,8 @@ later; an older engine forgets mixer changes when it restarts.
 - **Only the changed keys are written.** Comments, key order and everything else in the file
   stay as they are, including a hand edit made while the engine ran.
 - **Where they land:** a strip's level, mute and sync offset are `volume`, `mute` and
-  `offset_ms` on its `[[source]]`; sends go in the `[[bus]]`'s `sends`; monitor modes,
+  `offset_ms` on its `[[source]]`; a bus's level and mute are `volume` and `mute` on its
+  `[[bus]]`, and sends go in its `sends`; monitor modes,
   ducking, filters, the monitor's device, level and mute, the guest send's level, mute and
   sends, and Program's master section go in `[audio]` as above.
 - The file it replaces is kept as `<file>.bak`. A read-only or missing show file gets one

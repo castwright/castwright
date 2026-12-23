@@ -25,6 +25,7 @@
 //! limiter?: bool|null, ceiling_dbtp?} (Program's master section, #609; `audio.get` has it
 //! under `program` with its loudness), `audio.guest.set` {volume?, mute?} (the guest send,
 //! #484; `audio.get` has it under `guest`, and a strip joins or leaves it by `sends.guest`),
+//! `audio.bus.set` {bus, volume?, mute?} (a `[[bus]]`'s master level and mute, booth#143),
 //! `data.get` {keys?}, `data.set` {key, value}, `data.watch` {keys} (this connection then gets
 //! `data.changed` for those keys; patterns like `psu.*` work, and `[]` stops it),
 //! `program.shm` {width?, height?, fps?} and `program.shm.release` (the program in shared
@@ -73,7 +74,10 @@
 //! input-lost | input-back, level, message, battery?}: a mic to deal with, #611), `audio.program` (after
 //! `audio.program.set`), `status` every second
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
-//! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS}),
+//! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS,
+//! "@mix": {program?, buses, monitor?, guest?, ducked_db, gate_open}}: see `docs/audio.md`),
+//! `audio.bus` (a `[[bus]]` after `audio.bus.set`), `audio.monitor` and `audio.guest` (after
+//! theirs),
 //! `stream.event` (each new stream event), `stream.ack` ({id, ack}), `stream.removed`
 //! ({hidden: [id…], messages: [id…]}: a moderator's removal; drop those events, or their text),
 //! `stream.linked` ({gift, recipients: [id…]}: gifted subs that came before their gift)
@@ -127,16 +131,18 @@
 //!
 //! **Scopes** ([`crate::scopes`], #233): each method needs its scope, and a connection hears
 //! only the events its token's scopes cover; the API token (`admin`) has them all. With
-//! anything less, `hello` has `version`, plus `stream_events` and `goals` with
-//! `events:read`, plus the state (`catalog`, `profiles`, `stream_type`, `program`, `live`,
+//! anything less, `hello` has `version`, plus `stream_events`, `goals`, `polls` and
+//! `predictions` (the reply `predictions.get` would give; `null` when predictions aren't set
+//! up) with `events:read`, plus the state (`catalog`, `profiles`, `stream_type`, `program`, `live`,
 //! `audio`, `status`) with `state:read`; `status`, `stats` and `audio.meters` come only with
 //! `state:read`, as do `stream-type`, `record`, `profile.*` and `themes.changed`;
 //! `scene.edited` needs `scenes:edit`; `data.changed` only for keys it may read (on air, or its own).
 //!
 //! **The overlay token** ([`crate::auth`]) is `events:read` + `data:read`: it may call
-//! `stream-events.get`, `goals.get`, `credits.get`, `recaps.list`, `recaps.get`, `data.get`,
-//! `data.watch` (on-air keys only) and `bench.job`, and it hears only `stream.*`, `goals*`,
-//! `credits` and `recap` events, on-air `data.changed`, `bench.job`
+//! `stream-events.get`, `goals.get`, `polls.get`, `predictions.get`, `credits.get`,
+//! `recaps.list`, `recaps.get`, `data.get`, `data.watch` (on-air keys only) and `bench.job`, and
+//! it hears only `stream.*`, `goals*`, `poll`, `prediction`, `credits` and `recap` events,
+//! on-air `data.changed`, `bench.job`
 //! and `themes.active` (fetch `/themes/active.css` again). Viewers' message text is left out
 //! for any token but the API token unless it connected with `messages=1`. Rotating the
 //! overlay token closes every overlay connection; revoking or replacing an extra token closes
@@ -193,20 +199,28 @@ pub(crate) struct IdParams {
 fn source_and<T: serde::de::DeserializeOwned>(
     p: serde_json::Value,
 ) -> Result<(String, T), ApiError> {
+    named_and("source", p)
+}
+
+/// As [`source_and`], for whatever names the thing changed: `bus` for `audio.bus.set`.
+fn named_and<T: serde::de::DeserializeOwned>(
+    key: &str,
+    p: serde_json::Value,
+) -> Result<(String, T), ApiError> {
     let bad = |e: String| ApiError::new(StatusCode::BAD_REQUEST, e);
     let mut map = match p {
         serde_json::Value::Object(m) => m,
         serde_json::Value::Null => Default::default(),
         _ => return Err(bad("params must be an object".into())),
     };
-    let source = match map.remove("source") {
+    let name = match map.remove(key) {
         Some(serde_json::Value::String(s)) => s,
-        Some(_) => return Err(bad("source must be a string".into())),
-        None => return Err(bad("missing field `source`".into())),
+        Some(_) => return Err(bad(format!("{key} must be a string"))),
+        None => return Err(bad(format!("missing field `{key}`"))),
     };
     let change =
         serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| bad(e.to_string()))?;
-    Ok((source, change))
+    Ok((name, change))
 }
 
 fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
@@ -290,6 +304,10 @@ impl AppState {
             "audio.monitor.set" => self.set_monitor(params(p)?),
             "audio.program.set" => self.set_program_audio(params(p)?),
             "audio.guest.set" => self.set_guest(params(p)?),
+            "audio.bus.set" => {
+                let (bus, change): (_, crate::BusChange) = named_and("bus", p)?;
+                self.set_bus(&bus, change)
+            }
             "audio.monitor.mode" => {
                 let (source, change): (_, crate::MonitorModeChange) = source_and(p)?;
                 self.set_monitor_mode(&source, change)
