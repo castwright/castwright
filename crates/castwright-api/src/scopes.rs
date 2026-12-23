@@ -21,7 +21,7 @@
 //! | `record:control` | `POST /record` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `stream-info:write` | `stream-info.set` |
-//! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set` |
+//! | `audio:write` | `audio.set`, `audio.program.set`, `audio.guest.set`, `audio.bus.set` |
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
@@ -128,6 +128,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/monitor", AUDIO_MONITOR),
     ("POST", "/program/audio", AUDIO_WRITE),
     ("POST", "/guest", AUDIO_WRITE),
+    ("POST", "/buses/{bus}", AUDIO_WRITE),
     ("GET", "/live", STATE_READ),
     ("POST", "/live", LIVE),
     ("GET", "/live/preflight", LIVE),
@@ -288,6 +289,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("audio.set", AUDIO_WRITE),
     ("audio.program.set", AUDIO_WRITE),
     ("audio.guest.set", AUDIO_WRITE),
+    ("audio.bus.set", AUDIO_WRITE),
     ("audio.duck", AUDIO_DUCK),
     ("audio.monitor.set", AUDIO_MONITOR),
     ("audio.monitor.mode", AUDIO_MONITOR),
@@ -394,8 +396,8 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
     match name {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
-        | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.program" | "status"
-        | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
+        | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.bus" | "audio.program"
+        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "prediction" | "credits" | "recap" | "clips"
         | "themes.active" => Some(EVENTS_READ),

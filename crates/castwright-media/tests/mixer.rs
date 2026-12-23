@@ -583,10 +583,12 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
         "the gate shuts room noise: {:?}",
         ctl.status()
     );
+    assert_eq!(status(&ctl, "f-mic").gate_open, Some(false), "reads shut");
 
     // Talking opens it.
     mic_level.set_property("volume", 0.3f64);
     assert!(wait(|| peak(&ctl, "f-mic") > -11.0), "{:?}", ctl.status());
+    assert_eq!(status(&ctl, "f-mic").gate_open, Some(true), "reads open");
 
     // Noise suppression added on air: a new chain, relinked between buffers. Without
     // RNNoise installed it's left out and named, and the strip plays on through the gate.
@@ -636,6 +638,7 @@ fn the_gate_shuts_room_noise_and_the_chain_changes_on_air() {
         "raw room noise: {:?}",
         ctl.status()
     );
+    assert_eq!(status(&ctl, "f-mic").gate_open, None, "no gate, no reading");
     assert_kept_playing_above(&program, from, "chain turned off", 0.002);
     assert!(
         wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
