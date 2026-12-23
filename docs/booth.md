@@ -321,7 +321,8 @@ headphones asks first — hearing yourself late is worse than not hearing yourse
 
 **Filters** opens the strip's own chain: noise gate, noise suppression, compressor. It works
 like the scene editor's [Filters](#filters), and the button counts what's on (**Filters · 2**).
-With a noise gate on, two marks on the meter show where it closes and opens. If the engine
+With a noise gate on, two marks on the meter show where it closes and opens, and **Gate open** or
+**Gate shut** beside it says which it is right now (booth BOOTHVER and engine 0.1.116 or later). If the engine
 can't run a filter, the strip plays on without it and says **Filter not running:** and why. For
 what each one does, see [Mic filters](audio.md#mic-filters).
 
@@ -335,8 +336,11 @@ Under the strips:
 - **Headphones** — which output the headphone mix plays on, with its level, mute and meter.
   **↻** looks for outputs again. **Plays nowhere** is an option, and it's what you get until you
   pick one. See [Headphones](audio.md#headphones-the-monitor).
-- **Buses** — each `[[bus]]` in the show, with where it plays and its meter. Level and mute are
-  greyed out: this booth only shows them, so set them in the show file.
+- **Program** — what goes out: a true-peak meter, with the loudness in LUFS, the peak and how hard
+  the limiter is working. It's read-only. Needs booth BOOTHVER and engine 0.1.116 or later.
+- **Buses** — each `[[bus]]` in the show, with where it plays, its level, mute and meter. Changing
+  the level and mute needs booth BOOTHVER and engine 0.1.116 or later. Before that they're greyed
+  out, so set them in the show file.
 - **Guest send** — level, mute and meter for what a guest on a call hears, the Discord settings
   to change, and which strips are left out. The booth can't create one; add `[audio.guest]` to
   the show file first. See [Setting up a co-stream](audio.md#setting-up-a-co-stream).
