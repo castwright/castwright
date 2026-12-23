@@ -104,7 +104,7 @@ The friendly way in is the docs site, **[castwright.github.io/castwright](https:
 
 ## Install
 
-Every engine release on the [releases page](https://github.com/castwright/castwright/releases) carries a `.deb` for Ubuntu 26.04 (amd64), a macOS bundle (universal: Apple silicon and Intel, macOS 15 or later) and `SHA256SUMS`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
+Engine releases are on the [releases page](https://github.com/castwright/castwright/releases): a `.deb` for Ubuntu 26.04 (amd64), a macOS bundle (universal: Apple silicon and Intel, macOS 15 or later) and `SHA256SUMS`. The files are built after the release is published, and the macOS bundle can turn up later than the `.deb` — or not at all. If the commands below say `no assets to download` or `no assets match the file pattern`, the newest release doesn't have that file: find one on the releases page that does, and put its tag after `download`, like `gh release download v0.1.113 --repo …`. The booth has its own installers on [its releases page](https://github.com/castwright/booth/releases); its `.deb` depends on `castwright-engine`.
 
 ### Ubuntu
 
