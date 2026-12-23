@@ -132,6 +132,6 @@
     return svg;
   }
 
-  window.Castwright = { option, connect, flip, badge, url: (path) => withToken(path) };
+  window.Castwright = { option, connect, flip, badge, url: (path, extra) => withToken(path, extra) };
   loadTheme();
 })();

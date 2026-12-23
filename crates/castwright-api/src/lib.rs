@@ -1996,7 +1996,10 @@ impl Api {
     /// Hands the API what cuts clips from the recordings ([`clips`]). Only the first call
     /// counts; without one, there are no clips.
     pub fn set_clip_cutter(&self, c: Arc<dyn clips::ClipCutter>) {
-        let _ = self.state.clip_cutter.set(c);
+        if self.state.clip_cutter.set(c).is_ok() {
+            // A trim an earlier run left queued or mid-render picks up now, unless live.
+            self.state.kick_clips();
+        }
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,

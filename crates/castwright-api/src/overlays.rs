@@ -541,8 +541,8 @@ pub const PAGES: &[Page] = &[
         name: "clips",
         title: "Clip review",
         description: "A working page, not an on-air overlay: one stream's clips around its \
-                      markers, as recorded and vertical, to keep, trim or drop (#687). \
-                      Nothing uploads. Deciding and cutting need a token with admin; the \
+                      markers, as recorded and vertical, to keep, trim or drop (#687); a \
+                      trim renders into its own files after the stream. Nothing uploads. Deciding and cutting need a token with admin; the \
                       overlay token only watches.",
         options: &[PageOption {
             name: "stream",
