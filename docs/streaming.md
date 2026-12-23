@@ -121,21 +121,19 @@ no gap, no frozen frame — and the audio stays in sync, because audio and video
 the same timestamps and everything after the cut moves back by exactly that much. Streaming
 doesn't notice: only the recording pauses.
 
-Needs engine 0.1.122 or later. It's been tested in CI, not yet on the bench with the VA encoder — do a
+Use engine 0.1.124 or later. It's been tested in CI, not yet on the bench with the VA encoder — do a
 short test recording before you count on it.
 
-!!! warning "A recording that shares the stream's encoder can lose footage"
-    In one CI run, pausing one lost footage from outside the pause:
-    [#803](https://github.com/castwright/castwright/issues/803). Until that's fixed, don't pause a
-    recording you can't afford to lose unless it has its own encoder. The same run's recording with
-    its own encoder came out whole.
+!!! warning "Don't pause on engine 0.1.122 or 0.1.123"
+    They have the pause, but a recording that shares the stream's encoder can lose footage from
+    outside it ([#803](https://github.com/castwright/castwright/issues/803)). Fixed in 0.1.124.
 
 - **API:** `POST /record/pause` and `POST /record/resume`, or `record.pause` and
   `record.resume` over the WebSocket. Both need `record:control`. Pausing a paused recording
   is fine and changes nothing (`"changed": false`); with nothing recording it's a 409.
   Each change is a `record` event with `state` set to `paused` or `resumed`.
 - **Recording time:** `GET /live` and every `record` event carry three fields while a
-  recording runs:
+  recording runs (the two times need engine 0.1.123 or later):
   - `recording_paused`: whether it's paused right now.
   - `recording_ms`: the time recorded, pauses left out. It's the same number
     `GetRecordStatus` reports as `outputDuration`, worked out in one place.
@@ -153,6 +151,9 @@ short test recording before you count on it.
 - **A recording of the stream's encoder resumes at the next keyframe** — up to 2 seconds
   later. The stream's encode isn't touched, so the recording waits for a keyframe it can
   start from. Pausing is immediate.
+- **A recording of the stream's encoder can start a little early.** Start one mid-stream and it
+  begins at the stream's last keyframe, up to 2 seconds before you pressed. Stopping can take up
+  to 3 seconds, while the encoder finishes what was on screen before the press.
 - **Stopping while paused finishes the file** at the moment you paused.
 - **Clips still line up.** The recording's sidecar lists each pause, so a marker after one
   finds its moment in the file. A clip whose window runs into a pause is cut short at it and

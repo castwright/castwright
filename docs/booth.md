@@ -171,13 +171,14 @@ says **Resume recording**. The paused stretch is left out of the file, and the s
   deck key or another client.
 - A pause from somewhere else — a Stream Deck, or anything that speaks obs-websocket — shows up
   here too.
-- If the booth connects while a recording's already paused, its time can run ahead of the real
-  one. The file isn't affected.
+- On booth 0.1.20, or with engine 0.1.122, the time can run ahead of the real one if the booth
+  connects while a recording's already paused. The file isn't affected. Newer ones show the
+  engine's own count.
 
-With nothing recording the button's greyed out, and on an older engine it isn't there. Needs booth
-0.1.20 and engine 0.1.122 or later. It hasn't been tried on a real recording yet, and one that
-shares the stream's encoder can lose footage — read
-[Pausing a recording](streaming.md#pausing-a-recording) first.
+With nothing recording the button's greyed out, and on an older engine it isn't there. Use booth
+0.1.20 and engine 0.1.124 or later — the button works from engine 0.1.122, but
+[pausing can lose footage](streaming.md#pausing-a-recording) before 0.1.124. It hasn't been tried on
+a real recording yet.
 
 ### When YouTube is stuck on its waiting screen
 
