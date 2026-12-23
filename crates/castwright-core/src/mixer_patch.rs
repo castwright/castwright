@@ -10,6 +10,7 @@
 //! Where each setting lives:
 //!
 //! - strip volume, mute and sync offset: `volume`, `mute` and `offset_ms` on its `[[source]]`
+//! - a `[[bus]]`'s master level and mute: `volume` and `mute` on it
 //! - sends: `sends` on the `[[bus]]` (the monitor's are its modes, the guest send's are in
 //!   `[audio.guest]`)
 //! - monitor mode: `[audio.monitor] modes`
@@ -79,6 +80,15 @@ pub enum Patch {
     MonitorDevice(Option<String>),
     MonitorVolume(f64),
     MonitorMute(bool),
+    /// A `[[bus]]`'s master level and mute.
+    BusVolume {
+        bus: String,
+        volume: f64,
+    },
+    BusMute {
+        bus: String,
+        mute: bool,
+    },
     /// The guest send's master level and mute.
     GuestVolume(f64),
     GuestMute(bool),
@@ -92,6 +102,7 @@ impl Patch {
         let d = std::mem::discriminant(self);
         match self {
             Patch::Send { bus, source, .. } => (d, source, bus),
+            Patch::BusVolume { bus, .. } | Patch::BusMute { bus, .. } => (d, "", bus),
             Patch::Volume { source, .. }
             | Patch::Mute { source, .. }
             | Patch::OffsetMs { source, .. }
@@ -113,6 +124,7 @@ impl Patch {
     pub fn describe(&self) -> String {
         match self {
             Patch::Send { bus, source, .. } => format!("`{source}`'s send to bus `{bus}`"),
+            Patch::BusVolume { bus, .. } | Patch::BusMute { bus, .. } => format!("bus `{bus}`"),
             Patch::Volume { source, .. }
             | Patch::Mute { source, .. }
             | Patch::OffsetMs { source, .. }
@@ -180,6 +192,16 @@ pub fn apply(config: &mut Config, patches: &[Patch]) {
                             sends.remove(&Id::new(source.as_str()));
                         }
                     }
+                }
+            }
+            Patch::BusVolume { bus, volume } => {
+                if let Some(b) = config.buses.iter_mut().find(|b| b.id.as_str() == bus) {
+                    b.volume = *volume;
+                }
+            }
+            Patch::BusMute { bus, mute } => {
+                if let Some(b) = config.buses.iter_mut().find(|b| b.id.as_str() == bus) {
+                    b.mute = *mute;
                 }
             }
             Patch::MonitorMode { source, mode } => {
@@ -322,6 +344,12 @@ fn patch_doc(doc: &mut DocumentMut, p: &Patch) -> Result<bool, PatchError> {
             }
             Ok(true)
         }
+        Patch::BusVolume { bus, volume } => Ok(entry(root, "bus", bus)
+            .map(|t| set_scalar(t, "volume", (*volume).into(), (volume - 1.0).abs() < 1e-9))
+            .is_some()),
+        Patch::BusMute { bus, mute } => Ok(entry(root, "bus", bus)
+            .map(|t| set_scalar(t, "mute", (*mute).into(), !mute))
+            .is_some()),
         Patch::MonitorMode { source, mode } => {
             if *mode == MonitorMode::Off {
                 if let Some(modes) = at(root, &["audio", "monitor", "modes"], Create::No) {
@@ -918,5 +946,72 @@ amount_db = 12 # how far it drops
         // Nothing for a show file without a guest send: it isn't made up.
         let p = patch_text(SHOW, &[Patch::GuestVolume(0.5)]).unwrap();
         assert_eq!((p.text.as_str(), p.missed.len()), (SHOW, 1));
+    }
+
+    #[test]
+    fn a_bus_level_and_mute_land_on_its_entry() {
+        let patches = [
+            Patch::BusVolume {
+                bus: "phones".into(),
+                volume: 0.4,
+            },
+            Patch::BusMute {
+                bus: "phones".into(),
+                mute: true,
+            },
+        ];
+        let p = patch_text(SHOW, &patches).unwrap();
+        assert!(p.missed.is_empty(), "{:?}", p.missed);
+        let mut want = Config::from_toml(SHOW).unwrap();
+        apply(&mut want, &patches);
+        let got = Config::from_toml(&p.text).unwrap();
+        assert_eq!(got, want);
+        let b = &got.buses[0];
+        assert_eq!((b.volume, b.mute), (0.4, true));
+        assert!(
+            p.text
+                .contains("# the mic, before its fader\nvolume = 0.4\nmute = true\n"),
+            "{}",
+            p.text
+        );
+        // Back to the defaults: the written keys stay, set in place.
+        let back = [
+            Patch::BusVolume {
+                bus: "phones".into(),
+                volume: 1.0,
+            },
+            Patch::BusMute {
+                bus: "phones".into(),
+                mute: false,
+            },
+        ];
+        let again = patch_text(&p.text, &back).unwrap().text;
+        let b = &Config::from_toml(&again).unwrap().buses[0];
+        assert_eq!((b.volume, b.mute), (1.0, false));
+        // Defaults aren't added to a bus that doesn't have them.
+        assert_eq!(patch_text(SHOW, &back).unwrap().text, SHOW);
+        // A bus the file doesn't have is missed, not made up.
+        let p = patch_text(
+            SHOW,
+            &[Patch::BusMute {
+                bus: "nope".into(),
+                mute: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!((p.text.as_str(), p.missed.len()), (SHOW, 1));
+    }
+
+    #[test]
+    fn a_later_bus_change_replaces_only_the_same_bus() {
+        let mut pending = Vec::new();
+        let vol = |bus: &str, v| Patch::BusVolume {
+            bus: bus.into(),
+            volume: v,
+        };
+        coalesce(&mut pending, vol("phones", 0.5));
+        coalesce(&mut pending, vol("stage", 0.3));
+        coalesce(&mut pending, vol("phones", 0.2));
+        assert_eq!(pending, vec![vol("stage", 0.3), vol("phones", 0.2)]);
     }
 }

@@ -39,10 +39,31 @@ impl Live for FakeLive {
     }
 }
 
-struct FakeAudio(Mutex<StripInfo>);
+/// One strip and one `[[bus]]`, `phones`.
+struct FakeAudio(Mutex<StripInfo>, Mutex<castwright_api::BusInfo>);
 impl castwright_api::Audio for FakeAudio {
     fn strips(&self) -> Vec<StripInfo> {
         vec![self.0.lock().unwrap().clone()]
+    }
+    fn buses(&self) -> Vec<castwright_api::BusInfo> {
+        vec![self.1.lock().unwrap().clone()]
+    }
+    fn set_bus(
+        &self,
+        bus: &str,
+        c: castwright_api::BusChange,
+    ) -> Result<castwright_api::BusInfo, String> {
+        let mut b = self.1.lock().unwrap();
+        if b.id != bus {
+            return Err(format!("no bus `{bus}`"));
+        }
+        if let Some(v) = c.volume {
+            b.volume = v;
+        }
+        if let Some(m) = c.mute {
+            b.mute = m;
+        }
+        Ok(b.clone())
     }
     fn set(&self, source: &str, c: StripChange) -> Result<StripInfo, String> {
         let mut s = self.0.lock().unwrap();
@@ -151,24 +172,36 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
     let controls = Controls {
         program: Some(Arc::new(FakeProgram(Mutex::new("scope".into())))),
         live: Some(Arc::new(FakeLive(Mutex::new(None)))),
-        audio: Some(Arc::new(FakeAudio(Mutex::new(StripInfo {
-            source: "mic".into(),
-            volume: 1.0,
-            mute: false,
-            offset_ms: 0,
-            peak_db: Some(-18.0),
-            sends: Default::default(),
-            ducking: None,
-            ducked_db: 0.0,
-            filters: Vec::new(),
-            filters_off: Vec::new(),
-            filters_dropped: Vec::new(),
-            buffered_ms: None,
-            trimmed_ms: None,
-            battery: None,
-            input: None,
-            monitor: Default::default(),
-        })))),
+        audio: Some(Arc::new(FakeAudio(
+            Mutex::new(StripInfo {
+                source: "mic".into(),
+                volume: 1.0,
+                mute: false,
+                offset_ms: 0,
+                peak_db: Some(-18.0),
+                sends: Default::default(),
+                ducking: None,
+                ducked_db: 0.0,
+                filters: Vec::new(),
+                filters_off: Vec::new(),
+                filters_dropped: Vec::new(),
+                buffered_ms: None,
+                trimmed_ms: None,
+                battery: None,
+                input: None,
+                gate_open: Some(true),
+                kind: Some("pipewire-audio".into()),
+                monitor: Default::default(),
+            }),
+            Mutex::new(castwright_api::BusInfo {
+                id: "phones".into(),
+                name: "Headphones".into(),
+                device: None,
+                volume: 1.0,
+                mute: false,
+                peak_db: Some(-20.0),
+            }),
+        ))),
         screenshots: Some(Arc::new(Sizes)),
         scene_items: None,
         editor: Some(Arc::new(editing())),
@@ -305,7 +338,61 @@ async fn requests_get_replies_and_changes_reach_every_client() {
     .await;
 
     let m = next(&mut a, |v| v["event"] == "audio.meters").await;
-    assert_eq!(m["data"]["mic"], -18.0);
+    assert_eq!(
+        m["data"]["mic"], -18.0,
+        "strips' peaks stay where they were"
+    );
+    // The rest of the mix beside them (booth#143); no monitor, guest or Program here.
+    assert_eq!(
+        m["data"]["@mix"],
+        json!({"buses": {"phones": -20.0}, "ducked_db": {"mic": 0.0}, "gate_open": {"mic": true}})
+    );
+
+    // A bus's level and mute, announced to every client.
+    assert_eq!(
+        hello["data"]["audio"]["strips"][0]["kind"],
+        "pipewire-audio"
+    );
+    assert_eq!(hello["data"]["audio"]["buses"][0]["volume"], 1.0);
+    let r = call(
+        &mut b,
+        30,
+        "audio.bus.set",
+        json!({"bus": "phones", "volume": 0.5, "mute": true}),
+    )
+    .await;
+    assert_eq!(
+        (r["result"]["volume"].clone(), r["result"]["mute"].clone()),
+        (json!(0.5), json!(true)),
+        "{r}"
+    );
+    let ev = next(&mut a, |v| v["event"] == "audio.bus").await;
+    assert_eq!(
+        (ev["data"]["id"].clone(), ev["data"]["mute"].clone()),
+        (json!("phones"), json!(true))
+    );
+    let r = call(
+        &mut b,
+        31,
+        "audio.bus.set",
+        json!({"bus": "stage", "mute": true}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 404, "{r}");
+    let r = call(&mut b, 32, "audio.bus.set", json!({"mute": true})).await;
+    assert_eq!(r["error"]["code"], 400, "no bus: {r}");
+    let r = call(
+        &mut b,
+        33,
+        "audio.bus.set",
+        json!({"bus": "phones", "level": 0.2}),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], 400, "a field it doesn't know: {r}");
+    let res = http_post(addr, "/buses/phones", json!({"volume": 0.8}), None).await;
+    assert_eq!(res.0, 200);
+    let ev = next(&mut a, |v| v["event"] == "audio.bus").await;
+    assert_eq!(ev["data"]["volume"], 0.8, "an HTTP change is announced too");
     let s = next(&mut a, |v| v["event"] == "status").await;
     assert_eq!(s["data"]["units"]["program"]["state"], "live");
 
