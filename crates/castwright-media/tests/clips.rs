@@ -286,3 +286,207 @@ fn a_render_stops_when_told() {
     assert_eq!(e, castwright_media::clips::STOPPED);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+/// Decodes `path` to the end (software decoders, like the cut) and counts the video frames.
+fn decode_all(path: &Path) -> Result<u64, String> {
+    gst::init().unwrap();
+    let p = gst::parse::launch(&format!(
+        "filesrc location=\"{}\" ! decodebin force-sw-decoders=true ! videoconvert \
+         ! appsink name=v sync=false",
+        path.display()
+    ))
+    .map_err(|e| e.to_string())?
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = p
+        .by_name("v")
+        .unwrap()
+        .downcast::<gstreamer_app::AppSink>()
+        .unwrap();
+    p.set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+    let mut frames = 0;
+    while sink.pull_sample().is_ok() {
+        frames += 1;
+    }
+    let err = p
+        .bus()
+        .unwrap()
+        .pop_filtered(&[gst::MessageType::Error])
+        .map(|m| format!("{m:?}"));
+    p.set_state(gst::State::Null).unwrap();
+    match err {
+        Some(e) => Err(e),
+        None => Ok(frames),
+    }
+}
+
+/// A recording, one marker 3 s in, cut 2 s either side with a vertical layout; then the
+/// clip's trim `1..3 s` saved as the review page would.
+struct TrimWorld {
+    _d: TempDir,
+    rec_dir: PathBuf,
+    store: ClipStore,
+    config: ClipsConfig,
+    live: u64,
+}
+
+fn trim_world(name: &str) -> Option<TrimWorld> {
+    if !ready() {
+        return None;
+    }
+    let d = TempDir::new(name);
+    let rec_dir = d.0.join("rec");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    assert!(make_recording(
+        &rec_dir.join("castwright-20261220-190000-000.mkv")
+    ));
+    let live = 1_700_000_000_000;
+    std::fs::write(
+        rec_dir.join("castwright-20261220-190000.json"),
+        serde_json::to_vec(&clips::Sidecar { started_ms: live }).unwrap(),
+    )
+    .unwrap();
+    let marker = Marker {
+        id: 1,
+        stream: live,
+        offset_ms: 3_000,
+        at_ms: live + 3_000,
+        by: "deck".into(),
+        source: Source::Deck,
+        platform: None,
+        note: None,
+        twitch: None,
+    };
+    let half = |x| clips::Region {
+        x,
+        y: 0,
+        w: 960,
+        h: 1080,
+    };
+    let config = ClipsConfig {
+        before_s: Some(2),
+        after_s: Some(2),
+        vertical: vec![clips::VerticalLayout {
+            scene: None,
+            regions: vec![half(0), half(960)],
+        }],
+        ..Default::default()
+    };
+    let store = ClipStore::new(d.0.join("clips"));
+    let r = GstRenderer {
+        caps: MediaCaps::default(),
+    };
+    let got = clips::cut_stream(
+        &CutInputs {
+            stream: live,
+            markers: std::slice::from_ref(&marker),
+            marks: &[],
+            config: &config,
+            canvas: (1920, 1080),
+            recording_dirs: std::slice::from_ref(&rec_dir),
+            store: &store,
+            which: clips::Which::All,
+            now_ms: live + 10_000,
+        },
+        &r,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .clips;
+    assert!(got[0].error.is_none(), "{:?}", got[0].error);
+    assert!(got[0].vertical.is_some());
+    let mut clips = store.list(live);
+    let d2 = clips::decide(&clips[0], clips::Action::Trim, Some(1_000), Some(3_000), 1).unwrap();
+    clips::apply_decision(&store.stream_dir(live), &mut clips[0], d2);
+    store.save(live, &clips).unwrap();
+    Some(TrimWorld {
+        _d: d,
+        rec_dir,
+        store,
+        config,
+        live,
+    })
+}
+
+/// Renders and settles the trim; what the clip says after, and the progress heard.
+fn render_the_trim(w: &TrimWorld) -> (clips::Clip, Vec<u8>) {
+    let r = GstRenderer {
+        caps: MediaCaps::default(),
+    };
+    let dir = w.store.stream_dir(w.live);
+    let mut clips = w.store.list(w.live);
+    clips::start_trim(&mut clips[0], 2);
+    let heard = std::sync::Mutex::new(Vec::new());
+    let t = clips::render_trim(
+        &clips::TrimInputs {
+            config: &w.config,
+            canvas: (1920, 1080),
+            recording_dirs: std::slice::from_ref(&w.rec_dir),
+            dir: &dir,
+        },
+        &clips[0],
+        &r,
+        &|| false,
+        &|p| heard.lock().unwrap().push(p),
+    );
+    assert!(clips::settle_trim(&dir, &mut clips[0], t, 3));
+    (clips.remove(0), heard.into_inner().unwrap())
+}
+
+#[test]
+fn a_trim_is_cut_again_from_the_recording_and_decodes() {
+    let Some(w) = trim_world("trim") else { return };
+    let (clip, heard) = render_the_trim(&w);
+    let r = clip.render.unwrap();
+    assert_eq!(r.state, clips::RenderState::Ready, "{:?}", r.error);
+    assert_eq!(r.from, Some(clips::RenderFrom::Recording));
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let dir = w.store.stream_dir(w.live);
+    let flat = dir.join(r.file.unwrap());
+    let vertical = dir.join(r.vertical.unwrap());
+    let p = probe(&flat).unwrap();
+    assert_eq!((p.width, p.height), (640, 360));
+    assert!((1_800..=2_200).contains(&p.duration_ms), "{p:?}");
+    let v = probe(&vertical).unwrap();
+    assert_eq!((v.width, v.height), clips::VERTICAL);
+    assert!((1_800..=2_200).contains(&v.duration_ms), "{v:?}");
+    // Two seconds at 30 fps, decoded to the end without an error.
+    let frames = decode_all(&flat).unwrap();
+    assert!((54..=66).contains(&frames), "{frames} frames");
+    let vframes = decode_all(&vertical).unwrap();
+    assert!((54..=66).contains(&vframes), "{vframes} frames");
+    // Progress was heard along the way, ending at 100.
+    assert_eq!(heard.last(), Some(&100));
+    assert!(heard.windows(2).all(|w| w[0] <= w[1]), "{heard:?}");
+    assert!(
+        dir.read_dir()
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+    );
+}
+
+#[test]
+fn without_the_recording_the_trim_comes_from_the_clip_and_decodes() {
+    let Some(w) = trim_world("trim-fallback") else {
+        return;
+    };
+    std::fs::remove_dir_all(&w.rec_dir).unwrap();
+    let (clip, _) = render_the_trim(&w);
+    let r = clip.render.unwrap();
+    assert_eq!(r.state, clips::RenderState::Ready, "{:?}", r.error);
+    assert_eq!(r.from, Some(clips::RenderFrom::Clip));
+    let dir = w.store.stream_dir(w.live);
+    for (f, size) in [
+        (r.file.unwrap(), (640, 360)),
+        (r.vertical.unwrap(), clips::VERTICAL),
+    ] {
+        let p = probe(&dir.join(&f)).unwrap();
+        assert_eq!((p.width, p.height), size, "{f}");
+        assert!((1_800..=2_200).contains(&p.duration_ms), "{f}: {p:?}");
+        let frames = decode_all(&dir.join(&f)).unwrap();
+        assert!((54..=66).contains(&frames), "{f}: {frames} frames");
+    }
+}
