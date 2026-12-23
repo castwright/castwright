@@ -10,12 +10,19 @@
 //! - **Its own encode: cut the raw program, before the encoders.** The cut runs from the
 //!   pipeline's running time at the pause to its running time at the resume. The encoders
 //!   never see the stretch at all, so the encoded stream needs no new keyframe and stays
-//!   continuous.
-//! - **A recording of the stream: cut the encoded stream.** The stream encoder isn't touched
-//!   (forcing a keyframe there would cost the stream), so the cut starts at the next video
-//!   frame after the pause and ends at the first keyframe after the resume. Resuming takes up
-//!   to one keyframe interval (2 s). Audio that arrives ahead of the video waits until the
-//!   video has decided which side of a cut it falls on.
+//!   continuous. Frames can be stamped a little ahead of the running time, so what already
+//!   went by a gate when a press comes stays on the side it went: the cut starts after what
+//!   went in, and ends after what was cut.
+//! - **A recording of the stream: cut the encoded stream, by its timestamps.** The stream
+//!   encoder isn't touched (forcing a keyframe there would cost the stream). A press is read
+//!   off the stream encoder's running time, the base its buffers are stamped in, so a frame's
+//!   side of the cut is decided by when it was drawn, not by when a busy encoder got it out
+//!   (#803). The cut starts at the pause press and ends at the first keyframe stamped at or
+//!   after the resume press: resuming takes up to one keyframe interval (2 s), and the sidecar
+//!   counts that too. Audio that arrives ahead of the video waits until the video has decided
+//!   which side of a cut it falls on. Its two ends go by the same clock: it starts at the
+//!   stream's last keyframe before the start press (replayed by the hub, so it doesn't wait up
+//!   to an interval for the next one), and a stop takes in what was drawn before the press.
 //! - **The sidecar lists the pauses** in wall time, so clips around markers still find their
 //!   moment in the file ([`castwright_core::clips::Pause`]).
 
@@ -73,19 +80,41 @@ struct SidecarAt {
     body: castwright_core::clips::Sidecar,
 }
 
+/// A clock in a recording's running-time base, ns: `None` while it isn't running.
+pub(crate) type RunningTime = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// How a recording reads the time of a press.
+pub(crate) enum Cutter {
+    /// Its own encode: its pipeline's running time, and a cut ends right at the resume.
+    Own(RunningTime),
+    /// A recording of the stream: the stream encoder's running time, and a cut ends at the
+    /// first keyframe stamped at or after the resume.
+    Stream(RunningTime),
+}
+
 #[derive(Default)]
 struct State {
     /// What was asked for.
     paused: bool,
     cuts: Cuts,
-    /// The running recording's pipeline, when it has its own encode: a pause cuts at its
-    /// running time right away. `None` for a recording of the stream, whose feeder cuts.
-    clock: Option<gst::Pipeline>,
+    /// The running recording's clock. `None` while none runs.
+    cutter: Option<Cutter>,
     /// The newest video timestamp a recording of the stream has seen.
     horizon: u64,
+    /// A recording of the stream, resumed: the resume press, where the open cut waits for a
+    /// keyframe stamped at or after it.
+    resume_at: Option<u64>,
     /// When the open cut started, ms since the Unix epoch.
     open_wall: Option<u64>,
     sidecar: Option<SidecarAt>,
+    /// A recording of the stream: its start press, in the stream's running time and in wall
+    /// time, so the sidecar can say when its first keyframe was.
+    begun: Option<(u64, u64)>,
+    /// Its own encode: the newest timestamp its gates let through, and the newest they cut.
+    /// Frames can be stamped a little ahead of the running time (a feeder that started late
+    /// keeps that lead), so one stamped after a press can pass its gate before the press.
+    passed: u64,
+    cut: u64,
 }
 
 impl State {
@@ -106,6 +135,19 @@ impl State {
             for_ms: len / 1_000_000,
         });
         write_sidecar(s);
+    }
+
+    /// A press, in the recording's running time: its own pipeline's, or the stream's. A
+    /// recording of the stream whose encoder isn't running reads the newest frame it saw.
+    fn now(&self) -> Option<u64> {
+        match self.cutter.as_ref()? {
+            Cutter::Own(clock) => clock(),
+            Cutter::Stream(clock) => Some(clock().unwrap_or(self.horizon)),
+        }
+    }
+
+    fn own(&self) -> bool {
+        matches!(self.cutter, Some(Cutter::Own(_)))
     }
 }
 
@@ -135,8 +177,11 @@ impl RecordPause {
             return false;
         }
         s.paused = true;
-        if let Some(now) = s.clock.as_ref().and_then(|p| p.current_running_time()) {
-            s.open_at(now.nseconds());
+        s.resume_at = None;
+        if let Some(now) = s.now() {
+            // What already went in stays in: the cut starts after it.
+            let at = if s.own() { now.max(s.passed + 1) } else { now };
+            s.open_at(at);
         }
         true
     }
@@ -148,8 +193,14 @@ impl RecordPause {
             return false;
         }
         s.paused = false;
-        if let Some(now) = s.clock.as_ref().and_then(|p| p.current_running_time()) {
-            s.close_at(now.nseconds());
+        match s.now() {
+            // What was already cut stays cut, audio and video alike: the cut ends after it, so
+            // the next frame lands right after the last one before the pause (#803).
+            Some(now) if s.own() => {
+                let at = now.max(s.cut + 1);
+                s.close_at(at);
+            }
+            now => s.resume_at = now,
         }
         true
     }
@@ -158,11 +209,11 @@ impl RecordPause {
         self.lock().paused
     }
 
-    /// A new recording started: a fresh cut list, and its sidecar. `clock` is its pipeline when
-    /// it has its own encode. Paused already (a restart while paused), it stays paused.
+    /// A new recording started: a fresh cut list, and its sidecar. Paused already (a restart
+    /// while paused), it stays paused, cut from its start.
     pub(crate) fn begin(
         &self,
-        clock: Option<gst::Pipeline>,
+        cutter: Cutter,
         sidecar: PathBuf,
         body: castwright_core::clips::Sidecar,
     ) {
@@ -170,55 +221,90 @@ impl RecordPause {
         s.cuts = Cuts::default();
         s.open_wall = None;
         s.horizon = 0;
+        s.resume_at = None;
+        (s.passed, s.cut) = (0, 0);
         s.sidecar = Some(SidecarAt {
             path: sidecar,
             body,
         });
-        if s.paused && clock.is_some() {
+        s.begun = match &cutter {
+            Cutter::Stream(clock) => clock().map(|t| (t, wall_ms())),
+            Cutter::Own(_) => None,
+        };
+        s.cutter = Some(cutter);
+        if s.paused {
             s.open_at(0);
         }
-        s.clock = clock;
     }
 
     /// The recording stopped.
     pub(crate) fn end(&self) {
         let mut s = self.lock();
-        s.clock = None;
+        s.cutter = None;
         s.sidecar = None;
+        s.begun = None;
     }
 
-    /// Where a buffer at running time `t` goes: moved back this much, or dropped.
-    fn shift(&self, t: u64) -> Option<u64> {
-        self.lock().cuts.shift(t)
+    /// The press of a stop, for a recording of the stream: in the stream's running time, so its
+    /// feeder can take in what was drawn before it. `None` when the stream isn't running.
+    pub(crate) fn stream_now(&self) -> Option<u64> {
+        match self.lock().cutter.as_ref()? {
+            Cutter::Stream(clock) => clock(),
+            Cutter::Own(_) => None,
+        }
     }
 
-    /// A recording of the stream's video at `t` (`key`: a keyframe): opens the cut at the
-    /// first frame after a pause, closes it at the first keyframe after a resume.
+    /// A recording of the stream starts at the keyframe stamped `t`: the sidecar's start moves
+    /// to it, so clips find their moment in the file. It can be before the start press (the
+    /// stream's last keyframe, replayed) or after it.
+    pub(crate) fn started_at(&self, t: u64) {
+        let mut s = self.lock();
+        let Some((rt, wall)) = s.begun else { return };
+        let Some(side) = &mut s.sidecar else { return };
+        let ms = i128::from(wall) - (i128::from(rt) - i128::from(t)) / 1_000_000;
+        side.body.started_ms = ms.max(0) as u64;
+        write_sidecar(side);
+    }
+
+    /// Where a buffer of its own encode at running time `t` goes: moved back this much, or
+    /// dropped. Each is noted, for where a press's cut starts and ends.
+    fn gated(&self, t: u64) -> Option<u64> {
+        let mut s = self.lock();
+        let by = s.cuts.shift(t);
+        if by.is_some() {
+            s.passed = s.passed.max(t);
+        } else {
+            s.cut = s.cut.max(t);
+        }
+        by
+    }
+
+    /// A recording of the stream's video at `t` (`key`: a keyframe). The cut opened at the
+    /// pause press; it closes at the first keyframe stamped at or after the resume press.
     pub(crate) fn video(&self, t: u64, key: bool) -> Option<u64> {
         let mut s = self.lock();
         s.horizon = s.horizon.max(t);
-        match (s.paused, s.cuts.open.is_some()) {
-            (true, false) => s.open_at(t),
-            (false, true) if key => s.close_at(t),
-            _ => {}
+        if key && s.cuts.open.is_some() && s.resume_at.is_some_and(|r| t >= r) {
+            s.resume_at = None;
+            s.close_at(t);
         }
         s.cuts.shift(t)
     }
 
-    /// A recording of the stream's audio at `t`. While a cut is open, or about to be, audio
-    /// past what the video has decided waits.
+    /// A recording of the stream's audio at `t`. In the open cut it's dropped once it's sure to
+    /// be before the cut's end: while still paused (the resume is still to come, and audio is
+    /// never stamped ahead of now), before the resume press, or before what the video has
+    /// passed without a keyframe closing the cut. Otherwise it waits for the video.
     pub(crate) fn audio(&self, t: u64) -> Fate {
         let s = self.lock();
         match s.cuts.open {
-            // In the open cut: dropped once the video is past it (so it's before the resume).
             Some(from) if t >= from => {
-                if t < s.horizon {
+                if s.paused || s.resume_at.is_some_and(|r| t < r) || t < s.horizon {
                     Fate::Drop
                 } else {
                     Fate::Hold
                 }
             }
-            None if s.paused && t >= s.horizon => Fate::Hold,
             _ => s.cuts.shift(t).map_or(Fate::Drop, Fate::Keep),
         }
     }
@@ -288,7 +374,7 @@ pub(crate) fn gate(pad: &gst::Pad, pause: RecordPause, by_start: bool) {
                     .and_then(|s| s.to_running_time(pts))
             })
             .unwrap_or(pts);
-        let Some(by) = pause.shift(run.nseconds()) else {
+        let Some(by) = pause.gated(run.nseconds()) else {
             return gst::PadProbeReturn::Drop;
         };
         let out = run.nseconds().saturating_sub(by);
@@ -382,33 +468,209 @@ mod tests {
             .collect()
     }
 
+    /// A recording of the stream, its encoder's running time set by hand, and its sidecar.
+    fn stream(name: &str) -> (RecordPause, Arc<AtomicU64>, PathBuf) {
+        recording(name, false)
+    }
+
+    /// A recording, of the stream or with its own encode, its running time set by hand.
+    fn recording(name: &str, own: bool) -> (RecordPause, Arc<AtomicU64>, PathBuf) {
+        gst::init().unwrap();
+        let clock = Arc::new(AtomicU64::new(0));
+        let c = clock.clone();
+        let p = RecordPause::default();
+        let path = std::env::temp_dir().join(format!(
+            "cw-record-pause-{}-{name}.json",
+            std::process::id()
+        ));
+        let clock_: RunningTime = Arc::new(move || Some(c.load(Ordering::Relaxed)));
+        let cutter = if own {
+            Cutter::Own(clock_)
+        } else {
+            Cutter::Stream(clock_)
+        };
+        p.begin(
+            cutter,
+            path.clone(),
+            castwright_core::clips::Sidecar::default(),
+        );
+        (p, clock, path)
+    }
+
+    /// Its own encode, frames stamped ahead of the running time: a feeder that started late
+    /// keeps that lead, and under load it varies. Here the frames come on time at the pause,
+    /// and 0.25 s ahead at the resume: the two after the resume press were cut before it. Cut
+    /// at the press, the splice lost them, a step of three frames (#803, on CI's macOS runner).
+    #[test]
+    fn its_own_encode_cuts_what_went_by_before_a_press_on_the_same_side() {
+        let (p, clock, path) = recording("own", true);
+        let at = |ms: u64| ms * MS;
+        clock.store(at(2400), Ordering::Relaxed);
+        assert_eq!(p.gated(at(2400)), Some(0));
+        clock.store(at(2450), Ordering::Relaxed);
+        assert!(p.pause());
+        for t in (2500..=4200).step_by(100) {
+            assert_eq!(p.gated(at(t)), None, "{t}");
+        }
+        clock.store(at(4050), Ordering::Relaxed);
+        assert!(p.resume());
+        // The next frame lands right after the last one before the pause.
+        let by = p.gated(at(4300)).unwrap();
+        let step = at(4300) - by - at(2400);
+        assert!(step < at(200), "a {} ms step at the splice", step / MS);
+        // Audio from what was cut is cut too, wherever it arrives.
+        assert_eq!(p.gated(at(4150)), None);
+        assert_eq!(sidecar(&path).pauses[0].for_ms, 4200 - 2450);
+
+        // And what went in ahead of a pause press stays in: the cut starts after it.
+        clock.store(at(5000), Ordering::Relaxed);
+        assert!(p.gated(at(5200)).is_some());
+        assert!(p.pause());
+        assert_eq!(p.gated(at(5100)), Some(by), "stamped before what went in");
+        assert_eq!(p.gated(at(5300)), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn sidecar(path: &std::path::Path) -> castwright_core::clips::Sidecar {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    const MS: u64 = 1_000_000;
+
     #[test]
     fn a_recording_of_the_stream_cuts_on_video_and_holds_audio_ahead_of_it() {
-        gst::init().unwrap();
-        let p = RecordPause::default();
+        let (p, clock, path) = stream("basic");
         let mut held = Held::default();
         assert_eq!(p.video(0, true), Some(0));
         assert_eq!(times(&held.offer(&p, Some(at(S / 10)))), [(S / 10, 0)]);
-        // Paused: audio ahead of the video waits for it, and the next frame opens the cut.
+        // Paused at 0.5 s: the cut opens there.
+        clock.store(S / 2, Ordering::Relaxed);
         assert!(p.pause());
         assert!(!p.pause());
         assert!(held.offer(&p, Some(at(S / 2 + S / 10))).is_empty());
         assert_eq!(p.video(S / 2, false), None);
-        assert!(
-            held.offer(&p, None).is_empty(),
-            "past the cut's start: waits"
-        );
         assert_eq!(p.video(S, false), None);
         assert!(held.offer(&p, Some(at(S + S / 2))).is_empty());
-        // Resumed: nothing changes until a keyframe, which closes the cut.
+        // Resumed at 2 s: nothing changes until a keyframe stamped from then on, which closes it.
+        clock.store(2 * S, Ordering::Relaxed);
         assert!(p.resume());
         assert!(!p.resume());
         assert_eq!(p.video(2 * S, false), None);
-        assert!(held.offer(&p, Some(at(3 * S))).is_empty());
+        assert!(
+            held.offer(&p, Some(at(3 * S))).is_empty(),
+            "waits for the video"
+        );
         assert_eq!(p.video(S / 2 + 2 * S, true), Some(2 * S));
         // Audio from inside the cut is gone; from after its end, moved back with the video.
         assert_eq!(times(&held.offer(&p, None)), [(3 * S, 2 * S)]);
         assert_eq!(times(&held.offer(&p, Some(at(4 * S)))), [(4 * S, 2 * S)]);
         assert_eq!(p.video(4 * S, false), Some(2 * S));
+        assert_eq!(sidecar(&path).pauses[0].for_ms, 2000);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// #803: an encoder running behind. Frames come out 0.8 s after they were drawn, keyframes
+    /// every 2 s. What decides a frame's side of a cut is its timestamp against the press, in
+    /// the stream's running time: not whichever frame happens to come out next.
+    #[test]
+    fn a_recording_of_the_stream_cuts_by_timestamp_not_by_arrival() {
+        const LAG: u64 = 800 * MS;
+        let (p, clock, path) = stream("lag");
+        let mut held = Held::default();
+        let (mut video, mut audio) = (Vec::new(), Vec::new());
+        // Pause pressed at 2.5 s, while frames from 1.7 s come out. Resume pressed at 4.3 s,
+        // while 3.5 s comes out: the keyframe at 4 s comes out after it, but was drawn before
+        // it, during the pause. The resume waits for the keyframe drawn at 6 s.
+        for t in (0..8 * S).step_by(100 * MS as usize) {
+            let now = t + LAG;
+            clock.store(now, Ordering::Relaxed);
+            if now == 2500 * MS {
+                assert!(p.pause());
+            }
+            if now == 4300 * MS {
+                assert!(p.resume());
+            }
+            if let Some(by) = p.video(t, t.is_multiple_of(2 * S)) {
+                video.push((t, by));
+            }
+            // An audio buffer drawn with the frame comes out a little ahead of it.
+            for (b, by) in held.offer(&p, Some(at(t + 10 * MS))) {
+                audio.push((b.pts().unwrap().nseconds(), by));
+            }
+        }
+        // Every frame drawn before the pause press is kept, none after it until the keyframe at
+        // 6 s, which lands right where the pause was pressed.
+        assert_eq!(video.iter().filter(|k| k.0 < 2500 * MS).count(), 25);
+        assert!(
+            video.iter().all(|k| k.0 < 2500 * MS || k.0 >= 6 * S),
+            "{video:?}"
+        );
+        assert_eq!(
+            video.iter().find(|k| k.0 >= 6 * S),
+            Some(&(6 * S, 3500 * MS))
+        );
+        assert_eq!(video.last(), Some(&(7900 * MS, 3500 * MS)));
+        // The audio follows the same rule, with the same shift.
+        assert!(
+            audio
+                .iter()
+                .all(|k| k.0 < 2500 * MS && k.1 == 0 || k.0 >= 6 * S && k.1 == 3500 * MS),
+            "{audio:?}"
+        );
+        assert_eq!(audio.iter().filter(|k| k.0 < 2500 * MS).count(), 25);
+        assert_eq!(audio.iter().filter(|k| k.0 >= 6 * S).count(), 20);
+        // The sidecar's pause is what was cut: from the press to the keyframe.
+        let s = sidecar(&path);
+        assert_eq!(s.pauses.len(), 1);
+        assert_eq!(s.pauses[0].for_ms, 3500);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_recording_of_the_stream_paused_twice_before_its_keyframe_cuts_once() {
+        let (p, clock, path) = stream("twice");
+        assert_eq!(p.video(0, true), Some(0));
+        clock.store(S, Ordering::Relaxed);
+        p.pause();
+        clock.store(2 * S + S / 2, Ordering::Relaxed);
+        p.resume();
+        assert_eq!(p.video(2 * S, true), None, "drawn before the resume");
+        clock.store(3 * S, Ordering::Relaxed);
+        p.pause();
+        assert_eq!(p.video(4 * S, true), None, "paused again");
+        clock.store(5 * S, Ordering::Relaxed);
+        p.resume();
+        assert_eq!(p.video(5 * S + S / 2, false), None);
+        assert_eq!(p.video(6 * S, true), Some(5 * S));
+        let s = sidecar(&path);
+        assert_eq!(s.pauses.len(), 1);
+        assert_eq!(s.pauses[0].for_ms, 5000);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_recording_of_the_stream_dates_its_sidecar_from_its_first_keyframe() {
+        let (p, clock, path) = stream("start-late");
+        clock.store(5 * S, Ordering::Relaxed);
+        p.begin(
+            Cutter::Stream({
+                let c = clock.clone();
+                Arc::new(move || Some(c.load(Ordering::Relaxed)))
+            }),
+            path.clone(),
+            castwright_core::clips::Sidecar {
+                started_ms: 10_000_000,
+                pauses: vec![],
+            },
+        );
+        let wall = wall_ms();
+        // Its first keyframe, replayed, was drawn 1.5 s before the start press.
+        p.started_at(3 * S + S / 2);
+        let s = sidecar(&path).started_ms;
+        assert!(
+            s + 1500 >= wall.saturating_sub(50) && s + 1500 <= wall + 50,
+            "{s} vs {wall}"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

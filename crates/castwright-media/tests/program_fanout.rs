@@ -456,21 +456,54 @@ fn decode_av(dir: &Path) -> Decoded {
 /// frames on their way. Well under any pause the tests cut, so a pause left in still fails.
 const SLACK: f64 = 0.6;
 
+/// The stream encoder's keyframe interval: 2 s.
+const KEYFRAMES_MS: u64 = 2000;
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// How close to the splice, in the file's time, a step counts as the splice's: the sidecar
+/// places it to within a few tens of ms.
+const AT_SPLICE_S: f64 = 0.3;
+
 /// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
 /// the video with no gap and no frame shown twice as long, the audio with no hole, and the
-/// two ending together.
-fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
+/// two ending together. `splice`: where the cut was, in the file's time, from its sidecar.
+fn assert_spliced(
+    what: &str,
+    dir: &Path,
+    kept: Duration,
+    extra_cut: Duration,
+    splice: Option<f64>,
+) {
     let d = decode_av(dir);
     let (first, last) = (d.frames[0], *d.frames.last().unwrap());
     let video_s = last - first;
-    let gaps: Vec<f64> = d.frames.windows(2).map(|w| w[1] - w[0]).collect();
-    let longest = gaps.iter().copied().fold(0.0, f64::max);
+    // Each step between frames, and where it starts.
+    let steps: Vec<(f64, f64)> = d.frames.windows(2).map(|w| (w[0], w[1] - w[0])).collect();
+    let longest_of = |near: bool| {
+        steps
+            .iter()
+            .filter(|(at, _)| splice.is_some_and(|s| (at - s).abs() <= AT_SPLICE_S) == near)
+            .fold(
+                (0.0, 0.0),
+                |a, &(at, step)| if step > a.1 { (at, step) } else { a },
+            )
+    };
+    let (at, longest) = longest_of(false);
+    let (_, at_splice) = longest_of(true);
     let audio_end = d.audio_from_s + d.audio_s;
     eprintln!(
-        "{what}: video {first:.3}–{last:.3} s ({} frames, longest step {:.0} ms), audio \
-         {:.3}–{audio_end:.3} s",
+        "{what}: video {first:.3}–{last:.3} s ({} frames, longest step {:.0} ms at {at:.3} s, \
+         {:.0} ms at the splice at {:?} s), audio {:.3}–{audio_end:.3} s",
         d.frames.len(),
         longest * 1000.0,
+        at_splice * 1000.0,
+        splice.map(|s| (s * 1000.0).round() / 1000.0),
         d.audio_from_s,
     );
     let kept = kept.as_secs_f64();
@@ -479,10 +512,24 @@ fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
         (low..=high).contains(&video_s),
         "{what}: {video_s:.2} s of video, expected {low:.2}–{high:.2}"
     );
-    // 30 fps: a step of three frame periods or more is a hole or a frozen frame.
+    // At the splice, 30 fps: a step of three frame periods or more is the cut dropping frames
+    // beside it, or a frozen frame. A splice can cost up to a frame on top of whatever else the
+    // file loses, so on a starved machine that skipped frames elsewhere, a skip landing beside
+    // the splice can make it one frame longer than the longest step elsewhere, and no more.
+    let splice_limit = f64::max(0.09, longest + 0.04);
     assert!(
-        longest < 0.09,
-        "{what}: a {:.0} ms step in the video",
+        at_splice < splice_limit,
+        "{what}: a {:.0} ms step in the video at the splice (the longest elsewhere {:.0} ms)",
+        at_splice * 1000.0,
+        longest * 1000.0
+    );
+    // Anywhere else, no pause left in: a hole or a frozen frame as long as the pause, over a
+    // second here. A starved encoder skips frames on its own, anywhere in the file (encoding
+    // lag: 100–180 ms steps seen on CI's macOS runner and with every core busy, in files with
+    // no splice too), so a step under a quarter second isn't this check's business.
+    assert!(
+        longest < 0.25,
+        "{what}: a {:.0} ms step in the video at {at:.3} s",
         longest * 1000.0
     );
     // In sync: the audio ends with the video (it would end a pause away if one were cut and
@@ -523,8 +570,8 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     let mut enc = StreamEncoderUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds);
     enc.start().expect("stream encoder starts");
     let mut stream = RecordingUnit::from_stream(&enc, &stream_dir);
+    let stream_started_ms = wall_ms();
     stream.start().expect("stream recording starts");
-    let stream_from = Instant::now();
     let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &own_dir);
     own.start().expect("recording starts");
     let own_from = Instant::now();
@@ -552,6 +599,8 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     );
     let stopped_at = Instant::now();
     own.stop();
+    // The stream's recording keeps what was drawn up to its own stop press.
+    let stream_stopped_ms = wall_ms();
     stream.stop();
     enc.stop();
     drop(program);
@@ -564,30 +613,33 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         paused.as_secs_f64(),
         after.as_secs_f64()
     );
+    let sidecar = |dir: &Path| -> castwright_core::clips::Sidecar {
+        let f = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .expect("a sidecar");
+        serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap()
+    };
+    // Where the cut is in each file: its sidecar's pause, from the file's start.
+    let splice = |s: &castwright_core::clips::Sidecar| {
+        s.pauses
+            .first()
+            .map(|p| p.at_ms.saturating_sub(s.started_ms) as f64 / 1000.0)
+    };
     assert_spliced(
         "its own encode",
         &own_dir,
         (paused_at - own_from) + after,
         Duration::ZERO,
-    );
-    // The stream's recording resumes at the next keyframe: up to 2 s later.
-    assert_spliced(
-        "the stream's",
-        &stream_dir,
-        (paused_at - stream_from) + after,
-        Duration::from_secs(2),
+        splice(&sidecar(&own_dir)),
     );
     // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
-    // from the pause to the resume; the stream's runs on to its next keyframe.
+    // from the pause to the resume; the stream's runs on to its first keyframe drawn at or
+    // after the resume (#803).
     let paused_ms = paused.as_millis() as u64;
-    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, 2000)] {
-        let sidecar = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .expect("a sidecar");
-        let s: castwright_core::clips::Sidecar =
-            serde_json::from_slice(&std::fs::read(sidecar.path()).unwrap()).unwrap();
+    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, KEYFRAMES_MS)] {
+        let s = sidecar(dir);
         assert_eq!(s.pauses.len(), 1, "{}: {s:?}", dir.display());
         let for_ms = s.pauses[0].for_ms;
         assert!(
@@ -596,6 +648,28 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
             dir.display()
         );
     }
+    // The stream's file holds just what its sidecar says: from its first keyframe (the
+    // stream's last one before the start press, replayed) to the stop press, less the cut.
+    // Nothing drawn before the pause press is lost, nor anything before the stop's.
+    let s = sidecar(&stream_dir);
+    let kept = stream_stopped_ms - s.started_ms - s.pauses[0].for_ms;
+    eprintln!(
+        "the stream's sidecar: starts {} ms before its start press, cut {} ms, {kept} ms kept",
+        stream_started_ms as i64 - s.started_ms as i64,
+        s.pauses[0].for_ms
+    );
+    assert!(
+        s.started_ms <= stream_started_ms + 200
+            && s.started_ms + KEYFRAMES_MS + 200 >= stream_started_ms,
+        "starts at a keyframe up to one interval before its start press: {s:?}"
+    );
+    assert_spliced(
+        "the stream's",
+        &stream_dir,
+        Duration::from_millis(kept),
+        Duration::ZERO,
+        splice(&s),
+    );
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
 }
@@ -618,6 +692,6 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
     own.stop();
     drop(program);
     eprintln!("recorded {:.3} s, then paused", before.as_secs_f64());
-    assert_spliced("stopped while paused", &dir, before, Duration::ZERO);
+    assert_spliced("stopped while paused", &dir, before, Duration::ZERO, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
