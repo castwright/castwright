@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.119](https://github.com/castwright/castwright/compare/v0.1.118...v0.1.119) (2026-12-23)
+
+
+### Bug Fixes
+
+* **recap:** give each VOD its own chapters after a stop that keeps the broadcast ([c168144](https://github.com/castwright/castwright/commit/c16814492f402d936afa2e070bf57f0a413d0195))
+
 ## [0.1.118](https://github.com/castwright/castwright/compare/v0.1.117...v0.1.118) (2026-12-23)
 
 
