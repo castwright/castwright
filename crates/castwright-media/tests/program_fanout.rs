@@ -456,6 +456,16 @@ fn decode_av(dir: &Path) -> Decoded {
 /// frames on their way. Well under any pause the tests cut, so a pause left in still fails.
 const SLACK: f64 = 0.6;
 
+/// The stream encoder's keyframe interval: 2 s.
+const KEYFRAMES_MS: u64 = 2000;
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 /// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
 /// the video with no gap and no frame shown twice as long, the audio with no hole, and the
 /// two ending together.
@@ -523,8 +533,8 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     let mut enc = StreamEncoderUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds);
     enc.start().expect("stream encoder starts");
     let mut stream = RecordingUnit::from_stream(&enc, &stream_dir);
+    let stream_started_ms = wall_ms();
     stream.start().expect("stream recording starts");
-    let stream_from = Instant::now();
     let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &own_dir);
     own.start().expect("recording starts");
     let own_from = Instant::now();
@@ -552,6 +562,8 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     );
     let stopped_at = Instant::now();
     own.stop();
+    // The stream's recording keeps what was drawn up to its own stop press.
+    let stream_stopped_ms = wall_ms();
     stream.stop();
     enc.stop();
     drop(program);
@@ -570,24 +582,20 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         (paused_at - own_from) + after,
         Duration::ZERO,
     );
-    // The stream's recording resumes at the next keyframe: up to 2 s later.
-    assert_spliced(
-        "the stream's",
-        &stream_dir,
-        (paused_at - stream_from) + after,
-        Duration::from_secs(2),
-    );
     // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
-    // from the pause to the resume; the stream's runs on to its next keyframe.
+    // from the pause to the resume; the stream's runs on to its first keyframe drawn at or
+    // after the resume (#803).
     let paused_ms = paused.as_millis() as u64;
-    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, 2000)] {
-        let sidecar = std::fs::read_dir(dir)
+    let sidecar = |dir: &Path| -> castwright_core::clips::Sidecar {
+        let f = std::fs::read_dir(dir)
             .unwrap()
             .filter_map(Result::ok)
             .find(|e| e.path().extension().is_some_and(|x| x == "json"))
             .expect("a sidecar");
-        let s: castwright_core::clips::Sidecar =
-            serde_json::from_slice(&std::fs::read(sidecar.path()).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap()
+    };
+    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, KEYFRAMES_MS)] {
+        let s = sidecar(dir);
         assert_eq!(s.pauses.len(), 1, "{}: {s:?}", dir.display());
         let for_ms = s.pauses[0].for_ms;
         assert!(
@@ -596,6 +604,27 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
             dir.display()
         );
     }
+    // The stream's file holds just what its sidecar says: from its first keyframe (the
+    // stream's last one before the start press, replayed) to the stop press, less the cut.
+    // Nothing drawn before the pause press is lost, nor anything before the stop's.
+    let s = sidecar(&stream_dir);
+    let kept = stream_stopped_ms - s.started_ms - s.pauses[0].for_ms;
+    eprintln!(
+        "the stream's sidecar: starts {} ms before its start press, cut {} ms, {kept} ms kept",
+        stream_started_ms as i64 - s.started_ms as i64,
+        s.pauses[0].for_ms
+    );
+    assert!(
+        s.started_ms <= stream_started_ms + 200
+            && s.started_ms + KEYFRAMES_MS + 200 >= stream_started_ms,
+        "starts at a keyframe up to one interval before its start press: {s:?}"
+    );
+    assert_spliced(
+        "the stream's",
+        &stream_dir,
+        Duration::from_millis(kept),
+        Duration::ZERO,
+    );
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
 }

@@ -27,7 +27,7 @@ use gstreamer_app as gst_app;
 
 use crate::pipeline::PipelineUnit;
 use crate::program_tap::ProgramTap;
-use crate::record_pause::{Held, RecordPause};
+use crate::record_pause::{Cutter, Held, RecordPause, RunningTime};
 use crate::{MediaCaps, PROGRAM_AUDIO_CHANNEL};
 
 /// One encode's settings.
@@ -236,6 +236,62 @@ pub struct FlvHub {
     /// What the stream sends now, video plus audio and framing, in kbps: what a destination
     /// paces its catch-up against (#637). 0 until an encoder says.
     stream_kbps: AtomicU32,
+    /// What a new subscriber is handed first (#803): see [`Replay`].
+    replay: Mutex<Replay>,
+    /// The encoder publishing here, for its running time: the base its buffers are stamped in.
+    clock: Mutex<Option<gst::glib::WeakRef<gst::Pipeline>>>,
+}
+
+/// What a hub of the stream's encoded video or audio keeps for a recording that starts in the
+/// middle of a keyframe interval (#803): it starts at the stream's last keyframe, before its
+/// start press, instead of losing up to an interval waiting for the next one.
+#[derive(Default)]
+struct Replay {
+    keep: Keep,
+    buffers: std::collections::VecDeque<gst::Buffer>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Keep {
+    /// Nothing: an FLV hub's destinations take the stream from now.
+    #[default]
+    Nothing,
+    /// The last keyframe and the frames after it.
+    Gop,
+    /// The last few seconds, as far back as a keyframe can be.
+    Recent,
+}
+
+impl Replay {
+    /// Video past this many frames since its keyframe means a lost keyframe: start over.
+    const MAX_GOP: usize = 600;
+    /// Audio this far behind the newest goes: more than any keyframe interval.
+    const RECENT_NS: u64 = 5_000_000_000;
+
+    fn take(&mut self, buf: &gst::Buffer) {
+        match self.keep {
+            Keep::Nothing => {}
+            Keep::Gop => {
+                if !buf.flags().contains(gst::BufferFlags::DELTA_UNIT) {
+                    self.buffers.clear();
+                } else if self.buffers.is_empty() || self.buffers.len() >= Self::MAX_GOP {
+                    self.buffers.clear();
+                    return;
+                }
+                self.buffers.push_back(buf.clone());
+            }
+            Keep::Recent => {
+                self.buffers.push_back(buf.clone());
+                let newest = buf.pts().map_or(0, gst::ClockTime::nseconds);
+                while self.buffers.front().is_some_and(|b| {
+                    b.pts()
+                        .is_none_or(|t| t.nseconds() + Self::RECENT_NS < newest)
+                }) {
+                    self.buffers.pop_front();
+                }
+            }
+        }
+    }
 }
 
 /// A destination's [`LinkLoad`], shared with its encoder through the hub.
@@ -371,10 +427,10 @@ impl FlvHub {
                 *cur = Some(c);
             }
         }
-        self.subscribers
-            .lock()
-            .unwrap()
-            .retain(|tx| match tx.try_send(buffer.clone()) {
+        let mut subscribers = self.subscribers.lock().unwrap();
+        // Under the subscribers' lock, so a new one gets each buffer once: replayed or sent.
+        self.replay.lock().unwrap().take(&buffer);
+        subscribers.retain(|tx| match tx.try_send(buffer.clone()) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     if is_flv_video(&buffer) {
@@ -393,13 +449,38 @@ impl FlvHub {
     /// A new encode starts its timestamps over: forget the last one's.
     fn new_timeline(&self) {
         *self.clamp.lock().unwrap() = DtsClamp::default();
+        self.replay.lock().unwrap().buffers.clear();
+    }
+
+    /// A hub of the stream's encoded video (`gop`) or audio, for recordings of it: a new
+    /// subscriber gets the last keyframe interval first. See [`Replay`].
+    fn replaying(gop: bool) -> Self {
+        let hub = Self::default();
+        hub.replay.lock().unwrap().keep = if gop { Keep::Gop } else { Keep::Recent };
+        hub
     }
 
     fn subscribe(&self) -> Receiver<gst::Buffer> {
-        // ~5 s of tags at 60 fps video + audio.
-        let (tx, rx) = mpsc::sync_channel(600);
-        self.subscribers.lock().unwrap().push(tx);
+        let mut subscribers = self.subscribers.lock().unwrap();
+        let replay = self.replay.lock().unwrap();
+        // ~5 s of tags at 60 fps video + audio, on top of what's replayed.
+        let (tx, rx) = mpsc::sync_channel(600 + replay.buffers.len());
+        for b in &replay.buffers {
+            let _ = tx.try_send(b.clone());
+        }
+        subscribers.push(tx);
         rx
+    }
+
+    /// The running time of the encoder publishing here, ns: the base its buffers are stamped
+    /// in. `None` while none runs.
+    fn running_time(&self) -> Option<u64> {
+        let p = self.clock.lock().unwrap().as_ref()?.upgrade()?;
+        p.current_running_time().map(gst::ClockTime::nseconds)
+    }
+
+    fn set_clock(&self, p: Option<&gst::Pipeline>) {
+        *self.clock.lock().unwrap() = p.map(|p| p.downgrade());
     }
 
     /// The FLV caps, including the stream headers a late joiner needs.
@@ -666,6 +747,7 @@ fn spawn_es_feeder(
     vsrc: gst_app::AppSrc,
     asrc: gst_app::AppSrc,
     pause: RecordPause,
+    finish: Arc<AtomicU64>,
 ) -> Result<(Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>), String> {
     let (vrx, arx) = (video.subscribe(), audio.subscribe());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -694,10 +776,29 @@ fn spawn_es_feeder(
                 }
                 true
             };
+            // Stopping: whether each stream got past the stop press, and since when nothing came.
+            let (mut video_done, mut audio_done, mut quiet) = (false, false, None::<Instant>);
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut idle = true;
+                let until = finish.load(Ordering::Relaxed);
+                if until != RUNNING {
+                    // Everything drawn before the stop press is in: done. So is a stream that
+                    // went quiet (its encoder stopped first), or one that never started.
+                    let quiet_for = quiet.get_or_insert_with(Instant::now).elapsed();
+                    if start.is_none()
+                        || (video_done && audio_done)
+                        || quiet_for > Duration::from_millis(300)
+                    {
+                        break;
+                    }
+                }
                 while let Ok(buf) = vrx.try_recv() {
                     idle = false;
+                    let t = buf.dts_or_pts().map_or(0, gst::ClockTime::nseconds);
+                    if t >= until {
+                        video_done = true;
+                        continue;
+                    }
                     let s = match start {
                         Some(s) => s,
                         None => {
@@ -711,11 +812,11 @@ fn spawn_es_feeder(
                             };
                             vsrc.set_caps(Some(&vc));
                             asrc.set_caps(Some(&ac));
+                            pause.started_at(t.nseconds());
                             *start.insert(t)
                         }
                     };
                     let key = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                    let t = buf.dts_or_pts().map_or(0, gst::ClockTime::nseconds);
                     // A pause's cut drops it, or moves it back by the cuts before it.
                     if let Some(by) = pause.video(t, key)
                         && vsrc
@@ -734,18 +835,36 @@ fn spawn_es_feeder(
                     if buf.pts().is_none_or(|p| p < s) {
                         continue;
                     }
+                    if buf.pts().is_some_and(|p| p.nseconds() >= until) {
+                        audio_done = true;
+                        continue;
+                    }
                     if !push_audio(&mut held, Some(buf), s) {
                         return;
                     }
                 }
                 if idle {
                     std::thread::sleep(Duration::from_millis(5));
+                } else {
+                    quiet = None;
                 }
+            }
+            // What the video has placed goes in; audio still waiting on a cut that never
+            // closed was in it.
+            if let Some(s) = start {
+                let _ = push_audio(&mut held, None, s);
             }
         })
         .map_err(|e| format!("feeder thread: {e}"))?;
     Ok((stop, thread))
 }
+
+/// A recording of the stream's feeder, running: no stop press yet.
+const RUNNING: u64 = u64::MAX;
+
+/// How long a recording of the stream waits at a stop for what was drawn before it to come out
+/// of a busy encoder.
+const STOP_DRAIN: Duration = Duration::from_secs(3);
 
 /// A buffer's timestamps as running time. Video and audio arrive on different segments (the
 /// video encoder starts its at 1000 h, to leave room for DTS before PTS), so their raw
@@ -1038,7 +1157,10 @@ impl StreamEncoderUnit {
             spec,
             caps,
             hub: Arc::default(),
-            es: Default::default(),
+            es: (
+                Arc::new(FlvHub::replaying(true)),
+                Arc::new(FlvHub::replaying(false)),
+            ),
             feeder: None,
             inner: None,
             lag: Arc::default(),
@@ -1151,6 +1273,8 @@ impl Unit for StreamEncoderUnit {
     fn start(&mut self) -> Result<(), String> {
         self.audio = Some(ProgramTap::open());
         self.hub.new_timeline();
+        self.es.0.new_timeline();
+        self.es.1.new_timeline();
         let mut inner = PipelineUnit::new(self.description(), Duration::from_secs(3));
         if let Err(e) = inner.start() {
             self.audio = None;
@@ -1160,6 +1284,10 @@ impl Unit for StreamEncoderUnit {
             .element("flv")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("encoder has no FLV appsink")?;
+        // A recording of the stream reads its presses off this pipeline's running time.
+        self.es
+            .0
+            .set_clock(sink.parent().and_downcast::<gst::Pipeline>().as_ref());
         for (name, hub) in [("es-video", &self.es.0), ("es-audio", &self.es.1)] {
             let sink = inner
                 .element(name)
@@ -1218,6 +1346,7 @@ impl Unit for StreamEncoderUnit {
 
     fn stop(&mut self) {
         stop_feeder(&mut self.feeder);
+        self.es.0.set_clock(None);
         if let Some(mut inner) = self.inner.take() {
             inner.stop();
             self.lag.restart();
@@ -1968,6 +2097,8 @@ pub struct RecordingUnit {
     /// Its own channel of Program's audio while it runs its own encode (#619).
     audio: Option<ProgramTap>,
     pause: RecordPause,
+    /// A recording of the stream's stop press, for its feeder ([`RUNNING`] until then).
+    finish: Arc<AtomicU64>,
 }
 
 /// A stream encoder's encoded video and audio, for recordings of it. The same hubs survive
@@ -2049,6 +2180,7 @@ impl RecordingUnit {
             disk_free: None,
             audio: None,
             pause: RecordPause::default(),
+            finish: Arc::new(AtomicU64::new(RUNNING)),
         }
     }
 
@@ -2142,9 +2274,15 @@ impl Unit for RecordingUnit {
             };
             crate::record_pause::gate(&video, self.pause.clone(), true);
             crate::record_pause::gate(&audio, self.pause.clone(), false);
-            self.pause.begin(pipeline, sidecar, body);
-        } else {
-            self.pause.begin(None, sidecar, body);
+            let Some(pipeline) = pipeline else {
+                return Err("recording: no pipeline to read a pause's time from".into());
+            };
+            self.pause.begin(Cutter::Own(pipeline), sidecar, body);
+        } else if let RecordFrom::Stream { video, .. } = &self.from {
+            // A press is read off the stream encoder's running time, which its buffers carry.
+            let video = video.clone();
+            let clock: RunningTime = Arc::new(move || video.running_time());
+            self.pause.begin(Cutter::Stream(clock), sidecar, body);
         }
         self.bytes_before += std::mem::take(&mut self.bytes_now);
         self.prefix = Some(format!("castwright-{started}-"));
@@ -2163,6 +2301,10 @@ impl Unit for RecordingUnit {
                 src("vsrc")?,
                 src("asrc")?,
                 self.pause.clone(),
+                {
+                    self.finish = Arc::new(AtomicU64::new(RUNNING));
+                    self.finish.clone()
+                },
             )?);
         }
         if let RecordFrom::Encode { feed, spec, .. } = &self.from {
@@ -2182,6 +2324,18 @@ impl Unit for RecordingUnit {
     }
 
     fn stop(&mut self) {
+        // A recording of the stream takes in everything drawn before the stop press: a busy
+        // encoder can still be working on the last of it.
+        if matches!(self.from, RecordFrom::Stream { .. })
+            && let Some((_, thread)) = &self.feeder
+            && let Some(at) = self.pause.stream_now()
+        {
+            self.finish.store(at, Ordering::Relaxed);
+            let until = Instant::now() + STOP_DRAIN;
+            while !thread.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         stop_feeder(&mut self.feeder);
         if let Some(inner) = &self.inner
             && let Some(p) = inner
@@ -2449,6 +2603,53 @@ mod tests {
         hub.publish_flv(None, tag_at(9, 0));
         let ms: Vec<_> = sent(&rx).into_iter().map(|t| t.1).collect();
         assert_eq!(ms, [60_000, 0, 33, 90_000, 0]);
+    }
+
+    /// #803: a recording of the stream that starts between keyframes starts at the last one,
+    /// with the audio from as far back, instead of losing up to a keyframe interval.
+    #[test]
+    fn a_recording_starting_between_keyframes_gets_the_last_one_replayed() {
+        gst::init().unwrap();
+        let es = |t_ms: u64, key: bool| {
+            let mut b = gst::Buffer::new();
+            let m = b.get_mut().unwrap();
+            m.set_pts(gst::ClockTime::from_mseconds(t_ms));
+            if !key {
+                m.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            b
+        };
+        let ms = |rx: &Receiver<gst::Buffer>| -> Vec<u64> {
+            rx.try_iter().map(|b| b.pts().unwrap().mseconds()).collect()
+        };
+        let (video, audio) = (FlvHub::replaying(true), FlvHub::replaying(false));
+        // Deltas before any keyframe can't start a file.
+        video.publish(None, es(0, false));
+        assert!(ms(&video.subscribe()).is_empty());
+        for t in (100..=8000).step_by(100) {
+            video.publish(None, es(t, t % 2000 == 0));
+            audio.publish(None, es(t + 10, true));
+        }
+        // Joining at 8.0 s: from the keyframe at 8 s; then at 9.5 s, from it still.
+        assert_eq!(ms(&video.subscribe()), [8000]);
+        for t in (8100..=9500).step_by(100) {
+            video.publish(None, es(t, false));
+            audio.publish(None, es(t + 10, true));
+        }
+        let (v, a) = (video.subscribe(), audio.subscribe());
+        assert_eq!(ms(&v), (8000..=9500).step_by(100).collect::<Vec<_>>());
+        let a = ms(&a);
+        assert!(a[0] <= 8000 && *a.last().unwrap() == 9510, "{a:?}");
+        // And everything after, once each.
+        video.publish(None, es(9600, false));
+        assert_eq!(ms(&v), [9600]);
+        // A destination's FLV hub replays nothing.
+        let flv = FlvHub::default();
+        flv.publish(None, es(0, true));
+        assert!(ms(&flv.subscribe()).is_empty());
+        // A new encode's timeline starts over.
+        video.new_timeline();
+        assert!(ms(&video.subscribe()).is_empty());
     }
 
     #[test]
