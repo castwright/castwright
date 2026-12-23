@@ -8,7 +8,7 @@ streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
-the points overlay need 0.1.106 or later; plugin awards need 0.1.117 or later. Linking's been tested in CI, not yet in
+the points overlay need 0.1.106 or later; plugin awards need an engine newer than 0.1.120. Linking's been tested in CI, not yet in
 real chat.
 
 ## Config

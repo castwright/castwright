@@ -960,7 +960,7 @@ Viewers earn points on both platforms (#684): for each minute live while they're
 and as bonuses for follows, subs, cheers, Super Chats and raids, all set in the engine's
 `[points]` config. A **wallet** is one viewer on one platform, named by the platform's own
 user id, so a Twitch account and a YouTube account are two wallets — until the viewer links
-them (`!link` in chat). A linked pair shares one wallet: `points.get` and `points.spend`
+them (`!link` in chat). A linked pair shares one wallet: `points.get`, `points.spend` and `points.award`
 take either account's ids and land on the same balance, and the row says who it's linked to
 in `linked`. Every change is a ledger entry the streamer can audit and roll back.
 
