@@ -5,7 +5,7 @@ the answer straight off the Pioneer CDJs over Pro DJ Link — the deck that's on
 artist and BPM — puts it on the data channel for an overlay, answers `!id` in chat, and keeps
 the set's tracklist so the [recap](recap.md) can turn it into YouTube chapters.
 
-Not in a release yet (after 0.1.113). **It hasn't been tried against real CDJs.** The packet
+Needs an engine newer than 0.1.120. **It hasn't been tried against real CDJs.** The packet
 handling is tested in CI against fixtures written from the published protocol analysis, not
 captures off real players. See [Testing with the CDJs](#testing-with-the-cdjs).
 
@@ -125,21 +125,22 @@ cooldown_secs = 20         # !id, per platform
 All optional except `enabled`. A bad `[dj]` is a warning at start and leaves DJ streams off.
 
 `interface` empty means: the address this machine uses to reach the first player it hears. Set
-it if the Mac has Wi-Fi and Ethernet on different networks and picks the wrong one.
+it if the machine has Wi-Fi and Ethernet on different networks and picks the wrong one.
 
 ## Testing with the CDJs
 
-What's needed: the Mac mini on the same network as the CDJs (the DJM's or a switch's spare
+What's needed: the machine running the engine on the same network as the CDJs (the DJM's or a switch's spare
 port), the CDJs linked (the Link light on, or the players showing each other's USB), and a USB
 or SD stick prepared in rekordbox.
 
 1. **Free the ports.** Quit rekordbox, Beat Link Trigger and anything else that talks DJ Link
-   on the Mac — they hold UDP 50000–50002 and the engine can't bind them. The log says `dj:
+   on that machine — they hold UDP 50000–50002 and the engine can't bind them. The log says `dj:
    can't listen for the CDJs: Address already in use` if one's still running.
-2. **Config.** Add `[dj] enabled = true`. If the Mac has more than one network up, set
-   `interface` to its address on the DJ network (`ipconfig getifaddr en0`).
+2. **Config.** Add `[dj] enabled = true`. If the machine has more than one network up,
+   set `interface` to its address on the DJ network (`ipconfig getifaddr en0` on a Mac, `ip -4 addr`
+   on Linux).
 3. **Title and go live.** Set the title to something with `DJ` in it and go live (a test
-   stream on IamMrCupp is fine). Within 5 seconds the log has `dj: listening for the CDJs`,
+   stream is fine). Within 5 seconds the log has `dj: listening for the CDJs`,
    then `dj: found a Pro DJ Link device` once per player and mixer.
 4. **Play a track** on one deck with the channel fader up. Within a couple of seconds `GET
    /dj` shows it with its title, and `dj.line` changes. If the title is `Unknown track`, look
@@ -151,6 +152,6 @@ or SD stick prepared in rekordbox.
    chapters (`GET /recaps/{session}`) and `<stream events>/tracklists/`.
 
 If no status arrives (devices found but nothing else), the CDJs aren't sending to the engine:
-check `player_number` doesn't clash with a deck (the log warns), try `mac` with the Mac's real
-Ethernet MAC, and capture with Wireshark (`udp portrange 50000-50002`). Captured packets make
+check `player_number` doesn't clash with a deck (the log warns), try `mac` with the machine's
+real Ethernet MAC address, and capture with Wireshark (`udp portrange 50000-50002`). Captured packets make
 better test fixtures than the ones in `crates/castwright-core/src/dj/fixtures/` — swap them in.
