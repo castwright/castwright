@@ -3,9 +3,12 @@ name: macos
 # Phase 3 (#350): the workspace and the GStreamer media layer on Apple silicon, against
 # Homebrew's GStreamer. Packaging the macOS engine is engine-packages.yml's job, not this one.
 on:
+  # A change to docs alone can't break the build here, and macOS runners are scarce.
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
 permissions:
