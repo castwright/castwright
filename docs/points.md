@@ -125,6 +125,9 @@ one to a linked YouTube account lands in the shared Twitch wallet. Each is a led
 with `reason: "award"`, `by: "plugin:<id>"` and the plugin's reason in `note`, so you can
 see who paid what and why, and roll back any of them like everything else.
 
+You grant it in the booth when you enable the plugin: **Give viewers points, up to a cap per
+award and per hour**. Needs booth 0.1.19 or later.
+
 ## The ledger
 
 Every change is an entry: the wallet, how much, the balance after, why (`watch`, `follow`,
@@ -178,6 +181,4 @@ platform badges. Add it from the booth's overlay picker like the others.
 
 ## Not yet
 
-- The booth's token and grant dialogs don't offer `points:award` yet; a plugin's manifest
-  can ask for it, and the API grants it.
 - A live event when a balance changes. Poll `points.get` or the leaderboard for now.
