@@ -150,8 +150,8 @@ tested in CI only — not yet in real chat or on the bench.
 
 ### Running one
 
-You open, close and settle it over the API, with an `admin` token — from a script, say. There's
-no deck key or overlay for it yet:
+Use the booth's [Predictions panel](booth.md#predictions), or open, close and settle it over the
+API with an `admin` token — from a script, say. There's no deck key or overlay for it yet:
 
 ```text
 predictions.open {question?}                 POST /predictions            admin
