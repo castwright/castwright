@@ -466,21 +466,44 @@ fn wall_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// How close to the splice, in the file's time, a step counts as the splice's: the sidecar
+/// places it to within a few tens of ms.
+const AT_SPLICE_S: f64 = 0.3;
+
 /// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
 /// the video with no gap and no frame shown twice as long, the audio with no hole, and the
-/// two ending together.
-fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
+/// two ending together. `splice`: where the cut was, in the file's time, from its sidecar.
+fn assert_spliced(
+    what: &str,
+    dir: &Path,
+    kept: Duration,
+    extra_cut: Duration,
+    splice: Option<f64>,
+) {
     let d = decode_av(dir);
     let (first, last) = (d.frames[0], *d.frames.last().unwrap());
     let video_s = last - first;
-    let gaps: Vec<f64> = d.frames.windows(2).map(|w| w[1] - w[0]).collect();
-    let longest = gaps.iter().copied().fold(0.0, f64::max);
+    // Each step between frames, and where it starts.
+    let steps: Vec<(f64, f64)> = d.frames.windows(2).map(|w| (w[0], w[1] - w[0])).collect();
+    let longest_of = |near: bool| {
+        steps
+            .iter()
+            .filter(|(at, _)| splice.is_some_and(|s| (at - s).abs() <= AT_SPLICE_S) == near)
+            .fold(
+                (0.0, 0.0),
+                |a, &(at, step)| if step > a.1 { (at, step) } else { a },
+            )
+    };
+    let (at, longest) = longest_of(false);
+    let (_, at_splice) = longest_of(true);
     let audio_end = d.audio_from_s + d.audio_s;
     eprintln!(
-        "{what}: video {first:.3}–{last:.3} s ({} frames, longest step {:.0} ms), audio \
-         {:.3}–{audio_end:.3} s",
+        "{what}: video {first:.3}–{last:.3} s ({} frames, longest step {:.0} ms at {at:.3} s, \
+         {:.0} ms at the splice at {:?} s), audio {:.3}–{audio_end:.3} s",
         d.frames.len(),
         longest * 1000.0,
+        at_splice * 1000.0,
+        splice.map(|s| (s * 1000.0).round() / 1000.0),
         d.audio_from_s,
     );
     let kept = kept.as_secs_f64();
@@ -489,10 +512,20 @@ fn assert_spliced(what: &str, dir: &Path, kept: Duration, extra_cut: Duration) {
         (low..=high).contains(&video_s),
         "{what}: {video_s:.2} s of video, expected {low:.2}–{high:.2}"
     );
-    // 30 fps: a step of three frame periods or more is a hole or a frozen frame.
+    // At the splice, 30 fps: a step of three frame periods or more is the cut dropping frames
+    // beside it, or a frozen frame.
     assert!(
-        longest < 0.09,
-        "{what}: a {:.0} ms step in the video",
+        at_splice < 0.09,
+        "{what}: a {:.0} ms step in the video at the splice",
+        at_splice * 1000.0
+    );
+    // Anywhere else, no pause left in: a hole or a frozen frame as long as the pause, over a
+    // second here. A starved encoder skips frames on its own, anywhere in the file (encoding
+    // lag: 100–180 ms steps seen on CI's macOS runner and with every core busy, in files with
+    // no splice too), so a step under a quarter second isn't this check's business.
+    assert!(
+        longest < 0.25,
+        "{what}: a {:.0} ms step in the video at {at:.3} s",
         longest * 1000.0
     );
     // In sync: the audio ends with the video (it would end a pause away if one were cut and
@@ -576,16 +609,6 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         paused.as_secs_f64(),
         after.as_secs_f64()
     );
-    assert_spliced(
-        "its own encode",
-        &own_dir,
-        (paused_at - own_from) + after,
-        Duration::ZERO,
-    );
-    // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
-    // from the pause to the resume; the stream's runs on to its first keyframe drawn at or
-    // after the resume (#803).
-    let paused_ms = paused.as_millis() as u64;
     let sidecar = |dir: &Path| -> castwright_core::clips::Sidecar {
         let f = std::fs::read_dir(dir)
             .unwrap()
@@ -594,6 +617,23 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
             .expect("a sidecar");
         serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap()
     };
+    // Where the cut is in each file: its sidecar's pause, from the file's start.
+    let splice = |s: &castwright_core::clips::Sidecar| {
+        s.pauses
+            .first()
+            .map(|p| p.at_ms.saturating_sub(s.started_ms) as f64 / 1000.0)
+    };
+    assert_spliced(
+        "its own encode",
+        &own_dir,
+        (paused_at - own_from) + after,
+        Duration::ZERO,
+        splice(&sidecar(&own_dir)),
+    );
+    // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
+    // from the pause to the resume; the stream's runs on to its first keyframe drawn at or
+    // after the resume (#803).
+    let paused_ms = paused.as_millis() as u64;
     for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, KEYFRAMES_MS)] {
         let s = sidecar(dir);
         assert_eq!(s.pauses.len(), 1, "{}: {s:?}", dir.display());
@@ -624,6 +664,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         &stream_dir,
         Duration::from_millis(kept),
         Duration::ZERO,
+        splice(&s),
     );
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
@@ -647,6 +688,6 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
     own.stop();
     drop(program);
     eprintln!("recorded {:.3} s, then paused", before.as_secs_f64());
-    assert_spliced("stopped while paused", &dir, before, Duration::ZERO);
+    assert_spliced("stopped while paused", &dir, before, Duration::ZERO, None);
     let _ = std::fs::remove_dir_all(&dir);
 }

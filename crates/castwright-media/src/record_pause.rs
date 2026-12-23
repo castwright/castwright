@@ -18,7 +18,9 @@
 //!   (#803). The cut starts at the pause press and ends at the first keyframe stamped at or
 //!   after the resume press: resuming takes up to one keyframe interval (2 s), and the sidecar
 //!   counts that too. Audio that arrives ahead of the video waits until the video has decided
-//!   which side of a cut it falls on.
+//!   which side of a cut it falls on. Its two ends go by the same clock: it starts at the
+//!   stream's last keyframe before the start press (replayed by the hub, so it doesn't wait up
+//!   to an interval for the next one), and a stop takes in what was drawn before the press.
 //! - **The sidecar lists the pauses** in wall time, so clips around markers still find their
 //!   moment in the file ([`castwright_core::clips::Pause`]).
 
@@ -507,43 +509,27 @@ mod tests {
         const LAG: u64 = 800 * MS;
         let (p, clock, path) = stream("lag");
         let mut held = Held::default();
-        let frame = |t: u64| (p.video(t, t % (2 * S) == 0), t);
-        let mut kept = Vec::new();
-        // The encoder's output and the press, frame by frame: the clock is a frame's time plus
-        // the lag when it comes out.
-        let mut run = |p: &RecordPause,
-                       held: &mut Held,
-                       from: u64,
-                       to: u64,
-                       press: &mut dyn FnMut(&RecordPause, u64)| {
-            let mut t = from;
-            while t < to {
-                clock.store(t + LAG, Ordering::Relaxed);
-                press(p, t + LAG);
-                let (by, t_) = frame(t);
-                if let Some(by) = by {
-                    kept.push((t_, by));
-                }
-                // An audio buffer drawn with the frame comes out a little ahead of it.
-                for (b, by) in held.offer(p, Some(at(t + 10 * MS))) {
-                    kept.push((b.pts().unwrap().nseconds(), by + 1));
-                }
-                t += 100 * MS;
-            }
-        };
+        let (mut video, mut audio) = (Vec::new(), Vec::new());
         // Pause pressed at 2.5 s, while frames from 1.7 s come out. Resume pressed at 4.3 s,
         // while 3.5 s comes out: the keyframe at 4 s comes out after it, but was drawn before
         // it, during the pause. The resume waits for the keyframe drawn at 6 s.
-        run(&p, &mut held, 0, 8 * S, &mut |p, now| {
+        for t in (0..8 * S).step_by(100 * MS as usize) {
+            let now = t + LAG;
+            clock.store(now, Ordering::Relaxed);
             if now == 2500 * MS {
                 assert!(p.pause());
             }
             if now == 4300 * MS {
                 assert!(p.resume());
             }
-        });
-        let video: Vec<_> = kept.iter().filter(|k| k.1 % 2 == 0).collect();
-        let audio: Vec<_> = kept.iter().filter(|k| k.1 % 2 == 1).collect();
+            if let Some(by) = p.video(t, t.is_multiple_of(2 * S)) {
+                video.push((t, by));
+            }
+            // An audio buffer drawn with the frame comes out a little ahead of it.
+            for (b, by) in held.offer(&p, Some(at(t + 10 * MS))) {
+                audio.push((b.pts().unwrap().nseconds(), by));
+            }
+        }
         // Every frame drawn before the pause press is kept, none after it until the keyframe at
         // 6 s, which lands right where the pause was pressed.
         assert_eq!(video.iter().filter(|k| k.0 < 2500 * MS).count(), 25);
@@ -553,14 +539,14 @@ mod tests {
         );
         assert_eq!(
             video.iter().find(|k| k.0 >= 6 * S),
-            Some(&&(6 * S, 3500 * MS))
+            Some(&(6 * S, 3500 * MS))
         );
-        assert_eq!(video.last(), Some(&&(7900 * MS, 3500 * MS)));
+        assert_eq!(video.last(), Some(&(7900 * MS, 3500 * MS)));
         // The audio follows the same rule, with the same shift.
         assert!(
             audio
                 .iter()
-                .all(|k| k.0 < 2500 * MS && k.1 == 1 || k.0 >= 6 * S && k.1 == 3500 * MS + 1),
+                .all(|k| k.0 < 2500 * MS && k.1 == 0 || k.0 >= 6 * S && k.1 == 3500 * MS),
             "{audio:?}"
         );
         assert_eq!(audio.iter().filter(|k| k.0 < 2500 * MS).count(), 25);
