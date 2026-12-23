@@ -79,10 +79,10 @@ kind = "redemption"
 reward = "Spell my name"         # the reward's title, or its id
 plugin = "spritewright"
 action = "emotes.spell"
-params = { text = "{user}" }
+params = { text = "{user_login}" } # it spells A-Z and 0-9, and a display name can have neither
 ```
 
-These are Spritewright's own actions, and they need Spritewright 0.7.0 or later. It has five: `emotes.explode`, `emotes.fountain`, `emotes.rain`, `emotes.firework` and `emotes.spell`. Add its **Emote effects** source to the scene too — with nowhere to draw, nothing shows. Updating from an older Spritewright adds a permission, so the plugin stops, avatars included, until you approve it in the booth. Do that off air. What each action takes is in [Spritewright's setup guide](https://github.com/castwright/spritewright/blob/main/docs/setup.md#emote-effects-from-castwright). For any other plugin, check `actions` in its manifest, or `plugins.list`.
+These are Spritewright's own actions, and they need Spritewright 0.8.0 or later. It has five: `emotes.explode`, `emotes.fountain`, `emotes.rain`, `emotes.firework` and `emotes.spell`. Add its **Emote effects** source to the scene too — with nowhere to draw, nothing shows. Updating from an older Spritewright adds a permission, so the plugin stops, avatars included, until you approve it in the booth. Do that off air. What each action takes is in [Spritewright's setup guide](https://github.com/castwright/spritewright/blob/main/docs/setup.md#emote-effects-from-castwright). For any other plugin, check `actions` in its manifest, or `plugins.list`.
 
 A rule fires whether or not its kind is on in the box, so an effect can replace an alert or sit beside it. Needs engine 0.1.99 or later.
 
