@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.124](https://github.com/castwright/castwright/compare/v0.1.123...v0.1.124) (2026-12-23)
+
+
+### Bug Fixes
+
+* **media:** cut a recording of the stream by timestamp, not arrival ([5b3f462](https://github.com/castwright/castwright/commit/5b3f462d41926667961b351cdc781a2ecb361488))
+
 ## [0.1.123](https://github.com/castwright/castwright/compare/v0.1.122...v0.1.123) (2026-12-23)
 
 
