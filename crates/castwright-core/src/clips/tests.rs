@@ -1127,6 +1127,7 @@ fn a_trim_the_recording_holds_only_part_of_comes_from_the_clip() {
         rec.join("castwright-20261220-190000.json"),
         serde_json::to_vec(&Sidecar {
             started_ms: LIVE + 45_000,
+            pauses: Vec::new(),
         })
         .unwrap(),
     )

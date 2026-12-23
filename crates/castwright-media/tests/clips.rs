@@ -348,7 +348,11 @@ fn trim_world(name: &str) -> Option<TrimWorld> {
     let live = 1_700_000_000_000;
     std::fs::write(
         rec_dir.join("castwright-20261220-190000.json"),
-        serde_json::to_vec(&clips::Sidecar { started_ms: live }).unwrap(),
+        serde_json::to_vec(&clips::Sidecar {
+            started_ms: live,
+            pauses: Vec::new(),
+        })
+        .unwrap(),
     )
     .unwrap();
     let marker = Marker {
