@@ -627,6 +627,10 @@ mod tests {
         stops: u32,
         /// How long start and stop block.
         slow: Duration,
+        /// A stop blocks until this hears from the test (or its sender drops)…
+        stop_gate: Option<Receiver<()>>,
+        /// …and says so here once it's done.
+        stopped: Option<mpsc::Sender<()>>,
     }
     impl Fake {
         fn set(&self, h: UnitHealth) {
@@ -649,6 +653,13 @@ mod tests {
         fn slow(&self, d: Duration) {
             self.0.lock().unwrap().slow = d;
         }
+        /// Hold the next stop until `gate` hears, and tell `stopped` when it's done: the test
+        /// says when the stop ends instead of guessing how long a sleep covers.
+        fn hold_stop(&self, gate: Receiver<()>, stopped: mpsc::Sender<()>) {
+            let mut s = self.0.lock().unwrap();
+            s.stop_gate = Some(gate);
+            s.stopped = Some(stopped);
+        }
         fn pause(&self) {
             let d = self.0.lock().unwrap().slow;
             std::thread::sleep(d);
@@ -670,7 +681,15 @@ mod tests {
         }
         fn stop(&mut self) {
             self.pause();
-            self.0.lock().unwrap().stops += 1;
+            let gate = self.0.lock().unwrap().stop_gate.take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
+            let mut s = self.0.lock().unwrap();
+            s.stops += 1;
+            if let Some(stopped) = s.stopped.take() {
+                let _ = stopped.send(());
+            }
         }
         fn health(&mut self) -> UnitHealth {
             self.0
@@ -1123,16 +1142,25 @@ mod tests {
         let mut sup = Supervisor::new(Backoff::default());
         let u = Fake::default();
         sup.add("portal", Box::new(u.clone()), t0);
-        u.slow(Duration::from_millis(800));
-        let t = Instant::now();
-        sup.remove("portal");
-        assert!(
-            t.elapsed() < Duration::from_millis(600),
-            "{:?}",
-            t.elapsed()
-        );
+        // The stop blocks until the test lets it go, so `remove` coming back at all, with the
+        // stop still held, is the proof; no stopwatch on the runner (#556).
+        let (open, gate) = mpsc::channel();
+        let (stopped_tx, stopped) = mpsc::channel();
+        u.hold_stop(gate, stopped_tx);
+        let (back_tx, back) = mpsc::channel();
+        std::thread::spawn(move || {
+            sup.remove("portal");
+            let _ = back_tx.send(sup);
+        });
+        let sup = back
+            .recv_timeout(Duration::from_secs(10))
+            .expect("remove waited for the stop");
         assert!(sup.snapshot(t0).is_empty());
-        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(u.stops(), 0, "the stop is still held");
+        open.send(()).unwrap();
+        stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stop finished");
         assert_eq!(u.stops(), 1, "it still stops, in the background");
     }
 
