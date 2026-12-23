@@ -114,6 +114,7 @@ From left to right:
   *Couldn't switch profile:* and why.
 - **The preflight problems**, under the bar, while you're off air.
 - **Marker** and its note — see [Marking a moment](#marking-a-moment).
+- **The recording time** and **Pause recording** — see [Pausing the recording](#pausing-the-recording).
 - **The live button**, at the right.
 
 ### Going live and ending
@@ -174,7 +175,7 @@ says **Resume recording**. The paused stretch is left out of the file, and the s
   one. The file isn't affected.
 
 With nothing recording the button's greyed out, and on an older engine it isn't there. Needs booth
-BOOTHVER and engine 0.1.122 or later. It hasn't been tried on a real recording yet. What happens to the
+0.1.20 and engine 0.1.122 or later. It hasn't been tried on a real recording yet. What happens to the
 file is in [Pausing a recording](streaming.md#pausing-a-recording).
 
 ### When YouTube is stuck on its waiting screen
@@ -277,7 +278,7 @@ The numbers OBS's Stats dock shows, for the whole engine:
 | Row | What it is |
 |---|---|
 | **On air** | Time since you went live, or *off air*. |
-| **Recording** | Time since the recording started, or *not recording*. From booth BOOTHVER, paused time is left out. |
+| **Recording** | Time since the recording started, or *not recording*. From booth 0.1.20, paused time is left out. |
 | **CPU** | The engine's CPU use. |
 | **Memory** | The engine's memory use. |
 | **Disk free** | Free space where the recording goes. Shown only while recording: amber under 10 GB, red under 2 GB. |
