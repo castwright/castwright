@@ -76,6 +76,7 @@ The friendly way in is the docs site, **[castwright.github.io/castwright](https:
 - [Clips](docs/clips.md) — clips cut around markers after the stream, vertical crops, and the review page
 - [Viewer points](docs/points.md) — earning on Twitch and YouTube, the chat commands, linking accounts, the ledger and rollbacks, the leaderboard overlay, and spending from a plugin
 - [Bench streams](docs/bench.md) — the job card overlay, the four statuses, `!volts`, `!amps` and `!temp` in chat, and "Will it live?" predictions
+- [DJ streams](docs/dj.md) — now playing read off Pioneer CDJs, `!id` in chat, and a tracklist that becomes VOD chapters
 - [Switch rules and transitions](docs/auto-switch.md) — per-scene rules, cuts and fades, the arm detector and window focus
 - [The alert box](docs/alerts.md) — which events alert, the page options, and moving from StreamElements alerts
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off

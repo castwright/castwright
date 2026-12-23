@@ -51,7 +51,12 @@ so a crash costs a few seconds of counting. [Points](points.md) read the same co
 engine restart, so viewers keep earning without having to chat again.
 
 The Twitch draft names the top three ("most chatty"); the Discord draft lists them all with
-their counts. Streams from before this have no counts and no top chatters.
+their counts. Streams from before this have no counts and no top chatters. Needs engine
+0.1.120 or later.
+
+**`top_chatters = 0` hides the list, not the counting.** The counts are still written, because
+points use them too, and nothing deletes them. They name your viewers, so if you'd rather not
+keep an old stream's, delete its `<session>.chatters.json` once the stream's over.
 
 ## Chapters
 
@@ -79,7 +84,8 @@ auto_switch_chapters = false   # true makes the auto switcher's flips chapters t
 
 Stop mid-stream without ending the broadcast (a QA stop) and the encoder's output has a gap.
 Each platform's VOD treats that gap its own way, so the recap keeps a chapter list per VOD
-under `vods`, each starting at `0:00` and each held to YouTube's rules on its own.
+under `vods`, each starting at `0:00` and each held to YouTube's rules on its own. Needs engine
+0.1.119 or later; before that there's one list, and chapters after the gap can sit a little off.
 
 - **YouTube** — the next go-live goes back to the broadcast that's still on air, so it's one
   video. The VOD is taken to keep the gap in its clock: chapters after the restart sit at wall

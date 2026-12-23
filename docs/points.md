@@ -8,7 +8,7 @@ streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
-the points overlay need 0.1.106 or later; plugin awards need 0.1.117 or later. Linking's been tested in CI, not yet in
+the points overlay need 0.1.106 or later; plugin awards need 0.1.121 or later. Linking's been tested in CI, not yet in
 real chat.
 
 ## Config
@@ -50,7 +50,7 @@ nothing rather than a guess.
   engine was down eats into it, and the first minute after a restart pays a minute after the
   engine is back: downtime never earns. The counts are saved every 15 seconds, so a crash
   can forget the last few seconds of who chatted. Needs stream events on (they are by
-  default).
+  default) and engine 0.1.120; before that, people need to chat again after a restart.
 - **Bonuses** come from the stream events the engine already records. A redelivered event
   (EventSub resending, a YouTube reconnect) pays once, across restarts too. Test events,
   refunds, anonymous gifts and the people who *received* a gifted sub earn nothing; the
@@ -125,6 +125,9 @@ one to a linked YouTube account lands in the shared Twitch wallet. Each is a led
 with `reason: "award"`, `by: "plugin:<id>"` and the plugin's reason in `note`, so you can
 see who paid what and why, and roll back any of them like everything else.
 
+You grant it in the booth when you enable the plugin: **Give viewers points, up to a cap per
+award and per hour**. Needs booth 0.1.19 and engine 0.1.121 or later.
+
 ## The ledger
 
 Every change is an entry: the wallet, how much, the balance after, why (`watch`, `follow`,
@@ -178,6 +181,4 @@ platform badges. Add it from the booth's overlay picker like the others.
 
 ## Not yet
 
-- The booth's token and grant dialogs don't offer `points:award` yet; a plugin's manifest
-  can ask for it, and the API grants it.
 - A live event when a balance changes. Poll `points.get` or the leaderboard for now.
