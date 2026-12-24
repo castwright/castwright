@@ -2,13 +2,17 @@
 
 Castwright exists because OBS kept falling over mid-stream. "It's better" needs more than a feeling, so we ran both apps on the same machine, with the same scenes and the same encode, and measured both the same way.
 
-**Short version:** we've run it three times. The first run found that Castwright held its camera frames where OBS didn't, but at almost twice OBS's CPU and encoder time. We fixed what it found and ran it again, which turned up one more problem: a handful of dropped frames per round. We fixed that too. **In the third run, Castwright matched OBS on what viewers get and on CPU, while using less VRAM and leaving the rest of the bench lighter.** It still spends a little more encoder time.
+**Short version:** the first run found that Castwright held its camera frames where OBS didn't, but at almost twice OBS's CPU and encoder time. We fixed what it found and ran it again, which turned up one more problem: a handful of dropped frames per round. We fixed that too. **In the third run, Castwright matched OBS on what viewers get and on CPU, while using less VRAM and leaving the rest of the bench lighter.** It still spends a little more encoder time.
 
 Since then, Castwright has run for an hour on loopback and two and a half hours live on Twitch and YouTube, losing one 24-frame burst on YouTube. Those runs turned up problems around the video instead: YouTube not going on air, memory held by the allocator, and YouTube viewer delay. They're all fixed, and the memory fix held flat through a live hour. See [Since then](#since-then-longer-runs-and-real-platforms).
 
 **A fourth run against OBS, overnight on 2026-12-16,** included two hours per app to two destinations with crashed browser renderers. Neither app lost a frame, and Castwright kept its CPU and VRAM lead. It also turned up one question: Castwright's camera picture held still between keyframes for that whole run. The same two-hour run on 0.1.77 that afternoon came back clean (0.0% repeats, no frames lost), so it was most likely the 0.1.70 build. See [Fourth run](#fourth-run-overnight-2026-12-16).
 
 **A fifth run, on 0.1.89 on 2026-12-18,** came back the same: no frames lost by either app, Castwright's camera repeats at 0.0%, the bench about 21–23 points lighter, and VRAM flat where OBS's climbed. OBS started with less memory and VRAM than Castwright this time, but the two apps weren't running the same browser pages that night. A matched rerun that afternoon, with 9 pages each, put Castwright's memory about 97 MiB over OBS's, spread across processes with no single cause, and its VRAM about 13 MiB over, with the same CPU and the bench 21 points lighter. See [Fifth run](#fifth-run-0189-2026-12-18) and [the matched rerun](#matched-rerun-0191-2026-12-18).
+
+**A sixth run, at 1080p on 2026-12-24, is the first one where Castwright cost clearly more.** Engine 0.1.114, 13 browser pages in each app, both sending 1080p30. Castwright used 2.14 cores to OBS's 1.30 and about 310 MiB more memory, and the bench wasn't any lighter with it. It used about half the VRAM. On the picture, Castwright lost one frame in two rounds; OBS lost none, but fell behind for one whole round and repeated 16% of its camera frames. We don't know yet where the extra CPU goes. See [Sixth run](#sixth-run-1080p-2026-12-24).
+
+The table is the first three runs, all at 720p:
 
 | | First run (12-09) | Second run (12-10) | Third run (12-10) |
 |---|---|---|---|
@@ -327,6 +331,48 @@ OBS's renderer figure is inferred: the snapshot couldn't read those processes, s
 
 **Everything else held.** Same app CPU as OBS, the bench 21 points lighter, no skipped frames where OBS skipped a few dozen a round, and the encoder-time gap unchanged at 24% against 20%. [#649](https://github.com/castwright/castwright/pull/649) makes the harness list each app's browser pages in `env.txt` and the report, and warn when the counts differ, so a drift like this one shows up in the run itself.
 
+## Sixth run: 1080p, 2026-12-24
+
+Two things are new. Both apps sent the full 1080p30 at 6000 kbps instead of scaling to 720p, and both showed the same [Spritewright](https://github.com/castwright/spritewright) avatars and emote effects: version 0.15.0's demo, 20 chatters, started fresh each round. Two rounds of 3½ minutes per app on engine 0.1.114 and OBS 33.0.0, 14:45–15:06, with 13 browser pages in each. The bench's own plugins were off. Data in [`data/2026-12-24-obs-ab-1080p/`](data/2026-12-24-obs-ab-1080p/).
+
+**Don't line these numbers up with the earlier runs.** The stream is bigger, the overlays are different, and the bench was at its 25 W power limit when we checked soon after, running at about 1.8 GHz. OBS against Castwright within this run is the fair comparison.
+
+### What viewers get
+
+| | OBS r1 | OBS r2 | Castwright r1 | Castwright r2 |
+|---|---|---|---|---|
+| Received fps, average | 30.0 | 30.0 | 30.0 | 30.0 |
+| Frames lost | 0 | 0 | 0 | 1 |
+| Longest gap | 34 ms | 34 ms | 34 ms | 66 ms |
+| Repeated frames on camera scenes | **15.9%** | 0.0% | 0.0% | 0.0% |
+| Self-reported skipped (render / output) | 176 / 2103 | 0 / 0 | 3 / 0 | 4 / 1 |
+
+### What it costs
+
+| | OBS r1 | OBS r2 | Castwright r1 | Castwright r2 |
+|---|---|---|---|---|
+| App CPU, % of one core (p95) | **133** (168) | **128** (182) | 215 (365) | 213 (361) |
+| System CPU, % of all 8 cores | 77.9 | 64.1 | 71.2 | 71.3 |
+| App video-encoder time, % of wall | 40.8 | 40.6 | 47.4 | 47.4 |
+| App GPU (GFX) time, % of wall | 17.2 | 13.7 | 15.9 | 16.0 |
+| App memory (PSS) | **892 MiB** | **895 MiB** | 1209 MiB | 1197 MiB |
+| App VRAM | 482 MiB | 486 MiB | **252 MiB** | **252 MiB** |
+| Processes | 21 | 21 | 33 | 33 |
+
+### What it means
+
+**Castwright cost more CPU here.** It took about 0.84 of a core more than OBS in both rounds, with p95 at twice OBS's. In every run since the second, the two were level. This run changed the stream size, the overlays and the engine version all at once, so it can't say which one did it.
+
+**The bench wasn't lighter either.** Whole-system CPU averages out the same, 71.0% against 71.2%, but OBS's two rounds are 14 points apart. In the round where OBS kept up, the bench ran 7 points lighter with OBS.
+
+**OBS fell behind for a whole round again.** By its own count it skipped 2,103 of 6,326 output frames in round 1, and viewers would've seen 30 fps with 16% of the camera frames repeated. Round 2 was clean. That's the same failure as in the first run.
+
+**What this run didn't cover:**
+- **Scenes with a captured window.** Both apps ran the same seven scenes. The ones that capture a window are out, because the desktop portal cancelled OBS's window captures.
+- **No Mevo.** It was offline for both apps.
+- **Empty chat, alert and poll pages.** They loaded in both apps but had nothing to show, so a busy chat would cost more than this.
+- **Two short rounds.** That's enough to show a CPU gap this steady, and not enough to say how often either app drops a frame.
+
 ## Since then: longer runs and real platforms
 
 The A/B answers one question: is Castwright as good as OBS for five minutes on loopback? A real stream runs for hours, on Twitch and YouTube. So the next runs were longer, and two of them went live for real. They're Castwright only, with no OBS round, so nothing in this section is a comparison.
@@ -412,8 +458,9 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
-- **The encoder-time gap that's left:** 24% against OBS's 20%, with the same encode on the same video block.
-- **More OBS rounds** to put a number on how often it falls over. One bad round in seventeen so far, plus four and three-quarter clean hours.
+- **The CPU gap at 1080p:** 2.14 cores against OBS's 1.30. Changing one thing at a time — the stream size, the Spritewright pages, the engine version — would say which one costs it.
+- **The encoder-time gap that's left:** 24% against OBS's 20% at 720p, 47% against 41% at 1080p, with the same encode on the same video block.
+- **More OBS rounds** to put a number on how often it falls over. Two bad rounds in nineteen so far, plus four and three-quarter clean hours.
 
 ## Running it yourself
 

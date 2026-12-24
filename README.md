@@ -40,7 +40,13 @@ What it isn't: an OBS clone. Scope comes from one real rig — a repair bench �
 
 ## Against OBS
 
-We ran OBS and Castwright head to head on the bench, with the same scenes, the same encode and the same measurements. Then we fixed what each run found and ran it again, three times in all. In the latest run Castwright matched OBS on what viewers get (2 lost frames in three rounds, OBS none) and on CPU (1.40 cores against 1.41). It used about 90 MiB less VRAM, the whole bench ran 15 points lighter with it, and it spent a little more video-encoder time. In eight OBS rounds, one fell behind for the whole round and covered it by repeating a fifth of its camera frames while its stream still showed 30 fps. An overnight fourth run added two hours per app to two destinations, with a browser renderer killed three times: neither app lost a frame, and the whole bench ran at 43% CPU with Castwright against 66% with OBS. Castwright's camera picture held still between keyframes in that run; the same two hours on the next build came back clean. Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
+We've run OBS and Castwright head to head on the bench six times, with the same encode and the same measurements, and fixed what the early runs found.
+
+- **At 720p** (five runs), Castwright ended up level with OBS on what viewers get and on CPU, and the whole bench ran 15–23 points lighter with it. It spends a little more video-encoder time. On matched pages it used about 97 MiB more memory.
+- **At 1080p with more overlays** (2026-12-24, engine 0.1.114), it cost more: 2.14 cores against OBS's 1.30, and about 310 MiB more memory, for about half the VRAM. The bench wasn't lighter. We don't know yet where the extra CPU goes.
+- **On the picture,** OBS fell behind for a whole round twice in nineteen, repeating a sixth to a fifth of its camera frames while its stream still showed 30 fps. Castwright hasn't done that, though in one overnight run its camera held still between keyframes; the same two hours on the next build came back clean.
+
+Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).
 
 ## What's in here
 
