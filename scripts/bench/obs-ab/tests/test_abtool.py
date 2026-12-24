@@ -141,6 +141,7 @@ class PrepCw(unittest.TestCase):
         self.assertEqual({o["encoder"] for o in outs.values()}, {"main"})
         self.assertNotIn("relay", cfg)
         self.assertNotIn("auto_switch", cfg)
+        self.assertEqual([sc["id"] for sc in cfg["scene"] if "switch" in sc], [])
         self.assertEqual(cfg["encoder"][0]["fps"], 30)
         self.assertEqual(abtool.check_cw(self.dst, {19350, 19351}), [])
         self.assertTrue(abtool.check_cw(self.dst, {19350}))
@@ -676,7 +677,8 @@ class Pages(unittest.TestCase):
                              ("sprites", "http://127.0.0.1:3232/")):
                     f.write(f'[[source]]\nid = "{n}"\nkind = "browser"\nurl = "{u}"\n\n')
             lines = abtool.dead_pages_lines(os.path.join(FIX, "obs-studio"), cw, up=lambda p: p == 81)
-        self.assertEqual(lines, ["pages: WARNING: nothing answers on 127.0.0.1:82, so these are blank: castwright: poll"])
+        self.assertEqual(lines, ["pages: WARNING: nothing answers on 127.0.0.1:82, so these don't load "
+                         "(OBS: blank, Castwright: an error page): castwright: poll"])
 
     def test_the_report_leads_with_the_pages(self):
         with tempfile.TemporaryDirectory() as d:
