@@ -29,6 +29,7 @@
       "release-type": "node",
       "package-name": "castwright-streamdeck",
       "component": "streamdeck",
+      "make-latest": false,
       "include-component-in-tag": true,
       "changelog-path": "CHANGELOG.md",
       "initial-version": "0.1.0"
@@ -37,6 +38,7 @@
       "release-type": "simple",
       "package-name": "castwright-relay",
       "component": "castwright-relay",
+      "make-latest": false,
       "include-component-in-tag": true,
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
@@ -51,6 +53,7 @@
       "release-type": "simple",
       "package-name": "castwright-plugin-fake",
       "component": "castwright-plugin-fake",
+      "make-latest": false,
       "include-component-in-tag": true,
       "changelog-path": "CHANGELOG.md",
       "initial-version": "0.1.0",
