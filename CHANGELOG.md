@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.128](https://github.com/castwright/castwright/compare/v0.1.127...v0.1.128) (2026-12-24)
+
+
+### Bug Fixes
+
+* **obs-ab:** drop a scene's own switch rules from the scratch config, and say what a dead page really looks like ([f45d80c](https://github.com/castwright/castwright/commit/f45d80c4004bc86010427dad75df1c2735b87c5a))
+* **obs-ab:** drop a scene's own switch rules from the scratch config, and say what a dead page really looks like ([4ad8074](https://github.com/castwright/castwright/commit/4ad8074581f14200128a9062d047414bf738d273))
+
 ## [0.1.127](https://github.com/castwright/castwright/compare/v0.1.126...v0.1.127) (2026-12-24)
 
 
