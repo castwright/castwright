@@ -74,6 +74,9 @@ sends = { music = "post", mic = "pre" }
   plays through a unit of its own, so pulling the headphones fails and retries that unit
   only. On Linux it never falls back to another output — headphone audio must not land on the
   room speakers.
+- **Program can't hold up a bus either.** On engine 0.1.126 and older it could: when an
+  overloaded machine let Program's mix fall behind, `post` sends arrived too late to be mixed
+  and the bus went silent until Program caught up. `pre` sends weren't affected.
 - `program` is built in; no bus can take that id. Buses follow rig profiles like sources do.
 
 Over the API, `audio.get` / `GET /audio` lists the buses (with `peak_db`) and each strip's
@@ -404,6 +407,9 @@ Since engine 0.1.91, every crossing keeps itself short:
   be heard.
 - **After a stall, expect audio up to about 130 ms behind the picture** until it settles a
   few seconds later. It doesn't grow from one stall to the next.
+- **If Program's mix falls more than 200 ms behind, the oldest audio goes.** You hear a short
+  silence on the stream instead of late sound. It takes an overloaded machine to get there.
+  Engine 0.1.126 and older kept it all and played it late.
 
 `[[source]]`'s `offset_ms` is still how to line up a source that's late or early on its own —
 a camera's picture that lags its mic, say. The trimming only takes out delay the engine
