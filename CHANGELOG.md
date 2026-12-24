@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.127](https://github.com/castwright/castwright/compare/v0.1.126...v0.1.127) (2026-12-24)
+
+
+### Bug Fixes
+
+* **media:** give Program its own leaky queue so a slow mix never holds up post-fader sends ([6747c5b](https://github.com/castwright/castwright/commit/6747c5b3fa3cf1a96574f1d57a647386d51f2488))
+* **media:** give Program its own leaky queue so a slow mix never holds up post-fader sends ([630b802](https://github.com/castwright/castwright/commit/630b802c332a891065449d3201622552fffe91d7))
+
 ## [0.1.126](https://github.com/castwright/castwright/compare/v0.1.125...v0.1.126) (2026-12-24)
 
 
