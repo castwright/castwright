@@ -94,8 +94,18 @@ jobs:
       matrix:
         branch: ${{ fromJSON(needs.release-please.outputs.branches) }}
     steps:
+      # Read before release-please runs, so a push that lands while it's working counts as new.
+      - name: Note where main is
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+
       # The PR before this one may have merged and moved main, which leaves this PR's manifest
-      # conflicting. Running release-please again rebuilds its branch on today's main.
+      # conflicting. Running release-please again rebuilds its branch on today's main
+      # (always-update in its config: without it, a PR with nothing new in it is left alone).
       - uses: googleapis/release-please-action@v5
         with:
           config-file: release-please-config.json
@@ -207,13 +217,14 @@ jobs:
         if: steps.pr.outputs.number != '' && (vars.RELEASE_AUTO_MERGE != 'false' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.base.outputs.main }}
         run: |
-          # A push that landed after this run's release-please pass isn't in the PR's changelog
+          # A push that landed after this job's release-please pass isn't in the PR's changelog
           # or version yet, but it is on main, so merging now would ship it unlisted. Leave the
           # merge to the run that push queued: it regenerates the PR first.
           main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [[ "$main" != "$GITHUB_SHA" ]]; then
-            echo "main moved to $main since $GITHUB_SHA; the next run merges the regenerated PR"
+          if [[ "$main" != "$BASE" ]]; then
+            echo "main moved to $main since $BASE; the next run merges the regenerated PR"
             echo "merged=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
