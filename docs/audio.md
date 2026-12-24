@@ -491,8 +491,9 @@ receiver that's plugged in with its transmitter gone — on the DJI, usually a d
 input's missing, unplugged included. It holds through the retries below, so it doesn't flicker
 while the engine keeps trying.
 
-Going `lost` sends `audio.alert` with `"alert": "input-lost"`, and coming back sends
-`"input-back"`. Each change to `battery` or `input` also goes out as `audio.strip`. Needs
+A mic that goes missing sends `audio.alert` with `"alert": "input-lost"`, and coming back sends
+`"input-back"`. Engine 0.1.125 widened what counts as missing — older ones only alert on `lost`,
+not on a mic that's been unplugged. Each change to `battery` or `input` also goes out as `audio.strip`. Needs
 engine 0.1.99 or later.
 
 `audio.alert` is a WebSocket event under the `state:read` scope. It's for the booth and the
@@ -513,8 +514,9 @@ has vanished from PipeWire (`input: down`) — a USB mic unplugged mid-show coun
 is when it went, and holds through the retries and a change of reason. It's left out while
 the mic is there and for failures that aren't the device going away, and it's never a guess
 from silence: someone not talking isn't a lost mic. `input-lost` fires for all of these, and
-`input-back` when it plays again; the booth turns the strip red and shows an alert until then.
-Needs engine 0.1.125 or later.
+`input-back` when it plays again; the booth [turns the strip red and shows a
+banner](booth.md#when-a-mic-is-lost) until then. `lost` and `reason` need engine 0.1.125 or later.
+CI covers it with made-up failures — nobody's pulled a real receiver on it yet.
 
 A mic that's open but sending exact zero is a different case: see
 [When a mic sends nothing](#when-a-mic-sends-nothing).
@@ -524,7 +526,7 @@ A mic that's open but sending exact zero is a different case: see
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless
 receiver whose transmitter is off, say — backs off further than other sources: it tries again
 after 1, 2, 4, 8, 16, 32 and 64 seconds, then every 2 minutes. So once the transmitter is back
-on, the mic can take up to 2 minutes to return. Restart the source to try at once.
+on, the mic can take up to 2 minutes to return. There's no button or API call to make it try at once.
 
 A different failure drops back to the usual schedule, which tops out at 8 seconds, and so does
 a mic that's stayed up for 30 seconds. Cameras, outputs and the mixer always keep the 8-second

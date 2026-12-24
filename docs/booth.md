@@ -116,6 +116,8 @@ From left to right:
 - **Marker** and its note — see [Marking a moment](#marking-a-moment).
 - **The recording time** and **Pause recording** — see [Pausing the recording](#pausing-the-recording).
 - **The live button**, at the right.
+- **MIC LOST**, a red banner under the bar while a mic is gone — see
+  [When a mic is lost](#when-a-mic-is-lost).
 
 ### Going live and ending
 
@@ -179,6 +181,29 @@ With nothing recording the button's greyed out, and on an older engine it isn't 
 0.1.20 and engine 0.1.124 or later — the button works from engine 0.1.122, but
 [pausing can lose footage](streaming.md#pausing-a-recording) before 0.1.124. It hasn't been tried on
 a real recording yet.
+
+### When a mic is lost
+
+A mic that drops out mid-show gets a red **MIC LOST** banner under the top bar: a line per mic,
+with the engine's reason and how long it's been gone. Two or more and it reads **2 MICS LOST**.
+In the [mixer](#mixer), that mic's strip turns red and says **Mic lost:** and why.
+
+It shows when:
+
+- the DJI receiver is plugged in but its transmitter is gone — usually a dead battery,
+- the DJI receiver has been unplugged, or
+- any other mic on Linux has vanished, like a USB mic that came unplugged.
+
+It doesn't go by silence. Not talking won't set it off, and neither will a mic that's connected
+but sending nothing — for that, see
+[When a mic sends nothing](audio.md#when-a-mic-sends-nothing).
+
+Both clear by themselves once the mic is back. That can take up to 2 minutes after you fix it,
+because the engine waits longer between tries the longer a mic's been gone. There's no button to
+make it try at once.
+
+Needs booth 0.1.22 and engine 0.1.125 or later; with an older engine nothing shows. It hasn't been
+tried with a real mic yet.
 
 ### When YouTube is stuck on its waiting screen
 
