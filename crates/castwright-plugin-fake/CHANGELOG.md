@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.3](https://github.com/castwright/castwright/compare/castwright-plugin-fake-v0.1.2...castwright-plugin-fake-v0.1.3) (2026-12-24)
+
+
+### Features
+
+* **dj:** now playing as data keys, !id in chat and the tracklist in the recap ([f6a8a40](https://github.com/castwright/castwright/commit/f6a8a40db82fafcf354e61eed5968a7730fc197f))
+* **dj:** now playing off the CDJs over Pro DJ Link, !id and tracklist chapters ([336df74](https://github.com/castwright/castwright/commit/336df74a59b2b4e1f5e87cada0fa8de955211ce6))
+* **points:** plugins award points with a capped points:award scope ([f129bdf](https://github.com/castwright/castwright/commit/f129bdffa7367932f3352f3c282aad30b9f8b5d8))
+* **points:** plugins award points with a capped points:award scope ([6780dda](https://github.com/castwright/castwright/commit/6780dda51290be72d0773a8f84bbac98829d6bf7))
+
 ## [0.1.2](https://github.com/castwright/castwright/compare/castwright-plugin-fake-v0.1.1...castwright-plugin-fake-v0.1.2) (2026-12-21)
 
 
