@@ -17,9 +17,10 @@ To compare two Castwright builds instead, name them in `ORDER` as `castwright-<l
 
 - The scenes: the 10 BENCH scenes, visited in the same order, 30 s each, after a 30 s warm-up. One obs-websocket driver drives both apps.
 - The encode: 1080p30 canvas, 720p30 H.264 on VA-API, 4500 kbps, one output. That's OBS's bench profile. `bench.toml` has the stream encoder at 60 fps, so the scratch copy sets it to 30.
-- The bench itself: the display stays awake, and benchhud and duplexchat keep running.
+- Spritewright, if either config shows it. The live one is a plugin the real engine runs, so it's down whenever the harness runs. Each round starts a fresh copy in demo mode on `SW_PORT`, and both scratch configs point their Spritewright pages at it. The demo is seeded — the same made-up chatters do the same things in every round. It reads no chat and none of the live one's settings.
+- The bench itself: the display stays awake, and benchhud keeps running. Chat only shows if something outside the engine serves it: Chatwright run as a Castwright plugin stops with the engine, and its overlay is blank for both apps. `CHAT_LOAD=1` needs it running too.
 
-What isn't pinned: both apps read the live configs (`OBS_CONF`, `CW_CONF`), and those drift. Every browser page is its own Chromium renderer, so a page added on one side shows up as memory and CPU. `env.txt` lists each config's browser pages, and the report leads with them — with a warning when the counts differ. On 2026-12-18 OBS had 9 and Castwright 11, and Castwright's memory "lost" for that reason alone. For a like-for-like run, point `OBS_CONF` and `CW_CONF` at frozen copies with the same pages.
+What isn't pinned: both apps read the live configs (`OBS_CONF`, `CW_CONF`), and those drift. Every browser page is its own Chromium renderer, so a page added on one side shows up as memory and CPU. `env.txt` lists each config's browser pages, and the report leads with them — with a warning when the counts differ. On 2026-12-18 OBS had 9 and Castwright 11, and Castwright's memory "lost" for that reason alone. It also warns about pages on a local port nothing answers on — those are blank. For a like-for-like run, point `OBS_CONF` and `CW_CONF` at frozen copies with the same pages.
 
 ## What it measures
 
@@ -79,6 +80,8 @@ The report keeps the short-round table as it was and adds a long-run section: pe
 | `KEEP_VIDEO` | 0 | Keep the received video (10-minute files in the long test) |
 | `NATIVE_OVERLAYS` | 0 | 1 swaps the scene's alert browsers (StreamElements, Twitch's alert box) for Castwright's own alert and poll pages, on the test engine's port and token |
 | `CHAT_LOAD` | 0 | 1 runs `chatload.py` through each round: duplexchat's test burst every 15 s (both apps), and for Castwright a test stream event every 5 s, every kind in turn, plus a poll start every 10 minutes (refused, platforms are off). Nothing reaches a platform |
+| `SW_BIN` | the installed plugin's | The Spritewright to run when either config shows its pages |
+| `SW_PORT`, `SW_DEMO` | 3242, 20 | Its port, and how many made-up chatters |
 | `AITUM_DELAY` | 3 | Seconds between OBS's main stream and its Aitum output |
 
 ### What it costs
@@ -90,7 +93,7 @@ The report keeps the short-round table as it was and adds a long-run section: pe
 
 - OBS runs from a scratch `XDG_CONFIG_HOME`. Its `global.ini` locations point at the scratch copy, its stream service is custom RTMP to `127.0.0.1`, and its websocket is on 4475 (so `obs-sceneswitch` and `obs-golive` don't find it). With one destination, it has no Aitum Multistream outputs. With two, every Aitum output's server is rewritten to the second listener and every stream key to a test key; anything else that looks like a credential is blanked. If any destination in that file still points anywhere but `rtmp://127.0.0.1:<listener>`, or a real key survives, the copy is deleted and the run refuses to start. Real keys are never printed or kept.
 - Before `StartStream`, the driver asks OBS for its stream server and refuses unless the server is `rtmp://127.0.0.1` on one of the listeners' ports. It checks the scratch configs again (the stream service, Aitum, Castwright's outputs) right before going live, and refuses if Aitum's `get_outputs` names anything else.
-- Castwright runs a scratch `bench.toml` with only the loopback outputs and no `[relay]`. It also gets `CASTWRIGHT_PLATFORMS=off`, `CASTWRIGHT_KEYRING_SERVICE=castwright-test`, its own API token, and its own API and obs-websocket ports.
+- Castwright runs a scratch `bench.toml` with only the loopback outputs and no `[relay]`. It also gets `CASTWRIGHT_PLATFORMS=off`, `CASTWRIGHT_KEYRING_SERVICE=castwright-test`, its own API token, and its own API and obs-websocket ports. Its plugins folder is empty, so none of the bench's own plugins start — Announcewright would see a stream go live.
 - The preflight refuses to start while anything holds 4455, 4466, the listeners' ports, or the harness's own websocket and API ports.
 - Sources stay off VA-API (`CASTWRIGHT_SOURCE_VA=off`), as in `start-engine.sh`. A kernel-log watchdog stops whichever app is under test if amdgpu reports a ring timeout or a reset.
 - The Mevo fault is off unless `MEVO_FAULT=1`. When it's on, the block lives in its own nftables table. The run refuses to start if that table is left over from an earlier run, the driver removes it in a `finally`, and the script removes it again on any exit, INT and TERM included (the script re-execs itself with both signals at their defaults, because a backgrounded bash can't trap an INT it inherited as ignored), and so does `--stop`. If it ever can't, it says so loudly: `sudo nft delete table inet obs_ab_fault`.
