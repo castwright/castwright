@@ -270,12 +270,18 @@ fn a_pause_splits_its_file_and_moves_the_rest_later() {
     // A marker after the first pause lands that far into the file, not 2 min later.
     let at = LIVE + 900_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!((c.in_ms, c.out_ms), (750_000, 795_000));
+    assert_eq!(one(&c), ("a-000.mkv", 750_000, 795_000));
     assert!(!c.clamped);
     // One whose window starts inside the pause is cut short at its end.
     let at = LIVE + 730_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!((c.in_ms, c.out_ms), (600_000, 625_000));
+    assert_eq!(one(&c), ("a-000.mkv", 600_000, 625_000));
+    assert!(c.clamped);
+    // A pause right at the boundary between two files: the next file isn't joined across
+    // the gap; the clip stops at the first file's end.
+    let at = LIVE + 120_000 + HOUR - 5_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(one(&c), ("a-000.mkv", HOUR - 35_000, HOUR));
     assert!(c.clamped);
     // No pauses: the same as lay_out.
     assert_eq!(
@@ -289,15 +295,13 @@ fn a_cut_comes_from_the_file_holding_the_marker() {
     let s = segs();
     let at = LIVE + 600_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!(c.source, PathBuf::from("a-000.mkv"));
-    assert_eq!((c.in_ms, c.out_ms), (565_000, 610_000));
+    assert_eq!(one(&c), ("a-000.mkv", 565_000, 610_000));
     assert!(!c.clamped);
 
     // Into the second file: its own clock.
     let at = LIVE + 5_000 + HOUR + 60_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!(c.source, PathBuf::from("a-001.mkv"));
-    assert_eq!((c.in_ms, c.out_ms), (30_000, 75_000));
+    assert_eq!(one(&c), ("a-001.mkv", 30_000, 75_000));
 }
 
 #[test]
@@ -306,16 +310,154 @@ fn a_window_past_a_files_edge_is_clamped() {
     // 10 s after go-live: the recording started at 5 s.
     let at = LIVE + 10_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!((c.in_ms, c.out_ms), (0, 20_000));
+    assert_eq!(one(&c), ("a-000.mkv", 0, 20_000));
     assert!(c.clamped);
     assert_eq!(c.covers.from_ms, LIVE + 5_000);
 
-    // Just before the split between the two files: the marker's file only.
-    let at = LIVE + 5_000 + HOUR - 2_000;
+    // The end of the last file is an edge too.
+    let at = LIVE + 5_000 + HOUR + 595_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!(c.source, PathBuf::from("a-000.mkv"));
-    assert_eq!(c.out_ms, HOUR);
+    assert_eq!(one(&c), ("a-001.mkv", 565_000, 600_000));
     assert!(c.clamped);
+}
+
+#[test]
+fn a_window_across_a_split_is_cut_from_both_files() {
+    let s = segs();
+    // 2 s before the hour split: 32 s of the first file, then 13 s of the next.
+    let at = LIVE + 5_000 + HOUR - 2_000;
+    let w = Window::around(at, 30_000, 15_000);
+    let c = locate(&s, w, at).unwrap();
+    let got: Vec<_> = c
+        .pieces
+        .iter()
+        .map(|p| (p.source.to_str().unwrap(), p.in_ms, p.out_ms))
+        .collect();
+    assert_eq!(
+        got,
+        [("a-000.mkv", HOUR - 32_000, HOUR), ("a-001.mkv", 0, 13_000)]
+    );
+    assert!(!c.clamped);
+    assert_eq!(c.covers, w);
+    assert_eq!(c.len_ms(), w.len_ms());
+
+    // The marker just after the split: the same join, from the other side.
+    let at = LIVE + 5_000 + HOUR + 1_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.pieces.len(), 2);
+    assert_eq!(c.pieces[0].in_ms, HOUR - 29_000);
+    assert_eq!(c.pieces[1].out_ms, 16_000);
+    assert!(!c.clamped);
+}
+
+#[test]
+fn a_window_across_a_restart_stops_at_the_gap() {
+    // The recording failed and was started again 3 s later: a new recording, with its own
+    // sidecar and prefix. The 3 s between them was never recorded.
+    let mut s = lay_out(
+        LIVE,
+        &[("castwright-20261220-190000-000.mkv".into(), 600_000)],
+    );
+    s.extend(lay_out(
+        LIVE + 603_000,
+        &[("castwright-20261220-191003-000.mkv".into(), 600_000)],
+    ));
+    // The marker in the first recording, 5 s before it stopped.
+    let at = LIVE + 595_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(
+        one(&c),
+        ("castwright-20261220-190000-000.mkv", 565_000, 600_000)
+    );
+    assert!(c.clamped);
+    assert_eq!(c.covers.to_ms, LIVE + 600_000);
+    // In the gap itself: the side holding more of the window.
+    let at = LIVE + 601_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(
+        one(&c),
+        ("castwright-20261220-190000-000.mkv", 571_000, 600_000)
+    );
+    assert!(c.clamped);
+
+    // Two recordings whose wall times happen to meet exactly are still two recordings: a
+    // stop and a start always lose something, so they're never joined.
+    let mut s = lay_out(LIVE, &[("castwright-a-000.mkv".into(), 600_000)]);
+    s.extend(lay_out(
+        LIVE + 600_000,
+        &[("castwright-b-000.mkv".into(), 600_000)],
+    ));
+    let at = LIVE + 595_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.pieces.len(), 1);
+    assert!(c.clamped);
+    // Nor are the same names in two folders (two recording outputs).
+    let mut s = lay_out(LIVE, &[("x/castwright-a-000.mkv".into(), 600_000)]);
+    s.extend(lay_out(
+        LIVE + 600_000,
+        &[("y/castwright-a-001.mkv".into(), 600_000)],
+    ));
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    assert_eq!(c.pieces.len(), 1);
+}
+
+#[test]
+fn a_window_across_three_files_takes_all_three() {
+    // Short files, so a 45 s window crosses two splits.
+    let s = lay_out(
+        LIVE,
+        &[
+            ("castwright-a-000.mkv".into(), 20_000),
+            ("castwright-a-001.mkv".into(), 20_000),
+            ("castwright-a-002.mkv".into(), 20_000),
+        ],
+    );
+    let at = LIVE + 40_000;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    let got: Vec<_> = c.pieces.iter().map(|p| (p.in_ms, p.out_ms)).collect();
+    assert_eq!(got, [(10_000, 20_000), (0, 20_000), (0, 15_000)]);
+    assert!(!c.clamped);
+}
+
+#[test]
+fn a_split_and_a_pause_in_one_window() {
+    // Split at 1 h, then paused 5 s into the second file for a minute: the window joins the
+    // split and stops at the pause.
+    let s = lay_out_paused(
+        LIVE,
+        &[
+            ("castwright-a-000.mkv".into(), HOUR),
+            ("castwright-a-001.mkv".into(), HOUR),
+        ],
+        &[Pause {
+            at_ms: LIVE + HOUR + 5_000,
+            for_ms: 60_000,
+        }],
+    );
+    let at = LIVE + HOUR;
+    let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
+    let got: Vec<_> = c
+        .pieces
+        .iter()
+        .map(|p| (p.source.to_str().unwrap(), p.in_ms, p.out_ms))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("castwright-a-000.mkv", HOUR - 30_000, HOUR),
+            ("castwright-a-001.mkv", 0, 5_000)
+        ]
+    );
+    assert!(c.clamped);
+    assert_eq!(c.covers.to_ms, LIVE + HOUR + 5_000);
+    assert_eq!(c.len_ms(), c.covers.len_ms());
+}
+
+/// A cut that's one piece, as (file, in, out).
+fn one(c: &Cut) -> (&str, u64, u64) {
+    assert_eq!(c.pieces.len(), 1, "{c:?}");
+    let p = &c.pieces[0];
+    (p.source.to_str().unwrap(), p.in_ms, p.out_ms)
 }
 
 #[test]
@@ -324,8 +466,7 @@ fn a_marker_outside_every_recording_takes_the_best_overlap_or_nothing() {
     // In the gap, but its window reaches into the second recording.
     let at = LIVE + 2 * HOUR - 10_000;
     let c = locate(&s, Window::around(at, 30_000, 15_000), at).unwrap();
-    assert_eq!(c.source, PathBuf::from("b-000.mkv"));
-    assert_eq!((c.in_ms, c.out_ms), (0, 5_000));
+    assert_eq!(one(&c), ("b-000.mkv", 0, 5_000));
     // Nothing near it.
     let at = LIVE + 10 * HOUR;
     assert!(locate(&s, Window::around(at, 30_000, 15_000), at).is_none());
@@ -650,8 +791,13 @@ fn a_stream_is_cut_around_each_marker_with_verticals_by_scene() {
     assert_eq!(jobs.len(), 3, "two clips and one vertical");
     // Marker 2 is 295 s into the file (the recording started 5 s in): 265..310 s.
     let j = &jobs[1];
-    assert!(j.source.ends_with("castwright-20261220-190000-000.mkv"));
-    assert_eq!((j.in_ms, j.out_ms), (265_000, 310_000));
+    assert_eq!(j.pieces.len(), 1);
+    assert!(
+        j.pieces[0]
+            .source
+            .ends_with("castwright-20261220-190000-000.mkv")
+    );
+    assert_eq!((j.pieces[0].in_ms, j.pieces[0].out_ms), (265_000, 310_000));
     assert!(j.out.to_str().unwrap().ends_with("marker-2.mp4.part"));
     let v = jobs[2].vertical.as_ref().unwrap();
     assert_eq!(v.size, VERTICAL);
@@ -1009,12 +1155,14 @@ fn a_kept_trim_is_cut_again_from_the_recording_into_its_own_files() {
     let jobs = fake.jobs.borrow();
     assert_eq!(jobs.len(), 2, "landscape and vertical");
     for j in jobs.iter() {
+        assert_eq!(j.pieces.len(), 1, "{j:?}");
+        let p = &j.pieces[0];
         assert!(
-            j.source.ends_with("castwright-20261220-190000-000.mkv"),
+            p.source.ends_with("castwright-20261220-190000-000.mkv"),
             "{j:?}"
         );
         // 25 s into the file is the clip's start; the trim is 5..25 s of the clip.
-        assert_eq!((j.in_ms, j.out_ms), (30_000, 50_000));
+        assert_eq!((p.in_ms, p.out_ms), (30_000, 50_000));
     }
     assert!(jobs[0].vertical.is_none());
     assert_eq!(jobs[1].vertical.as_ref().unwrap().size, VERTICAL);
@@ -1071,7 +1219,10 @@ fn the_same_trim_again_is_left_alone_and_a_new_one_replaces_the_files() {
     fake.jobs.borrow_mut().clear();
     run_trim(&store, &config, &rec, &fake, &|| false, &heard);
     assert_eq!(
-        (fake.jobs.borrow()[0].in_ms, fake.jobs.borrow()[0].out_ms),
+        (
+            fake.jobs.borrow()[0].pieces[0].in_ms,
+            fake.jobs.borrow()[0].pieces[0].out_ms
+        ),
         (35_000, 65_000)
     );
     let r = store.list(LIVE)[0].render.clone().unwrap();
@@ -1100,10 +1251,11 @@ fn without_the_recording_the_cut_clip_is_re_encoded() {
     run_trim(&store, &config, &rec, &fake, &|| false, &heard);
     let sd = store.stream_dir(LIVE);
     let jobs = fake.jobs.borrow();
-    assert_eq!(jobs[0].source, sd.join("marker-1.mp4"));
-    assert_eq!(jobs[1].source, sd.join("marker-1-vertical.mp4"));
+    assert_eq!(jobs[0].pieces[0].source, sd.join("marker-1.mp4"));
+    assert_eq!(jobs[1].pieces[0].source, sd.join("marker-1-vertical.mp4"));
     for j in jobs.iter() {
-        assert_eq!((j.in_ms, j.out_ms), (5_000, 25_000));
+        assert_eq!(j.pieces.len(), 1);
+        assert_eq!((j.pieces[0].in_ms, j.pieces[0].out_ms), (5_000, 25_000));
         assert!(
             j.vertical.is_none(),
             "the vertical clip is already vertical"
@@ -1135,7 +1287,11 @@ fn a_trim_the_recording_holds_only_part_of_comes_from_the_clip() {
     let heard = RefCell::new(Vec::new());
     run_trim(&store, &config, &rec, &fake, &|| false, &heard);
     let jobs = fake.jobs.borrow();
-    assert!(jobs[0].source.ends_with("marker-1.mp4"), "{:?}", jobs[0]);
+    assert!(
+        jobs[0].pieces[0].source.ends_with("marker-1.mp4"),
+        "{:?}",
+        jobs[0]
+    );
 }
 
 #[test]
@@ -1278,4 +1434,79 @@ fn the_index_reads_without_a_render_and_writes_one_only_when_trimmed() {
     apply(&store, |c| trim(c, 5_000, 25_000, 7));
     let raw = std::fs::read_to_string(store.stream_dir(LIVE).join(INDEX)).unwrap();
     assert!(raw.contains("\"state\": \"queued\""), "{raw}");
+}
+
+#[test]
+fn a_clip_and_its_trim_across_the_hour_split_come_from_both_files() {
+    let d = TempDir::new();
+    let rec = d.0.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let fake = recording_fixture(&rec, true);
+    let store = ClipStore::new(d.0.join("clips"));
+    let config: ClipsConfig =
+        toml::from_str("[[vertical]]\nregions = [{ x = 0, y = 0, w = 608, h = 1080 }]").unwrap();
+    // The recording started 5 s after go-live; its first file ends an hour later. The marker
+    // is 10 s before that: 30 s before it is the first file, 15 s after reaches 5 s into the
+    // second.
+    let markers = [marker(1, 5_000 + HOUR - 10_000, None)];
+    let dirs = [rec.clone()];
+    let clips = cut_stream(
+        &inputs(&markers, &[], &config, &dirs, &store),
+        &fake,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .clips;
+    let c = &clips[0];
+    assert!(c.error.is_none(), "{:?}", c.error);
+    assert!(!c.clamped);
+    assert_eq!(c.duration_ms, 45_000);
+    assert_eq!(c.marker_in_ms, Some(30_000));
+    assert_eq!(
+        c.covers,
+        Some(Window::around(LIVE + 5_000 + HOUR - 10_000, 30_000, 15_000))
+    );
+    let piece = |j: &RenderJob| -> Vec<(String, u64, u64)> {
+        j.pieces
+            .iter()
+            .map(|p| {
+                let name = p.source.file_name().unwrap().to_string_lossy().into_owned();
+                (name, p.in_ms, p.out_ms)
+            })
+            .collect()
+    };
+    let want = |a: u64, b: u64| {
+        vec![
+            ("castwright-20261220-190000-000.mkv".to_string(), a, HOUR),
+            ("castwright-20261220-190000-001.mkv".to_string(), 0, b),
+        ]
+    };
+    {
+        let jobs = fake.jobs.borrow();
+        assert_eq!(jobs.len(), 2, "landscape and vertical");
+        for j in jobs.iter() {
+            assert_eq!(piece(j), want(HOUR - 40_000, 5_000));
+            assert_eq!(j.len_ms(), 45_000);
+        }
+    }
+    fake.jobs.borrow_mut().clear();
+
+    // A trim of 20..42 s of the clip still crosses the split: cut again from both files.
+    apply(&store, |c| trim(c, 20_000, 42_000, 7));
+    let heard = RefCell::new(Vec::new());
+    let t = run_trim(&store, &config, &rec, &fake, &|| false, &heard);
+    assert!(matches!(t, Trimmed::Parts(_)), "{t:?}");
+    {
+        let jobs = fake.jobs.borrow();
+        assert_eq!(jobs.len(), 2);
+        for j in jobs.iter() {
+            assert_eq!(piece(j), want(HOUR - 20_000, 2_000));
+        }
+    }
+    let r = store.list(LIVE)[0].render.clone().unwrap();
+    assert_eq!(
+        (r.state, r.from),
+        (RenderState::Ready, Some(RenderFrom::Recording))
+    );
 }
