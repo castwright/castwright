@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.125](https://github.com/castwright/castwright/compare/v0.1.124...v0.1.125) (2026-12-24)
+
+
+### Features
+
+* **clips:** join a clip across a recording's split files ([b304979](https://github.com/castwright/castwright/commit/b304979999b0d9eccab0167a8530c4284ece2abd))
+* **clips:** join a clip across a recording's split files ([33f239d](https://github.com/castwright/castwright/commit/33f239d080e9ce9ea1a49119c4eb9fb0ad662ae0))
+* **engine:** say why and since when a strip's mic is lost ([b8bcec4](https://github.com/castwright/castwright/commit/b8bcec4d1659f6b4e76614b0b1b282dd261b7968))
+* **engine:** say why and since when a strip's mic is lost ([985ae24](https://github.com/castwright/castwright/commit/985ae2403976550e800ba2e785d082707bcb74b4))
+
 ## [0.1.124](https://github.com/castwright/castwright/compare/v0.1.123...v0.1.124) (2026-12-23)
 
 
