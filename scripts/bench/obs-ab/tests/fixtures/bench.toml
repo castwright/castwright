@@ -54,3 +54,6 @@ enabled = true
 [[scene]]
 id = "overhead-camera"
 name = "Overhead Camera"
+
+[[scene.switch]]
+when = "arm-in"

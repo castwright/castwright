@@ -316,7 +316,8 @@ def native_overlays(text, port, token):
 
 
 def prep_cw(src, dst, url, url2=None, overlays=None, spritewright=None):
-    """A scratch copy of bench.toml: every [[output]], [relay] and [auto_switch] dropped, one loopback RTMP
+    """A scratch copy of bench.toml: every [[output]], [relay], [auto_switch] and
+    [[scene.switch]] dropped, one loopback RTMP
     output added (two with `url2`), and the stream encoder at 30 fps to match OBS (bench.toml
     has 60). With `overlays` (the test engine's API port), the alert browsers become
     Castwright's own alert and poll pages, with the token from CW_AB_API_TOKEN."""
@@ -336,7 +337,9 @@ def prep_cw(src, dst, url, url2=None, overlays=None, spritewright=None):
         if head in ("[[output]]", "[output.youtube]", "[relay]") or head.startswith("[relay."):
             continue
         # No native scene switching mid-round (#415): the harness drives the scenes.
-        if head == "[auto_switch]" or head.startswith("[auto_switch."):
+        # A scene's own [[scene.switch]] rules go too: one that names a detector [auto_switch]
+        # sets up is refused without it, and the engine won't start.
+        if head in ("[auto_switch]", "[[scene.switch]]") or head.startswith(("[auto_switch.", "[scene.switch.")):
             continue
         if head == "[[encoder]]":
             b = re.sub(r"(?m)^fps\s*=.*$", "fps = 30", b)
@@ -419,14 +422,15 @@ def listening(port):
 
 
 def dead_pages_lines(obs_conf, cw_conf, up=listening):
-    """A warning per local port that pages load from and nothing answers on: they'd be blank.
+    """A warning per local port that pages load from and nothing answers on. They
+    aren't alike: OBS leaves such a page blank, and Castwright draws Chromium's error page.
     Spritewright's are left out, since the harness runs its own."""
     by_port = {}
     for app, name, url in page_urls(obs_conf, cw_conf):
         m = re.match(r"^http://(?:127\.0\.0\.1|localhost):(\d+)(?=[/?#]|$)", url)
         if m and not SPRITEWRIGHT.match(url):
             by_port.setdefault(int(m[1]), []).append(f"{app}: {name}")
-    return [f"pages: WARNING: nothing answers on 127.0.0.1:{port}, so these are blank: {', '.join(names)}"
+    return [f"pages: WARNING: nothing answers on 127.0.0.1:{port}, so these don't load (OBS: blank, Castwright: an error page): {', '.join(names)}"
             for port, names in sorted(by_port.items()) if not up(port)]
 
 
