@@ -17,7 +17,9 @@
 //!                                      └→ pre-fader sends             └→ post-fader sends
 //! ```
 //!
-//! Sends leave through a leaky queue, so a bus that stops pulling can never hold up Program.
+//! Every tap leaves through its own leaky queue. A bus that stops pulling can never hold up
+//! Program, and a Program that falls behind real time can never hold up the strip, so the
+//! post-fader sends stay on time (#824): Program drops its own late audio instead.
 //!
 //! Program's master section (#609) sits between its mix and its channel: master gain, the
 //! loudness control and the true-peak limiter ([`crate::dynamics::ProgramDsp`]), metered after.
@@ -184,8 +186,9 @@ const MAX_OFFSET_MS: u32 = 2000;
 const PEAK_WINDOW: Duration = Duration::from_millis(300);
 /// Extra time a bus's mixer waits for its sends, on top of what upstream reports.
 const BUS_LATENCY_NS: u64 = 40_000_000;
-/// How much a send's queue holds before it drops the oldest audio.
-const SEND_QUEUE_NS: u64 = 200_000_000;
+/// How much a tap's queue holds before it drops the oldest audio: a send's, or Program's.
+/// Program on time keeps its queue all but empty; 200 ms is a hiccup it rides out whole.
+const TAP_QUEUE_NS: u64 = 200_000_000;
 
 type Peak = Arc<Mutex<(f32, Instant)>>;
 
@@ -244,12 +247,11 @@ fn new_meter() -> Meter {
     Arc::new(Mutex::new(PeakHold::new()))
 }
 
-/// One tap of a strip into a mix: a tee's request pad, through a leaky queue for buses (none
-/// for Program, which plays in the strip's own thread exactly as before), out of the strip's
-/// bin through a ghost pad and into a request pad on the mix's `audiomixer`.
+/// One tap of a strip into a mix: a tee's request pad, through a leaky queue, out of the
+/// strip's bin through a ghost pad and into a request pad on the mix's `audiomixer`.
 struct Link {
     tee_pad: gst::Pad,
-    queue: Option<gst::Element>,
+    queue: gst::Element,
     ghost: gst::GhostPad,
     mix_pad: gst::Pad,
     mix: gst::Element,
@@ -525,7 +527,7 @@ impl MixerControl {
                 e.strip.sends.insert(spec.id.clone(), point);
                 if let (Some(live), Some(lb)) = (&mut e.live, &bus.live) {
                     let name = send_pad_name(&spec.id);
-                    match link(&live.bin, live.tee(point), &lb.mix, &name, true) {
+                    match link(&live.bin, live.tee(point), &lb.mix, &name) {
                         Ok(l) => {
                             live.sends.insert(spec.id.clone(), l);
                         }
@@ -604,7 +606,7 @@ impl MixerControl {
             Some(p) => {
                 e.strip.sends.insert(bus.into(), p);
                 if let (Some(live), Some(lb)) = (&mut e.live, &b.live) {
-                    let l = link(&live.bin, live.tee(p), &lb.mix, &send_pad_name(bus), true)
+                    let l = link(&live.bin, live.tee(p), &lb.mix, &send_pad_name(bus))
                         .map_err(|err| format!("audio strip `{source}` → bus `{bus}`: {err}"))?;
                     live.sends.insert(bus.into(), l);
                 }
@@ -1294,76 +1296,73 @@ fn send_pad_name(bus: &str) -> String {
     format!("send-{bus}")
 }
 
-/// Tap `tee` (in strip bin `bin`) into `mix`. A queued tap goes through a leaky queue, so the
-/// mix it feeds can't hold up the strip.
+/// Tap `tee` (in strip bin `bin`) into `mix` through a leaky queue named `q-{name}`, so the
+/// mix it feeds can't hold up the strip, nor the strip's other taps.
 fn link(
     bin: &gst::Bin,
     tee: &gst::Element,
     mix: &gst::Element,
     name: &str,
-    queued: bool,
 ) -> Result<Link, String> {
     let tee_pad = tee
         .request_pad_simple("src_%u")
         .ok_or("the strip's tee has no free output")?;
-    let release_tee = |q: Option<&gst::Element>| {
-        if let Some(q) = q {
-            let _ = q.set_state(gst::State::Null);
-            let _ = bin.remove(q);
-        }
-        tee.release_request_pad(&tee_pad);
-    };
     // The tee pad is linked last, once everything below it runs: a running tee that pushes
     // into a queue not yet playing gets FLUSHING back, passes it up, and the strip's `delay`
     // queue pauses for good — the strip goes silent on Program until a restart.
-    let (queue, target) = if queued {
-        let q = gst::ElementFactory::make("queue")
-            .property_from_str("leaky", "downstream")
-            .property("max-size-buffers", 0u32)
-            .property("max-size-bytes", 0u32)
-            .property("max-size-time", SEND_QUEUE_NS)
-            .build()
-            .map_err(|e| e.to_string())?;
-        if let Err(e) = bin.add(&q) {
-            release_tee(None);
+    let queue = match gst::ElementFactory::make("queue")
+        .name(format!("q-{name}"))
+        .property_from_str("leaky", "downstream")
+        .property("max-size-buffers", 0u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", TAP_QUEUE_NS)
+        .build()
+    {
+        Ok(q) => q,
+        Err(e) => {
+            tee.release_request_pad(&tee_pad);
             return Err(e.to_string());
         }
-        let Some(src) = q.static_pad("src") else {
-            release_tee(Some(&q));
-            return Err("queue has no pads".into());
-        };
-        // The tee forwards serialized queries (allocation, drain) down every branch and waits
-        // for each answer. A bus's aggregator holds those until its own thread gets to them,
-        // so one slow or stopping bus would stall the strip, and Program with it. A send
-        // answers them itself: it carries plain system-memory audio, nothing to negotiate.
-        tee_pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
-            match info.query().map(|q| q.type_()) {
-                Some(gst::QueryType::Allocation | gst::QueryType::Drain) => {
-                    gst::PadProbeReturn::Drop
-                }
-                _ => gst::PadProbeReturn::Ok,
-            }
-        });
-        (Some(q), src)
-    } else {
-        (None, tee_pad.clone())
     };
+    if let Err(e) = bin.add(&queue) {
+        tee.release_request_pad(&tee_pad);
+        return Err(e.to_string());
+    }
+    let release_tee = || {
+        let _ = queue.set_state(gst::State::Null);
+        let _ = bin.remove(&queue);
+        tee.release_request_pad(&tee_pad);
+    };
+    let Some(target) = queue.static_pad("src") else {
+        release_tee();
+        return Err("queue has no pads".into());
+    };
+    // The tee forwards serialized queries (allocation, drain) down every branch and waits for
+    // each answer. An aggregator holds those until its own thread gets to them, so one slow
+    // or stopping mix would stall the strip, and every other tap with it. A tap answers them
+    // itself: it carries plain system-memory audio, nothing to negotiate.
+    tee_pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+        match info.query().map(|q| q.type_()) {
+            Some(gst::QueryType::Allocation | gst::QueryType::Drain) => gst::PadProbeReturn::Drop,
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
     let ghost = match gst::GhostPad::builder_with_target(&target) {
         Ok(b) => b.name(name).build(),
         Err(e) => {
-            release_tee(queue.as_ref());
+            release_tee();
             return Err(e.to_string());
         }
     };
     let _ = ghost.set_active(true);
     if let Err(e) = bin.add_pad(&ghost) {
-        release_tee(queue.as_ref());
+        release_tee();
         return Err(e.to_string());
     }
     let undo_ghost = || {
         let _ = ghost.set_active(false);
         let _ = bin.remove_pad(&ghost);
-        release_tee(queue.as_ref());
+        release_tee();
     };
     let Some(mix_pad) = mix.request_pad_simple("sink_%u") else {
         undo_ghost();
@@ -1374,21 +1373,20 @@ fn link(
         undo_ghost();
         return Err(format!("won't link: {e}"));
     }
-    if let Some(q) = &queue {
-        let started = q
-            .sync_state_with_parent()
-            .map_err(|e| format!("won't start: {e}"))
-            .and_then(|_| {
-                q.static_pad("sink")
-                    .ok_or_else(|| "queue has no pads".into())
-            })
-            .and_then(|sink| tee_pad.link(&sink).map_err(|e| e.to_string()));
-        if let Err(e) = started {
-            let _ = ghost.unlink(&mix_pad);
-            mix.release_request_pad(&mix_pad);
-            undo_ghost();
-            return Err(e);
-        }
+    let started = queue
+        .sync_state_with_parent()
+        .map_err(|e| format!("won't start: {e}"))
+        .and_then(|_| {
+            queue
+                .static_pad("sink")
+                .ok_or_else(|| "queue has no pads".into())
+        })
+        .and_then(|sink| tee_pad.link(&sink).map_err(|e| e.to_string()));
+    if let Err(e) = started {
+        let _ = ghost.unlink(&mix_pad);
+        mix.release_request_pad(&mix_pad);
+        undo_ghost();
+        return Err(e);
     }
     Ok(Link {
         tee_pad,
@@ -1418,17 +1416,13 @@ fn unlink_running(bin: &gst::Bin, l: Link) {
         // which pauses the strip.
         let _ = l.tee_pad.unlink(&peer);
     }
-    if let Some(q) = &l.queue {
-        q.set_locked_state(true);
-        let _ = q.set_state(gst::State::Null);
-    }
+    l.queue.set_locked_state(true);
+    let _ = l.queue.set_state(gst::State::Null);
     let _ = l.ghost.unlink(&l.mix_pad);
     l.mix.release_request_pad(&l.mix_pad);
     let _ = l.ghost.set_active(false);
     let _ = bin.remove_pad(&l.ghost);
-    if let Some(q) = &l.queue {
-        let _ = bin.remove(q);
-    }
+    let _ = bin.remove(&l.queue);
     if let Some(tee) = l.tee_pad.parent_element() {
         tee.release_request_pad(&l.tee_pad);
     }
@@ -1490,7 +1484,7 @@ fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip
     pipeline
         .add(&bin)
         .map_err(|err| format!("audio strip `{source}`: {err}"))?;
-    let program = match link(&bin, &post, mix, "program", false) {
+    let program = match link(&bin, &post, mix, "program") {
         Ok(l) => l,
         Err(err) => {
             let _ = pipeline.remove(&bin);
@@ -1536,13 +1530,7 @@ fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip
         else {
             continue;
         };
-        match link(
-            &live.bin,
-            live.tee(point),
-            &lb.mix,
-            &send_pad_name(bus),
-            true,
-        ) {
+        match link(&live.bin, live.tee(point), &lb.mix, &send_pad_name(bus)) {
             Ok(l) => {
                 live.sends.insert(bus.clone(), l);
             }

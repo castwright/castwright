@@ -1065,3 +1065,112 @@ fn the_guest_unit_failing_never_touches_program() {
     );
     mixer.stop();
 }
+
+/// A queue's fill in a strip's bin, in ms, if the strip and the queue are there.
+fn strip_queue_ms(mixer: &MixerUnit, source: &str, queue: &str) -> Option<u64> {
+    let bin = mixer
+        .element(&format!("strip-{source}"))?
+        .downcast::<gst::Bin>()
+        .ok()?;
+    let ns: u64 = bin.by_name(queue)?.property("current-level-time");
+    Some(ns / 1_000_000)
+}
+
+/// #824: Program falling behind real time (a CPU spike, an encoder pushing back) never takes
+/// the post-fader sends with it, and it drops its own late audio instead of piling it up.
+#[test]
+fn a_starved_program_never_holds_up_post_fader_sends() {
+    let _turn = program_turn();
+    let Some(mic) = fake_source("p-mic", 0.5) else {
+        return;
+    };
+    let _mic = Stops(mic);
+    let ctl = Arc::new(
+        MixerControl::new(vec![Strip::new("p-mic")]).with_buses(vec![
+            BusSpec::new("p-phones").with_send("p-mic", SendPoint::Post),
+        ]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    // Starved: Program's own thread takes 30 ms over each 10 ms buffer, a third of real time.
+    // Behind, it records how far its output trails the clock.
+    let starve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lag_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let tap = mixer.element("cw-tap").unwrap();
+    let (s, lag) = (starve.clone(), lag_ms.clone());
+    let element = tap.clone();
+    tap.static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if s.load(std::sync::atomic::Ordering::Relaxed) {
+                sleep(Duration::from_millis(30));
+            }
+            if let Some(pts) = info.buffer().and_then(|b| b.pts())
+                && let Some(now) = element.current_running_time()
+            {
+                lag.store(
+                    now.saturating_sub(pts).mseconds(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let program = record_program(&mixer);
+    let bus = || bus_peak(&ctl, "p-phones");
+    assert!(wait(|| bus() > -7.0), "{:?}", ctl.buses());
+    assert!(wait(|| peak(&ctl, "p-mic") > -7.0), "{:?}", ctl.status());
+    // On time, Program's queue passes each buffer straight through: no added latency.
+    let mut steady_max = 0;
+    holds(Duration::from_secs(1), || {
+        steady_max = steady_max.max(strip_queue_ms(&mixer, "p-mic", "q-program").unwrap());
+        true
+    });
+    eprintln!("on time: Program's queue up to {steady_max} ms");
+
+    starve.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (mut delay_max, mut program_max) = (0, None::<u64>);
+    let kept = holds(Duration::from_secs(3), || {
+        let delay = strip_queue_ms(&mixer, "p-mic", "delay").unwrap();
+        delay_max = delay_max.max(delay);
+        if let Some(q) = strip_queue_ms(&mixer, "p-mic", "q-program") {
+            program_max = Some(program_max.unwrap_or(0).max(q));
+        }
+        bus() > -7.0
+    });
+    let behind = lag_ms.load(std::sync::atomic::Ordering::Relaxed);
+    starve.store(false, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "starved: Program {behind} ms behind, delay queue up to {delay_max} ms, \
+         Program's queue up to {program_max:?} ms"
+    );
+    assert!(
+        kept,
+        "the post-fader bus kept the mic while Program starved: {:?}",
+        ctl.buses()
+    );
+    assert!(behind > 500, "Program really fell behind: {behind} ms");
+    // The strip itself kept time: nothing backed up behind Program.
+    assert!(
+        delay_max < 100,
+        "the strip's delay line backed up: {delay_max} ms"
+    );
+    // What Program couldn't play in time it dropped, a queue's worth at most.
+    let program_max = program_max.expect("Program reads through its own queue");
+    assert!(program_max <= 250, "Program piled up {program_max} ms");
+
+    // Fed again, it catches up and plays the mic on time, and the bus never noticed.
+    let from = program.lock().unwrap().len();
+    assert!(
+        wait(|| lag_ms.load(std::sync::atomic::Ordering::Relaxed) < 100),
+        "Program caught up: {} ms behind",
+        lag_ms.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert_program_kept_playing(&program, from, "after starving");
+    assert!(bus() > -7.0, "{:?}", ctl.buses());
+    assert!(
+        wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
+        "{:?}",
+        mixer.health()
+    );
+    mixer.stop();
+}
