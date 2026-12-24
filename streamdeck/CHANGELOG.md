@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.5](https://github.com/castwright/castwright/compare/streamdeck-v0.1.4...streamdeck-v0.1.5) (2026-12-24)
+
+
+### Features
+
+* prediction overlay and Stream Deck keys ([187089e](https://github.com/castwright/castwright/commit/187089ef16b4669a919c7b649b58199fde50f397))
+* **streamdeck:** prediction open/lock and resolve keys ([f822f40](https://github.com/castwright/castwright/commit/f822f40f7d869cf6370e2e7db9b4fed3b714f48e))
+
 ## [0.1.4](https://github.com/castwright/castwright/compare/streamdeck-v0.1.3...streamdeck-v0.1.4) (2026-12-20)
 
 
