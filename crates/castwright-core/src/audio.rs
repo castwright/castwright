@@ -112,6 +112,23 @@ pub const GUEST_SOURCE_NAME: &str = "Castwright guest";
 /// `lost`, not just down.
 pub const LOST_TRANSMITTER: &str = "it lost its transmitter";
 
+/// The words a `pipewire-audio` source's failure carries when its device has vanished: the
+/// node is gone from PipeWire (castwright#466). With [`RECEIVER_UNPLUGGED`] and
+/// [`LOST_TRANSMITTER`], what makes a strip's mic lost (castwright#611): see [`input_gone`].
+pub const INPUT_GONE: &str = "its input isn't there";
+
+/// The words for a DJI receiver that's been pulled from USB.
+pub const RECEIVER_UNPLUGGED: &str = "the DJI receiver isn't plugged in";
+
+/// Whether a `pipewire-audio` source's failure means its mic is gone (a transmitter lost, a
+/// receiver pulled, a device vanished), not some other fault. Never a guess from silence:
+/// only what the system says about the device.
+pub fn input_gone(reason: &str) -> bool {
+    [LOST_TRANSMITTER, RECEIVER_UNPLUGGED, INPUT_GONE]
+        .iter()
+        .any(|w| reason.contains(w))
+}
+
 /// A named mix beside Program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bus {

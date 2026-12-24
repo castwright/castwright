@@ -189,6 +189,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
                 trimmed_ms: None,
                 battery: None,
                 input: None,
+                lost: None,
                 gate_open: Some(true),
                 kind: Some("pipewire-audio".into()),
                 monitor: Default::default(),

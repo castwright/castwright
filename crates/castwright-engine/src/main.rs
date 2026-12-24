@@ -2856,6 +2856,7 @@ fn mixer_unit(
                 .map(|mut s| {
                     s.battery = self.5.battery(&s.source);
                     s.input = self.5.input(&s.source);
+                    s.lost = self.5.lost(&s.source);
                     s.kind = config
                         .sources
                         .iter()
@@ -3168,6 +3169,7 @@ fn mixer_unit(
             trimmed_ms,
             battery: None,
             input: None,
+            lost: None,
             gate_open: s.gate_open,
             kind: None,
             source: s.strip.source,
