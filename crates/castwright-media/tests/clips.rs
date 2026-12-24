@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use castwright_core::clips::{
-    self, ClipStore, ClipsConfig, CutInputs, Placement, RenderJob, Renderer, Vertical,
+    self, ClipStore, ClipsConfig, CutInputs, Piece, Placement, RenderJob, Renderer, Vertical,
 };
 use castwright_core::markers::{Marker, Source};
 use castwright_media::MediaCaps;
@@ -102,9 +102,11 @@ fn a_cut_is_exact_and_starts_at_zero() {
     let out = d.0.join("cut.mp4");
     render(
         &RenderJob {
-            source: rec.clone(),
-            in_ms: 1_500,
-            out_ms: 4_000,
+            pieces: vec![Piece {
+                source: rec.clone(),
+                in_ms: 1_500,
+                out_ms: 4_000,
+            }],
             out: out.clone(),
             vertical: None,
         },
@@ -146,9 +148,11 @@ fn a_vertical_cut_stacks_the_regions() {
     let out = d.0.join("vertical.mp4");
     render(
         &RenderJob {
-            source: rec,
-            in_ms: 0,
-            out_ms: 2_000,
+            pieces: vec![Piece {
+                source: rec,
+                in_ms: 0,
+                out_ms: 2_000,
+            }],
             out: out.clone(),
             vertical: Some(Vertical { size, placements }),
         },
@@ -246,9 +250,11 @@ fn a_cut_with_this_machines_encoder() {
     let out = d.0.join("cut.mp4");
     render(
         &RenderJob {
-            source: rec,
-            in_ms: 2_000,
-            out_ms: 5_000,
+            pieces: vec![Piece {
+                source: rec,
+                in_ms: 2_000,
+                out_ms: 5_000,
+            }],
             out: out.clone(),
             vertical: None,
         },
@@ -270,9 +276,11 @@ fn a_render_stops_when_told() {
     let rec = d.0.join("castwright-20261220-190000-000.mkv");
     assert!(make_recording(&rec));
     let job = RenderJob {
-        source: rec,
-        in_ms: 0,
-        out_ms: 6_000,
+        pieces: vec![Piece {
+            source: rec,
+            in_ms: 0,
+            out_ms: 6_000,
+        }],
         out: d.0.join("stopped.mp4"),
         vertical: None,
     };
@@ -496,5 +504,290 @@ fn without_the_recording_the_trim_comes_from_the_clip_and_decodes() {
         assert!((1_800..=2_200).contains(&p.duration_ms), "{f}: {p:?}");
         let frames = decode_all(&dir.join(&f)).unwrap();
         assert!((54..=66).contains(&frames), "{f}: {frames} frames");
+    }
+}
+
+/// Writes a 6 s recording split the way a real one is (`splitmuxsink`, Matroska), but every
+/// 3 s instead of every hour: `castwright-20261220-190000-000.mkv`, `-001.mkv`, … in `dir`.
+/// The files' lengths, in order.
+fn make_split_recording(dir: &Path) -> Vec<(PathBuf, u64)> {
+    gst::init().unwrap();
+    let aac = castwright_media::elements::current().aac;
+    let location = dir.join("castwright-20261220-190000-%03d.mkv");
+    let desc = format!(
+        "videotestsrc num-buffers=180 pattern=ball ! video/x-raw,width=640,height=360,framerate=30/1 \
+         ! x264enc bitrate=1500 key-int-max=30 speed-preset=ultrafast ! h264parse ! queue ! mux.video \
+         audiotestsrc num-buffers=282 samplesperbuffer=1024 ! audio/x-raw,rate=48000,channels=2 \
+         ! audioconvert ! {aac} ! aacparse ! queue ! mux.audio_0 \
+         splitmuxsink name=mux muxer=matroskamux max-size-time=3000000000 location=\"{}\"",
+        location.display()
+    );
+    let p = gst::parse::launch(&desc).unwrap();
+    p.set_state(gst::State::Playing).unwrap();
+    let msg = p.bus().unwrap().timed_pop_filtered(
+        gst::ClockTime::from_seconds(60),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    );
+    p.set_state(gst::State::Null).unwrap();
+    assert_eq!(
+        msg.as_ref().map(|m| m.type_()),
+        Some(gst::MessageType::Eos),
+        "{msg:?}"
+    );
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "mkv"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|f| {
+            let ms = probe(&f).unwrap().duration_ms;
+            (f, ms)
+        })
+        .collect()
+}
+
+/// Every video frame's time in `path`, in ms, and how much audio it holds, in ms: decoded
+/// to the end like [`decode_all`].
+fn timeline(path: &Path) -> (Vec<u64>, u64) {
+    gst::init().unwrap();
+    let p = gst::parse::launch(&format!(
+        "filesrc location=\"{}\" ! decodebin name=d force-sw-decoders=true \
+         d. ! queue ! videoconvert ! appsink name=v sync=false \
+         d. ! queue ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 \
+         ! appsink name=a sync=false",
+        path.display()
+    ))
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = |n: &str| {
+        p.by_name(n)
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap()
+    };
+    let (v, a) = (sink("v"), sink("a"));
+    p.set_state(gst::State::Playing).unwrap();
+    let audio = std::thread::spawn(move || {
+        let mut bytes = 0u64;
+        while let Ok(s) = a.pull_sample() {
+            bytes += s.buffer().map_or(0, |b| b.size() as u64);
+        }
+        // 48 kHz, two channels of two bytes.
+        bytes * 1000 / (48_000 * 4)
+    });
+    let mut frames = Vec::new();
+    while let Ok(s) = v.pull_sample() {
+        let pts = s.buffer().and_then(|b| b.pts()).unwrap();
+        frames.push(pts.mseconds());
+    }
+    let audio_ms = audio.join().unwrap();
+    p.set_state(gst::State::Null).unwrap();
+    (frames, audio_ms)
+}
+
+/// A clip whose window crosses from one recording file into the next, through
+/// `cut_stream` with a vertical layout, and then a trim across the same split.
+#[test]
+fn a_clip_across_a_split_is_cut_from_both_files_and_joined() {
+    if !ready() || !has("splitmuxsink") {
+        return;
+    }
+    let d = TempDir::new("split");
+    let rec_dir = d.0.join("rec");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    let files = make_split_recording(&rec_dir);
+    assert!(files.len() >= 2, "one file: {files:?}");
+    // The files add up to the whole recording.
+    let total: u64 = files.iter().map(|(_, ms)| ms).sum();
+    assert!((5_800..=6_200).contains(&total), "{files:?}");
+    let split = files[0].1;
+    assert!((1_000..=5_000).contains(&split), "{files:?}");
+
+    let live = 1_700_000_000_000;
+    std::fs::write(
+        rec_dir.join("castwright-20261220-190000.json"),
+        serde_json::to_vec(&clips::Sidecar {
+            started_ms: live,
+            pauses: Vec::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    // The marker right on the split: 1 s of the first file before it, 1 s of the second
+    // after.
+    let marker = Marker {
+        id: 1,
+        stream: live,
+        offset_ms: split,
+        at_ms: live + split,
+        by: "deck".into(),
+        source: Source::Deck,
+        platform: None,
+        note: None,
+        twitch: None,
+    };
+    let config = ClipsConfig {
+        before_s: Some(1),
+        after_s: Some(1),
+        vertical: vec![clips::VerticalLayout {
+            scene: None,
+            regions: vec![clips::Region {
+                x: 656,
+                y: 0,
+                w: 608,
+                h: 1080,
+            }],
+        }],
+        ..Default::default()
+    };
+    let store = ClipStore::new(d.0.join("clips"));
+    let r = GstRenderer {
+        caps: MediaCaps::default(),
+    };
+    let got = clips::cut_stream(
+        &CutInputs {
+            stream: live,
+            markers: std::slice::from_ref(&marker),
+            marks: &[],
+            config: &config,
+            canvas: (1920, 1080),
+            recording_dirs: std::slice::from_ref(&rec_dir),
+            store: &store,
+            which: clips::Which::All,
+            now_ms: live + 10_000,
+        },
+        &r,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap()
+    .clips;
+    let c = &got[0];
+    assert!(c.error.is_none(), "{:?}", c.error);
+    assert!(!c.clamped, "the split isn't a gap");
+    assert_eq!(c.duration_ms, 2_000);
+    let dir = store.stream_dir(live);
+    for (f, size) in [
+        (c.file.clone().unwrap(), (640, 360)),
+        (c.vertical.clone().unwrap(), clips::VERTICAL),
+    ] {
+        let path = dir.join(&f);
+        let p = probe(&path).unwrap();
+        assert_eq!((p.width, p.height), size, "{f}");
+        assert!((1_800..=2_200).contains(&p.duration_ms), "{f}: {p:?}");
+        let (frames, audio_ms) = timeline(&path);
+        // Two seconds at 30 fps: nothing dropped at the join, nothing doubled.
+        assert!(
+            (57..=63).contains(&frames.len()),
+            "{f}: {} frames",
+            frames.len()
+        );
+        // One timeline: every frame after the last, none more than a frame and a bit apart.
+        let worst = frames.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(
+            frames.windows(2).all(|w| w[1] > w[0]) && worst <= 50,
+            "{f}: a {worst} ms gap in {frames:?}"
+        );
+        assert!(
+            (1_850..=2_150).contains(&audio_ms),
+            "{f}: {audio_ms} ms of audio"
+        );
+    }
+
+    // A trim across the same split comes from the recording, both files, not the clip.
+    let mut list = store.list(live);
+    let t = clips::decide(&list[0], clips::Action::Trim, Some(500), Some(1_500), 1).unwrap();
+    clips::apply_decision(&dir, &mut list[0], t);
+    clips::start_trim(&mut list[0], 2);
+    let t = clips::render_trim(
+        &clips::TrimInputs {
+            config: &config,
+            canvas: (1920, 1080),
+            recording_dirs: std::slice::from_ref(&rec_dir),
+            dir: &dir,
+        },
+        &list[0],
+        &r,
+        &|| false,
+        &|_| {},
+    );
+    assert!(clips::settle_trim(&dir, &mut list[0], t, 3));
+    let tr = list[0].render.clone().unwrap();
+    assert_eq!(tr.state, clips::RenderState::Ready, "{:?}", tr.error);
+    assert_eq!(tr.from, Some(clips::RenderFrom::Recording));
+    for f in [tr.file.unwrap(), tr.vertical.unwrap()] {
+        let (frames, audio_ms) = timeline(&dir.join(&f));
+        assert!(
+            (27..=33).contains(&frames.len()),
+            "{f}: {} frames",
+            frames.len()
+        );
+        let worst = frames.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(worst <= 50, "{f}: a {worst} ms gap in {frames:?}");
+        assert!(
+            (900..=1_100).contains(&audio_ms),
+            "{f}: {audio_ms} ms of audio"
+        );
+    }
+}
+
+/// Two pieces of two files rendered straight: the output is as long as both, in order. With
+/// software x264 and with the encoder this machine found (VideoToolbox on a Mac), which is
+/// the one that trips on two frames at one time.
+#[test]
+fn two_pieces_render_as_one_timeline() {
+    if !ready() || !has("splitmuxsink") {
+        return;
+    }
+    let d = TempDir::new("pieces");
+    let files = make_split_recording(&d.0);
+    assert!(files.len() >= 2, "{files:?}");
+    let (a, a_ms) = files[0].clone();
+    let (b, _) = files[1].clone();
+    for (n, caps) in [MediaCaps::default(), MediaCaps::detect()]
+        .into_iter()
+        .enumerate()
+    {
+        let out = d.0.join(format!("joined-{n}.mp4"));
+        render(
+            &RenderJob {
+                pieces: vec![
+                    Piece {
+                        source: a.clone(),
+                        in_ms: a_ms - 1_500,
+                        out_ms: a_ms,
+                    },
+                    Piece {
+                        source: b.clone(),
+                        in_ms: 0,
+                        out_ms: 1_000,
+                    },
+                ],
+                out: out.clone(),
+                vertical: None,
+            },
+            caps,
+            &|| false,
+        )
+        .unwrap();
+        let p = probe(&out).unwrap();
+        assert!((2_300..=2_700).contains(&p.duration_ms), "{n}: {p:?}");
+        let (frames, audio_ms) = timeline(&out);
+        assert!(
+            (72..=78).contains(&frames.len()),
+            "{n}: {} frames",
+            frames.len()
+        );
+        let worst = frames.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(worst <= 50, "{n}: a {worst} ms gap in {frames:?}");
+        assert!(
+            (2_350..=2_650).contains(&audio_ms),
+            "{n}: {audio_ms} ms of audio"
+        );
     }
 }

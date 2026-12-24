@@ -15,9 +15,14 @@
 //!   without one (older engines) starts at its first file's modification time minus its
 //!   length. A recording's hour-long files lie end to end from there, except where it was
 //!   paused (#71): the sidecar lists each pause, and the recording's clock skips that much
-//!   wall time there. A clip whose window runs into a pause is cut short at it (`clamped`).
-//! - **One file per clip.** A window that runs past the end of the file holding the marker
-//!   is cut short at that edge, and the clip says `clamped`. Hour-long files make that rare.
+//!   wall time there.
+//! - **A clip runs on across a recording's files.** A recording is split into hour-long files
+//!   that lie end to end, so a window past the end of one file goes on into the next, and the
+//!   clip is cut from both and joined. Only footage that's really there is joined: a window
+//!   that runs into a gap — a pause, or a recording that stopped and a new one that started
+//!   (stopped by hand, or restarted after a failure) — is cut short at it, and the clip says
+//!   `clamped`. Bridging a gap would make the clip's own clock disagree with `covers`, which
+//!   is one span of wall time that trims are mapped back onto.
 //! - **The vertical crop never stretches.** Each region gets a slot of the output's height in
 //!   proportion to its own height at the output's width; a region whose shape doesn't match
 //!   its slot is cropped around its centre to fit.
@@ -337,44 +342,115 @@ pub fn lay_out_paused(start_ms: u64, files: &[(PathBuf, u64)], pauses: &[Pause])
     out
 }
 
-/// Where to cut one clip: a stretch of one recording file.
+/// A stretch of one recording file, from its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cut {
+pub struct Piece {
     pub source: PathBuf,
-    /// From the file's start.
     pub in_ms: u64,
     pub out_ms: u64,
-    /// The wall time it covers.
+}
+
+impl Piece {
+    pub fn len_ms(&self) -> u64 {
+        self.out_ms.saturating_sub(self.in_ms)
+    }
+}
+
+/// Where to cut one clip: stretches of a recording's files, played end to end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    /// In order; more than one when the window crosses from one file into the next.
+    pub pieces: Vec<Piece>,
+    /// The wall time it covers: as long as the pieces together, with nothing left out.
     pub covers: Window,
-    /// Shorter than asked: the recording started late or the file ended early.
+    /// Shorter than asked: the recording started late, ended early, or had a gap (a pause,
+    /// a stop and start) inside the window.
     pub clamped: bool,
 }
 
-/// Where in `segments` to cut `window` around a marker at `at_ms`: the file holding the
-/// marker, else the one that overlaps the window most. `None` when no file holds at least
-/// [`MIN_CLIP_MS`] of it.
+impl Cut {
+    pub fn len_ms(&self) -> u64 {
+        self.pieces.iter().map(Piece::len_ms).sum()
+    }
+}
+
+/// The folder and recording a file belongs to: its name up to the last `-`
+/// (`castwright-20261220-193000` for `castwright-20261220-193000-001.mkv`).
+fn recording_of(path: &Path) -> (Option<&Path>, Option<&str>) {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    (
+        path.parent(),
+        stem.map(|s| s.rsplit_once('-').map_or(s, |(p, _)| p)),
+    )
+}
+
+/// Whether `next` carries on straight from `prev`: the same recording, with no wall time
+/// between them. One recording's files are laid end to end, so that's the next file; a
+/// pause or a different recording leaves a gap, or comes from somewhere else.
+fn carries_on(prev: &Segment, next: &Segment) -> bool {
+    next.start_ms == prev.end_ms() && recording_of(&prev.path) == recording_of(&next.path)
+}
+
+/// Where in `segments` to cut `window` around a marker at `at_ms`: the run of files holding
+/// the marker, else the run that overlaps the window most. A run is files that carry on
+/// one from the next with nothing missing between ([`carries_on`]); the cut takes as much
+/// of the window as its run holds. `None` when no run holds at least [`MIN_CLIP_MS`] of it.
 pub fn locate(segments: &[Segment], window: Window, at_ms: u64) -> Option<Cut> {
-    let overlap = |s: &Segment| {
+    let mut runs: Vec<Vec<&Segment>> = Vec::new();
+    let mut sorted: Vec<&Segment> = segments.iter().collect();
+    sorted.sort_by_key(|s| s.start_ms);
+    for s in sorted {
+        match runs
+            .iter_mut()
+            .find(|r| r.last().is_some_and(|p| carries_on(p, s)))
+        {
+            Some(r) => r.push(s),
+            None => runs.push(vec![s]),
+        }
+    }
+    let span = |r: &[&Segment]| (r[0].start_ms, r[r.len() - 1].end_ms());
+    let overlap = |r: &[&Segment]| {
+        let (start, end) = span(r);
         window
             .to_ms
-            .min(s.end_ms())
-            .saturating_sub(window.from_ms.max(s.start_ms))
+            .min(end)
+            .saturating_sub(window.from_ms.max(start))
     };
-    let seg = segments
+    let run = runs
         .iter()
-        .find(|s| (s.start_ms..s.end_ms()).contains(&at_ms) && overlap(s) >= MIN_CLIP_MS)
+        .find(|r| {
+            let (start, end) = span(r);
+            (start..end).contains(&at_ms) && overlap(r) >= MIN_CLIP_MS
+        })
         .or_else(|| {
-            segments
-                .iter()
-                .filter(|s| overlap(s) >= MIN_CLIP_MS)
-                .max_by_key(|s| overlap(s))
+            runs.iter()
+                .filter(|r| overlap(r) >= MIN_CLIP_MS)
+                .max_by_key(|r| overlap(r))
         })?;
-    let from = window.from_ms.max(seg.start_ms);
-    let to = window.to_ms.min(seg.end_ms());
+    let (start, end) = span(run);
+    let from = window.from_ms.max(start);
+    let to = window.to_ms.min(end);
+    let mut pieces: Vec<Piece> = Vec::new();
+    for s in run {
+        let (a, b) = (from.max(s.start_ms), to.min(s.end_ms()));
+        if a >= b {
+            continue;
+        }
+        let piece = Piece {
+            source: s.path.clone(),
+            in_ms: a - s.start_ms + s.offset_ms,
+            out_ms: b - s.start_ms + s.offset_ms,
+        };
+        // Two parts of one file back to back (a pause that lasted no time) are one piece.
+        match pieces.last_mut() {
+            Some(p) if p.source == piece.source && p.out_ms == piece.in_ms => {
+                p.out_ms = piece.out_ms
+            }
+            _ => pieces.push(piece),
+        }
+    }
     Some(Cut {
-        source: seg.path.clone(),
-        in_ms: from - seg.start_ms + seg.offset_ms,
-        out_ms: to - seg.start_ms + seg.offset_ms,
+        pieces,
         covers: Window {
             from_ms: from,
             to_ms: to,
@@ -517,10 +593,9 @@ pub struct Probe {
 /// One file to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderJob {
-    pub source: PathBuf,
-    /// From the source's start.
-    pub in_ms: u64,
-    pub out_ms: u64,
+    /// What to cut, joined end to end in order: one piece, or one per recording file the
+    /// window crosses.
+    pub pieces: Vec<Piece>,
     /// Where the clip goes (an `.mp4`).
     pub out: PathBuf,
     /// `None`: the frame as recorded. Some: a vertical clip of `size`.
@@ -531,6 +606,13 @@ pub struct RenderJob {
 pub struct Vertical {
     pub size: (u32, u32),
     pub placements: Vec<Placement>,
+}
+
+impl RenderJob {
+    /// How long the output is.
+    pub fn len_ms(&self) -> u64 {
+        self.pieces.iter().map(Piece::len_ms).sum()
+    }
 }
 
 /// Reads and renders video. Blocks.
@@ -598,7 +680,8 @@ pub struct Clip {
     pub marker_in_ms: Option<u64>,
     #[serde(default)]
     pub duration_ms: u64,
-    /// Shorter than `[clips]` asks: the recording didn't hold all of it.
+    /// Shorter than `[clips]` asks: the recording didn't hold all of it — it started late,
+    /// ended early, or paused or stopped inside the window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clamped: bool,
     /// The clip's file in the stream's folder, as recorded.
@@ -1064,13 +1147,11 @@ fn cut_one(
     };
     clip.covers = Some(cut.covers);
     clip.clamped = cut.clamped;
-    clip.duration_ms = cut.out_ms - cut.in_ms;
+    clip.duration_ms = cut.len_ms();
     clip.marker_in_ms = Some(m.at_ms.saturating_sub(cut.covers.from_ms));
     let (name, vname) = file_names(m.id);
     let job = |out: &str, vertical: Option<Vertical>| RenderJob {
-        source: cut.source.clone(),
-        in_ms: cut.in_ms,
-        out_ms: cut.out_ms,
+        pieces: cut.pieces.clone(),
         out: dir.join(part_name(out)),
         vertical,
     };
@@ -1086,7 +1167,7 @@ fn cut_one(
     }
     let mut vertical_part = None;
     if let Some(layout) = i.config.layout_for(scene.as_deref()) {
-        match r.probe(&cut.source) {
+        match r.probe(&cut.pieces[0].source) {
             Err(e) => clip.error = Some(format!("the vertical clip didn't render: {e}")),
             Ok(p) => {
                 let v = job(
@@ -1242,7 +1323,8 @@ pub enum Trimmed {
 }
 
 /// Renders `clip`'s trim (its render's points) into `.part` files beside the clip: cut again
-/// from the recording when one still holds the whole trim, else re-encoded from the cut
+/// from the recording when it still holds the whole trim (across its files, when the trim
+/// crosses from one into the next), else re-encoded from the cut
 /// clip. A vertical one too when the clip has one — from the recording through the scene's
 /// layout as it stands, else from the vertical clip. `progress` hears 0–100 across both.
 /// Touches nothing the index names: [`settle_trim`] puts the parts in place.
@@ -1295,18 +1377,18 @@ pub fn render_trim(
     let mut from = RenderFrom::Recording;
     let flat = match &cut {
         Some(c) => RenderJob {
-            source: c.source.clone(),
-            in_ms: c.in_ms,
-            out_ms: c.out_ms,
+            pieces: c.pieces.clone(),
             out: i.dir.join(part_name(&name)),
             vertical: None,
         },
         None => {
             from = RenderFrom::Clip;
             RenderJob {
-                source: i.dir.join(file),
-                in_ms: a,
-                out_ms: b,
+                pieces: vec![Piece {
+                    source: i.dir.join(file),
+                    in_ms: a,
+                    out_ms: b,
+                }],
                 out: i.dir.join(part_name(&name)),
                 vertical: None,
             }
@@ -1315,7 +1397,7 @@ pub fn render_trim(
     let vertical = clip.vertical.as_deref().map(|vfile| {
         let layout = i.config.layout_for(clip.scene.as_deref());
         let from_recording = cut.as_ref().zip(layout).and_then(|(c, l)| {
-            let p = r.probe(&c.source).ok()?;
+            let p = r.probe(&c.pieces[0].source).ok()?;
             Some(RenderJob {
                 vertical: Some(Vertical {
                     size: VERTICAL,
@@ -1328,9 +1410,11 @@ pub fn render_trim(
         from_recording.unwrap_or_else(|| {
             from = RenderFrom::Clip;
             RenderJob {
-                source: i.dir.join(vfile),
-                in_ms: a,
-                out_ms: b,
+                pieces: vec![Piece {
+                    source: i.dir.join(vfile),
+                    in_ms: a,
+                    out_ms: b,
+                }],
                 out: i.dir.join(part_name(&vname)),
                 vertical: None,
             }

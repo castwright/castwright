@@ -648,8 +648,10 @@ async fn a_trim_renders_into_its_own_files_in_the_background() {
     let jobs = w.cutter.jobs.lock().unwrap().clone();
     assert_eq!(jobs.len(), 2, "{jobs:?}");
     for j in &jobs {
-        assert!(j.source.ends_with(REC), "{j:?}");
-        assert_eq!((j.in_ms, j.out_ms), (45_000, 65_000));
+        assert_eq!(j.pieces.len(), 1, "{j:?}");
+        let p = &j.pieces[0];
+        assert!(p.source.ends_with(REC), "{j:?}");
+        assert_eq!((p.in_ms, p.out_ms), (45_000, 65_000));
     }
     assert!(jobs[1].vertical.is_some());
 

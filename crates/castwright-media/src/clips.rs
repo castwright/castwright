@@ -7,9 +7,10 @@
 //! - **Decode**: `filesrc ! decodebin` into an `appsink` per stream, video as I420 and audio as
 //!   48 kHz stereo. Software decoders only (`force-sw-decoders`): a clip is small, and it
 //!   keeps the GPU's decode block out of a job that runs beside everything else. It prerolls,
-//!   then an accurate flushing seek picks the clip's in and out points.
+//!   then an accurate flushing seek picks the clip's in and out points. A clip that crosses
+//!   from one recording file into the next is cut from each in turn, one decode at a time.
 //! - **Encode**: an `appsrc` per stream, each buffer stamped with its running time in the
-//!   cut (so the clip starts at zero), H.264 + AAC into MP4 (`faststart`, so a browser plays it
+//!   cut (so the clip starts at zero, and a later file's buffers carry on from the earlier's), H.264 + AAC into MP4 (`faststart`, so a browser plays it
 //!   before it's all loaded). A vertical clip tees the video into one `videocrop ! videoscale`
 //!   per region and stacks them with `compositor`.
 //!
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use castwright_core::clips::{Placement, Probe, RenderJob, Renderer, Vertical};
+use castwright_core::clips::{Piece, Placement, Probe, RenderJob, Renderer, Vertical};
 use castwright_core::model::Codec;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -282,21 +283,31 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
     })
 }
 
-/// Moves one stream's buffers from the decode side to the encode side, stamped with their
-/// running time in the cut, then ends the stream. `at` follows the last buffer's time in the
-/// cut, in ms, for progress.
+/// One stream's place in the encode, carried from piece to piece.
+struct Track {
+    src: gst_app::AppSrc,
+    caps: Option<gst::Caps>,
+    /// The last buffer's time in the output.
+    last: Option<gst::ClockTime>,
+}
+
+/// Moves one stream's buffers of one piece from the decode side to the encode side, stamped
+/// with their running time in the piece plus `offset` (where the piece starts in the output).
+/// `at` follows the last buffer's time in the output, in ms, for progress. Hands the track
+/// back for the next piece; the caller ends the stream after the last.
 fn pump(
     sink: gst_app::AppSink,
-    src: gst_app::AppSrc,
+    mut track: Track,
+    offset: gst::ClockTime,
     at: Arc<AtomicU64>,
-) -> std::thread::JoinHandle<()> {
+) -> std::thread::JoinHandle<Track> {
     std::thread::spawn(move || {
-        let mut caps_set = false;
-        let mut last: Option<gst::ClockTime> = None;
         while let Ok(sample) = sink.pull_sample() {
-            if !caps_set && let Some(c) = sample.caps() {
-                src.set_caps(Some(&c.to_owned()));
-                caps_set = true;
+            if let Some(c) = sample.caps()
+                && track.caps.as_ref().is_none_or(|t| t != c)
+            {
+                track.src.set_caps(Some(&c.to_owned()));
+                track.caps = Some(c.to_owned());
             }
             let Some(mut buf) = sample.buffer_owned() else {
                 continue;
@@ -307,80 +318,148 @@ fn pump(
                 .and_then(|s| s.to_running_time(buf.pts()));
             // Outside the cut: the seek's edges.
             let Some(running) = running else { continue };
+            let running = running + offset;
             // The frame that straddles the in point comes out clipped to it, and then the
             // frame that starts there has the same timestamp (millisecond Matroska times
             // round them together). Two frames at one time breaks VideoToolbox's output
-            // timestamps, so only the first is kept.
-            if last.is_some_and(|l| running <= l) {
+            // timestamps, so only the first is kept. The same goes where two pieces meet.
+            if track.last.is_some_and(|l| running <= l) {
                 continue;
             }
-            last = Some(running);
+            track.last = Some(running);
             at.store(running.mseconds(), Ordering::Relaxed);
             {
                 let b = buf.make_mut();
                 b.set_pts(running);
                 b.set_dts(gst::ClockTime::NONE);
             }
-            if src.push_buffer(buf).is_err() {
-                return;
+            if track.src.push_buffer(buf).is_err() {
+                break;
             }
         }
-        let _ = src.end_of_stream();
+        track
     })
 }
 
 /// What a render stopped by `stop` says.
 pub const STOPPED: &str = "stopped: the stream comes first";
 
-/// Cuts `job.in_ms..job.out_ms` of `job.source` into `job.out` (MP4), vertical when the job
-/// says so. Blocks until the file is written. `stop` is checked every 100 ms: once it's true
-/// both pipelines are torn down and the render fails with [`STOPPED`]. On failure the output
-/// may be left half written; [`castwright_core::clips`] renders into a `.part` and removes it.
+/// Cuts `job`'s pieces of their recordings into `job.out` (MP4), joined end to end in order,
+/// vertical when the job says so. Blocks until the file is written. `stop` is checked every
+/// 100 ms: once it's true the pipelines are torn down and the render fails with [`STOPPED`].
+/// On failure the output may be left half written; [`castwright_core::clips`] renders into a
+/// `.part` and removes it.
 pub fn render(job: &RenderJob, caps: MediaCaps, stop: &dyn Fn() -> bool) -> Result<(), String> {
     render_with_progress(job, caps, stop, &|_| {})
 }
 
-/// [`render`], telling `progress` how far into the cut the video is, in ms, about every
-/// 100 ms while it runs.
-pub fn render_with_progress(
-    job: &RenderJob,
-    caps: MediaCaps,
-    stop: &dyn Fn() -> bool,
-    progress: &dyn Fn(u64),
-) -> Result<(), String> {
-    if job.out_ms <= job.in_ms {
-        return Err("the cut is empty".into());
-    }
-    if stop() {
-        return Err(STOPPED.into());
-    }
-    let d = open(&job.source)?;
-    if stop() {
-        return Err(STOPPED.into());
-    }
-    let video = d
-        .video
-        .clone()
-        .ok_or_else(|| format!("{} has no video", job.source.display()))?;
-    let source = video_size(&video).ok_or("no video size")?;
+/// Opens `piece`'s file and seeks it to the piece, prerolled and ready to play.
+fn open_piece(piece: &Piece) -> Result<Decode, String> {
+    let d = open(&piece.source)?;
     d.pipeline
         .0
         .seek(
             1.0,
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
             gst::SeekType::Set,
-            gst::ClockTime::from_mseconds(job.in_ms),
+            gst::ClockTime::from_mseconds(piece.in_ms),
             gst::SeekType::Set,
-            gst::ClockTime::from_mseconds(job.out_ms),
+            gst::ClockTime::from_mseconds(piece.out_ms),
         )
         .map_err(|e| format!("couldn't seek to the cut: {e}"))?;
     wait_async_done(&d.pipeline.0, "seeking to the cut")?;
+    Ok(d)
+}
+
+/// How a step of the render loop ended.
+enum Step {
+    /// What it was waiting for happened.
+    Done,
+    Failed(String),
+}
+
+/// Watches the pipelines until `done` says so, the encode ends or fails, or `stop` or the
+/// deadline comes. Reports progress as it goes.
+fn watch(
+    encode: &gst::Pipeline,
+    decode: Option<&gst::Pipeline>,
+    deadline: Instant,
+    stop: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64),
+    at: &AtomicU64,
+    done: &dyn Fn() -> bool,
+) -> Step {
+    let Some(ebus) = encode.bus() else {
+        return Step::Failed("no bus".into());
+    };
+    let dbus = decode.and_then(|d| d.bus());
+    loop {
+        if stop() {
+            return Step::Failed(STOPPED.to_string());
+        }
+        progress(at.load(Ordering::Relaxed));
+        if let Some(m) = dbus
+            .as_ref()
+            .and_then(|b| b.pop_filtered(&[gst::MessageType::Error]))
+            && let Some(e) = error_of(&m)
+        {
+            return Step::Failed(format!("decoding: {e}"));
+        }
+        if done() {
+            return Step::Done;
+        }
+        match ebus.timed_pop_filtered(
+            gst::ClockTime::from_mseconds(100),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        ) {
+            Some(m) if m.type_() == gst::MessageType::Eos => return Step::Done,
+            Some(m) => {
+                return Step::Failed(format!("encoding: {}", error_of(&m).unwrap_or_default()));
+            }
+            None if Instant::now() > deadline => {
+                return Step::Failed("the clip took too long".into());
+            }
+            None => {}
+        }
+    }
+}
+
+/// [`render`], telling `progress` how far into the output the video is, in ms, about every
+/// 100 ms while it runs.
+///
+/// Each piece is decoded in turn into the one encode: its buffers are stamped from where the
+/// pieces before it end, so the output is one timeline with no seam. Pieces of one recording
+/// share caps; if a later one's differ, the encode is told and converts.
+pub fn render_with_progress(
+    job: &RenderJob,
+    caps: MediaCaps,
+    stop: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64),
+) -> Result<(), String> {
+    let pieces: Vec<&Piece> = job.pieces.iter().filter(|p| p.out_ms > p.in_ms).collect();
+    let Some(first) = pieces.first() else {
+        return Err("the cut is empty".into());
+    };
+    if stop() {
+        return Err(STOPPED.into());
+    }
+    let mut decode = Some(open_piece(first)?);
+    if stop() {
+        return Err(STOPPED.into());
+    }
+    let d = decode.as_ref().expect("just opened");
+    let video = d
+        .video
+        .clone()
+        .ok_or_else(|| format!("{} has no video", first.source.display()))?;
+    let source = video_size(&video).ok_or("no video size")?;
+    let has_audio = d.audio.is_some();
 
     let mut desc = format!(
         "{} mp4mux name=mux faststart=true ! filesink name=out",
         video_description(job.vertical.as_ref(), source, &encoder(caps, CLIP_KBPS))
     );
-    if d.audio.is_some() {
+    if has_audio {
         desc = format!("{desc} {}", audio_description());
     }
     let encode = gst::parse::launch(&desc)
@@ -392,56 +471,108 @@ pub fn render_with_progress(
     by_name("out")
         .ok_or("no filesink")?
         .set_property("location", job.out.to_string_lossy().as_ref());
-    let appsrc = |n: &str| {
+    let track = |n: &str| {
         by_name(n)
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+            .map(|src| Track {
+                src,
+                caps: None,
+                last: None,
+            })
             .ok_or_else(|| format!("no appsrc `{n}`"))
     };
-    let video_at = Arc::new(AtomicU64::new(0));
-    let mut pumps = vec![pump(video, appsrc("v")?, video_at.clone())];
-    if let Some(a) = d.audio.clone() {
-        pumps.push(pump(a, appsrc("a")?, Arc::new(AtomicU64::new(0))));
-    }
+    let mut vtrack = Some(track("v")?);
+    let mut atrack = if has_audio { Some(track("a")?) } else { None };
     encode
         .0
         .set_state(gst::State::Playing)
         .map_err(|e| format!("the clip encode didn't start: {e}"))?;
-    d.pipeline
-        .0
-        .set_state(gst::State::Playing)
-        .map_err(|e| format!("the decode didn't start: {e}"))?;
 
     // Generous: software x264 on a slow CPU runs well under real time for 1080×1920.
-    let clip = Duration::from_millis(job.out_ms - job.in_ms);
-    let deadline = Instant::now() + Duration::from_secs(60) + clip * 10;
-    let ebus = encode.0.bus().ok_or("no bus")?;
-    let dbus = d.pipeline.0.bus().ok_or("no bus")?;
-    let result = loop {
-        if stop() {
-            break Err(STOPPED.to_string());
+    let len = Duration::from_millis(job.len_ms());
+    let deadline = Instant::now()
+        + Duration::from_secs(60)
+        + Duration::from_secs(10) * pieces.len() as u32
+        + len * 10;
+    let video_at = Arc::new(AtomicU64::new(0));
+    let mut offset = gst::ClockTime::ZERO;
+    for piece in &pieces {
+        let d = match decode.take() {
+            Some(d) => d,
+            None => {
+                if stop() {
+                    return Err(STOPPED.into());
+                }
+                open_piece(piece)?
+            }
+        };
+        let video = d
+            .video
+            .clone()
+            .ok_or_else(|| format!("{} has no video", piece.source.display()))?;
+        let mut pumps = vec![(
+            true,
+            pump(
+                video,
+                vtrack.take().expect("the video track is back"),
+                offset,
+                video_at.clone(),
+            ),
+        )];
+        // A piece without audio leaves the audio short; one with audio the first lacked
+        // has nowhere to put it.
+        if let (Some(a), Some(t)) = (d.audio.clone(), atrack.take()) {
+            pumps.push((false, pump(a, t, offset, Arc::new(AtomicU64::new(0)))));
         }
-        progress(video_at.load(Ordering::Relaxed));
-        if let Some(m) = dbus.pop_filtered(&[gst::MessageType::Error])
-            && let Some(e) = error_of(&m)
-        {
-            break Err(format!("decoding: {e}"));
+        let started = d.pipeline.0.set_state(gst::State::Playing);
+        let step = match started {
+            Err(e) => Step::Failed(format!("the decode didn't start: {e}")),
+            Ok(_) => watch(
+                &encode.0,
+                Some(&d.pipeline.0),
+                deadline,
+                stop,
+                progress,
+                &video_at,
+                &|| pumps.iter().all(|(_, p)| p.is_finished()),
+            ),
+        };
+        // An encode that ended before its input did is an error too.
+        let step = match step {
+            Step::Done if !pumps.iter().all(|(_, p)| p.is_finished()) => {
+                Step::Failed("the encode ended early".into())
+            }
+            s => s,
+        };
+        drop(d);
+        for (is_video, p) in pumps {
+            let t = p.join().map_err(|_| "a clip pump panicked")?;
+            if is_video {
+                vtrack = Some(t);
+            } else {
+                atrack = Some(t);
+            }
         }
-        match ebus.timed_pop_filtered(
-            gst::ClockTime::from_mseconds(100),
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        ) {
-            Some(m) if m.type_() == gst::MessageType::Eos => break Ok(()),
-            Some(m) => break Err(format!("encoding: {}", error_of(&m).unwrap_or_default())),
-            None if Instant::now() > deadline => break Err("the clip took too long".into()),
-            None => {}
+        if let Step::Failed(e) = step {
+            return Err(e);
         }
-    };
-    drop(encode);
-    drop(d);
-    for p in pumps {
-        let _ = p.join();
+        offset += gst::ClockTime::from_mseconds(piece.out_ms - piece.in_ms);
     }
-    result
+    for t in [vtrack, atrack].into_iter().flatten() {
+        let _ = t.src.end_of_stream();
+    }
+    match watch(
+        &encode.0,
+        None,
+        deadline,
+        stop,
+        progress,
+        &video_at,
+        &|| false,
+    ) {
+        Step::Done => Ok(()),
+        Step::Failed(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

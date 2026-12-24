@@ -42,9 +42,16 @@ the files are laid on wall time around them. A window that runs into a pause is 
 it, and the clip says `clamped`. Pausing needs engine 0.1.122 or later — see
 [Pausing a recording](streaming.md#pausing-a-recording).
 
-A recording is split into hour-long files. A window that runs past the edge of the file
-holding the marker is cut short at that edge, and the clip says `clamped`. Same if the
-recording started after the moment you wanted.
+A recording is split into hour-long files that pick up exactly where the last one left
+off, so a window that runs past the edge of one file carries on into the next — the clip is
+cut from both and joined, with no seam. A trim across the split is cut again from both too.
+
+A real gap isn't bridged. If the recording stopped and a new one started (by hand, or the
+engine restarting it after a failure), the stretch between them was never recorded, and
+neither was a pause. A window that runs into a gap is cut short at it and the clip says
+`clamped` — same as when the recording started after the moment you wanted. Joining across
+the gap would make the clip look whole while its timeline skipped, and a trim's points
+would land in the wrong place.
 
 The cut is exact — decoded and re-encoded, not snapped to keyframes. Clips are MP4
 (H.264 + AAC), 8 Mbps, `faststart` so a browser plays one before it's all loaded.
@@ -200,7 +207,7 @@ A clip in the list:
 | `covers` | `{from_ms, to_ms}`: the wall time the clip covers |
 | `marker_in_ms` | Where the marker sits in the clip |
 | `duration_ms` | The clip's length |
-| `clamped` | Shorter than asked: the recording didn't hold all of it |
+| `clamped` | Shorter than asked: the recording didn't hold all of it (started late, ended early, or paused or stopped inside the window) |
 | `file`, `vertical` | The files in the stream's folder |
 | `error` | Why there's no clip (or no vertical one) |
 | `decision` | `{action, in_ms?, out_ms?, at_ms}` once reviewed |
