@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.126](https://github.com/castwright/castwright/compare/v0.1.125...v0.1.126) (2026-12-24)
+
+
+### Bug Fixes
+
+* **lint:** drop two needless closures that Rust 1.101's clippy refuses ([d3d8cb7](https://github.com/castwright/castwright/commit/d3d8cb75d830d90444f1c3e3bb733d97a0eb3fab))
+* **obs-ab:** show both apps the same Spritewright, and keep the bench's own plugins out of the test engine ([51f9089](https://github.com/castwright/castwright/commit/51f90894b38c9ae325166f784a9918ec3836962d))
+* **obs-ab:** show both apps the same Spritewright, and keep the bench's own plugins out of the test engine ([df03f27](https://github.com/castwright/castwright/commit/df03f27b41acca2a76cc29a84d7c22a2a1cbe8bc))
+
 ## [0.1.125](https://github.com/castwright/castwright/compare/v0.1.124...v0.1.125) (2026-12-24)
 
 
