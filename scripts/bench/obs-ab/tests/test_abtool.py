@@ -75,6 +75,24 @@ class PrepObs(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dst, "plugin_config/aitum-multistream")))
         self.assertEqual(abtool.check_obs(self.dst, {19350}), [])
 
+    def test_spritewright_goes_to_the_harness_copy(self):
+        src = os.path.join(self.tmp, "src", "obs-studio")
+        shutil.copytree(os.path.join(FIX, "obs-studio"), src)
+        p = os.path.join(src, "basic/scenes/BENCH.json")
+        with open(p) as f:
+            d = json.load(f)
+        d["sources"] += [{"id": "browser_source", "name": n, "settings": {"url": u}} for n, u in
+                         (("Avatars", "http://127.0.0.1:3232/"), ("Emotes", "http://localhost:3232/emotes"))]
+        with open(p, "w") as f:
+            json.dump(d, f)
+        self.prep(src=src, spritewright=3242)
+        with open(os.path.join(self.dst, "basic/scenes/BENCH.json")) as f:
+            got = {s["name"]: s["settings"].get("url") for s in json.load(f)["sources"]}
+        self.assertEqual(got["Avatars"], "http://127.0.0.1:3242/")
+        self.assertEqual(got["Emotes"], "http://127.0.0.1:3242/emotes")
+        self.assertEqual(got["Chat"], "https://overlay.example.invalid/chat?token=FAKE-OVERLAY-TOKEN")
+        self.assertEqual(abtool.spritewright_pages(src, os.path.join(FIX, "bench.toml")), ["obs: Avatars", "obs: Emotes"])
+
     def test_aitum_refuses_a_destination_it_cant_rewrite(self):
         src = os.path.join(self.tmp, "src", "obs-studio")
         shutil.copytree(os.path.join(FIX, "obs-studio"), src)
@@ -169,6 +187,27 @@ class PrepCw(unittest.TestCase):
         with self.assertRaises(SystemExit):
             abtool.prep_cw(os.path.join(FIX, "bench.toml"), self.dst, "rtmp://127.0.0.1:19350/ab",
                            overlays=4496)
+
+    def test_spritewright_goes_to_the_harness_copy(self):
+        src = os.path.join(self.tmp, "src.toml")
+        page = '[[source]]\nid = "{0}"\nname = "{0}"\nkind = "browser"\nurl = "{1}"\n\n'
+        pages = {"avatars": "plugin://spritewright/", "emotes": "plugin://spritewright/emotes?stats=1",
+                 "plain": "http://127.0.0.1:3232/", "other": "plugin://spritewrightish/", "port": "http://127.0.0.1:32320/"}
+        with open(os.path.join(FIX, "bench.toml")) as f:
+            text = f.read()
+        with open(src, "w") as f:
+            f.write(text + "\n" + "".join(page.format(*p) for p in pages.items()))
+        abtool.prep_cw(src, self.dst, "rtmp://127.0.0.1:19350/ab", spritewright=3242)
+        with open(self.dst, "rb") as f:
+            urls = {s["id"]: s.get("url") for s in tomllib.load(f)["source"]}
+        self.assertEqual(urls["avatars"], "http://127.0.0.1:3242/")
+        self.assertEqual(urls["emotes"], "http://127.0.0.1:3242/emotes?stats=1")
+        self.assertEqual(urls["plain"], "http://127.0.0.1:3242/")
+        for same in ("other", "port"):
+            self.assertEqual(urls[same], pages[same])
+        self.assertEqual(urls["chat"], "https://overlay.example.invalid/chat")
+        self.assertEqual(abtool.spritewright_pages(os.path.join(FIX, "obs-studio"), src),
+                         ["castwright: avatars", "castwright: emotes", "castwright: plain"])
 
     def test_check_refuses_anything_else(self):
         open(self.dst, "w").write('[[output]]\nid = "x"\nkind = "rtmp"\nurl = "rtmp://live.example.invalid/app"\n'
@@ -605,6 +644,18 @@ class Pages(unittest.TestCase):
         lines = abtool.pages_lines(os.path.join(FIX, "obs-studio"), os.path.join(FIX, "bench.toml"))
         self.assertEqual(lines, ["pages: obs 1: Chat", "pages: castwright 1: chat"])
 
+    def test_reads_the_collection_from_user_ini(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "obs-studio")
+            shutil.copytree(os.path.join(FIX, "obs-studio"), conf)
+            with open(os.path.join(conf, "global.ini"), "w") as f:
+                f.write("[General]\n")
+            with self.assertRaises(SystemExit):
+                abtool.obs_pages(conf)
+            with open(os.path.join(conf, "user.ini"), "w") as f:
+                f.write("[Basic]\nSceneCollectionFile=BENCH.json\n")
+            self.assertEqual([p[0] for p in abtool.obs_pages(conf)], ["Chat"])
+
     def test_warns_when_the_page_counts_differ(self):
         with tempfile.TemporaryDirectory() as d:
             cw = os.path.join(d, "bench.toml")
@@ -616,6 +667,16 @@ class Pages(unittest.TestCase):
             lines = abtool.pages_lines(os.path.join(FIX, "obs-studio"), cw)
         self.assertEqual(lines[1], "pages: castwright 2: chat, poll 1920x1080")
         self.assertTrue(lines[2].startswith("pages: WARNING: obs renders 1 browser pages and castwright 2"))
+
+    def test_warns_about_pages_nothing_serves(self):
+        with tempfile.TemporaryDirectory() as d:
+            cw = os.path.join(d, "bench.toml")
+            with open(cw, "w") as f:
+                for n, u in (("up", "http://localhost:81/a"), ("poll", "http://127.0.0.1:82/p?token=SECRET"),
+                             ("sprites", "http://127.0.0.1:3232/")):
+                    f.write(f'[[source]]\nid = "{n}"\nkind = "browser"\nurl = "{u}"\n\n')
+            lines = abtool.dead_pages_lines(os.path.join(FIX, "obs-studio"), cw, up=lambda p: p == 81)
+        self.assertEqual(lines, ["pages: WARNING: nothing answers on 127.0.0.1:82, so these are blank: castwright: poll"])
 
     def test_the_report_leads_with_the_pages(self):
         with tempfile.TemporaryDirectory() as d:
