@@ -361,7 +361,7 @@ Two things are new. Both apps sent the full 1080p30 at 6000 kbps instead of scal
 
 ### What it means
 
-**Castwright cost more CPU here.** It took about 0.84 of a core more than OBS in both rounds, with p95 at twice OBS's. In every run since the second, the two were level. This run changed the stream size, the overlays and the engine version all at once, so it can't say which one did it.
+**Castwright cost more CPU here.** It took about 0.84 of a core more than OBS in both rounds, with p95 at twice OBS's. In every run since the second, the two were level. This run changed the stream size, the overlays and the engine version all at once, so it can't say which one did it. The gap is there on every scene, and it's biggest on Overhead Camera, the one with the avatars and emote effects: about 3.5 cores against 1.7. On the other six it's 0.5 to 0.9 of a core. [#833](https://github.com/castwright/castwright/issues/833) tracks it.
 
 **The bench wasn't lighter either.** Whole-system CPU averages out the same, 71.0% against 71.2%, but OBS's two rounds are 14 points apart. In the round where OBS kept up, the bench ran 7 points lighter with OBS.
 
@@ -458,7 +458,7 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
-- **The CPU gap at 1080p:** 2.14 cores against OBS's 1.30. Changing one thing at a time — the stream size, the Spritewright pages, the engine version — would say which one costs it.
+- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): 2.14 cores against OBS's 1.30. Changing one thing at a time — the stream size, the Spritewright pages, the engine version — would say which one costs it.
 - **The encoder-time gap that's left:** 24% against OBS's 20% at 720p, 47% against 41% at 1080p, with the same encode on the same video block.
 - **More OBS rounds** to put a number on how often it falls over. Two bad rounds in nineteen so far, plus four and three-quarter clean hours.
 
