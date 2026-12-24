@@ -35,3 +35,11 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The mixer's per-sample DSP (Program's always-on loudness and true-peak meters, the limiter,
+# gates, ducking) runs about 50x slower unoptimized. In a debug build on a busy CI runner
+# Program's mix then falls behind real time, the strips back up behind it, and every
+# post-fader send reaches its bus too late to be mixed: the bus tests read silence (#556).
+# Optimized, it keeps real time, and debug assertions and overflow checks stay on.
+[profile.dev.package.castwright-media]
+opt-level = 2
