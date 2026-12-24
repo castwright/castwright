@@ -45,6 +45,7 @@ it, and the clip says `clamped`. Pausing needs engine 0.1.122 or later — see
 A recording is split into hour-long files that pick up exactly where the last one left
 off, so a window that runs past the edge of one file carries on into the next — the clip is
 cut from both and joined, with no seam. A trim across the split is cut again from both too.
+Engine 0.1.124 and older cut the clip short at the edge instead, and say `clamped`.
 
 A real gap isn't bridged. If the recording stopped and a new one started (by hand, or the
 engine restarting it after a failure), the stretch between them was never recorded, and
@@ -220,4 +221,3 @@ landscape file but not the vertical one.
 ## Not yet
 
 - Uploading. The decisions and the trimmed files are there for whatever does it next.
-- A clip that spans two recording files.
