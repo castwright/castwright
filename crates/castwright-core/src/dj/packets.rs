@@ -226,7 +226,7 @@ fn name_at(b: &[u8], at: usize) -> String {
 }
 
 fn bpm(raw: u16) -> Option<f64> {
-    (raw != 0xffff).then(|| raw as f64 / 100.0)
+    (raw != 0xffff).then_some(raw as f64 / 100.0)
 }
 
 /// Reads a packet that arrived on `port`. `None` for anything this listener doesn't read
