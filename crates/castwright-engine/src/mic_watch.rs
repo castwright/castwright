@@ -9,8 +9,11 @@
 //!   `audio.alert` to swap it. Another needs the level back to [`REARM_AT`] (a fresh battery)
 //!   or the mic charging first, so a level wobbling around 15% doesn't alert over and over.
 //! - **Input:** a `pipewire-audio` strip gets `input: ok | lost | down`. `lost` is a wireless
-//!   receiver that's plugged in with its transmitter gone ([`LOST_TRANSMITTER`]). Going `lost`
-//!   sends one `audio.alert`, and coming back sends another.
+//!   receiver that's plugged in with its transmitter gone ([`LOST_TRANSMITTER`]).
+//! - **Lost:** while a strip's mic is gone, it gets `lost: {reason, since_unix}`: the
+//!   transmitter lost, the receiver pulled, or the device vanished from PipeWire
+//!   ([`input_gone`]). Going sends one `audio.alert` (`input-lost`), and coming back another
+//!   (`input-back`). Other failures are just `down`, and silence is never a lost mic.
 //! - **App strips** (`app-audio`, #481) get `input: ok | idle | down`: `ok` while the app
 //!   plays, `idle` while it's closed or paused (the strip runs on, silent), from
 //!   [`MicWatch::see_apps`].
@@ -25,8 +28,8 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use castwright_api::StripBattery;
-use castwright_core::audio::LOST_TRANSMITTER;
+use castwright_api::{StripBattery, StripLost};
+use castwright_core::audio::{LOST_TRANSMITTER, input_gone};
 use serde_json::{Value, json};
 
 /// Under this a battery is `warning`.
@@ -156,6 +159,43 @@ impl Input {
     }
 }
 
+/// What a unit's state says about a strip's input: whether it's there, and why its mic is
+/// gone when it is ([`input_gone`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub input: Input,
+    pub gone: Option<String>,
+}
+
+impl Seen {
+    /// From a source unit's state, as [`Input::from_unit`]: `None` while it says nothing new.
+    pub fn from_unit(state: &crate::supervisor::UnitState) -> Option<Seen> {
+        use crate::supervisor::UnitState;
+        let input = Input::from_unit(state)?;
+        let gone = match state {
+            UnitState::Offline { reason, .. } | UnitState::Failed { reason }
+                if input_gone(reason) =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        Some(Seen { input, gone })
+    }
+
+    fn of(input: Input) -> Seen {
+        Seen { input, gone: None }
+    }
+}
+
+/// Now, Unix seconds.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
 /// Something for the API to announce.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
@@ -172,6 +212,8 @@ struct State {
     /// unread for a moment, so a mic that drops off and comes back at 12% doesn't alert again.
     alerted_low: BTreeMap<String, bool>,
     inputs: BTreeMap<String, Input>,
+    /// Strips whose mic is gone: why, and since when (Unix seconds).
+    lost: BTreeMap<String, (String, u64)>,
     /// Strips whose `input-lost` alert went out with no `input-back` yet.
     alerted_lost: BTreeMap<String, bool>,
     /// App strips' apps: playing or not, from the last `pw-dump`.
@@ -203,6 +245,19 @@ impl MicWatch {
             .inputs
             .get(source)
             .map(|i| i.as_str())
+    }
+
+    /// A strip's lost mic for `audio.get`: `None` while it's there.
+    pub fn lost(&self, source: &str) -> Option<StripLost> {
+        self.0
+            .lock()
+            .unwrap()
+            .lost
+            .get(source)
+            .map(|(reason, since)| StripLost {
+                reason: reason.clone(),
+                since_unix: *since,
+            })
     }
 
     /// New battery readings: `(source id, name, reading)` for every strip read, `None` where
@@ -247,32 +302,48 @@ impl MicWatch {
         out
     }
 
-    /// Input states from the supervisor: `(source id, name, state)` for every input strip,
-    /// `None` where the unit's state says nothing new.
-    pub fn inputs(&self, seen: &[(String, String, Option<Input>)]) -> Vec<Notice> {
+    /// Input states from the supervisor at `now` (Unix seconds): `(source id, name, seen)`
+    /// for every input strip, `None` where the unit's state says nothing new.
+    pub fn inputs(&self, seen: &[(String, String, Option<Seen>)], now: u64) -> Vec<Notice> {
         let mut s = self.0.lock().unwrap();
         let mut out = Vec::new();
-        for (source, name, input) in seen {
-            let Some(now) = *input else { continue };
-            if s.inputs.insert(source.clone(), now) != Some(now) {
+        for (source, name, seen) in seen {
+            let Some(seen) = seen else { continue };
+            let input = seen.input;
+            let mut changed = s.inputs.insert(source.clone(), input) != Some(input);
+            match &seen.gone {
+                Some(reason) => {
+                    let since = s.lost.get(source).map_or(now, |(_, since)| *since);
+                    let was = s.lost.insert(source.clone(), (reason.clone(), since));
+                    changed |= was.is_none_or(|(r, _)| r != *reason);
+                }
+                None => changed |= s.lost.remove(source).is_some(),
+            }
+            if changed {
                 out.push(Notice::Strip(source.clone()));
             }
             let alerted = s.alerted_lost.entry(source.clone()).or_default();
-            match now {
-                Input::Lost if !*alerted => {
+            match (input, &seen.gone) {
+                (_, Some(reason)) if !*alerted => {
                     *alerted = true;
+                    let message = if input == Input::Lost {
+                        format!(
+                            "{name} is lost: its receiver is plugged in but the transmitter is \
+                             gone. Check the TX battery"
+                        )
+                    } else {
+                        format!("{name} is lost: {reason}")
+                    };
                     out.push(Notice::Alert(json!({
                         "source": source,
                         "name": name,
                         "alert": "input-lost",
                         "level": "critical",
-                        "message": format!(
-                            "{name} is lost: its receiver is plugged in but the transmitter is \
-                             gone. Check the TX battery"
-                        ),
+                        "message": message,
+                        "reason": reason,
                     })));
                 }
-                Input::Ok if *alerted => {
+                (Input::Ok, _) if *alerted => {
                     *alerted = false;
                     out.push(Notice::Alert(json!({
                         "source": source,
@@ -295,6 +366,7 @@ impl MicWatch {
         s.batteries.retain(|k, _| keep(k));
         s.alerted_low.retain(|k, _| keep(k));
         s.inputs.retain(|k, _| keep(k));
+        s.lost.retain(|k, _| keep(k));
         s.alerted_lost.retain(|k, _| keep(k));
         s.app_playing.retain(|k, _| keep(k));
     }
@@ -374,7 +446,7 @@ impl MicWatch {
         apps: &[AppSource],
         units: &BTreeMap<String, crate::supervisor::UnitStatus>,
     ) -> Vec<Notice> {
-        let unit = |id: &String| units.get(id).and_then(|u| Input::from_unit(&u.state));
+        let unit = |id: &String| units.get(id).and_then(|u| Seen::from_unit(&u.state));
         let mut seen: Vec<_> = mics
             .iter()
             .map(|m| (m.id.clone(), m.name.clone(), unit(&m.id)))
@@ -383,10 +455,11 @@ impl MicWatch {
             // A running app strip is as its app is: playing, or idle until it's known.
             let s = self.0.lock().unwrap();
             seen.extend(apps.iter().map(|a| {
-                let input = unit(&a.id).map(|i| match i {
-                    Input::Ok if s.app_playing.get(&a.id) == Some(&true) => Input::Ok,
-                    Input::Ok => Input::Idle,
-                    other => other,
+                // Not a mic: it never goes `lost`.
+                let input = unit(&a.id).map(|seen| match seen.input {
+                    Input::Ok if s.app_playing.get(&a.id) == Some(&true) => Seen::of(Input::Ok),
+                    Input::Ok => Seen::of(Input::Idle),
+                    other => Seen::of(other),
                 });
                 (a.id.clone(), a.name.clone(), input)
             }));
@@ -397,7 +470,7 @@ impl MicWatch {
             .chain(apps.iter().map(|a| a.id.as_str()))
             .collect();
         self.keep_only(&ids);
-        self.inputs(&seen)
+        self.inputs(&seen, now_unix())
     }
 
     /// Read `mics`' batteries from `provider`: what to announce.
@@ -615,8 +688,15 @@ mod tests {
         assert_eq!(Input::from_unit(&UnitState::Starting), None);
     }
 
+    fn see_at(w: &MicWatch, state: UnitState, now: u64) -> Vec<Notice> {
+        w.inputs(
+            &[("mic".into(), "Mic".into(), Seen::from_unit(&state))],
+            now,
+        )
+    }
+
     fn see(w: &MicWatch, state: UnitState) -> Vec<Notice> {
-        w.inputs(&[("mic".into(), "Mic".into(), Input::from_unit(&state))])
+        see_at(w, state, 1000)
     }
 
     #[test]
@@ -645,15 +725,22 @@ mod tests {
         assert_eq!(got, vec![], "no repeats, no flicker");
         assert_eq!(w.input("mic"), Some("lost"));
 
-        // The receiver's pulled meanwhile: down, but no new alert.
-        assert!(alerts(&see(&w, offline("the DJI receiver isn't plugged in"))).is_empty());
+        // The receiver's pulled meanwhile: down, still lost, but no new alert.
+        let n = see(&w, offline("the DJI receiver isn't plugged in"));
+        assert!(alerts(&n).is_empty(), "{n:?}");
+        assert_eq!(n, vec![Notice::Strip("mic".into())]);
         assert_eq!(w.input("mic"), Some("down"));
+        assert_eq!(
+            w.lost("mic").unwrap().reason,
+            "the DJI receiver isn't plugged in"
+        );
 
         assert_eq!(
             alerts(&see(&w, UnitState::Live { fps: None })),
             vec!["input-back"]
         );
         assert_eq!(w.input("mic"), Some("ok"));
+        assert_eq!(w.lost("mic"), None, "it clears on its own");
         assert!(alerts(&see(&w, UnitState::Live { fps: None })).is_empty());
 
         // Lost again later: a new alert.
@@ -661,10 +748,71 @@ mod tests {
     }
 
     #[test]
-    fn a_mic_thats_merely_down_doesnt_alert() {
+    fn a_lost_mic_says_why_and_since_when_through_its_retries() {
         let w = MicWatch::default();
-        assert!(alerts(&see(&w, offline("its input isn't there"))).is_empty());
+        assert_eq!(see_at(&w, UnitState::Live { fps: None }, 10).len(), 1);
+        assert_eq!(w.lost("mic"), None);
+        let why =
+            format!("the DJI receiver is plugged in but has no audio input: {LOST_TRANSMITTER}");
+        see_at(&w, offline(&why), 100);
+        for t in 101..110 {
+            assert_eq!(see_at(&w, UnitState::Starting, t), vec![]);
+            assert_eq!(see_at(&w, offline(&why), t), vec![]);
+        }
+        assert_eq!(
+            w.lost("mic"),
+            Some(StripLost {
+                reason: why,
+                since_unix: 100
+            }),
+            "since when it went, not its latest retry"
+        );
+        // Pulled meanwhile: a new reason, the same since.
+        see_at(&w, offline("the DJI receiver isn't plugged in"), 200);
+        assert_eq!(w.lost("mic").unwrap().since_unix, 100);
+        see_at(&w, UnitState::Live { fps: None }, 300);
+        assert_eq!(w.lost("mic"), None);
+        // Gone again: a fresh since.
+        see_at(&w, offline("the DJI receiver isn't plugged in"), 400);
+        assert_eq!(w.lost("mic").unwrap().since_unix, 400);
+    }
+
+    #[test]
+    fn a_vanished_device_is_a_lost_mic_too() {
+        let w = MicWatch::default();
+        see(&w, UnitState::Live { fps: None });
+        let why = castwright_media::audio_devices::explain_missing(
+            "alsa_input.usb-Shure_MV7-00.mono-fallback",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let n = see(&w, offline(&why));
+        let Some(Notice::Alert(a)) = n.iter().find(|n| matches!(n, Notice::Alert(_))) else {
+            panic!("no alert: {n:?}")
+        };
+        assert_eq!(a["alert"], "input-lost");
+        assert_eq!(a["reason"], why.as_str());
+        assert_eq!(a["message"], format!("Mic is lost: {why}"));
+        assert_eq!(w.input("mic"), Some("down"), "unplugged is still `down`");
+        assert_eq!(w.lost("mic").unwrap().reason, why);
+        assert_eq!(
+            alerts(&see(&w, UnitState::Live { fps: None })),
+            vec!["input-back"]
+        );
+        assert_eq!(w.lost("mic"), None);
+    }
+
+    #[test]
+    fn a_mic_thats_merely_down_isnt_lost() {
+        let w = MicWatch::default();
+        let n = see(
+            &w,
+            offline("won't play: Element failed to change its state"),
+        );
+        assert!(alerts(&n).is_empty());
         assert_eq!(w.input("mic"), Some("down"));
+        assert_eq!(w.lost("mic"), None);
         assert!(alerts(&see(&w, UnitState::Live { fps: None })).is_empty());
     }
 
@@ -673,8 +821,10 @@ mod tests {
         let w = MicWatch::default();
         read(&w, Some(r(50, None)));
         see(&w, UnitState::Live { fps: None });
+        see(&w, offline("its input isn't there"));
         w.keep_only(&["other"]);
         assert_eq!((w.battery("mic"), w.input("mic")), (None, None));
+        assert_eq!(w.lost("mic"), None);
     }
 
     struct Fixed(Readings);

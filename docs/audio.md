@@ -499,7 +499,22 @@ engine 0.1.99 or later.
 deck, not a stream event: it never shows on stream. Each one carries `source`, `name`,
 `alert`, `level` (`critical`, or `ok` for `input-back`) and a ready-to-show `message`, like
 "Mic is lost: its receiver is plugged in but the transmitter is gone. Check the TX battery".
-A `battery-low` alert also carries the `battery` object.
+A `battery-low` alert also carries the `battery` object, and an `input-lost` one the
+`reason`.
+
+While a strip's mic is gone, the strip also has `lost`:
+
+```json
+"lost": {"reason": "the DJI receiver is plugged in but has no audio input: …", "since_unix": 1766600000}
+```
+
+That's a transmitter lost (`input: lost`), the DJI receiver pulled, or any input whose device
+has vanished from PipeWire (`input: down`) — a USB mic unplugged mid-show counts. `since_unix`
+is when it went, and holds through the retries and a change of reason. It's left out while
+the mic is there and for failures that aren't the device going away, and it's never a guess
+from silence: someone not talking isn't a lost mic. `input-lost` fires for all of these, and
+`input-back` when it plays again; the booth turns the strip red and shows an alert until then.
+Needs engine 0.1.125 or later.
 
 A mic that's open but sending exact zero is a different case: see
 [When a mic sends nothing](#when-a-mic-sends-nothing).

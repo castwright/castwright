@@ -186,6 +186,7 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
                 trimmed_ms: None,
                 battery: None,
                 input: None,
+                lost: None,
                 gate_open: None,
                 kind: None,
                 monitor: Default::default(),

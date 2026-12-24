@@ -261,11 +261,12 @@ pub fn explain_missing(node: &str, inputs: &[String], usb: &[UsbDevice]) -> Opti
                 castwright_core::audio::LOST_TRANSMITTER
             )
         } else {
-            "the DJI receiver isn't plugged in".into()
+            castwright_core::audio::RECEIVER_UNPLUGGED.into()
         });
     }
     Some(format!(
-        "its input isn't there ({node}): the device is unplugged, or not offering audio right now"
+        "{} ({node}): the device is unplugged, or not offering audio right now",
+        castwright_core::audio::INPUT_GONE
     ))
 }
 
@@ -310,6 +311,13 @@ mod tests {
             "outputs aren't inputs"
         );
         assert_eq!(explain_missing(DEFAULT_MONITOR_NAMES[0], &[], &[]), None);
+        // Each of these is a mic gone, for the strip's `lost` (castwright#611).
+        for why in [&lost, &other, "the DJI receiver isn't plugged in"] {
+            assert!(castwright_core::audio::input_gone(why), "{why}");
+        }
+        assert!(!castwright_core::audio::input_gone(
+            "won't play: no pipewiresrc"
+        ));
     }
     use serde_json::json;
 

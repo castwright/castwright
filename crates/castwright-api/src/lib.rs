@@ -622,6 +622,12 @@ pub struct StripInfo {
     /// for strips whose source isn't an input, and until the engine knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<&'static str>,
+    /// While its mic is gone (#611): why, and since when. A wireless receiver with its
+    /// transmitter gone (`input: lost`), a receiver pulled, or a device that's vanished
+    /// (`input: down`). Left out while the mic is there, and for failures that aren't the
+    /// device going away. Never from silence: someone not talking isn't a lost mic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<StripLost>,
     /// Whether its noise gate is letting sound through right now (booth#143). Left out when
     /// the strip has no noise gate running; with more than one, the first in the chain.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -643,6 +649,16 @@ pub struct StripBattery {
     pub source: &'static str,
     /// `ok`, `warning` (under 30%) or `critical` (under 15%).
     pub level: &'static str,
+}
+
+/// Why a strip's mic is gone, and since when (#611).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StripLost {
+    /// What the engine knows, in words for the booth: "the DJI receiver is plugged in but has
+    /// no audio input: …".
+    pub reason: String,
+    /// When it went, Unix seconds. Kept through the source's retries and a change of reason.
+    pub since_unix: u64,
 }
 
 /// A field it doesn't know is an error, not ignored: `{"change": {"volume": 0.05}}` used to
@@ -3321,7 +3337,7 @@ name = "Overhead"
 
     #[tokio::test]
     async fn strips_show_battery_and_input_only_when_known() {
-        let strip = |battery, input| StripInfo {
+        let strip = |battery, input: Option<&'static str>| StripInfo {
             source: "mic".into(),
             volume: 1.0,
             mute: false,
@@ -3338,11 +3354,19 @@ name = "Overhead"
             trimmed_ms: None,
             battery,
             input,
+            lost: input.map(|_| StripLost {
+                reason: "the DJI receiver is plugged in but has no audio input".into(),
+                since_unix: 1_766_000_000,
+            }),
             gate_open: None,
             kind: None,
         };
         let plain = serde_json::to_value(strip(None, None)).unwrap();
-        assert!(plain.get("battery").is_none() && plain.get("input").is_none());
+        assert!(
+            plain.get("battery").is_none()
+                && plain.get("input").is_none()
+                && plain.get("lost").is_none()
+        );
 
         let audio = Arc::new(FakeAudio(Mutex::new(vec![strip(
             Some(StripBattery {
@@ -3370,6 +3394,13 @@ name = "Overhead"
             serde_json::json!({"percent": 14, "charging": null, "source": "bluez", "level": "critical"})
         );
         assert_eq!(json["strips"][0]["input"], "lost");
+        assert_eq!(
+            json["strips"][0]["lost"],
+            serde_json::json!({
+                "reason": "the DJI receiver is plugged in but has no audio input",
+                "since_unix": 1_766_000_000u64,
+            })
+        );
 
         // The engine's announcements: the strip again, and the alert.
         let mut rx = api.state.events.subscribe();
@@ -3381,6 +3412,7 @@ name = "Overhead"
             (e.event, e.data["input"].clone()),
             ("audio.strip", "lost".into())
         );
+        assert_eq!(e.data["lost"]["since_unix"], 1_766_000_000u64);
         let e = rx.recv().await.unwrap();
         assert_eq!(
             (e.event, e.data["alert"].clone()),
@@ -3412,6 +3444,7 @@ name = "Overhead"
                 trimmed_ms: None,
                 battery: None,
                 input: None,
+                lost: None,
                 gate_open,
                 kind: None,
             };
@@ -3553,6 +3586,7 @@ name = "Overhead"
             trimmed_ms: None,
             battery: None,
             input: None,
+            lost: None,
             gate_open: None,
             kind: None,
         }])));
