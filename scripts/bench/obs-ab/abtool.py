@@ -3,8 +3,11 @@
 
   abtool.py prep-obs  <src obs-studio dir> <dst obs-studio dir> <rtmp server> <ws port> <ws password>
                       [--aitum-server URL]      # keep Aitum Multistream, pointed at loopback
+                      [--spritewright PORT]     # Spritewright pages go to the harness's own copy
   abtool.py prep-cw   <src bench.toml> <dst toml> <rtmp url> [--url2 URL]
                       [--overlays API_PORT]    # native alert + poll pages for the alert browsers
+                      [--spritewright PORT]
+  abtool.py spritewright <obs-studio dir> <bench.toml>      # the Spritewright pages in either config
   abtool.py check     [--obs DIR] [--cw TOML] --ports P,P   # refuse anything that isn't loopback
   abtool.py schedule  <duration s> [--every S] [--plan SPEC] [--block S] ...  # fault schedule JSON
   abtool.py plan      ...                                   # the dry run's summary
@@ -57,7 +60,18 @@ def norm(name):
 
 # ---------------------------------------------------------------- prep
 
-def prep_obs(src, dst, server, ws_port, ws_password, mevo=None, aitum_server=None, aitum_key="ab2"):
+# Spritewright's pages: `plugin://spritewright/…` in bench.toml, its default address in OBS.
+SPRITEWRIGHT = re.compile(r"^(?:plugin://spritewright|http://(?:127\.0\.0\.1|localhost):3232)(?=[/?#]|$)")
+
+
+def spritewright_url(url, port):
+    """`url` on the harness's own Spritewright if it's one of Spritewright's pages, else as is.
+    The live one is a plugin the real engine runs, so it's down whenever the harness runs."""
+    return SPRITEWRIGHT.sub(f"http://127.0.0.1:{int(port)}", str(url))
+
+
+def prep_obs(src, dst, server, ws_port, ws_password, mevo=None, aitum_server=None, aitum_key="ab2",
+             spritewright=None):
     """A scratch copy of OBS's config: custom RTMP to the loopback listener, websocket on its
     own port (so obs-sceneswitch / obs-golive never find it). Aitum Multistream's outputs are
     dropped, or with `aitum_server`, kept and pointed at that second loopback listener."""
@@ -110,6 +124,13 @@ def prep_obs(src, dst, server, ws_port, ws_password, mevo=None, aitum_server=Non
                     hit = True
             if hit:
                 json.dump(d, open(scenes, "w"))
+    if spritewright:
+        for scenes in glob.glob(os.path.join(dst, "basic", "scenes", "*.json")):
+            d = json.load(open(scenes))
+            for s in d.get("sources", []):
+                if s.get("id") == "browser_source" and "url" in s.get("settings", {}):
+                    s["settings"]["url"] = spritewright_url(s["settings"]["url"], spritewright)
+            json.dump(d, open(scenes, "w"))
 
 
 # Where a destination can hide in a config: any string under one of these keys, or any string
@@ -294,7 +315,7 @@ def native_overlays(text, port, token):
     return "".join(out)
 
 
-def prep_cw(src, dst, url, url2=None, overlays=None):
+def prep_cw(src, dst, url, url2=None, overlays=None, spritewright=None):
     """A scratch copy of bench.toml: every [[output]], [relay] and [auto_switch] dropped, one loopback RTMP
     output added (two with `url2`), and the stream encoder at 30 fps to match OBS (bench.toml
     has 60). With `overlays` (the test engine's API port), the alert browsers become
@@ -305,6 +326,9 @@ def prep_cw(src, dst, url, url2=None, overlays=None):
         if not token:
             sys.exit("prep-cw: --overlays needs CW_AB_API_TOKEN")
         text = native_overlays(text, overlays, token)
+    if spritewright:
+        text = re.sub(r'(?m)^(url\s*=\s*")([^"]*)(")',
+                      lambda m: m[1] + spritewright_url(m[2], spritewright) + m[3], text)
     blocks = re.split(r"(?m)^(?=\[)", text)
     out = []
     for b in blocks:
@@ -342,24 +366,68 @@ def prep_cw(src, dst, url, url2=None, overlays=None):
 
 # ---------------------------------------------------------------- pages
 
-def obs_pages(conf):
-    """The browser sources in the scene collection OBS opens from `conf` (global.ini's
-    SceneCollectionFile): (name, width, height) each."""
-    gini = open(os.path.join(conf, "global.ini")).read()
-    m = re.search(r"(?m)^SceneCollectionFile=(.+)$", gini)
+def obs_browsers(conf):
+    """The browser sources in the scene collection OBS opens from `conf`: SceneCollectionFile
+    in user.ini (OBS 31 and later), else in global.ini."""
+    m = None
+    for ini in ("user.ini", "global.ini"):
+        path = os.path.join(conf, ini)
+        if not m and os.path.exists(path):
+            with open(path, encoding="utf-8-sig") as f:
+                m = re.search(r"(?m)^SceneCollectionFile=(.+)$", f.read())
     if not m:
-        sys.exit(f"pages: no SceneCollectionFile in {conf}/global.ini")
-    d = json.load(open(os.path.join(conf, "basic", "scenes", m.group(1).strip() + ".json")))
+        sys.exit(f"pages: no SceneCollectionFile in {conf}/user.ini or global.ini")
+    name = m.group(1).strip().removesuffix(".json")  # user.ini keeps the extension
+    with open(os.path.join(conf, "basic", "scenes", name + ".json")) as f:
+        d = json.load(f)
+    return [s for s in d.get("sources", []) if s.get("id") == "browser_source"]
+
+
+def cw_browsers(path):
+    """The browser sources in a Castwright config."""
+    import tomllib
+    cfg = tomllib.load(open(path, "rb"))
+    return [s for s in cfg.get("source", []) if s.get("kind") == "browser"]
+
+
+def obs_pages(conf):
+    """OBS's browser sources: (name, width, height) each."""
     return sorted((s.get("name", ""), s.get("settings", {}).get("width"), s.get("settings", {}).get("height"))
-                  for s in d.get("sources", []) if s.get("id") == "browser_source")
+                  for s in obs_browsers(conf))
 
 
 def cw_pages(path):
-    """The browser sources in a Castwright config: (id, width, height) each."""
-    import tomllib
-    cfg = tomllib.load(open(path, "rb"))
-    return sorted((s.get("id", ""), s.get("width"), s.get("height"))
-                  for s in cfg.get("source", []) if s.get("kind") == "browser")
+    """Castwright's browser sources: (id, width, height) each."""
+    return sorted((s.get("id", ""), s.get("width"), s.get("height")) for s in cw_browsers(path))
+
+
+def page_urls(obs_conf, cw_conf):
+    """(app, page, url) for every browser page in either config. URLs can hold tokens: never print one."""
+    return ([("obs", s.get("name", ""), str(s.get("settings", {}).get("url", ""))) for s in obs_browsers(obs_conf)]
+            + [("castwright", s.get("id", ""), str(s.get("url", ""))) for s in cw_browsers(cw_conf)])
+
+
+def spritewright_pages(obs_conf, cw_conf):
+    return [f"{app}: {name}" for app, name, url in page_urls(obs_conf, cw_conf) if SPRITEWRIGHT.match(url)]
+
+
+def listening(port):
+    import socket
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def dead_pages_lines(obs_conf, cw_conf, up=listening):
+    """A warning per local port that pages load from and nothing answers on: they'd be blank.
+    Spritewright's are left out, since the harness runs its own."""
+    by_port = {}
+    for app, name, url in page_urls(obs_conf, cw_conf):
+        m = re.match(r"^http://(?:127\.0\.0\.1|localhost):(\d+)(?=[/?#]|$)", url)
+        if m and not SPRITEWRIGHT.match(url):
+            by_port.setdefault(int(m[1]), []).append(f"{app}: {name}")
+    return [f"pages: WARNING: nothing answers on 127.0.0.1:{port}, so these are blank: {', '.join(names)}"
+            for port, names in sorted(by_port.items()) if not up(port)]
 
 
 def pages_lines(obs_conf, cw_conf):
@@ -1688,9 +1756,13 @@ def main():
     p.add_argument("--mevo-from", help="a Castwright config: give OBS its srt source's uri and latency")
     p.add_argument("--aitum-server", help="keep Aitum Multistream, every output pointed here")
     p.add_argument("--aitum-key", default="ab2")
+    p.add_argument("--spritewright", type=int, help="the port of the harness's own Spritewright")
     p = sub.add_parser("prep-cw"); [p.add_argument(x) for x in ("src", "dst", "url")]
     p.add_argument("--url2", help="a second loopback output (id ab2)")
     p.add_argument("--overlays", type=int, help="the test engine's API port: native alert + poll pages")
+    p.add_argument("--spritewright", type=int, help="the port of the harness's own Spritewright")
+    p = sub.add_parser("spritewright", help="read-only: the Spritewright pages in either config")
+    p.add_argument("obs_conf"); p.add_argument("cw_conf")
     p = sub.add_parser("check"); p.add_argument("--obs"); p.add_argument("--cw"); p.add_argument("--ports", required=True)
     p = sub.add_parser("pages", help="read-only: each config's browser pages")
     p.add_argument("obs_conf"); p.add_argument("cw_conf")
@@ -1741,12 +1813,16 @@ def main():
 
 def run(a):
     if a.cmd == "pages":
-        print("\n".join(pages_lines(a.obs_conf, a.cw_conf)))
+        print("\n".join(pages_lines(a.obs_conf, a.cw_conf) + dead_pages_lines(a.obs_conf, a.cw_conf)))
+    elif a.cmd == "spritewright":
+        for page in spritewright_pages(a.obs_conf, a.cw_conf):
+            print(page)
     elif a.cmd == "prep-obs":
         mevo = mevo_from(a.mevo_from) if a.mevo_from else None
-        prep_obs(a.src, a.dst, a.server, a.port, a.password, mevo, a.aitum_server, a.aitum_key)
+        prep_obs(a.src, a.dst, a.server, a.port, a.password, mevo, a.aitum_server, a.aitum_key,
+                 a.spritewright)
     elif a.cmd == "prep-cw":
-        prep_cw(a.src, a.dst, a.url, a.url2, a.overlays)
+        prep_cw(a.src, a.dst, a.url, a.url2, a.overlays, a.spritewright)
     elif a.cmd == "check":
         ports = {int(x) for x in a.ports.split(",")}
         bad = (check_obs(a.obs, ports) if a.obs else []) + (check_cw(a.cw, ports) if a.cw else [])

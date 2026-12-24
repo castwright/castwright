@@ -15,7 +15,9 @@
 #    loopback and its websocket on $OBS_WS (not 4455). Aitum Multistream is removed, or with two
 #    destinations kept with every output rewritten to the second loopback listener.
 #  - Castwright runs a scratch copy of bench.toml with only loopback outputs and no relay, plus
-#    CASTWRIGHT_PLATFORMS=off and CASTWRIGHT_KEYRING_SERVICE=castwright-test, on its own ports.
+#    CASTWRIGHT_PLATFORMS=off and CASTWRIGHT_KEYRING_SERVICE=castwright-test, on its own ports,
+#    with an empty plugins folder: the bench's own plugins (Announcewright posts!) never start.
+#  - If either config shows Spritewright, each round gets a fresh demo copy of it, on $SW_PORT.
 # It refuses to start while OBS or an engine holds 4455/4466. It stops only the processes it
 # started, by PID. A kernel-log watchdog stops the app under test on an amdgpu ring timeout or reset.
 
@@ -91,6 +93,7 @@ stop_round() {  # everything the current round started, by recorded PID
   if p=$(regpid app); then stop_tree "$p"; fi
   signal_reg sampler TERM
   signal_reg chatload TERM  # it clears duplexchat's overlay on the way out
+  signal_reg spritewright TERM
   for w in watch diskwatch; do if p=$(regpid $w); then stop_tree "$p"; fi; done
   # Each relisten loop, then its ffmpeg, given a moment to finish its files.
   for d in 1 2; do
@@ -132,6 +135,11 @@ CW_API=${CW_API:-4496}
 CHAT_LOAD=${CHAT_LOAD:-0}  # 1: chat + stream-event load through each round (chatload.py, #471)
 NATIVE_OVERLAYS=${NATIVE_OVERLAYS:-0}  # 1: Castwright's alert + poll pages replace the alert browsers (#471)
 CW_OBS=${CW_OBS:-4485}
+# Spritewright's pages, the same show for both apps: its demo mode is seeded, reads no chat and
+# leaves the viewer database alone.
+SW_BIN=${SW_BIN:-$HOME/.config/castwright/plugins/spritewright/spritewright}
+SW_PORT=${SW_PORT:-3242}
+SW_DEMO=${SW_DEMO:-20}           # made-up chatters
 # The long test: HOURS (or CYCLES of the scene list) per app, one run per app.
 HOURS=${HOURS:-0}
 CYCLES=${CYCLES:-0}
@@ -183,13 +191,13 @@ has_cw() { case " $ORDER " in *" castwright"*) return 0 ;; esac; return 1; }
 
 prep_obs() {  # <dst obs-studio dir>
   $TOOL prep-obs "$OBS_CONF" "$1" "rtmp://127.0.0.1:$RTMP_PORT/ab" "$OBS_WS" "$PW" --mevo-from "$CW_CONF" \
-    ${DEST2_OBS:+--aitum-server "rtmp://127.0.0.1:$RTMP_PORT2/ab" --aitum-key ab2}
+    --spritewright "$SW_PORT" ${DEST2_OBS:+--aitum-server "rtmp://127.0.0.1:$RTMP_PORT2/ab" --aitum-key ab2}
 }
 prep_cw() {  # <dst toml>
   local ov=()
   [ "$NATIVE_OVERLAYS" = 1 ] && ov=(--overlays "$CW_API")
   CW_AB_API_TOKEN="$CW_TOKEN" $TOOL prep-cw "$CW_CONF" "$1" "rtmp://127.0.0.1:$RTMP_PORT/ab" \
-    ${DEST2_OBS:+--url2 "rtmp://127.0.0.1:$RTMP_PORT2/ab"} ${ov[@]+"${ov[@]}"}
+    --spritewright "$SW_PORT" ${DEST2_OBS:+--url2 "rtmp://127.0.0.1:$RTMP_PORT2/ab"} ${ov[@]+"${ov[@]}"}
 }
 DEST2_OBS=
 [ "$DESTS" = 2 ] && DEST2_OBS=1
@@ -235,7 +243,7 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 # ---- preflight
-for port in 4455 4466 $(echo "$PORTS" | tr ',' ' ') "$OBS_WS" "$CW_API" "$CW_OBS"; do
+for port in 4455 4466 $(echo "$PORTS" | tr ',' ' ') "$OBS_WS" "$CW_API" "$CW_OBS" "$SW_PORT"; do
   if ss -ltn | grep -q "[:.]$port "; then
     die "port $port is taken (OBS or an engine still running?): $(ss -ltnp | grep "[:.]$port " | head -1)"
   fi
@@ -252,6 +260,8 @@ for app in $ORDER; do
 done
 [ -f "$CW_CONF" ] || die "no Castwright config at $CW_CONF"
 [ -d "$OBS_CONF" ] || die "no OBS config at $OBS_CONF"
+SW_PAGES=$($TOOL spritewright "$OBS_CONF" "$CW_CONF") || die "couldn't read the configs' browser pages"
+[ -z "$SW_PAGES" ] || [ -x "$SW_BIN" ] || die "the configs show Spritewright, but there's none at $SW_BIN (set SW_BIN)"
 need=$((5 * 1024 * 1024))  # KiB
 if [ "$LONG" = 1 ] && [ "${KEEP_VIDEO:-0}" = 1 ]; then  # ~2.2 GB per destination-hour, every app
   need=$((need + DURATION * DESTS * 600 * $(echo "$ORDER" | wc -w)))
@@ -290,6 +300,7 @@ reg harness $$
   echo "load before: $(cut -d' ' -f1-3 /proc/loadavg)  gpu busy: $(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | head -1)%"
   # Each browser page is its own renderer: different pages, different memory (12-18).
   $TOOL pages "$OBS_CONF" "$CW_CONF" || echo "pages: couldn't read the configs"
+  [ -n "$SW_PAGES" ] && echo "pages: Spritewright's ($(echo "$SW_PAGES" | paste -sd, | sed 's/,/, /g')) show $("$SW_BIN" -version), demo of $SW_DEMO chatters, fresh each round"
   [ "$NATIVE_OVERLAYS" = 1 ] && echo "pages: castwright's alert browsers become its native alert + poll pages (NATIVE_OVERLAYS=1)"
   echo "other heavy processes:"; ps -eo pcpu,rss,comm --sort=-pcpu | head -8
 } > "$RUN/env.txt"
@@ -371,6 +382,14 @@ one_round() {
   [ "$DESTS" = 2 ] && listen 2 "$rd/dest2" "$RTMP_PORT2" ab/ab2
   sleep 1
 
+  if [ -n "$SW_PAGES" ]; then  # before the app, so its pages load first time
+    "$SW_BIN" -demo "$SW_DEMO" -addr "127.0.0.1:$SW_PORT" -config "$SCRATCH/spritewright.json" \
+      > "$rd/spritewright.log" 2>&1 < /dev/null &
+    APP=$!  # wait_port watches it
+    reg spritewright "$APP"
+    wait_port "$SW_PORT" 10 || { tail -5 "$rd/spritewright.log"; die "Spritewright never opened $SW_PORT"; }
+  fi
+
   local wsport extra=()
   if [ "$app" = obs ]; then
     rm -rf "$SCRATCH/xdg"; mkdir -p "$SCRATCH/xdg"
@@ -385,7 +404,7 @@ one_round() {
     prep_cw "$SCRATCH/cw.toml"
     $TOOL check --cw "$SCRATCH/cw.toml" --ports "$PORTS"
     extra+=(--cw-config "$SCRATCH/cw.toml" --cw-api "$CW_API")
-    mkdir -p "$SCRATCH/events"
+    mkdir -p "$SCRATCH/events" "$SCRATCH/plugins"
     env -u CASTWRIGHT_VA_JPEG -u CASTWRIGHT_VA_DMABUF \
       CASTWRIGHT_CONFIG="$SCRATCH/cw.toml" CASTWRIGHT_BROWSER_HELPER="$CW_HELPER" \
       CASTWRIGHT_SOURCE_VA=off CASTWRIGHT_SRT_VA_DECODE="${CW_SRT_VA_DECODE:-0}" \
@@ -393,7 +412,7 @@ one_round() {
       CASTWRIGHT_BIND="127.0.0.1:$CW_API" CASTWRIGHT_OBS_BIND="127.0.0.1:$CW_OBS" \
       CASTWRIGHT_OBS_PASSWORD_REF=env:CW_AB_OBS_PW CW_AB_OBS_PW="$PW" CW_AB_KEY=ab CW_AB_KEY2=ab2 \
       CASTWRIGHT_API_TOKEN="$CW_TOKEN" \
-      CASTWRIGHT_STREAM_EVENTS_DIR="$SCRATCH/events" \
+      CASTWRIGHT_STREAM_EVENTS_DIR="$SCRATCH/events" CASTWRIGHT_PLUGINS_DIR="$SCRATCH/plugins" \
       setsid "$(cw_bin_for "$app")" > "$rd/app.log" 2>&1 < /dev/null &
     APP=$!; wsport=$CW_OBS
   fi

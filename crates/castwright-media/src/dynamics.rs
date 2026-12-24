@@ -395,7 +395,7 @@ pub struct AutoGain {
 fn gated_loudness(blocks: impl Iterator<Item = f64> + Clone) -> Option<f64> {
     let mean = |it: &mut dyn Iterator<Item = f64>| {
         let (sum, n) = it.fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
-        (n > 0).then(|| sum / n as f64)
+        (n > 0).then_some(sum / n as f64)
     };
     let heard = blocks.filter(|&ms| lufs(ms) > ABSOLUTE_GATE_LUFS);
     let ungated = lufs(mean(&mut heard.clone())?);

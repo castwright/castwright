@@ -30,6 +30,7 @@ reg harness $!
 on_signal TERM "$RUN/driver.out"; reg driver $!
 setsid bash -c 'sleep 300 & sleep 300 & wait' & reg app $!
 sleep 300 & reg sampler $!
+on_signal TERM "$RUN/spritewright.out"; reg spritewright $!
 bash -c 'sleep 300 | cat' & reg watch $!
 bash -c 'while :; do sleep 1; done' & reg listen1 $!
 on_signal INT "$RUN/ffmpeg.out"; reg ffmpeg1 $!
@@ -44,12 +45,13 @@ app_kids=$(python3 -I -c "import sys; sys.path.insert(0, '$HERE/..'); import abt
 fail=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi; }
 gone() { ! kill -0 "$1" 2>/dev/null || [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" = Z ]; }
-for name in harness driver app sampler watch listen1 ffmpeg1; do
+for name in harness driver app sampler spritewright watch listen1 ffmpeg1; do
   check "$name stopped" "gone $(cut -d' ' -f1 "$RUN/pids/$name")"
 done
 for p in $app_kids; do check "app tree pid $p stopped" "gone $p"; done
 check "the harness got TERM and cleaned up" '[ "$(cat "$RUN/harness.out" 2>/dev/null)" = cleaned ]'
 check "the driver got TERM" '[ "$(cat "$RUN/driver.out" 2>/dev/null)" = TERM ]'
+check "Spritewright got TERM" '[ "$(cat "$RUN/spritewright.out" 2>/dev/null)" = TERM ]'
 check "the listener got INT" '[ "$(cat "$RUN/ffmpeg.out" 2>/dev/null)" = INT ]'
 check "a reused PID was left alone" "kill -0 $bystander"
 check "the scratch folder is gone" '[ ! -d "$RUN/.scratch" ]'
