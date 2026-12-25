@@ -307,8 +307,11 @@ mod tests {
         assert_eq!(r.error().unwrap().len(), HEADER - ERROR_NAME_AT);
         w.fail(-2, "");
         assert_eq!(r.error().as_deref(), Some("net error -2"));
-        // Opening the view again starts clean.
-        drop(FrameWriter::create(&path, 2, 2).unwrap());
+        // Opening the view again starts clean, on a new file as the engine does it (Windows
+        // won't truncate one that's still mapped).
+        drop((w, r));
+        std::fs::remove_file(&path).unwrap();
+        let _w = FrameWriter::create(&path, 2, 2).unwrap();
         assert_eq!(FrameReader::open(&path).unwrap().error(), None);
         let _ = std::fs::remove_file(&path);
     }
