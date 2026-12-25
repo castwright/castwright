@@ -162,12 +162,18 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
     };
 
     // The sources the program shows (a dead one is fatal: the stream would go out with a
-    // hole in it), and every source only the mixer hears (a warning).
+    // hole in it), and every source only the mixer hears (a warning). A web page over the
+    // picture only warns: when it's down it draws nothing and the picture is still whole. A
+    // page at the bottom is the picture.
     let mut seen = BTreeSet::new();
     let shown = config
         .layers(scene)
         .into_iter()
-        .map(|l| (l.source, Severity::Fatal));
+        .enumerate()
+        .map(|(i, l)| match l.source.kind {
+            SourceKind::Browser { .. } if i > 0 => (l.source, Severity::Warning),
+            _ => (l.source, Severity::Fatal),
+        });
     let heard = config
         .sources
         .iter()
@@ -757,6 +763,37 @@ dir = "/rec"
             ]
         );
         assert!(!r.clear());
+    }
+
+    #[test]
+    fn an_offline_page_over_the_picture_warns_and_one_that_is_the_picture_is_fatal() {
+        let page = "[[source]]\nid = \"card\"\nname = \"Job card\"\nkind = \"browser\"\n\
+             url = \"http://127.0.0.1:8780/panel/job\"\nwidth = 400\nheight = 200\n\n[[scene]]";
+        let card = "[[scene.items]]\nsource = \"card\"";
+        let cam = "[[scene.items]]\nsource = \"cam\"";
+        let mut f = all_well();
+        f.sources
+            .insert("card", SourceState::Down("the page didn't load".into()));
+        for (items, severity) in [
+            (format!("{cam}\n\n{card}"), Severity::Warning),
+            (format!("{card}\n\n{cam}"), Severity::Fatal),
+        ] {
+            let text = CONFIG
+                .replacen("[[scene]]", page, 1)
+                .replacen(cam, &items, 1);
+            let config = Config::from_toml(&text).unwrap();
+            let r = check(&config, &Id::new("main"), &f);
+            let got: Vec<_> = r
+                .problems
+                .iter()
+                .map(|p| (p.severity, p.message.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                [(severity, "Job card is offline: the page didn't load.")]
+            );
+            assert_eq!(r.clear(), severity == Severity::Warning);
+        }
     }
 
     #[test]
