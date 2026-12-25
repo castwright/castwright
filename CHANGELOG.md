@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.130](https://github.com/castwright/castwright/compare/v0.1.129...v0.1.130) (2026-12-25)
+
+
+### Bug Fixes
+
+* **preflight:** an overlay page that's down warns instead of refusing to go live ([08c2225](https://github.com/castwright/castwright/commit/08c222550001891d7589a5bc38d0936b20ea568d))
+* **preflight:** an overlay page that's down warns instead of refusing to go live ([62bcbcb](https://github.com/castwright/castwright/commit/62bcbcbdffff2c35bc208ff242184cc91dd81b74))
+
 ## [0.1.129](https://github.com/castwright/castwright/compare/v0.1.128...v0.1.129) (2026-12-25)
 
 
