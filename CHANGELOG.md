@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.129](https://github.com/castwright/castwright/compare/v0.1.128...v0.1.129) (2026-12-25)
+
+
+### Bug Fixes
+
+* **browser:** a page that doesn't load draws nothing and fails its source instead of showing Chromium's error page ([b4395c1](https://github.com/castwright/castwright/commit/b4395c1ded42d46ee9c68138cdff4e3bc7946120))
+* **browser:** a page that doesn't load draws nothing instead of a white error page ([07d3293](https://github.com/castwright/castwright/commit/07d32939df23f12e620f5fa80600e6fe7bf9981c))
+
+
+### Performance Improvements
+
+* **media:** convert USB cameras without blending chroma lines ([110425f](https://github.com/castwright/castwright/commit/110425f12a3d8278fefabe67f10911117620b16d))
+* **media:** convert USB cameras without blending chroma lines, a third of the CPU for a raw 1080p camera ([cb11cf8](https://github.com/castwright/castwright/commit/cb11cf81706f503a16bf0043c131d628ef9fd9e7))
+
 ## [0.1.128](https://github.com/castwright/castwright/compare/v0.1.127...v0.1.128) (2026-12-24)
 
 
