@@ -87,6 +87,16 @@ pub struct YouTubeSource {
 /// How long a YouTube preflight answer is reused for the same sign-in and keys.
 pub const PREFLIGHT_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Each destination whose stream key resolves, with the key.
+fn resolved(
+    destinations: &[(String, String, castwright_core::model::YouTubeLatency)],
+) -> Vec<(&String, &String, String)> {
+    destinations
+        .iter()
+        .filter_map(|(o, r, _)| Some((o, r, crate::secrets::resolve(r).ok()?)))
+        .collect()
+}
+
 /// Signs in to Twitch, and says whether there's a sign-in stored.
 #[derive(Clone)]
 pub struct TwitchSource {
@@ -268,29 +278,10 @@ impl Platforms {
         if self.off || destinations.is_empty() {
             return Vec::new();
         }
-        let keys: Vec<(&String, &String, String)> = destinations
-            .iter()
-            .filter_map(|(o, r, _)| Some((o, r, crate::secrets::resolve(r).ok()?)))
-            .collect();
-        let memo = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.youtube_identity().hash(&mut h);
-            for (o, r, k) in &keys {
-                (o, r, k).hash(&mut h);
-            }
-            destinations
-                .iter()
-                .map(|(_, _, l)| l.api_value())
-                .collect::<Vec<_>>()
-                .hash(&mut h);
-            h.finish()
-        };
-        if let Some((at, m, p)) = self.youtube_preflight.lock().unwrap().as_ref()
-            && *m == memo
-            && at.elapsed() < PREFLIGHT_FOR
-        {
-            return p.clone();
+        let keys = resolved(destinations);
+        let memo = self.preflight_memo(destinations, &keys);
+        if let Some(p) = self.fresh_preflight(memo) {
+            return p;
         }
         let problem = |severity, subject: &str, message: String| Problem {
             severity,
@@ -338,6 +329,45 @@ impl Platforms {
         out
     }
 
+    /// What [`Self::youtube_preflight`] last said, while it's fresh and for the same sign-in
+    /// and keys; nothing otherwise. Never calls YouTube, so it's safe to ask again and again.
+    pub fn youtube_preflight_known(
+        &self,
+        destinations: &[(String, String, castwright_core::model::YouTubeLatency)],
+    ) -> Vec<castwright_core::preflight::Problem> {
+        if self.off || destinations.is_empty() {
+            return Vec::new();
+        }
+        let memo = self.preflight_memo(destinations, &resolved(destinations));
+        self.fresh_preflight(memo).unwrap_or_default()
+    }
+
+    fn fresh_preflight(&self, memo: u64) -> Option<Vec<castwright_core::preflight::Problem>> {
+        let last = self.youtube_preflight.lock().unwrap();
+        let (at, m, p) = last.as_ref()?;
+        (*m == memo && at.elapsed() < PREFLIGHT_FOR).then(|| p.clone())
+    }
+
+    /// The sign-in, keys and latencies an answer is for.
+    fn preflight_memo(
+        &self,
+        destinations: &[(String, String, castwright_core::model::YouTubeLatency)],
+        keys: &[(&String, &String, String)],
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.youtube_identity().hash(&mut h);
+        for (o, r, k) in keys {
+            (o, r, k).hash(&mut h);
+        }
+        destinations
+            .iter()
+            .map(|(_, _, l)| l.api_value())
+            .collect::<Vec<_>>()
+            .hash(&mut h);
+        h.finish()
+    }
+
     fn youtube_stored(&self) -> bool {
         if self.off {
             return false;
@@ -379,13 +409,19 @@ impl Platforms {
         }
     }
 
+    /// Note whether a YouTube sign-in is stored, for [`Self::youtube_status`]. Asks the keyring
+    /// only, never YouTube.
+    pub fn check_youtube_stored(&self) -> bool {
+        let stored = self.youtube_stored();
+        *self.youtube_stored.lock().unwrap() = Some(stored);
+        stored
+    }
+
     /// Look up the YouTube sign-in, if one is stored: who it is and what it was granted, for
     /// [`Self::youtube_status`]. Blocks; one quota unit. `None` when not signed in or YouTube
     /// can't be reached. The answer is the channel's title.
     pub fn check_youtube(&self) -> Option<String> {
-        let stored = self.youtube_stored();
-        *self.youtube_stored.lock().unwrap() = Some(stored);
-        if !stored {
+        if !self.check_youtube_stored() {
             *self.youtube_account.lock().unwrap() = None;
             return None;
         }

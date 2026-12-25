@@ -770,3 +770,31 @@ fn preflight_answers_are_reused_briefly_and_never_across_a_switch() {
     rig.sign_in(&YOLO);
     assert_eq!(rig.preflight()[0].severity, Severity::Fatal);
 }
+
+#[test]
+fn looking_at_preflight_off_air_never_calls_youtube() {
+    let rig = Rig::new();
+    rig.sign_in(&YOLO);
+    rig.key(&CUPP);
+    let destinations = [(OUTPUT.into(), KEY_REF.into(), YouTubeLatency::UltraLow)];
+    let calls = || rig.calls_by(YOLO.id) + rig.calls_by(CUPP.id);
+
+    // The booth and the Stream Deck ask every 30 s, all day.
+    assert!(rig.platforms.check_youtube_stored());
+    for _ in 0..50 {
+        assert!(
+            rig.platforms
+                .youtube_preflight_known(&destinations)
+                .is_empty()
+        );
+    }
+    assert_eq!(calls(), 0, "off air costs no quota");
+
+    // Going live does ask, and a refusal stays readable without asking again.
+    assert_eq!(rig.preflight()[0].severity, Severity::Fatal);
+    let asked = calls();
+    assert!(asked > 0);
+    let known = rig.platforms.youtube_preflight_known(&destinations);
+    assert_eq!(known[0].severity, Severity::Fatal);
+    assert_eq!(calls(), asked);
+}
