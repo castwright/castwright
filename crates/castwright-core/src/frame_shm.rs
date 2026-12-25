@@ -6,6 +6,7 @@
 //! copies the slot the current number points at and re-checks the number afterwards (a seqlock),
 //! so it never keeps a frame the writer was halfway through. The writer also bumps a heartbeat
 //! twice a second, so a page that never repaints (a static overlay) still reads as alive.
+//! A page that didn't load leaves its error in the header's spare bytes, with an empty frame.
 #![allow(unsafe_code)] // mmap and atomics over shared memory; every block says why it's sound
 
 use std::fs::OpenOptions;
@@ -21,6 +22,11 @@ const VERSION: u32 = 1;
 const HEADER: usize = 64;
 const SEQ_AT: usize = 16;
 const BEAT_AT: usize = 24;
+/// Why the page didn't load: a nonzero net error code (u64, an i32's bits), then its name in
+/// the rest of the header, zero-padded. In bytes that were always zero, so either end can be
+/// older than the other.
+const ERROR_AT: usize = 32;
+const ERROR_NAME_AT: usize = 40;
 
 fn slot_len(width: u32, height: u32) -> usize {
     width as usize * height as usize * 4
@@ -63,7 +69,7 @@ impl FrameWriter {
     }
 
     fn atomic(&self, at: usize) -> &AtomicU64 {
-        // SAFETY: `at` is 16 or 24 — 8-byte aligned inside a page-aligned mapping that lives as
+        // SAFETY: `at` is 16, 24 or 32 — 8-byte aligned inside a page-aligned mapping that lives as
         // long as `self`. All cross-process access to these words goes through atomics.
         unsafe { &*(self.map.as_ptr().add(at) as *const AtomicU64) }
     }
@@ -90,6 +96,19 @@ impl FrameWriter {
     /// How many frames have been written.
     pub fn seq(&self) -> u64 {
         self.atomic(SEQ_AT).load(Ordering::Relaxed)
+    }
+
+    /// The page didn't load: publish an empty frame, so nothing of it (or of what the view
+    /// showed before) stays up, and say why. `code` is Chromium's net error, never 0.
+    pub fn fail(&mut self, code: i32, name: &str) {
+        let name = &name.as_bytes()[..name.len().min(HEADER - ERROR_NAME_AT)];
+        self.map[ERROR_NAME_AT..HEADER].fill(0);
+        self.map[ERROR_NAME_AT..ERROR_NAME_AT + name.len()].copy_from_slice(name);
+        // The code last: a reader that sees it sees the name too.
+        self.atomic(ERROR_AT)
+            .store(u64::from(code as u32), Ordering::Release);
+        let empty = vec![0; slot_len(self.width, self.height)];
+        self.write(&empty, self.width, self.height, self.width as usize * 4);
     }
 
     /// Say "still alive" without a new frame.
@@ -138,6 +157,21 @@ impl FrameReader {
     /// How many frames have been published (0 = none yet).
     pub fn seq(&self) -> u64 {
         self.atomic(SEQ_AT).load(Ordering::Acquire)
+    }
+
+    /// Why the page didn't load, if it didn't.
+    pub fn error(&self) -> Option<String> {
+        let code = self.atomic(ERROR_AT).load(Ordering::Acquire) as u32 as i32;
+        if code == 0 {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&self.map[ERROR_NAME_AT..HEADER]);
+        let name = name.trim_end_matches('\0');
+        Some(if name.is_empty() {
+            format!("net error {code}")
+        } else {
+            name.to_string()
+        })
     }
 
     /// Milliseconds since the writer last said it was alive.
@@ -251,6 +285,32 @@ mod tests {
         assert_eq!(r.seq(), 0);
         assert!(r.heartbeat_age_ms() < 1000);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_page_says_why_over_an_empty_frame() {
+        let path = tmp("failed");
+        let mut w = FrameWriter::create(&path, 2, 2).unwrap();
+        w.write(&[255; 16], 2, 2, 8);
+        let r = FrameReader::open(&path).unwrap();
+        assert_eq!(r.error(), None);
+        w.fail(-102, "ERR_CONNECTION_REFUSED");
+        assert_eq!(r.error().as_deref(), Some("ERR_CONNECTION_REFUSED"));
+        let mut out = vec![];
+        assert_eq!(r.read(&mut out), Some(2));
+        assert_eq!(out, [0; 16], "nothing of the page stays up");
+        // A name too long for the header is cut, not written over the frames.
+        w.fail(
+            -200,
+            "ERR_A_NAME_THAT_IS_LONGER_THAN_THE_HEADER_HAS_ROOM_FOR",
+        );
+        assert_eq!(r.error().unwrap().len(), HEADER - ERROR_NAME_AT);
+        w.fail(-2, "");
+        assert_eq!(r.error().as_deref(), Some("net error -2"));
+        // Opening the view again starts clean.
+        drop(FrameWriter::create(&path, 2, 2).unwrap());
+        assert_eq!(FrameReader::open(&path).unwrap().error(), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
