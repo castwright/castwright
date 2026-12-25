@@ -10,7 +10,7 @@ Since then, Castwright has run for an hour on loopback and two and a half hours 
 
 **A fifth run, on 0.1.89 on 2026-12-18,** came back the same: no frames lost by either app, Castwright's camera repeats at 0.0%, the bench about 21–23 points lighter, and VRAM flat where OBS's climbed. OBS started with less memory and VRAM than Castwright this time, but the two apps weren't running the same browser pages that night. A matched rerun that afternoon, with 9 pages each, put Castwright's memory about 97 MiB over OBS's, spread across processes with no single cause, and its VRAM about 13 MiB over, with the same CPU and the bench 21 points lighter. See [Fifth run](#fifth-run-0189-2026-12-18) and [the matched rerun](#matched-rerun-0191-2026-12-18).
 
-**A sixth run, at 1080p on 2026-12-24, is the first one where Castwright cost clearly more.** Engine 0.1.114, 13 browser pages in each app, both sending 1080p30. Castwright used 2.14 cores to OBS's 1.30 and about 310 MiB more memory, and the bench wasn't any lighter with it. It used about half the VRAM. On the picture, Castwright lost one frame in two rounds; OBS lost none, but fell behind for one whole round and repeated 16% of its camera frames. We don't know yet where the extra CPU goes. See [Sixth run](#sixth-run-1080p-2026-12-24).
+**A sixth run, at 1080p on 2026-12-24, is the first one where Castwright cost clearly more.** Engine 0.1.114, 13 browser pages in each app, both sending 1080p30. Castwright used 2.14 cores to OBS's 1.30 and about 310 MiB more memory, and the bench wasn't any lighter with it. It used about half the VRAM. On the picture, Castwright lost one frame in two rounds; OBS lost none, but fell behind for one whole round and repeated 16% of its camera frames. The gap was widest on the scene with the avatars and emotes, about 3.5 cores against 1.7, and [painting those two pages on the GPU](#follow-up-painting-the-overlays-on-the-gpu) takes about 1.1 cores off it. That isn't the default, and the rest of the gap isn't explained yet. See [Sixth run](#sixth-run-1080p-2026-12-24).
 
 The table is the first three runs, all at 720p:
 
@@ -373,6 +373,25 @@ Two things are new. Both apps sent the full 1080p30 at 6000 kbps instead of scal
 - **Empty chat, alert and poll pages.** They loaded in both apps but had nothing to show, so a busy chat would cost more than this.
 - **Two short rounds.** That's enough to show a CPU gap this steady, and not enough to say how often either app drops a frame.
 
+### Follow-up: painting the overlays on the GPU
+
+Castwright paints browser pages on the CPU unless a source sets [`paint = "gpu"`](../sources.md#browser-sources), and every page in the sixth run was on the CPU. So later that day, 16:21–16:41, we ran Castwright on its own with the two Spritewright pages painted different ways. Same engine, same 1080p30 stream to loopback, same seeded demo. Two rounds of each, 40 seconds a scene. Data in [`data/2026-12-24-paint-gpu/`](data/2026-12-24-paint-gpu/).
+
+| Overhead Camera (r1, r2) | App CPU, cores | Whole bench, % of all cores | App GPU (GFX), % of wall | App VRAM | App memory (PSS) |
+|---|---|---|---|---|---|
+| Both pages on the CPU (the default) | 3.37, 3.43 | 82, 82 | 26, 26 | 252 MiB | 1320 MiB |
+| **Both pages on the GPU** | **2.28, 2.33** | **64, 66** | 28, 29 | 478 MiB | 1368 MiB |
+| Only the avatars on the GPU | 3.21, 3.35 | 79, 82 | 27, 28 | 343 MiB | 1434 MiB |
+| Both pages swapped for blank ones | 1.82, 1.76 | 59, 55 | 19, 17 | 252 MiB | 1218 MiB |
+
+**Painting both pages on the GPU takes about 1.1 cores off that scene.** It costs about 225 MiB of VRAM and a little GPU time. Moving only the avatars saves about 0.1 of a core, so most of the saving needs the full-screen emote page moved too.
+
+**The picture held up.** No stream frames were lost or repeated in any of the eight rounds. The GPU rounds dropped three single page frames between them, where the browser took more than 45 ms to finish drawing one.
+
+**It doesn't explain the whole gap.** Overhead Mat, which has neither page, stayed at 1.73–1.79 cores every time. Reading the two USB cameras is the biggest part of that scene, at about 0.8 of a core, so that's the next place to look.
+
+**It isn't a new OBS comparison.** OBS wasn't run alongside, and the sixth run's numbers stand as they are. We also haven't tried this at 720p, over a long run, or with a real crowd. The CPU is still the default.
+
 ## Since then: longer runs and real platforms
 
 The A/B answers one question: is Castwright as good as OBS for five minutes on loopback? A real stream runs for hours, on Twitch and YouTube. So the next runs were longer, and two of them went live for real. They're Castwright only, with no OBS round, so nothing in this section is a comparison.
@@ -458,7 +477,7 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
-- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): 2.14 cores against OBS's 1.30. Changing one thing at a time — the stream size, the Spritewright pages, the engine version — would say which one costs it.
+- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): 2.14 cores against OBS's 1.30. Painting the Spritewright pages on the GPU takes about 1.1 cores off the worst scene. The other scenes' gap is still open, and the camera helpers are the first place to look.
 - **The encoder-time gap that's left:** 24% against OBS's 20% at 720p, 47% against 41% at 1080p, with the same encode on the same video block.
 - **More OBS rounds** to put a number on how often it falls over. Two bad rounds in nineteen so far, plus four and three-quarter clean hours.
 
