@@ -230,6 +230,8 @@ the page is back. If the scene item has a fallback, that shows instead.
 
 - **Going live.** A page over the picture that's down only gets a warning. A page at the bottom of
   the scene — a Starting Soon screen — is the picture, so going live is refused until it loads.
+  Engine 0.1.129 refuses for both. The booth's [**Go live anyway**](booth.md#going-live-and-ending) gets
+  past it if you'd rather start without the page.
 - **An error page from the server still shows.** A 404 or a 500 is a page the server sent, so
   it's drawn like any other.
 - **A frame inside the page that can't load** doesn't count. The rest of the page stays up.
