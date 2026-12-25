@@ -552,9 +552,17 @@ fn source_pipeline_in(source: &Source, caps: MediaCaps, hosted: bool) -> Option<
                 _ => format!("video/x-raw{dims}"),
             };
             let decoded_on_va = matches!(format, Some(V4l2Format::Mjpeg)) && caps.va_jpeg;
+            let tail = if decoded_on_va {
+                tail_for(FROM_VA, caps)
+            } else {
+                // Take the colour of every other line as it is, instead of blending each pair.
+                // The default sends a 4:2:2 camera (YUY2) down videoconvert's generic path: a
+                // 1080p frame took 12.3 ms on the G11, 3.8 ms this way (castwright/castwright#833).
+                // Brightness is the same; colour differs at 45 dB, nothing you'd see.
+                tail_for(SYSTEM, caps).replacen("videoconvert", "videoconvert chroma-mode=none", 1)
+            };
             Some(format!(
-                "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {}",
-                tail_for(if decoded_on_va { FROM_VA } else { SYSTEM }, caps)
+                "v4l2src device={device} do-timestamp=true ! {decode} ! queue max-size-buffers=2 leaky=downstream ! {tail}"
             ))
         }
         SourceKind::Srt {
@@ -1231,7 +1239,7 @@ mod tests {
         let d = source_pipeline(&hud, VA).unwrap();
         assert!(
             d.starts_with("v4l2src device=/dev/video10 do-timestamp=true ! video/x-raw ! queue")
-                && d.contains("videoconvert ! video/x-raw,format=NV12")
+                && d.contains("videoconvert chroma-mode=none ! video/x-raw,format=NV12")
                 && !d.contains("vapostproc"),
             "raw feeds convert on the CPU (VA's BGRx conversion tints green): {d}"
         );
