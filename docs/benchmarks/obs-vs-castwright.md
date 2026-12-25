@@ -477,7 +477,7 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
-- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): 2.14 cores against OBS's 1.30. Painting the Spritewright pages on the GPU takes about 1.1 cores off the worst scene. The other scenes' gap is still open, and the camera helpers are the first place to look.
+- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): 2.14 cores against OBS's 1.30. Painting the Spritewright pages on the GPU takes about 1.1 cores off the worst scene. The other scenes' gap is still open. The USB cameras were the biggest cost there, and both have had work since this run, so it needs measuring again.
 - **The encoder-time gap that's left:** 24% against OBS's 20% at 720p, 47% against 41% at 1080p, with the same encode on the same video block.
 - **More OBS rounds** to put a number on how often it falls over. Two bad rounds in nineteen so far, plus four and three-quarter clean hours.
 
