@@ -43,7 +43,7 @@ What it isn't: an OBS clone. Scope comes from one real rig — a repair bench �
 We've run OBS and Castwright head to head on the bench six times, with the same encode and the same measurements, and fixed what the early runs found.
 
 - **At 720p** (five runs), Castwright ended up level with OBS on what viewers get and on CPU, and the whole bench ran 15–23 points lighter with it. It spends a little more video-encoder time. On matched pages it used about 97 MiB more memory.
-- **At 1080p with more overlays** (2026-12-24, engine 0.1.114), it cost more: 2.14 cores against OBS's 1.30, and about 310 MiB more memory, for about half the VRAM. The bench wasn't lighter. We don't know yet where the extra CPU goes.
+- **At 1080p with more overlays** (2026-12-24, engine 0.1.114), it cost more: 2.14 cores against OBS's 1.30, and about 310 MiB more memory, for about half the VRAM. The bench wasn't lighter. The gap was widest on the scene with animated avatars and emotes, about 3.5 cores against 1.7. Setting [`paint = "gpu"`](docs/sources.md#browser-sources) on those two pages takes about 1.1 cores off it; the rest isn't explained yet.
 - **On the picture,** OBS fell behind for a whole round twice in nineteen, repeating a sixth to a fifth of its camera frames while its stream still showed 30 fps. Castwright hasn't done that, though in one overnight run its camera held still between keyframes; the same two hours on the next build came back clean.
 
 Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/benchmarks/obs-vs-castwright.md).

@@ -189,7 +189,9 @@ Two keys on `kind = "browser"`, both off by default:
 - **`paint = "gpu"`** paints the page on the GPU, in a second browser helper of its own, and
   hands each frame over as a DMA-BUF that the engine copies on the GPU. It pays off for a page that
   animates all the time — a 1080p starting-soon loop — and costs more than it saves on a
-  mostly idle overlay, so it's per source. Linux only, and the engine needs the desktop's
+  mostly idle overlay, so it's per source. On our bench at 1080p30, setting it on Spritewright's
+  avatar and emote pages together [took about 1.1 cores off](benchmarks/obs-vs-castwright.md#follow-up-painting-the-overlays-on-the-gpu)
+  the scene that shows them, for about 225 MiB more VRAM. Linux only, and the engine needs the desktop's
   `DISPLAY` (Xwayland is fine). Without one, or if the picture check that runs before the page
   shows fails, the source paints on the CPU and the log says why. `CASTWRIGHT_BROWSER_GPU=0`
   puts every source back on the CPU.
