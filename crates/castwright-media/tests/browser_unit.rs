@@ -20,6 +20,8 @@ struct FakeView {
     writer: FrameWriter,
     width: u32,
     height: u32,
+    /// Its page doesn't load.
+    failed: bool,
     #[cfg(unix)]
     gpu: Option<castwright_core::browser_gpu::GpuSender>,
 }
@@ -72,6 +74,7 @@ fn fake_helper_entry() {
                     });
                     #[cfg(not(unix))]
                     let _ = gpu_mode;
+                    let failed = cmd["url"] == "http://closed.test/";
                     // Opening an id again replaces its view, as the real helper does.
                     views.retain(|v| v.id != cmd["id"].as_str().unwrap());
                     views.push(FakeView {
@@ -79,6 +82,7 @@ fn fake_helper_entry() {
                         writer: FrameWriter::create(&path, w, h).unwrap(),
                         width: w,
                         height: h,
+                        failed,
                         #[cfg(unix)]
                         gpu,
                     });
@@ -93,6 +97,10 @@ fn fake_helper_entry() {
         }
         frame = frame.wrapping_add(1);
         for v in &mut views {
+            if v.failed {
+                v.writer.fail(-102, "ERR_CONNECTION_REFUSED");
+                continue;
+            }
             #[cfg(unix)]
             if let Some(gpu) = &mut v.gpu {
                 use castwright_core::browser_gpu::{self as g, AckStatus, GpuFrame};
@@ -239,6 +247,17 @@ fn a_missing_helper_fails_to_start() {
         u.start()
             .unwrap_err()
             .contains("can't start the browser helper")
+    );
+}
+
+#[test]
+fn a_page_that_didnt_load_fails_the_source_with_the_reason() {
+    let mut u = BrowserUnit::new("closed", "http://closed.test/", 32, 32, 30, host());
+    u.start().unwrap();
+    let h = settle(&mut u, 10, |h| matches!(h, UnitHealth::Failed(_)));
+    assert_eq!(
+        h,
+        UnitHealth::Failed("the page didn't load: ERR_CONNECTION_REFUSED".into())
     );
 }
 

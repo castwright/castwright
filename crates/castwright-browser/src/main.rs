@@ -20,6 +20,10 @@
 //! every view's heartbeat twice a second and exits when stdin closes, so it never outlives the
 //! engine. CEF re-executes this same binary for its renderer and GPU subprocesses.
 //!
+//! A page that doesn't load (castwright/castwright#829) paints nothing: the view publishes one
+//! empty frame, says why in the frame file, and drops Chromium's error page. The engine sees
+//! the source as failed and opens it again with a backoff.
+//!
 //! GPU paint (castwright/castwright#431): the engine runs a second helper for sources with
 //! `paint = "gpu"`, with `CASTWRIGHT_BROWSER_GPU=1` (and `0` for the CPU one). With that and
 //! an X display, CEF paints on the GPU through X11 and hands each paint over as a DMA-BUF.
@@ -31,7 +35,7 @@
 //! CPU. `CASTWRIGHT_BROWSER_FLAGS` adds Chromium switches in GPU mode, for experiments.
 #![allow(unsafe_code)] // CEF hands paint buffers over as raw pointers and fds
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -160,6 +164,8 @@ struct ViewPainter {
     width: u32,
     height: u32,
     writer: Rc<RefCell<FrameWriter>>,
+    /// The page didn't load: whatever paints from here on is Chromium's error page.
+    failed: Rc<Cell<bool>>,
     /// Where GPU paints go: the engine's socket for this view.
     #[cfg(target_os = "linux")]
     gpu: Rc<RefCell<Option<GpuLink>>>,
@@ -211,6 +217,9 @@ wrap_render_handler! {
                 return;
             }
             PAINTED.store(true, Ordering::Relaxed);
+            if self.painter.failed.get() {
+                return;
+            }
             static SAID: AtomicBool = AtomicBool::new(false);
             if gpu_mode() && !SAID.swap(true, Ordering::Relaxed) {
                 // CEF's GPU compositing is off after all (a GPU process that gave up, say).
@@ -241,6 +250,9 @@ wrap_render_handler! {
             }
             let Some(info) = info else { return };
             PAINTED.store(true, Ordering::Relaxed);
+            if self.painter.failed.get() {
+                return;
+            }
             self.painter.gpu_paint(info);
         }
     }
@@ -334,6 +346,14 @@ impl ViewPainter {
     }
 }
 
+impl ViewPainter {
+    /// The page didn't load: take down what the view shows, and tell the engine why.
+    fn fail(&self, code: i32, name: &str) {
+        self.failed.set(true);
+        self.writer.borrow_mut().fail(code, name);
+    }
+}
+
 // ---- Diagnostics: load and console events, logged under CASTWRIGHT_BROWSER_DEBUG ----------
 
 #[derive(Clone)]
@@ -341,7 +361,7 @@ struct Diagnostics;
 
 wrap_load_handler! {
     struct LoadHandlerBuilder {
-        diag: Diagnostics,
+        painter: ViewPainter,
     }
 
     impl LoadHandler {
@@ -353,18 +373,22 @@ wrap_load_handler! {
         fn on_load_error(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
+            let name = error_text.map(|t| t.to_string()).unwrap_or_default();
             // Always worth knowing: a source showing nothing because its page didn't load.
             eprintln!(
-                "castwright-browser: load failed {}: {} ({:?})",
+                "castwright-browser: load failed {}: {name} ({error_code:?})",
                 failed_url.map(|u| u.to_string()).unwrap_or_default(),
-                error_text.map(|t| t.to_string()).unwrap_or_default(),
-                error_code
             );
+            // A frame inside the page failing leaves the page up. An aborted load was
+            // superseded by another, or was never a page (a download): not a failure either.
+            if frame.is_some_and(|f| f.is_main() == 1) && error_code != Errorcode::ABORTED {
+                self.painter.fail(error_code.get_raw(), &name);
+            }
         }
     }
 }
@@ -484,6 +508,7 @@ fn open_view(
         width,
         height,
         writer: writer.clone(),
+        failed: Rc::default(),
         #[cfg(target_os = "linux")]
         gpu: Rc::new(RefCell::new(link)),
     };
@@ -508,8 +533,8 @@ fn open_view(
     let browser = browser_host_create_browser_sync(
         Some(&window_info),
         Some(&mut ClientBuilder::new(
-            RenderHandlerBuilder::new(painter),
-            LoadHandlerBuilder::new(Diagnostics),
+            RenderHandlerBuilder::new(painter.clone()),
+            LoadHandlerBuilder::new(painter),
             DisplayHandlerBuilder::new(Diagnostics),
         )),
         Some(&"about:blank".into()),

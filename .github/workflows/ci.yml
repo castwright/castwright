@@ -171,4 +171,6 @@ jobs:
         with:
           key: cef
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends cmake ninja-build
-      - run: cargo clippy -p castwright-browser --locked -- -D warnings
+      - run: cargo clippy -p castwright-browser --all-targets --locked -- -D warnings
+      # The real helper on real pages, painting on the CPU: no display needed.
+      - run: cargo test -p castwright-browser --locked

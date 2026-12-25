@@ -906,6 +906,11 @@ impl Unit for BrowserUnit {
         if r.heartbeat_age_ms() > HEARTBEAT_STALE.as_millis() as u64 {
             return UnitHealth::Stalled;
         }
+        // The page didn't load (castwright/castwright#829). The helper shows nothing rather than
+        // Chromium's error page; failing here has the supervisor open it again with a backoff.
+        if let Some(why) = r.error() {
+            return UnitHealth::Failed(format!("the page didn't load: {why}"));
+        }
         // Frames come through shared memory, or over the GPU socket: count both.
         let seq = r.seq() + self.gpu_frames();
         if seq == 0 {
