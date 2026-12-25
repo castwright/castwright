@@ -180,7 +180,7 @@ What the pieces are:
 - **`[[source]]`** is anything that makes a picture or sound. `kind = "v4l2"` is a Linux
   camera. `format = "mjpeg"` with `width`, `height` and `fps` asks the camera for 1080p at
   30 fps as MJPEG, which most USB webcams offer; leave those four lines out and the camera
-  sends raw video at whatever it picks.
+  sends raw video at whatever it picks, which can be a faster rate than you need.
 - **`kind = "window-capture"`** is one app window, picked through the desktop's
   screen-sharing portal.
 - **`[[scene]]`** is a layout. Each `[[scene.items]]` places one source. `transform` is the

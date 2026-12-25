@@ -128,6 +128,27 @@ These cameras phone home by default. A camera on the stream has no reason to:
 - **Block it at the router** if you can: a firewall rule, or a VLAN with no route out. The
   engine only needs to reach it on port 554.
 
+## USB cameras: set the frame rate
+
+**Give a USB camera an `fps`.** Without one the camera picks its own mode, and that can be its
+fastest. The engine then decodes frames the program never shows. Our PIXY was sending 60 fps
+to a 30 fps program; setting `fps = 30` halved what it cost, from 0.54 of a core to 0.27.
+
+```toml
+[[source]]
+id = "pixy"
+name = "PIXY"
+kind = "v4l2"
+device = "/dev/v4l/by-id/usb-…-video-index0"
+format = "mjpeg"
+width = 1920
+height = 1080
+fps = 30               # match [canvas] fps, unless the camera can't
+```
+
+It has to be a mode the camera really has, or the source won't start.
+`v4l2-ctl -d <device> --list-formats-ext` lists them.
+
 ## Camera controls
 
 A USB camera's exposure, white balance, focus, pan, tilt, zoom and whatever else it lists are
@@ -199,6 +220,19 @@ Two keys on `kind = "browser"`, both off by default:
   program, so a page that starts something when it loads — a countdown — starts it again.
   It's OBS's "Refresh browser when scene becomes active", and `import-obs` carries that
   setting over. A page that stays on program across a switch isn't reloaded.
+
+### When a page doesn't load
+
+If nothing answers at the page's address, the source draws nothing, so whatever's behind it
+shows through. The booth shows it offline with the reason — "the page didn't load:
+ERR_CONNECTION_REFUSED" — and the engine keeps retrying, waiting longer between tries, until
+the page is back. If the scene item has a fallback, that shows instead.
+
+- **An error page from the server still shows.** A 404 or a 500 is a page the server sent, so
+  it's drawn like any other.
+- **A frame inside the page that can't load** doesn't count. The rest of the page stays up.
+- **Engine 0.1.128 and older** drew Chromium's own white error page instead, over whatever was
+  behind it.
 
 ### Looking inside the browser
 
