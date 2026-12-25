@@ -228,6 +228,8 @@ shows through. The booth shows it offline with the reason — "the page didn't l
 ERR_CONNECTION_REFUSED" — and the engine keeps retrying, waiting longer between tries, until
 the page is back. If the scene item has a fallback, that shows instead.
 
+- **Going live.** A page over the picture that's down only gets a warning. A page at the bottom of
+  the scene — a Starting Soon screen — is the picture, so going live is refused until it loads.
 - **An error page from the server still shows.** A 404 or a 500 is a page the server sent, so
   it's drawn like any other.
 - **A frame inside the page that can't load** doesn't count. The rest of the page stays up.
