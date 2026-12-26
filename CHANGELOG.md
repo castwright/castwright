@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.131](https://github.com/castwright/castwright/compare/v0.1.130...v0.1.131) (2026-12-26)
+
+
+### Bug Fixes
+
+* **youtube:** never spend API quota while off air ([8339cbf](https://github.com/castwright/castwright/commit/8339cbf7551e353462297faadca1c848dc7345f0))
+* **youtube:** never spend API quota while off air ([a8184e5](https://github.com/castwright/castwright/commit/a8184e5f1bd8e96d5048fb71aa8ac5a8c7ab5d61))
+
 ## [0.1.130](https://github.com/castwright/castwright/compare/v0.1.129...v0.1.130) (2026-12-25)
 
 
