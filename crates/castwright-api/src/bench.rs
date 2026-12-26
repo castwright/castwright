@@ -21,8 +21,8 @@
 //! Chat: every `chat.message` goes through [`AppState::bench_chat`]. A meter command is
 //! answered on the platform it came from, through that platform's chat provider, only while
 //! the stream's title there has `[bench] title_keyword`. The title is the one the platforms
-//! last gave (`stream-info.get` / `.set`), read again when it's over five minutes old: each
-//! read spends YouTube quota.
+//! last gave (`stream-info.get` / `.set`), read again on air when it's over five minutes old:
+//! each read spends YouTube quota, so off air chat never causes one.
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -136,11 +136,13 @@ impl AppState {
         self.bench.titles.lock().unwrap().note(info);
     }
 
-    /// The stream's title on `platform`: the last one read if it's fresh, else asked again.
+    /// The stream's title on `platform`: the last one read if it's fresh or the stream is off
+    /// air, else asked again.
     pub(crate) async fn bench_title(&self, platform: Platform) -> Option<String> {
         {
             let t = self.bench.titles.lock().unwrap();
-            if t.fresh() {
+            let off_air = self.live.as_ref().is_some_and(|l| l.live_since().is_none());
+            if t.fresh() || off_air {
                 return t.get(platform);
             }
         }

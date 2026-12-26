@@ -135,9 +135,15 @@ pub trait Live: Send + Sync {
     fn details(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
-    /// Check what going live needs (§2.17). Blocks: it opens sockets and asks the keyring.
+    /// Check what going live needs (§2.17), as a go-live does. Blocks: it opens sockets, asks
+    /// the keyring and asks YouTube, which spends quota.
     fn preflight(&self) -> castwright_core::preflight::Report {
         castwright_core::preflight::Report::default()
+    }
+    /// The same checks for a client that's only looking (`live.preflight`). Clients ask again
+    /// and again while off air, so this must not call YouTube.
+    fn preflight_idle(&self) -> castwright_core::preflight::Report {
+        self.preflight()
     }
     /// Try again now to put the YouTube broadcasts on air (`live.youtube-retry`, #512): for
     /// when YouTube has the video but the broadcast is still on its waiting screen. Says what
@@ -1260,13 +1266,14 @@ impl AppState {
         Ok(live_json(l.as_ref()))
     }
 
-    /// Check what going live needs. Blocks, so it runs off the async workers.
+    /// Check what going live needs, without calling YouTube: a client looking isn't a go-live.
+    /// Blocks, so it runs off the async workers.
     async fn preflight(&self) -> Reply {
         let l = self
             .live
             .clone()
             .ok_or_else(|| ApiError::not_found("no outputs configured"))?;
-        let report = tokio::task::spawn_blocking(move || l.preflight())
+        let report = tokio::task::spawn_blocking(move || l.preflight_idle())
             .await
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(preflight_json(&report))
@@ -3884,6 +3891,36 @@ name = "Overhead"
         )
         .await;
         assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    /// A go-live's checks spend YouTube quota; clients asking for a look mustn't run them.
+    #[tokio::test]
+    async fn looking_at_preflight_never_runs_the_go_live_checks() {
+        struct Costly;
+        impl Live for Costly {
+            fn live_since(&self) -> Option<std::time::SystemTime> {
+                None
+            }
+            fn set_live(&self, _: bool, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn preflight(&self) -> castwright_core::preflight::Report {
+                panic!("asked YouTube off air")
+            }
+            fn preflight_idle(&self) -> castwright_core::preflight::Report {
+                castwright_core::preflight::Report::default()
+            }
+        }
+        let app = router_with(
+            Arc::new(|| serde_json::json!({})),
+            Controls {
+                live: Some(Arc::new(Costly)),
+                ..Default::default()
+            },
+        );
+        let look = Request::get("/live/preflight").body(Body::empty()).unwrap();
+        let (code, json) = call(app, look).await;
+        assert_eq!((code, json["clear"].clone()), (StatusCode::OK, true.into()));
     }
 
     #[tokio::test]

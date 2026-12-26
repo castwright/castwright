@@ -83,5 +83,9 @@ broadcast's privacy, latency and monitor stream, and preflight warns, before goi
 while live, when it's Unlisted or Private or isn't at the configured `latency`. Those are
 Studio's settings; change them there, or set `privacy` with stream info.
 
-Preflight's YouTube check costs about 4 quota units, and its answer is reused for 30 seconds
-while the sign-in and keys stay the same.
+Preflight asks YouTube only when you go live, which costs about 4 quota units. Off air, the
+booth, the Stream Deck and `GET /live/preflight` run every other check but never call YouTube,
+however often they ask. They repeat what the last go-live found for 30 seconds, while the
+sign-in and keys stay the same. So a key on the wrong channel is refused when you go live, not
+warned about beforehand. Starting the engine doesn't call YouTube either: the channel's name
+shows once you go live or stream info is read.

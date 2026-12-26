@@ -936,8 +936,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let platforms = platforms.clone();
         tokio::task::spawn_blocking(move || {
             platforms.check_twitch_events();
-            // And who YouTube is signed in as, with what scopes (#272): one quota unit.
-            platforms.check_youtube();
+            // Whether a YouTube sign-in is stored. Who it is waits for a go-live or someone
+            // asking: nothing calls YouTube off air on its own.
+            platforms.check_youtube_stored();
         });
     }
     let status = Arc::new(Mutex::new(serde_json::json!({ "units": {} })));
@@ -3842,6 +3843,85 @@ fn youtube_on_air(
 
 #[cfg(media)]
 impl LiveControl {
+    /// Preflight's checks. `ask_youtube` is for a go-live; a client that's only looking gets the
+    /// last go-live check's word on YouTube while it's fresh, and no call to YouTube.
+    fn check_preflight(&self, ask_youtube: bool) -> castwright_core::preflight::Report {
+        let config = self.current.read().unwrap().clone();
+        let scene = match &self.program {
+            Some(p) => castwright_core::model::Id::new(p.current()),
+            None => match config.starting_scene() {
+                Some(s) => s.id.clone(),
+                None => castwright_core::model::Id::new(""),
+            },
+        };
+        let units = self.supervisor.lock().unwrap().snapshot(Instant::now());
+        let silence = self
+            .mix
+            .status()
+            .into_iter()
+            .filter_map(|s| Some((s.strip.source, s.silent_for?)))
+            .collect();
+        // Sources, destinations and keys all come from the running profile.
+        let check = (*config).clone();
+        let mut report = castwright_core::preflight::check(
+            &check,
+            &scene,
+            &castwright_engine::preflight::EngineFacts { units, silence },
+        );
+        report
+            .problems
+            .extend(castwright_engine::preflight::twitch_events(
+                self.platforms.check_twitch_events(),
+            ));
+        report
+            .problems
+            .extend(castwright_engine::preflight::twitch_markers(
+                self.platforms.check_twitch_markers(),
+            ));
+        #[cfg(media)]
+        {
+            let hardware = castwright_media::elements::accel(media_context().caps).is_some();
+            report
+                .problems
+                .extend(castwright_engine::preflight::encode_load(
+                    &check,
+                    castwright_media::elements::Host::CURRENT.encode_budget(hardware),
+                    hardware,
+                ));
+        }
+        // On air with a YouTube broadcast that isn't live: viewers see the waiting screen (#512).
+        if self.since.lock().unwrap().is_some() {
+            report
+                .problems
+                .extend(youtube_problems(&self.youtube.lock().unwrap()));
+        } else {
+            // Off air: the stored sign-in must own each YouTube key, and a reused broadcast
+            // that's Unlisted, Private or at another latency is worth a word (#555).
+            use castwright_core::model::OutputKind;
+            let destinations: Vec<_> = check
+                .outputs
+                .iter()
+                .filter(|o| o.enabled)
+                .filter_map(|o| match (&o.youtube, &o.kind) {
+                    (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) => {
+                        Some((o.id.to_string(), stream_key_ref.clone(), yt.latency()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            report.problems.extend(if ask_youtube {
+                self.platforms.youtube_preflight(&destinations)
+            } else {
+                self.platforms.youtube_preflight_known(&destinations)
+            });
+            report.problems.sort_by_key(|p| p.severity);
+        }
+        for p in &report.problems {
+            info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
+        }
+        report
+    }
+
     /// The push for YouTube output `id` that going live set up and held (#523), started when
     /// released, if go-live `mine` is still on and nothing started it yet.
     fn held_push(&self, id: &str, mine: u64) -> castwright_engine::youtube::HeldPush {
@@ -4592,78 +4672,11 @@ impl castwright_api::Live for LiveControl {
     }
 
     fn preflight(&self) -> castwright_core::preflight::Report {
-        let config = self.current.read().unwrap().clone();
-        let scene = match &self.program {
-            Some(p) => castwright_core::model::Id::new(p.current()),
-            None => match config.starting_scene() {
-                Some(s) => s.id.clone(),
-                None => castwright_core::model::Id::new(""),
-            },
-        };
-        let units = self.supervisor.lock().unwrap().snapshot(Instant::now());
-        let silence = self
-            .mix
-            .status()
-            .into_iter()
-            .filter_map(|s| Some((s.strip.source, s.silent_for?)))
-            .collect();
-        // Sources, destinations and keys all come from the running profile.
-        let check = (*config).clone();
-        let mut report = castwright_core::preflight::check(
-            &check,
-            &scene,
-            &castwright_engine::preflight::EngineFacts { units, silence },
-        );
-        report
-            .problems
-            .extend(castwright_engine::preflight::twitch_events(
-                self.platforms.check_twitch_events(),
-            ));
-        report
-            .problems
-            .extend(castwright_engine::preflight::twitch_markers(
-                self.platforms.check_twitch_markers(),
-            ));
-        #[cfg(media)]
-        {
-            let hardware = castwright_media::elements::accel(media_context().caps).is_some();
-            report
-                .problems
-                .extend(castwright_engine::preflight::encode_load(
-                    &check,
-                    castwright_media::elements::Host::CURRENT.encode_budget(hardware),
-                    hardware,
-                ));
-        }
-        // On air with a YouTube broadcast that isn't live: viewers see the waiting screen (#512).
-        if self.since.lock().unwrap().is_some() {
-            report
-                .problems
-                .extend(youtube_problems(&self.youtube.lock().unwrap()));
-        } else {
-            // Off air: the stored sign-in must own each YouTube key, and a reused broadcast
-            // that's Unlisted, Private or at another latency is worth a word (#555).
-            use castwright_core::model::OutputKind;
-            let destinations: Vec<_> = check
-                .outputs
-                .iter()
-                .filter(|o| o.enabled)
-                .filter_map(|o| match (&o.youtube, &o.kind) {
-                    (Some(yt), OutputKind::Rtmp { stream_key_ref, .. }) => {
-                        Some((o.id.to_string(), stream_key_ref.clone(), yt.latency()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            report
-                .problems
-                .extend(self.platforms.youtube_preflight(&destinations));
-            report.problems.sort_by_key(|p| p.severity);
-        }
-        for p in &report.problems {
-            info!(severity = ?p.severity, area = ?p.area, subject = %p.subject, "preflight: {}", p.message);
-        }
-        report
+        self.check_preflight(true)
+    }
+
+    fn preflight_idle(&self) -> castwright_core::preflight::Report {
+        self.check_preflight(false)
     }
 
     fn details(&self) -> serde_json::Value {
