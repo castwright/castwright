@@ -228,6 +228,16 @@ pub trait StreamInfo: Send + Sync {
     /// stay. `"preset": "<id>"` fills in what the change leaves out from that preset. Returns
     /// what the platforms say afterwards. An error says which platform and why.
     fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String>;
+    /// [`Self::get`] for a plugin while off air: YouTube's part is what's kept for the next
+    /// go-live. Must not call YouTube, which spends the day's quota.
+    fn get_off_air(&self) -> serde_json::Value {
+        self.get()
+    }
+    /// [`Self::set`] for a plugin while off air: a YouTube change is kept for the next go-live.
+    /// Must not call YouTube.
+    fn set_off_air(&self, change: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.set(change)
+    }
     /// Writes `chapters` (chapter lines already checked against YouTube's rules) into the
     /// marked chapters block of YouTube video `video_id`'s description, replacing the block
     /// that's there or adding one at the end, and leaving the rest of the description as it
@@ -1297,30 +1307,46 @@ impl AppState {
         Ok(r)
     }
 
-    /// What the platforms say the stream is called. Asks them, so it blocks.
-    async fn get_stream_info(&self) -> Reply {
+    /// Whether `role` must be kept from YouTube: a plugin's (or a scoped token's) call while
+    /// off air. Nothing spends the day's YouTube quota then unless the user asked.
+    fn keep_from_youtube(&self, role: &auth::Role) -> bool {
+        !role.is_admin() && self.live.as_ref().is_some_and(|l| l.live_since().is_none())
+    }
+
+    /// What the platforms say the stream is called. Asks them, so it blocks. A plugin off air
+    /// gets YouTube's part without asking it.
+    async fn get_stream_info(&self, role: &auth::Role) -> Reply {
+        let kept = self.keep_from_youtube(role);
         let i = self
             .stream_info
             .clone()
             .ok_or_else(|| ApiError::not_found("no platform sign-ins"))?;
-        let info = tokio::task::spawn_blocking(move || i.get())
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let info =
+            tokio::task::spawn_blocking(move || if kept { i.get_off_air() } else { i.get() })
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         self.note_titles(&info);
         Ok(info)
     }
 
     /// Change the stream's title, category or tags; a refusal (a bad tag, an unknown category,
     /// a platform saying no) is a 400 with the reason. Announced as `stream-info`.
-    async fn set_stream_info(&self, change: serde_json::Value) -> Reply {
+    async fn set_stream_info(&self, change: serde_json::Value, role: &auth::Role) -> Reply {
+        let kept = self.keep_from_youtube(role);
         let i = self
             .stream_info
             .clone()
             .ok_or_else(|| ApiError::not_found("no platform sign-ins"))?;
-        let after = tokio::task::spawn_blocking(move || i.set(change))
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        let after = tokio::task::spawn_blocking(move || {
+            if kept {
+                i.set_off_air(change)
+            } else {
+                i.set(change)
+            }
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         self.emit("stream-info", after.clone());
         self.note_titles(&after);
         // A title with a stream type's keyword picks that type (off air only).
@@ -2564,12 +2590,20 @@ fn native_router(state: AppState) -> Router {
         )
         .route(
             "/stream-info",
-            get(|State(s): State<AppState>| async move { s.get_stream_info().await.map(Json) })
-                .post(
-                    |State(s): State<AppState>, Json(change): Json<serde_json::Value>| async move {
-                        s.set_stream_info(change).await.map(Json)
-                    },
-                ),
+            get(
+                |State(s): State<AppState>, ext: axum::http::Extensions| async move {
+                    s.get_stream_info(&auth::Role::of(&ext)).await.map(Json)
+                },
+            )
+            .post(
+                |State(s): State<AppState>,
+                 ext: axum::http::Extensions,
+                 Json(change): Json<serde_json::Value>| async move {
+                    s.set_stream_info(change, &auth::Role::of(&ext))
+                        .await
+                        .map(Json)
+                },
+            ),
         )
         .route(
             "/record",
@@ -3842,6 +3876,56 @@ name = "Overhead"
                 .ok_or("twitch: the title can't be empty")?;
             self.0.lock().unwrap()["twitch"]["title"] = title.into();
             Ok(self.get())
+        }
+    }
+
+    /// YouTube counts every read against the day's quota, so off air a plugin gets the answer
+    /// that doesn't ask it. The user's own look, and a plugin on air, do ask.
+    #[tokio::test]
+    async fn a_plugin_off_air_gets_stream_info_without_asking_youtube() {
+        struct Which;
+        impl StreamInfo for Which {
+            fn get(&self) -> serde_json::Value {
+                serde_json::json!({"asked": true})
+            }
+            fn set(&self, _: serde_json::Value) -> Result<serde_json::Value, String> {
+                Ok(self.get())
+            }
+            fn get_off_air(&self) -> serde_json::Value {
+                serde_json::json!({"asked": false})
+            }
+            fn set_off_air(&self, _: serde_json::Value) -> Result<serde_json::Value, String> {
+                Ok(self.get_off_air())
+            }
+        }
+        let live = Arc::new(FakeLive(Mutex::new(None), true));
+        let ask = |plugin: bool, change: bool| {
+            let app = router_with(
+                Arc::new(|| serde_json::json!({})),
+                Controls {
+                    live: Some(live.clone()),
+                    stream_info: Some(Arc::new(Which)),
+                    ..Default::default()
+                },
+            );
+            let mut req = if change {
+                post("/stream-info", serde_json::json!({"youtube": {}}))
+            } else {
+                Request::get("/stream-info").body(Body::empty()).unwrap()
+            };
+            if plugin {
+                // Any role but the API token's: what a plugin's token gets.
+                req.extensions_mut().insert(auth::Role::overlay(false));
+            }
+            async move { call(app, req).await.1["asked"].as_bool().unwrap() }
+        };
+        for change in [false, true] {
+            assert!(!ask(true, change).await, "a plugin off air");
+            assert!(ask(false, change).await, "the user off air");
+        }
+        live.set_live(true, false).unwrap();
+        for change in [false, true] {
+            assert!(ask(true, change).await, "a plugin on air");
         }
     }
 

@@ -265,8 +265,8 @@ impl AppState {
             "live.youtube-retry" => self.retry_youtube().await,
             "record.pause" => self.pause_recording(true).await,
             "record.resume" => self.pause_recording(false).await,
-            "stream-info.get" => self.get_stream_info().await,
-            "stream-info.set" => self.set_stream_info(params(p)?).await,
+            "stream-info.get" => self.get_stream_info(role).await,
+            "stream-info.set" => self.set_stream_info(params(p)?, role).await,
             "accounts.sign-in" => {
                 let crate::accounts::PlatformParams { platform } = params(p)?;
                 self.account_sign_in(platform).await
