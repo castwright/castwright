@@ -63,6 +63,8 @@ Put them in a text source with `{{key}}` placeholders (`Now playing: {{dj.line}}
 way as `nowplaying.*`. They change when the deck or track does; the BPM follows the pitch
 fader.
 
+An [internet radio](radio.md#from-the-cdjs) output that's live gets each track's title too.
+
 ## `!id`
 
 Anyone in chat, either platform. `!track` and `!song` work too.
