@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use castwright_core::uploads::{
-    Destination, Job, Meta, Privacy, Progress, Section, Site, State, StreamInfo,
+    Destination, Job, Meta, Privacy, Progress, Section, Site, State, StreamInfo, Trim,
 };
 
 use super::*;
@@ -163,6 +163,7 @@ fn job(site: Site, privacy: Privacy) -> Job {
             description: "{chapters}".into(),
             tags: Vec::new(),
             audio_only: site.audio_only(),
+            trim: Trim::Stream,
         },
         stream: 1,
         from_ms: 0,
@@ -175,6 +176,7 @@ fn job(site: Site, privacy: Privacy) -> Job {
         not_before_ms: None,
         attempts: 0,
         error: None,
+        note: None,
         recording: None,
         meta: Meta {
             title: "Friday \"set\"".into(),

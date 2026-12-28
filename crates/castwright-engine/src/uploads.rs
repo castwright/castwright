@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use castwright_core::uploads::{
-    Control, Job, Privacy, Section, Site, UploadError, Uploaded, YOUTUBE_UPLOAD_COST,
+    Control, Cut, Job, Privacy, Section, Site, UploadError, Uploaded, YOUTUBE_UPLOAD_COST,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1167,9 +1167,13 @@ pub fn mixcloud_login(client_id: &str, client_secret: &str, port: u16) -> Result
 
 /// Reads a recording file's length; GStreamer in the engine.
 pub type Probe = Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
-/// Joins recording files without re-encoding; GStreamer in the engine.
-pub type Join =
-    Arc<dyn Fn(&[PathBuf], &Path, bool, &dyn Fn() -> bool) -> Result<(), String> + Send + Sync>;
+/// Joins recording files, or cuts a part of them, without re-encoding; GStreamer in the
+/// engine. Returns where in the joined files the output starts.
+pub type Join = Arc<
+    dyn Fn(&[PathBuf], &Path, bool, Option<Cut>, &dyn Fn() -> bool) -> Result<u64, String>
+        + Send
+        + Sync,
+>;
 
 /// The engine's [`castwright_api::uploads::Uploader`].
 pub struct EngineUploader {
@@ -1207,9 +1211,10 @@ impl castwright_api::uploads::Uploader for EngineUploader {
         files: &[PathBuf],
         out: &Path,
         audio_only: bool,
+        cut: Option<Cut>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
-        (self.join)(files, out, audio_only, stop)
+    ) -> Result<u64, String> {
+        (self.join)(files, out, audio_only, cut, stop)
     }
 
     fn upload(&self, job: &Job, file: &Path, ctl: &dyn Control) -> Result<Uploaded, UploadError> {
