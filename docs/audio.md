@@ -201,7 +201,7 @@ leaves it like any bus, with `audio.set` / `POST /audio/{source}` `{"sends": {"g
 Adding or removing the whole guest send is an edit, live and undoable like any other:
 `edit.apply` / `POST /edit` (scope `scenes:edit`) with
 `{"op": "add-guest", "guest": {"sends": {"mic": "post"}}}` or `{"op": "remove-guest"}`. Adding
-is refused while there's one already. Needs an engine newer than 0.1.136.
+is refused while there's one already. Needs engine 0.1.137 or later.
 
 ## Ducking
 
@@ -555,7 +555,7 @@ desk = false                                 # or a mic out
 mic = { threshold_db = -35, for_ms = 1000 }  # on, with its own numbers
 ```
 
-Needs an engine newer than 0.1.138; booth 0.1.25 and later show it as a
+Needs engine 0.1.139 or later; booth 0.1.25 and later show it as a
 [banner with an Unmute button](booth.md#when-youre-talking-into-a-muted-mic). It's tested in CI, not
 yet with a real mic.
 
