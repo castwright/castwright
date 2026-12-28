@@ -90,6 +90,9 @@ pub struct Config {
     /// and after, and vertical layouts.
     #[serde(default, skip_serializing_if = "crate::clips::ClipsConfig::is_empty")]
     pub clips: crate::clips::ClipsConfig,
+    /// Twitch ad breaks ([`crate::ads`], #870): a scene to show while one runs.
+    #[serde(default, skip_serializing_if = "crate::ads::AdsConfig::is_empty")]
+    pub ads: crate::ads::AdsConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -150,6 +153,8 @@ pub enum Problem {
     Alerts(String),
     /// Something wrong with `[clips]`, said in full.
     Clips(String),
+    /// `[ads]` (#870): a break scene that isn't a scene.
+    Ads(String),
     /// Something wrong with `[auto_switch]`, said in full.
     AutoSwitch(String),
     /// Something wrong with the mix buses, said in full.
@@ -280,6 +285,7 @@ impl fmt::Display for Problem {
             Problem::StreamType(why) => f.write_str(why),
             Problem::Alerts(why)
             | Problem::Clips(why)
+            | Problem::Ads(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
             | Problem::Switch(why)
@@ -445,6 +451,7 @@ impl Config {
             audio: Default::default(),
             markers: Default::default(),
             clips: Default::default(),
+            ads: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -757,6 +764,7 @@ impl Config {
                 .into_iter()
                 .map(Problem::Clips),
         );
+        problems.extend(self.ads.problems(&scene_ids).into_iter().map(Problem::Ads));
         let sources: Vec<&Id> = self.sources.iter().map(|s| &s.id).collect();
         problems.extend(
             crate::audio::audio_problems(&self.audio, &sources)

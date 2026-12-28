@@ -50,6 +50,8 @@
 //! poll on Twitch and YouTube at once; see [`crate::polls`]).
 //! `markers.get` {stream?} and `markers.add` {note?, source?} (stream markers for clips and
 //! VOD chapters; see [`crate::markers`]).
+//! `ads.get` and `ads.snooze` (Twitch ad breaks: the break running, the next one, snoozing
+//! it; see [`crate::ads`]).
 //! `clips.list` {stream?}, `clips.cut` {stream?, marker?} and `clips.decide` {stream, marker,
 //! action, in_ms?, out_ms?} (clips around the markers, cut after the stream; see
 //! [`crate::clips`]).
@@ -74,8 +76,10 @@
 //! and last 50 events under `stream_events`), `program.scene`, `live`,
 //! `preflight` (each go-live's checks), `stream-info` (after a change, what the platforms say),
 //! `audio.strip` (whoever made the change, HTTP or WebSocket, or the engine when a strip's
-//! `battery`, `input` or `lost` changes), `audio.alert` ({source, name, alert: battery-low |
-//! input-lost | input-back, level, message, battery?, reason?}: a mic to deal with, #611), `audio.program` (after
+//! `battery`, `input`, `lost` or `muted_talking` changes), `audio.alert` ({source, name,
+//! alert: battery-low | input-lost | input-back | muted-talking | muted-talking-over, level,
+//! message, battery?, reason?}: a mic to deal with, #611; talking into a muted mic, #874),
+//! `audio.program` (after
 //! `audio.program.set`), `status` every second
 //! (units, destination health, stats), `stats` every second and after a reset (the Stats
 //! dock's numbers, [`crate::stats`]), `audio.meters` ten times a second ({source: peak dBFS,
@@ -93,7 +97,7 @@
 //! would have added), `poll` ({poll}: the poll after any change, [`crate::polls`]),
 //! `credits` ({action: roll | stop, at_ms}: the credits cue), `recap` (a recap's listing,
 //! when it's saved, edited or posted), `marker` ({marker}: dropped, and again once Twitch
-//! answered),
+//! answered), `ads` (the ad state after any change, [`crate::ads`]),
 //! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
 //! an OBS import went in, beside its `scene.edited`), `overlay-token.rotated` (`{}`: the
 //! overlay token changed; fetch it again).
@@ -369,6 +373,8 @@ impl AppState {
             "polls.end" => self.polls_end(params(p)?).await,
             "markers.get" => self.markers_get(params(p)?),
             "markers.add" => self.markers_add(params(p)?, role).await,
+            "ads.get" => self.ads_get(),
+            "ads.snooze" => self.ads_snooze().await,
             "clips.list" => self.clips_list(params(p)?),
             "clips.cut" => self.clips_cut(params(p)?),
             "clips.decide" => self.clips_decide(params(p)?),
@@ -476,7 +482,8 @@ fn plugin_hello_call(text: &str) -> Option<(serde_json::Value, serde_json::Value
 /// answering pings, and its other calls answer meanwhile.
 fn slow_call(text: &str) -> bool {
     serde_json::from_str::<Call>(text).is_ok_and(|c| {
-        // Polls wait on Twitch and YouTube (#443), a marker on Twitch (#687).
+        // Polls wait on Twitch and YouTube (#443), a marker and a snooze on Twitch (#687,
+        // #870).
         matches!(
             c.method.as_str(),
             "plugins.invoke"
@@ -484,6 +491,7 @@ fn slow_call(text: &str) -> bool {
                 | "polls.end"
                 | "stream-events.actions.test"
                 | "markers.add"
+                | "ads.snooze"
         )
     })
 }

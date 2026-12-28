@@ -573,6 +573,12 @@ impl Platforms {
             "sign_in_again"
         });
         v["native_polls"] = json!(api.native_polls());
+        // Ad breaks (#870).
+        v["ads"] = json!(if api.ad_access().is_ok() {
+            "ready"
+        } else {
+            "sign_in_again"
+        });
         // Stream markers (#687).
         v["markers"] = json!(if api.marker_access().is_ok() {
             "ready"
@@ -735,6 +741,66 @@ impl Platforms {
             }
         });
         r.unwrap_or_else(|e| TwitchResult::not(TwitchState::Failed, e))
+    }
+
+    /// Whether the Twitch sign-in has the ad scopes (#870), as checked when it connected:
+    /// `Ok` when it does, or when that isn't known yet. Never touches the network.
+    pub fn twitch_ad_scopes(&self) -> Result<(), String> {
+        self.twitch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(Ok(()), |api| api.ad_access())
+    }
+
+    /// An ad call (#870) on the Twitch sign-in: a refused token signs in again and tries once
+    /// more; a missing scope, Twitch saying no and anything else come back as they are.
+    /// Blocks.
+    fn twitch_ad<T>(
+        &self,
+        what: &str,
+        f: impl Fn(&twitch::Api) -> Result<T, twitch::AdCallError>,
+    ) -> Result<T, castwright_core::ads::AdError> {
+        use castwright_core::ads::AdError;
+        use twitch::AdCallError;
+        if self.off {
+            return Err(AdError::Failed(crate::secrets::PLATFORMS_OFF.into()));
+        }
+        if !self.twitch_stored() {
+            return Err(AdError::Failed(format!(
+                "not signed in to Twitch: no {what}"
+            )));
+        }
+        let r = self.twitch(|api| {
+            if let Err(e) = api.ad_access() {
+                return Ok(Err(AdError::MissingScope(e)));
+            }
+            match f(api) {
+                Ok(v) => Ok(Ok(v)),
+                Err(e) if e.missing_scope() => Ok(Err(AdError::MissingScope(format!(
+                    "{e} — sign in to Twitch again (`castwright-engine twitch-login`)"
+                )))),
+                // A refused token: sign in again and try once more.
+                Err(AdCallError::Unauthorized(m)) => Err(format!("HTTP 401: {m}")),
+                Err(AdCallError::Refused(m)) => Ok(Err(AdError::Refused(m))),
+                Err(AdCallError::Other(m)) => Ok(Err(AdError::Failed(m))),
+            }
+        });
+        r.unwrap_or_else(|e| Err(AdError::Failed(e)))
+    }
+
+    /// Get Ad Schedule (#870). Blocks.
+    pub fn twitch_ad_schedule(
+        &self,
+    ) -> Result<castwright_core::ads::AdSchedule, castwright_core::ads::AdError> {
+        self.twitch_ad("ad schedule", |api| api.ad_schedule())
+    }
+
+    /// Snooze Next Ad (#870). Blocks.
+    pub fn twitch_ad_snooze(
+        &self,
+    ) -> Result<castwright_core::ads::Snoozed, castwright_core::ads::AdError> {
+        self.twitch_ad("snooze", |api| api.snooze_ad())
     }
 
     /// Ends Twitch poll `id` now; its final counts when Twitch gave them. Blocks.
@@ -955,6 +1021,21 @@ impl castwright_api::StreamInfo for Platforms {
 impl castwright_api::markers::MarkerPlatforms for Platforms {
     fn twitch_marker(&self, note: Option<&str>) -> TwitchResult {
         Platforms::twitch_marker(self, note)
+    }
+}
+
+/// Twitch ad breaks (#870): the schedule and snoozing, over Helix.
+impl castwright_api::ads::AdPlatforms for Platforms {
+    fn scopes(&self) -> Result<(), String> {
+        self.twitch_ad_scopes()
+    }
+
+    fn schedule(&self) -> Result<castwright_core::ads::AdSchedule, castwright_core::ads::AdError> {
+        self.twitch_ad_schedule()
+    }
+
+    fn snooze(&self) -> Result<castwright_core::ads::Snoozed, castwright_core::ads::AdError> {
+        self.twitch_ad_snooze()
     }
 }
 

@@ -187,7 +187,7 @@ impl AppState {
         Ok(ClipStore::new(first.join("clips")))
     }
 
-    fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         self.live.as_ref().is_some_and(|l| l.live_since().is_some())
     }
 
