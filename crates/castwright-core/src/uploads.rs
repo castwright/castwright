@@ -16,11 +16,20 @@
 //! description = "{chapters}"
 //! tags = ["dj set", "live"]
 //! audio_only = false          # SoundCloud and Mixcloud: always true; YouTube: always false
+//! trim = "stream"             # stream (the default) | none
 //! ```
 //!
 //! Privacy per site: YouTube takes all three (default `private`); SoundCloud `public` or
 //! `private` (default `private`); Mixcloud `public` or `unlisted` (default `unlisted`: the
 //! API's only way to keep a show off the profile).
+//!
+//! **Trim**: `stream` (the default) uploads only the stream's window, go-live to the end, even
+//! when the recording ran before or after it: footage from before going live or after ending
+//! never goes up, whatever the privacy. The cut is made without re-encoding, using the
+//! recording's sidecar timing (the same timing chapters use): video from the keyframe at or
+//! before go-live, so nothing of the stream is lost; audio alone from the frame that holds
+//! go-live. A recording without its sidecar can't be placed exactly, so its files go up whole
+//! and the job's `note` says so. `none` uploads the recording files whole.
 //!
 //! **Templates** fill `{title}` (the stream's title, as last read from Twitch or YouTube),
 //! `Stream` when none was), `{date}` and `{time}` (when the recording started, the machine's local time, from the
@@ -144,6 +153,34 @@ impl Privacy {
     }
 }
 
+/// How much of the recording goes up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trim {
+    /// The stream's window alone: go-live to the end.
+    #[default]
+    Stream,
+    /// The recording files whole, whatever they hold before or after the stream.
+    None,
+}
+
+impl Trim {
+    pub fn name(self) -> &'static str {
+        match self {
+            Trim::Stream => "stream",
+            Trim::None => "none",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "stream" => Some(Trim::Stream),
+            "none" => Some(Trim::None),
+            _ => None,
+        }
+    }
+}
+
 /// One `[[upload]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
@@ -156,6 +193,19 @@ pub struct Destination {
     pub tags: Vec<String>,
     /// Upload the audio track alone. SoundCloud and Mixcloud only take audio.
     pub audio_only: bool,
+    /// How much of the recording goes up.
+    #[serde(default)]
+    pub trim: Trim,
+}
+
+impl Destination {
+    /// Whether an upload to `self` would go out the same as one to `other`: the same site,
+    /// file and text. `enabled` only decides whether a stream's end queues it.
+    pub fn same_upload(&self, other: &Destination) -> bool {
+        let mut a = self.clone();
+        a.enabled = other.enabled;
+        &a == other
+    }
 }
 
 #[derive(Deserialize)]
@@ -175,6 +225,8 @@ struct Raw {
     tags: Option<Vec<String>>,
     #[serde(default)]
     audio_only: Option<bool>,
+    #[serde(default)]
+    trim: Option<String>,
 }
 
 /// The `[[upload]]` destinations in a config's extra tables, and what's wrong with them. A
@@ -252,6 +304,13 @@ pub fn destinations(extra: &toml::Table) -> (Vec<Destination>, Vec<String>) {
             }
             (s, _) => s.audio_only(),
         };
+        let trim = match raw.trim.as_deref().map(str::trim) {
+            None => Trim::default(),
+            Some(t) => Trim::parse(t).unwrap_or_else(|| {
+                bad.push(format!("{at}: trim is stream or none, not `{t}`"));
+                Trim::default()
+            }),
+        };
         let title = raw.title.unwrap_or_else(|| "{title} ({date})".into());
         let description = raw.description.unwrap_or_else(|| "{chapters}".into());
         for (what, t) in [("title", &title), ("description", &description)] {
@@ -284,6 +343,7 @@ pub fn destinations(extra: &toml::Table) -> (Vec<Destination>, Vec<String>) {
             description,
             tags,
             audio_only,
+            trim,
         });
     }
     (out, problems)
@@ -538,17 +598,27 @@ pub struct StreamInfo {
 /// The recording files an upload is made of, laid on wall time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recording {
-    /// In order: joined end to end, they're the upload.
+    /// In order: joined end to end, they're what the upload is cut from.
     pub files: Vec<PathBuf>,
-    /// Each stretch of those files with the wall time it starts at, in order. A paused
-    /// recording's file has one stretch either side of each pause.
+    /// Each stretch of those files with the wall time it starts at, in order: the files
+    /// whole, cut or not. A paused recording's file has one stretch either side of each pause.
     pub stretches: Vec<Stretch>,
+    /// The part of the joined files that goes up; the whole of them without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stretch {
     pub start_ms: u64,
     pub duration_ms: u64,
+}
+
+/// A part of a recording's joined files, in ms from the first file's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    pub in_ms: u64,
+    pub out_ms: u64,
 }
 
 impl Recording {
@@ -590,24 +660,68 @@ impl Recording {
         Some(Self {
             files: by_file,
             stretches,
+            cut: None,
         })
+    }
+
+    /// `self` cut to wall time `from_ms..to_ms`: the files stay whole on disk, the cut says
+    /// what of them goes up. Unchanged when the window holds all of them.
+    pub fn trimmed(mut self, from_ms: u64, to_ms: u64) -> Self {
+        let whole = Self {
+            cut: None,
+            ..self.clone()
+        };
+        let len = whole.len_ms();
+        let in_ms = whole.offset_ms(from_ms).unwrap_or(len);
+        let out_ms = whole.offset_ms(to_ms).unwrap_or(len).max(in_ms);
+        self.cut = (in_ms > 0 || out_ms < len).then_some(Cut { in_ms, out_ms });
+        self
+    }
+
+    /// `self` with its cut starting at `in_ms` in the joined files, where the made file
+    /// really starts (a video cut starts at a keyframe, at or before the stream's start).
+    pub fn starting_at(mut self, in_ms: u64) -> Self {
+        if let Some(c) = &mut self.cut {
+            c.in_ms = in_ms.min(c.out_ms);
+        }
+        self
+    }
+
+    /// The stretches of what goes up, on wall time: the cut's part of [`Self::stretches`].
+    pub fn uploaded(&self) -> Vec<Stretch> {
+        let Some(c) = self.cut else {
+            return self.stretches.clone();
+        };
+        let mut out = Vec::new();
+        let mut at = 0;
+        for s in &self.stretches {
+            let (lo, hi) = (at.max(c.in_ms), (at + s.duration_ms).min(c.out_ms));
+            if lo < hi {
+                out.push(Stretch {
+                    start_ms: s.start_ms + (lo - at),
+                    duration_ms: hi - lo,
+                });
+            }
+            at += s.duration_ms;
+        }
+        out
     }
 
     /// When the upload starts, in wall time.
     pub fn start_ms(&self) -> u64 {
-        self.stretches.first().map_or(0, |s| s.start_ms)
+        self.uploaded().first().map_or(0, |s| s.start_ms)
     }
 
     /// How long the upload is.
     pub fn len_ms(&self) -> u64 {
-        self.stretches.iter().map(|s| s.duration_ms).sum()
+        self.uploaded().iter().map(|s| s.duration_ms).sum()
     }
 
     /// Where wall time `at_ms` falls in the upload. A time in a gap (a pause, between two
     /// recordings) moves to what comes next; `None` past the end.
     pub fn offset_ms(&self, at_ms: u64) -> Option<u64> {
         let mut before = 0;
-        for s in &self.stretches {
+        for s in &self.uploaded() {
             if at_ms < s.start_ms {
                 return Some(before);
             }
@@ -690,6 +804,29 @@ pub fn local_start(path: &Path) -> Option<(String, String)> {
     ))
 }
 
+/// Whether every one of `files` has its recording's sidecar beside it: the timing that lays
+/// them on wall time exactly. Without it their start is guessed from when they were written.
+pub fn timed(files: &[PathBuf]) -> bool {
+    !files.is_empty()
+        && files.iter().all(|f| {
+            let (Some(dir), Some(name)) = (f.parent(), f.file_name().and_then(|n| n.to_str()))
+            else {
+                return false;
+            };
+            let Some((prefix, _)) = crate::clips::parse_recording_name(name) else {
+                return false;
+            };
+            std::fs::read(dir.join(crate::clips::sidecar_name(prefix)))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<crate::clips::Sidecar>(&b).ok())
+                .is_some()
+        })
+}
+
+/// What a job's note says when its recording has no timing to trim by.
+pub const UNTIMED_NOTE: &str = "the recording has no sidecar timing, so it couldn't be trimmed to the stream: \
+    its files went up whole, with anything recorded before go-live or after the end";
+
 /// The text an upload goes out with, and Mixcloud's sections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
@@ -715,6 +852,7 @@ pub fn render(
                     start_ms: from_ms,
                     duration_ms: u64::MAX / 2,
                 }],
+                cut: None,
             };
             &fallback
         }
@@ -882,6 +1020,10 @@ pub struct Job {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Something a person should know about how it went up: the recording couldn't be
+    /// trimmed to the stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// The files, once found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<Recording>,
@@ -919,20 +1061,63 @@ impl Job {
         self.state == State::Queued && self.not_before_ms.is_none_or(|t| t <= now_ms)
     }
 
-    /// The name of the file that goes up when it has to be made (audio copied out, or files
-    /// joined): one per stream and kind, shared by every job that needs the same.
-    pub fn media_name(&self) -> String {
-        if self.destination.audio_only {
-            format!("{}-audio.m4a", self.stream)
-        } else {
-            format!("{}-video.mkv", self.stream)
+    /// Whether what goes up is cut to the stream: as the recording found says, else as the
+    /// destination asks.
+    pub fn trimmed(&self) -> bool {
+        match &self.recording {
+            Some(r) => r.cut.is_some(),
+            None => self.destination.trim == Trim::Stream,
         }
     }
 
-    /// Whether the file that goes up has to be made: audio only, or more than one file.
-    pub fn needs_media(&self) -> bool {
-        self.destination.audio_only || self.recording.as_ref().is_some_and(|r| r.files.len() > 1)
+    /// The name of the file that goes up when it has to be made (audio copied out, files
+    /// joined, a cut): one per stream, kind and cut, shared by every job that needs the same.
+    pub fn media_name(&self) -> String {
+        let cut = if self.trimmed() { "-stream" } else { "" };
+        if self.destination.audio_only {
+            format!("{}-audio{cut}.m4a", self.stream)
+        } else {
+            format!("{}-video{cut}.mkv", self.stream)
+        }
     }
+
+    /// Whether the file that goes up has to be made: audio only, more than one file, or cut.
+    pub fn needs_media(&self) -> bool {
+        self.destination.audio_only
+            || self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.files.len() > 1 || r.cut.is_some())
+    }
+
+    /// Back to how it was made, for a fresh start with destination `d`: no recording, file,
+    /// progress or YouTube session, the text filled again.
+    pub fn restart(&mut self, d: &Destination) {
+        self.destination = d.clone();
+        self.recording = None;
+        self.file = None;
+        self.progress = Progress::default();
+        self.resume = None;
+        self.note = None;
+        let r = render(d, &self.info, None, self.from_ms);
+        self.meta = r.meta;
+        self.sections = r.sections;
+    }
+}
+
+/// What [`Queue::add`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    pub id: u64,
+    /// The failed or cancelled jobs it took the place of, gone from the queue.
+    pub replaced: Vec<Job>,
+}
+
+/// The job that keeps [`Queue::add`] from making another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InTheWay {
+    pub id: u64,
+    pub state: State,
 }
 
 /// The jobs, kept in a JSON file.
@@ -1007,8 +1192,10 @@ impl Queue {
         self.jobs.iter_mut().find(|j| j.id == id)
     }
 
-    /// Queues an upload of a stream to `d`. `None` when the stream already has a job for
-    /// that destination that isn't cancelled: a stream goes up once per destination.
+    /// Queues an upload of a stream to `d`. A failed or cancelled job of the stream for that
+    /// destination is replaced (and handed back), so a fixed config gets a fresh start. While
+    /// one is queued or running, or once one is done, there's no new job: `Err` says which
+    /// job is in the way, because a stream goes up once per destination.
     pub fn add(
         &mut self,
         d: &Destination,
@@ -1016,15 +1203,21 @@ impl Queue {
         window: (u64, u64),
         info: StreamInfo,
         now_ms: u64,
-    ) -> Option<u64> {
-        if self
+    ) -> Result<Added, InTheWay> {
+        let same = |j: &Job| j.stream == stream && j.destination.id == d.id;
+        if let Some(j) = self
             .jobs
             .iter()
-            .any(|j| j.stream == stream && j.destination.id == d.id && j.state != State::Cancelled)
+            .find(|j| same(j) && !matches!(j.state, State::Failed | State::Cancelled))
         {
-            return None;
+            return Err(InTheWay {
+                id: j.id,
+                state: j.state,
+            });
         }
         let id = self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        let replaced: Vec<Job> = self.jobs.iter().filter(|j| same(j)).cloned().collect();
+        self.jobs.retain(|j| !same(j));
         let r = render(d, &info, None, window.0);
         self.jobs.push(Job {
             id,
@@ -1040,6 +1233,7 @@ impl Queue {
             not_before_ms: None,
             attempts: 0,
             error: None,
+            note: None,
             recording: None,
             meta: r.meta,
             sections: r.sections,
@@ -1048,7 +1242,7 @@ impl Queue {
             resume: None,
             uploaded: None,
         });
-        Some(id)
+        Ok(Added { id, replaced })
     }
 
     /// The next job to run at `now_ms`, oldest first, skipping those `blocked` says to.

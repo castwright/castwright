@@ -8,23 +8,29 @@
 //! ← {"jobs": [<job>…] (newest first), "running": <id> | null, "live": bool,
 //!    "destinations": [{"id", "site", "enabled", "privacy", "audio_only"}], "problems": […]}
 //! uploads.retry {id}               POST /uploads/{id}/retry
-//! ← {"job": <job>}                 409 for a job that's done
+//! ← {"job": <job>}                 409 for a job that's done, or whose destination is gone
+//!   Re-reads the destination's config: anything changed that shapes the upload starts it fresh.
 //! uploads.cancel {id}              POST /uploads/{id}/cancel
-//! ← {"job": <job>}                 409 for a job that has ended; a running job stops first
+//! ← {"job": <job>}                 409 for a job that's done or cancelled; a running job
+//!                                  stops first; a failed one is cancelled
 //! uploads.queue {stream?, destination?}
 //!                                  POST /uploads/queue
-//! ← {"queued": [<id>…], "skipped": [{"destination", "why"}]}
+//! ← {"queued": [<id>…], "replaced": [<id>…], "skipped": [{"destination", "job", "why"}]}
 //!   Queues an ended stream again by hand (the newest recap without `stream`): every enabled
-//!   destination, or the one named, enabled or not.
+//!   destination, or the one named, enabled or not. A failed or cancelled job of the stream
+//!   for a destination is replaced by the new one; one that's queued, running or done is
+//!   left, and the destination skipped.
 //! event upload: {"job": <job>} when a job is made or changes state;
-//!               {"id", "progress": {"sent", "total"}} at most once a second while it uploads
+//!               {"id", "progress": {"sent", "total"}} at most once a second while it uploads;
+//!               {"removed": <id>} when a new job replaces it
 //!
 //! <job> = {"id", "destination": {"id", "site", "enabled", "privacy", "title",
-//!          "description", "tags", "audio_only"}, "stream", "from_ms", "to_ms",
+//!          "description", "tags", "audio_only", "trim"}, "stream", "from_ms", "to_ms",
 //!          "info": {"title"?, "chapters"?, "tracks"?}, "state": "queued" | "preparing" |
 //!          "uploading" | "done" | "failed" | "cancelled", "created_ms", "updated_ms",
 //!          "waiting"?: "live" | "recording" | "quota" | "retry", "not_before_ms"?,
-//!          "attempts", "error"?, "recording"?: {"files", "stretches"},
+//!          "attempts", "error"?, "note"?, "recording"?: {"files", "stretches",
+//!          "cut"?: {"in_ms", "out_ms"}},
 //!          "meta": {"title", "description", "tags"}, "sections"?, "file"?,
 //!          "progress": {"sent", "total"}, "resumable", "uploaded"?: {"id", "url"?}}
 //! ```
@@ -34,6 +40,10 @@
 //!   `[[upload]]`, with the recap's chapters, the CDJs' tracklist and the stream's title as
 //!   it was last read. The templates are filled at once, and again once the recording is
 //!   found, so chapters are timed in the uploaded file.
+//! - **Trimmed to the stream** unless a destination says `trim = "none"`: the recording's
+//!   files are cut to go-live → end without re-encoding (video from the keyframe at or before
+//!   go-live), and chapters are timed from where the cut file starts. A recording without its
+//!   sidecar timing goes up whole, and the job's `note` says so.
 //! - **Never while live.** Going live stops a running upload at once (between chunks, or
 //!   mid-request: the file reader gives up) and puts it back in line; the next end of a
 //!   stream, or going off air, starts the queue again. A job also waits while a recording
@@ -45,8 +55,10 @@
 //! - **Failures**: a passing one (network, 5xx, rate limit) is tried again with a growing
 //!   wait, [`MAX_ATTEMPTS`] times; YouTube's quota waits an hour and tries again; anything
 //!   else (not signed in, refused) fails at once. `uploads.retry` puts a failed or cancelled
-//!   job back in line. A YouTube upload carries on where YouTube says it got to, across
-//!   restarts; SoundCloud and Mixcloud have no resumable upload, so they start again.
+//!   job back in line with the destination's config as it is now, so a config fix reaches it;
+//!   `uploads.queue` replaces it with a new job; `uploads.cancel` sets it aside. A YouTube
+//!   upload carries on where YouTube says it got to, across restarts, unless a retry changed
+//!   what goes up; SoundCloud and Mixcloud have no resumable upload, so they start again.
 //! - The queue is on disk (the engine's state folder), so a restart keeps it; a job that was
 //!   running goes back in line. Ended jobs are forgotten after 30 days.
 //!
@@ -61,8 +73,9 @@ use axum::http::StatusCode;
 use castwright_core::chat::Platform;
 use castwright_core::clips::{Probe, RenderJob, Renderer, Window, recordings};
 use castwright_core::uploads::{
-    Control, Destination, Job, KEEP_ENDED_MS, MAX_ATTEMPTS, Queue, Recording, State, StreamInfo,
-    UploadError, Uploaded, destinations, render, stream_info,
+    Control, Cut, Destination, Job, KEEP_ENDED_MS, MAX_ATTEMPTS, Queue, Recording, State,
+    StreamInfo, Trim, UNTIMED_NOTE, UploadError, Uploaded, destinations, render, stream_info,
+    timed,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,14 +95,17 @@ pub trait Uploader: Send + Sync {
     /// A recording file's length. Blocks.
     fn probe_ms(&self, path: &Path) -> Result<u64, String>;
     /// Joins `files` end to end into `out` without re-encoding: the audio track alone (M4A)
-    /// with `audio_only`, else video and audio (Matroska). Blocks; gives up once `stop` says.
+    /// with `audio_only`, else video and audio (Matroska); only `cut`'s part of them with
+    /// one. Returns where in the joined files `out` starts (0 without a cut; with one, at or
+    /// before its in point: video starts at a keyframe). Blocks; gives up once `stop` says.
     fn prepare(
         &self,
         files: &[PathBuf],
         out: &Path,
         audio_only: bool,
+        cut: Option<Cut>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(), String>;
+    ) -> Result<u64, String>;
     /// Uploads `file` as `job` says. Blocks.
     fn upload(&self, job: &Job, file: &Path, ctl: &dyn Control) -> Result<Uploaded, UploadError>;
 }
@@ -161,6 +177,13 @@ impl Renderer for Lengths<'_> {
     fn render(&self, _: &RenderJob, _: &dyn Fn() -> bool) -> Result<(), String> {
         Err("uploads don't render".into())
     }
+}
+
+/// What [`AppState::queue_stream`] did.
+struct Queued {
+    queued: Vec<u64>,
+    replaced: Vec<u64>,
+    skipped: Vec<Value>,
 }
 
 /// What a job's run came to.
@@ -246,16 +269,35 @@ impl AppState {
     }
 
     /// `uploads.retry` / `POST /uploads/{id}/retry`: a failed or cancelled job goes back in
-    /// line, its tries counted from zero. A queued one starts now if it can.
+    /// line, its tries counted from zero, with its destination as the config has it now. When
+    /// anything that shapes the upload changed (privacy, templates, tags, trim), it starts
+    /// fresh: the recording is found and cut again and a YouTube session is dropped, because
+    /// the session was opened with the old text. Unchanged, a YouTube upload carries on. A
+    /// queued one starts now if it can.
     pub(crate) fn uploads_retry(&self, p: IdParams) -> Reply {
-        let job = self.with_queue(|q| {
+        let (dests, _) = self.upload_destinations();
+        let (job, old) = self.with_queue(|q| {
             let j = q
                 .get_mut(p.id)
                 .ok_or_else(|| ApiError::not_found(format!("no upload {}", p.id)))?;
+            let mut old = None;
             match j.state {
                 State::Done => return Err(conflict(format!("upload {} is done", p.id))),
-                State::Preparing | State::Uploading => return Ok(j.clone()),
+                State::Preparing | State::Uploading => return Ok((j.clone(), None)),
                 State::Queued | State::Failed | State::Cancelled => {
+                    let id = &j.destination.id;
+                    let d = dests.iter().find(|d| &d.id == id).ok_or_else(|| {
+                        conflict(format!(
+                            "the config has no [[upload]] `{id}` now (or it has a problem: \
+                             see uploads.list): nothing to retry with"
+                        ))
+                    })?;
+                    if d.same_upload(&j.destination) {
+                        j.destination = d.clone();
+                    } else {
+                        old = Some(j.clone());
+                        j.restart(d);
+                    }
                     j.state = State::Queued;
                     j.attempts = 0;
                     j.error = None;
@@ -266,28 +308,35 @@ impl AppState {
             }
             let j = j.clone();
             Self::save_queue(q);
-            Ok(j)
+            Ok((j, old))
         })??;
+        // A made file only the old settings needed goes.
+        if let Some(old) = old
+            && old.media_name() != job.media_name()
+        {
+            self.drop_media(&old);
+        }
         self.tell_job(&job);
         self.kick_uploads();
         Ok(json!({ "job": job.view() }))
     }
 
     /// `uploads.cancel` / `POST /uploads/{id}/cancel`. A running job is stopped; the worker
-    /// marks it cancelled as it stops.
+    /// marks it cancelled as it stops. A failed one is cancelled too, so it's off the list of
+    /// things to fix; a done or cancelled one can't be.
     pub(crate) fn uploads_cancel(&self, p: IdParams) -> Reply {
         let job = self.with_queue(|q| {
             let j = q
                 .get_mut(p.id)
                 .ok_or_else(|| ApiError::not_found(format!("no upload {}", p.id)))?;
-            if j.state.ended() {
+            if matches!(j.state, State::Done | State::Cancelled) {
                 return Err(conflict(format!(
                     "upload {} has ended: it's {}",
                     p.id,
                     format!("{:?}", j.state).to_lowercase()
                 )));
             }
-            if j.state == State::Queued {
+            if matches!(j.state, State::Queued | State::Failed) {
                 j.state = State::Cancelled;
                 j.waiting = None;
                 j.updated_ms = now_ms();
@@ -325,35 +374,51 @@ impl AppState {
         }
     }
 
-    /// Queues `stream` for `dests`. Returns the new jobs and why others weren't made.
-    fn queue_stream(
-        &self,
-        stream: u64,
-        dests: &[Destination],
-    ) -> Result<(Vec<u64>, Vec<Value>), ApiError> {
+    /// Queues `stream` for `dests`, in place of a failed or cancelled job for the same
+    /// destination. Returns the new jobs, the jobs they replaced, and why others weren't made.
+    fn queue_stream(&self, stream: u64, dests: &[Destination]) -> Result<Queued, ApiError> {
         let (info, window) = self.upload_stream_info(stream);
         let now = now_ms();
-        let (made, skipped) = self.with_queue(|q| {
+        let (made, replaced, skipped) = self.with_queue(|q| {
             let mut made = Vec::new();
+            let mut replaced = Vec::new();
             let mut skipped = Vec::new();
             for d in dests {
                 match q.add(d, stream, window, info.clone(), now) {
-                    Some(id) => made.push(q.get(id).cloned().unwrap()),
-                    None => skipped.push(json!({
+                    Ok(a) => {
+                        made.push(q.get(a.id).cloned().unwrap());
+                        replaced.extend(a.replaced);
+                    }
+                    Err(j) => skipped.push(json!({
                         "destination": d.id,
-                        "why": "this stream already has an upload there",
+                        "job": j.id,
+                        "why": match j.state {
+                            State::Done => "this stream is already up there".to_string(),
+                            s => format!(
+                                "this stream already has an upload there that's {}: cancel it first",
+                                format!("{s:?}").to_lowercase()
+                            ),
+                        },
                     })),
                 }
             }
             if !made.is_empty() {
                 Self::save_queue(q);
             }
-            (made, skipped)
+            (made, replaced, skipped)
         })?;
+        for j in &replaced {
+            self.emit("upload", json!({ "removed": j.id }));
+            self.drop_media(j);
+        }
         for j in &made {
             self.tell_job(j);
         }
-        Ok((made.iter().map(|j| j.id).collect(), skipped))
+        Ok(Queued {
+            queued: made.iter().map(|j| j.id).collect(),
+            replaced: replaced.iter().map(|j| j.id).collect(),
+            skipped,
+        })
     }
 
     /// A stream ended (its broadcast too): one job per enabled destination, then the queue
@@ -369,8 +434,11 @@ impl AppState {
         let dests: Vec<Destination> = dests.into_iter().filter(|d| d.enabled).collect();
         if !dests.is_empty() {
             match self.queue_stream(stream, &dests) {
-                Ok((ids, _)) if !ids.is_empty() => {
-                    tracing::info!("uploads: stream {stream}: queued {} upload(s)", ids.len());
+                Ok(q) if !q.queued.is_empty() => {
+                    tracing::info!(
+                        "uploads: stream {stream}: queued {} upload(s)",
+                        q.queued.len()
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!("uploads: stream {stream} not queued: {}", e.message),
@@ -418,9 +486,9 @@ impl AppState {
                 "no enabled [[upload]] destination in the config",
             ));
         }
-        let (queued, skipped) = self.queue_stream(stream, &dests)?;
+        let q = self.queue_stream(stream, &dests)?;
         self.kick_uploads();
-        Ok(json!({ "queued": queued, "skipped": skipped }))
+        Ok(json!({ "queued": q.queued, "replaced": q.replaced, "skipped": q.skipped }))
     }
 
     /// Going live: the running upload stops at once and goes back in line.
@@ -586,9 +654,19 @@ impl AppState {
                     "no recording holds this stream: was a recording output running?".into(),
                 ));
             };
+            // Only the stream goes up, when the recording's timing says exactly where it is.
+            let (rec, note) = match job.destination.trim {
+                Trim::Stream if timed(&rec.files) => (rec.trimmed(job.from_ms, job.to_ms), None),
+                Trim::Stream => (rec, Some(UNTIMED_NOTE.to_string())),
+                Trim::None => (rec, None),
+            };
+            if note.is_some() {
+                tracing::warn!(id, "uploads: {UNTIMED_NOTE}");
+            }
             let r = render(&job.destination, &job.info, Some(&rec), job.from_ms);
             match self.update_job(id, true, |j| {
                 j.recording = Some(rec);
+                j.note = note;
                 j.meta = r.meta;
                 j.sections = r.sections;
             }) {
@@ -599,26 +677,70 @@ impl AppState {
         let rec = job.recording.clone().unwrap_or_else(|| Recording {
             files: Vec::new(),
             stretches: Vec::new(),
+            cut: None,
         });
         let file = if job.needs_media() {
             let dir = up.media_dir();
             let out = dir.join(job.media_name());
-            if !out.is_file() {
+            let start_file = start_file(&out);
+            // Where a cut file starts, when it was made already (by this stream's other job,
+            // or before going live stopped this one).
+            let made = out.is_file() && (rec.cut.is_none() || read_start(&start_file).is_some());
+            let start = if made {
+                rec.cut.and(read_start(&start_file))
+            } else {
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     return Outcome::Failed(UploadError::Fatal(format!("{}: {e}", dir.display())));
                 }
                 let part = out.with_extension("part");
-                if let Err(e) = up.prepare(&rec.files, &part, job.destination.audio_only, &stop) {
-                    let _ = std::fs::remove_file(&part);
-                    if stop() {
-                        return Outcome::Failed(UploadError::Stopped);
+                let start = match up.prepare(
+                    &rec.files,
+                    &part,
+                    job.destination.audio_only,
+                    rec.cut,
+                    &stop,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part);
+                        if stop() {
+                            return Outcome::Failed(UploadError::Stopped);
+                        }
+                        return Outcome::Failed(UploadError::Fatal(format!(
+                            "couldn't make the file to upload: {e}"
+                        )));
                     }
+                };
+                if rec.cut.is_some()
+                    && let Err(e) = std::fs::write(&start_file, start.to_string())
+                {
+                    let _ = std::fs::remove_file(&part);
                     return Outcome::Failed(UploadError::Fatal(format!(
-                        "couldn't make the file to upload: {e}"
+                        "{}: {e}",
+                        start_file.display()
                     )));
                 }
                 if let Err(e) = std::fs::rename(&part, &out) {
                     return Outcome::Failed(UploadError::Fatal(format!("{}: {e}", out.display())));
+                }
+                rec.cut.map(|_| start)
+            };
+            // The file starts where it was cut (a keyframe for video): chapters are timed
+            // from there.
+            if let Some(start) = start
+                && rec.cut.is_some_and(|c| c.in_ms != start)
+            {
+                let rec = rec.clone().starting_at(start);
+                let r = render(&job.destination, &job.info, Some(&rec), job.from_ms);
+                if self
+                    .update_job(id, true, |j| {
+                        j.recording = Some(rec);
+                        j.meta = r.meta;
+                        j.sections = r.sections;
+                    })
+                    .is_none()
+                {
+                    return Outcome::Failed(UploadError::Fatal("the job went away".into()));
                 }
             }
             out
@@ -655,7 +777,9 @@ impl AppState {
             .with_queue(|q| q.media_needed(&name, j.id))
             .unwrap_or(true);
         if !needed {
-            let _ = std::fs::remove_file(up.media_dir().join(&name));
+            let out = up.media_dir().join(&name);
+            let _ = std::fs::remove_file(start_file(&out));
+            let _ = std::fs::remove_file(out);
         }
     }
 
@@ -722,6 +846,17 @@ impl AppState {
             }
         }
     }
+}
+
+/// Where a made, cut file says it starts in the recording: `<file>.start`, in ms.
+fn start_file(out: &Path) -> PathBuf {
+    let mut name = out.file_name().unwrap_or_default().to_os_string();
+    name.push(".start");
+    out.with_file_name(name)
+}
+
+fn read_start(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// What the uploader reports through, for one job.
