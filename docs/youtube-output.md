@@ -88,4 +88,5 @@ booth, the Stream Deck and `GET /live/preflight` run every other check but never
 however often they ask. They repeat what the last go-live found for 30 seconds, while the
 sign-in and keys stay the same. So a key on the wrong channel is refused when you go live, not
 warned about beforehand. Starting the engine doesn't call YouTube either: the channel's name
-shows once you go live or stream info is read.
+shows once you go live or you open stream info. Plugins can't reach YouTube off air at all: they
+get the title that's waiting for the next go-live, and a change they make waits with it.

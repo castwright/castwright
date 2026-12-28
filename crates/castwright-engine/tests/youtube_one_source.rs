@@ -798,3 +798,29 @@ fn looking_at_preflight_off_air_never_calls_youtube() {
     assert_eq!(known[0].severity, Severity::Fatal);
     assert_eq!(calls(), asked);
 }
+
+#[test]
+fn a_plugin_off_air_never_calls_youtube_and_its_change_waits_for_the_go_live() {
+    let rig = Rig::new();
+    rig.sign_in(&YOLO);
+    rig.key(&YOLO);
+    let calls = || rig.calls_by(YOLO.id) + rig.calls_by(CUPP.id);
+
+    // Announcewright reads stream info each time it connects.
+    for _ in 0..20 {
+        let info = rig.platforms.get_off_air();
+        assert!(info["youtube"].get("error").is_none(), "{info}");
+        assert_eq!(info["youtube"]["title"], "", "{info}");
+    }
+    let info = rig
+        .platforms
+        .set_off_air(json!({"youtube": {"title": "Board repair"}}))
+        .unwrap();
+    assert_eq!(info["youtube"]["title"], "Board repair", "{info}");
+    assert_eq!(calls(), 0, "off air costs no quota");
+
+    // The user asking does call YouTube, and sees the title that's waiting.
+    let info = rig.platforms.get();
+    assert_eq!(info["youtube"]["title"], "Board repair", "{info}");
+    assert!(calls() > 0);
+}

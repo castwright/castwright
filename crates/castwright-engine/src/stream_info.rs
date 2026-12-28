@@ -812,12 +812,10 @@ impl Platforms {
     }
 }
 
-impl castwright_api::StreamInfo for Platforms {
-    fn write_vod_chapters(&self, video_id: &str, chapters: &str) -> Result<bool, String> {
-        self.on_youtube(|s| s.api().write_chapters(video_id, chapters))
-    }
-
-    fn get(&self) -> Value {
+impl Platforms {
+    /// Every platform's stream info. Without `ask_youtube`, YouTube's part is what's kept for the
+    /// next go-live, and YouTube isn't called.
+    fn info(&self, ask_youtube: bool) -> Value {
         let mut out = serde_json::Map::new();
         out.insert(
             "twitch".into(),
@@ -827,12 +825,14 @@ impl castwright_api::StreamInfo for Platforms {
             },
         );
         if let Some((output, _)) = &self.youtube_output() {
-            let mut yt = match self.youtube(|api, id| match id {
-                Some(id) => api.info(id).map(|i| json!(i)),
-                None => Ok(self.pending_json()),
-            }) {
-                Ok(i) => i,
-                Err(e) => json!({ "error": e }),
+            let mut yt = if ask_youtube {
+                self.youtube(|api, id| match id {
+                    Some(id) => api.info(id).map(|i| json!(i)),
+                    None => Ok(self.pending_json()),
+                })
+                .unwrap_or_else(|e| json!({ "error": e }))
+            } else {
+                self.pending_json()
             };
             yt["output"] = json!(output);
             out.insert("youtube".into(), yt);
@@ -843,7 +843,9 @@ impl castwright_api::StreamInfo for Platforms {
         Value::Object(out)
     }
 
-    fn set(&self, change: Value) -> Result<Value, String> {
+    /// Applies `change` ([`castwright_api::StreamInfo::set`]). Without `ask_youtube`, a YouTube
+    /// change is kept for the next go-live, and YouTube isn't called.
+    fn change(&self, change: Value, ask_youtube: bool) -> Result<Value, String> {
         let Value::Object(mut by_platform) = change else {
             return Err("expected {\"twitch\": {…}, \"youtube\": {…}}".into());
         };
@@ -903,18 +905,49 @@ impl castwright_api::StreamInfo for Platforms {
                 .map_err(|e| format!("twitch: {e}"))?;
         }
         if let Some(u) = &yt {
-            self.youtube(|api, id| match id {
-                Some(id) => api.update_info(id, u).map(drop),
-                None => {
-                    // Nothing to rename yet: keep it for the broadcast going live makes.
-                    let mut pending = self.youtube_pending.lock().unwrap();
-                    pending.get_or_insert_with(Default::default).merge(u);
-                    Ok(())
-                }
-            })
-            .map_err(|e| format!("youtube: {e}"))?;
+            // Nothing to rename yet: keep it for the broadcast going live makes.
+            let keep = || {
+                let mut pending = self.youtube_pending.lock().unwrap();
+                pending.get_or_insert_with(Default::default).merge(u);
+                Ok(())
+            };
+            if ask_youtube {
+                self.youtube(|api, id| match id {
+                    Some(id) => api.update_info(id, u).map(drop),
+                    None => keep(),
+                })
+            } else if self.off {
+                Err(crate::secrets::PLATFORMS_OFF.into())
+            } else if self.youtube_output().is_none() {
+                Err("no destination has [output.youtube]".into())
+            } else {
+                keep()
+            }
+            .map_err(|e: String| format!("youtube: {e}"))?;
         }
-        Ok(castwright_api::StreamInfo::get(self))
+        Ok(self.info(ask_youtube))
+    }
+}
+
+impl castwright_api::StreamInfo for Platforms {
+    fn write_vod_chapters(&self, video_id: &str, chapters: &str) -> Result<bool, String> {
+        self.on_youtube(|s| s.api().write_chapters(video_id, chapters))
+    }
+
+    fn get(&self) -> Value {
+        self.info(true)
+    }
+
+    fn set(&self, change: Value) -> Result<Value, String> {
+        self.change(change, true)
+    }
+
+    fn get_off_air(&self) -> Value {
+        self.info(false)
+    }
+
+    fn set_off_air(&self, change: Value) -> Result<Value, String> {
+        self.change(change, false)
     }
 }
 
