@@ -79,7 +79,7 @@ A sign-in changed mid-stream waits for the next go-live: the readers keep the go
 channel, and say so if they're asked to sign in again.
 
 **A reused broadcast says where its settings came from.** The log notes each reused
-broadcast's privacy, latency and monitor stream, and preflight warns, before going live and
+broadcast's privacy, latency and monitor stream, and preflight warns, as you go live and
 while live, when it's Unlisted or Private or isn't at the configured `latency`. Those are
 Studio's settings; change them there, or set `privacy` with stream info.
 
@@ -90,3 +90,7 @@ sign-in and keys stay the same. So a key on the wrong channel is refused when yo
 warned about beforehand. Starting the engine doesn't call YouTube either: the channel's name
 shows once you go live or you open stream info. Plugins can't reach YouTube off air at all: they
 get the title that's waiting for the next go-live, and a change they make waits with it.
+
+**Older engines spend quota off air.** 0.1.130 and older ask YouTube about once a minute while
+the booth is open — around 4,300 of the day's 10,000 units with nothing on air. 0.1.131 fixed
+that, except for plugins; those stop in 0.1.132.

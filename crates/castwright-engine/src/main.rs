@@ -900,6 +900,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|l| l as Arc<dyn castwright_api::Live>);
     #[cfg(not(media))]
     let live: Option<Arc<dyn castwright_api::Live>> = None;
+    // The desktop doesn't lock itself while live: nobody touches the mouse mid-repair.
+    #[cfg(target_os = "linux")]
+    if let Some(live) = live.clone() {
+        use castwright_engine::screen_lock;
+        tokio::spawn(async move {
+            let mut lock = screen_lock::ScreenLock::new(screen_lock::ScreenSaver);
+            let mut every = tokio::time::interval(screen_lock::EVERY);
+            loop {
+                every.tick().await;
+                // Going live holds this lock for as long as it takes, so not on the runtime.
+                let live = live.clone();
+                let on = tokio::task::spawn_blocking(move || live.live_since().is_some());
+                if let Ok(on) = on.await {
+                    lock.tick(on).await;
+                }
+            }
+        });
+    }
     #[cfg(media)]
     let screenshots: Option<Arc<dyn castwright_api::Screenshots>> = Some(Arc::new(Stills {
         program: program_frames,

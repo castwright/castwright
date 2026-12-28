@@ -138,7 +138,7 @@ the off-air states as **Go live** / **hold** and **Go live** / **no outputs**.
 
 **Preflight.** While you're off air, the booth asks the engine's preflight checks every 30
 seconds, and lists anything they find under the bar. These checks never call YouTube, so leaving
-the booth open costs no API quota; YouTube is checked when you go live. Red lines are fatal: the engine won't go
+the booth open costs no API quota (engine 0.1.131 or later); YouTube is checked when you go live. Red lines are fatal: the engine won't go
 live with them. Amber lines are warnings — a [bandwidth test](getting-started.md#6-do-a-test-push)
 shows as one — and don't stop you.
 
@@ -149,6 +149,12 @@ Forcing can't fix a missing stream key, an unreachable destination or a disk pro
 button stays hidden for those. Booth 0.1.12 and older show it after any refusal.
 
 Any other failure shows as *Couldn't go live:* or *Couldn't end:* and the engine's reason.
+
+**The screen stays unlocked while you're live** (Linux, engines newer than 0.1.134). Hands on a
+repair don't move the mouse, so the desktop would lock itself mid-stream, and desktop capture
+would show the lock screen. The engine holds that off from going live until you end the
+stream. Locking by hand still works. A screen that's already locked when you go live stays
+locked, so unlock it first.
 
 ### Marking a moment
 

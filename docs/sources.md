@@ -209,13 +209,19 @@ Two keys on `kind = "browser"`, both off by default:
 
 - **`paint = "gpu"`** paints the page on the GPU, in a second browser helper of its own, and
   hands each frame over as a DMA-BUF that the engine copies on the GPU. It pays off for a page that
-  animates all the time — a 1080p starting-soon loop — and costs more than it saves on a
+  animates all the time — a 1080p starting-soon loop — and saves next to nothing on a
   mostly idle overlay, so it's per source. On our bench at 1080p30, setting it on Spritewright's
   avatar and emote pages together [took about 1.1 cores off](benchmarks/obs-vs-castwright.md#follow-up-painting-the-overlays-on-the-gpu)
   the scene that shows them, for about 225 MiB more VRAM. Linux only, and the engine needs the desktop's
   `DISPLAY` (Xwayland is fine). Without one, or if the picture check that runs before the page
   shows fails, the source paints on the CPU and the log says why. `CASTWRIGHT_BROWSER_GPU=0`
   puts every source back on the CPU.
+  **Keep it to pages that keep moving.** Turning it on for all 13 of our bench's pages, instead of
+  only those two, saved another 0.12 of a core and took about 300 MiB more VRAM. The full-screen
+  Starting Soon page gained the most, about 0.2 of a core.
+  **On engine 0.1.133 and older, keep it to pages 1920 px wide.** At some other widths, 400 px for
+  one, it can crash the whole engine a few seconds after it starts
+  ([#852](https://github.com/castwright/castwright/issues/852)). Newer engines are fine at any width.
 - **`reload_when_active = true`** reloads the page each time a scene showing it goes on
   program, so a page that starts something when it loads — a countdown — starts it again.
   It's OBS's "Refresh browser when scene becomes active", and `import-obs` carries that

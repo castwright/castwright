@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.135](https://github.com/castwright/castwright/compare/v0.1.134...v0.1.135) (2026-12-28)
+
+
+### Features
+
+* **engine:** keep the desktop from locking itself while live ([da76836](https://github.com/castwright/castwright/commit/da768362a12261c08b0296cc1a2fdbedfba20777))
+
+## [0.1.134](https://github.com/castwright/castwright/compare/v0.1.133...v0.1.134) (2026-12-28)
+
+
+### Bug Fixes
+
+* **media:** size implicit GPU frame imports from CEF's coded size, not the stride ([3c9e3f3](https://github.com/castwright/castwright/commit/3c9e3f3ed2394785f36884dce4865b29c4a50647))
+* **media:** size implicit GPU frame imports from CEF's coded size, not the stride ([0f1f5f8](https://github.com/castwright/castwright/commit/0f1f5f8bd416f57c73da01f3b58670e0add55e00))
+
+## [0.1.133](https://github.com/castwright/castwright/compare/v0.1.132...v0.1.133) (2026-12-28)
+
+
+### Features
+
+* **bench:** split A/B CPU by process ([b7219e0](https://github.com/castwright/castwright/commit/b7219e0c59af63867260c1dbaf8de12c7f3d39f8))
+* **bench:** split A/B CPU by process ([3e9c580](https://github.com/castwright/castwright/commit/3e9c580b4ab07b7c27ce14390162c45d8d083807))
+
 ## [0.1.132](https://github.com/castwright/castwright/compare/v0.1.131...v0.1.132) (2026-12-28)
 
 
