@@ -266,8 +266,8 @@ class Faults(unittest.TestCase):
             os.remove(f.name)
 
 
-class ProcTree(unittest.TestCase):
-    """The renderer lookup on a fake /proc built from fixtures/proc-tree.json."""
+class FakeProc(unittest.TestCase):
+    """A fake /proc built from fixtures/proc-tree.json."""
 
     def setUp(self):
         self.proc = tempfile.mkdtemp()
@@ -290,6 +290,17 @@ class ProcTree(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.proc)
+
+    def set_ticks(self, pid, ticks):
+        path = os.path.join(self.proc, str(pid), "stat")
+        head, rest = open(path).read().rsplit(")", 1)
+        f = rest.split()
+        f[12] = str(ticks)  # where setUp put the fixture's ticks; proc_ticks adds utime and stime
+        open(path, "w").write(head + ") " + " ".join(f) + "\n")
+
+
+class ProcTree(FakeProc):
+    """The renderer lookup on a fake /proc."""
 
     def test_tree_follows_parent_links(self):
         self.assertEqual(sorted(abtool.tree(100, self.proc)), [100, 101, 102, 103, 110, 111, 112, 113])
@@ -320,6 +331,56 @@ class ProcTree(unittest.TestCase):
         summ = abtool.tree_summary(100, self.proc)
         self.assertEqual(summ["obs-browser-page/renderer"], 2)
         self.assertEqual(summ["obs-browser-page/zygote"], 2)
+
+
+class ProcSplit(FakeProc):
+    """The CPU split by process group on the fake /proc."""
+
+    def groups(self, root):
+        return {p: g for p, (g, _) in abtool.split_ticks(root, abtool.tree(root, self.proc), self.proc).items()}
+
+    def test_castwright_groups(self):
+        g = self.groups(300)
+        self.assertEqual(g[300], "engine")
+        self.assertEqual((g[340], g[341]), ("source-mevo", "source-tiny2"))
+        # the GPU processes: each --no-zygote-sandbox zygote's child, and one that says so outright
+        self.assertEqual(sorted(p for p, x in g.items() if x == "browser-gpu"), [303, 313, 316])
+        # helpers, both kinds of zygote, the pages, a page's child and the utilities
+        self.assertEqual(sorted(p for p, x in g.items() if x == "browser"),
+                         [301, 302, 304, 305, 306, 307, 308, 309, 311, 312, 314, 315, 330])
+        self.assertEqual(g[320], "other")  # not the browser helper, whatever its --type says
+
+    def test_a_page_without_its_exe_link_is_still_the_browser(self):
+        # a sandboxed renderer's exe link can't be read, and its argv[0] is /proc/self/exe
+        os.remove(os.path.join(self.proc, "306", "exe"))
+        self.assertEqual(self.groups(300)[306], "browser")
+        self.assertEqual(self.groups(300)[320], "other")
+
+    def test_obs_groups(self):
+        g = self.groups(100)
+        self.assertEqual(g[100], "obs")
+        self.assertEqual(sorted(p for p, x in g.items() if x == "browser"), [101, 102, 103, 110, 111, 113])
+        self.assertEqual(g[112], "other")
+        self.assertNotIn(200, g)  # another OBS's renderer isn't ours
+
+    def test_cores(self):
+        before = abtool.split_ticks(300, abtool.tree(300, self.proc), self.proc)
+        self.set_ticks(340, 200 + abtool.CLK)       # one core for a second
+        self.set_ticks(303, 900 + abtool.CLK // 2)  # half a core
+        shutil.rmtree(os.path.join(self.proc, "341"))  # tiny2's host exits
+        pids = abtool.tree(300, self.proc)
+        after = abtool.split_ticks(300, pids, self.proc)
+        cores = abtool.split_cores(before, after, 1.0)
+        self.assertEqual(cores["source-mevo"], 1.0)
+        self.assertEqual(cores["browser-gpu"], 0.5)
+        self.assertEqual(cores["browser"], 0.0)
+        self.assertNotIn("source-tiny2", cores)  # gone, not negative
+        # the groups add up to what the total counts
+        total = sum(t for _, t in after.values()) - sum(before[p][1] for p in after)
+        self.assertAlmostEqual(sum(cores.values()), total / abtool.CLK, places=2)
+        # a process new since the last reading counts from zero
+        new = {**after, 999: ("source-scope", abtool.CLK * 2)}
+        self.assertEqual(abtool.split_cores(after, new, 2.0)["source-scope"], 1.0)
 
 
 def framecrc(path, pts_ms, tb="1/1000"):
@@ -427,6 +488,24 @@ class LongRun(unittest.TestCase):
         self.assertIn("| Destination 1: frames lost, whole run | 32 |", text)
         self.assertIn("### castwright: faults", text)
         self.assertNotIn("Mean over rounds", text)  # no short rounds in this run
+        self.assertNotIn("## CPU by process", text)  # sampled before the split existed
+
+    def test_cpu_split(self):
+        """The long run gets its own table, without the fault's scene, and its totals."""
+        path = os.path.join(self.rd, "samples.jsonl")
+        smp = abtool.jl(path)
+        for s in smp:
+            fault = 1695.0 <= s["t"] <= 1790.0
+            s["cpu_split"] = {"engine": 5.0 if fault else 1.0, "browser": 0.5}
+        with open(path, "w") as f:
+            f.writelines(json.dumps(s) + "\n" for s in smp)
+        abtool.report(self.run)
+        text = open(os.path.join(self.run, "report.md")).read()
+        self.assertIn("### castwright, long run\n", text)
+        self.assertIn("| overhead-camera | 1.00 | 0.50 | 1.50 |", text)
+        self.assertIn("| All scenes | 1.00 | 0.50 | 1.50 |", text)
+        long = json.load(open(os.path.join(self.run, "summary-long.json")))
+        self.assertGreater(long["castwright"]["cpu_split_cores"]["engine"], 1.0)  # the fault counts here
         self.assertTrue(os.path.exists(os.path.join(self.run, "summary-long.json")))
         self.assertFalse(os.path.exists(os.path.join(self.run, "summary.json")) and
                          json.load(open(os.path.join(self.run, "summary.json"))))
@@ -487,6 +566,59 @@ class ShortReport(unittest.TestCase):
             old = open(os.path.join(FIX, "short-report.expected.md")).read()
             self.assertTrue(new.startswith(old))
             self.assertIn("| Destination 2: received fps (avg) |", new)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_cpu_split(self):
+        """A run sampled with the split adds a section after the report as it was, and the
+        per-group totals to each round in summary.json."""
+        tmp = tempfile.mkdtemp()
+        try:
+            run = os.path.join(tmp, "short-run")
+            shutil.copytree(os.path.join(FIX, "short-run"), run)
+            for rd in glob.glob(os.path.join(run, "*-r*")):
+                ev = abtool.jl(os.path.join(rd, "drive.jsonl"))
+                switch = [e["t"] for e in ev if e["ev"] == "scene"][1]  # overhead-camera -> ending
+                cw = os.path.basename(rd).startswith("castwright")
+                smp = abtool.jl(os.path.join(rd, "samples.jsonl"))
+                for s in smp:
+                    cam = s["t"] <= switch
+                    if cw:
+                        s["cpu_split"] = {"engine": 1.0 if cam else 0.5, "browser": 0.3, "browser-gpu": 0.1}
+                        if cam:
+                            s["cpu_split"]["source-mevo"] = 0.2  # only while its scene is up
+                    else:
+                        s["cpu_split"] = {"obs": 1.2 if cam else 0.6, "browser": 0.25}
+                    # the first 2 s after a switch don't count
+                    if switch < s["t"] < switch + abtool.SCENE_SETTLE:
+                        s["cpu_split"] = {("engine" if cw else "obs"): 9.0}
+                with open(os.path.join(rd, "samples.jsonl"), "w") as f:
+                    f.writelines(json.dumps(s) + "\n" for s in smp)
+            abtool.report(run)
+            new = open(os.path.join(run, "report.md")).read()
+            old = open(os.path.join(FIX, "short-report.expected.md")).read()
+            self.assertTrue(new.startswith(old))
+            self.assertEqual(new[len(old):].split("\n### ")[1:], [
+                "obs\n\n"
+                "| Scene | obs | browser | Total |\n|---|---|---|---|\n"
+                "| overhead-camera | 1.20 | 0.25 | 1.45 |\n"
+                "| ending | 0.60 | 0.25 | 0.85 |\n"
+                "| All scenes | 0.90 | 0.25 | 1.15 |\n",
+                "castwright\n\n"
+                "| Scene | engine | source-mevo | browser-gpu | browser | Total |\n|---|---|---|---|---|---|\n"
+                "| overhead-camera | 1.00 | 0.20 | 0.10 | 0.30 | 1.60 |\n"
+                "| ending | 0.50 | 0.00 | 0.10 | 0.30 | 0.90 |\n"
+                "| All scenes | 0.75 | 0.10 | 0.10 | 0.30 | 1.25 |\n",
+            ])
+            self.assertIn("\n## CPU by process\n", new[len(old):])
+            summ = json.load(open(os.path.join(run, "summary.json")))
+            expected = json.load(open(os.path.join(FIX, "short-summary.expected.json")))
+            for app, rounds in summ.items():
+                for got, want in zip(rounds, expected[app]):
+                    split = got.pop("cpu_split_cores")
+                    self.assertEqual(got, want)  # nothing else moved
+                    self.assertEqual(list(split), ["obs", "browser"] if app == "obs" else
+                                     ["engine", "source-mevo", "browser-gpu", "browser"])
         finally:
             shutil.rmtree(tmp)
 

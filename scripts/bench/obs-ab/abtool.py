@@ -52,6 +52,9 @@ DEFAULT_SCENES = [
 
 # Scenes whose picture always moves (live cameras), where an exact repeat means a missed frame.
 CAMERA_SCENES = ["overhead-camera", "scope-camera"]
+# Per-scene numbers leave out this many seconds after each switch: transitions and sources
+# waking up.
+SCENE_SETTLE = 2
 
 
 def norm(name):
@@ -530,15 +533,70 @@ def gpu_busy():
     return None
 
 
+def proc_group(pid, root, pp, proc="/proc"):
+    """Which CPU group a process in the app's tree counts under:
+
+    - the app's own process: `obs`, or `engine` for castwright-engine.
+    - `source-<name>`: a source host, `castwright-engine source-host <name>`.
+    - `browser-gpu`: a Castwright browser helper's GPU process. Its argv says
+      --type=gpu-process, or (as mapped on the bench) it's the one child of the helper's
+      --no-zygote-sandbox zygote and kept that zygote's argv.
+    - `browser`: every other castwright-browser process, and every obs-browser-page (OBS's
+      CEF children aren't split further).
+    - `other`: anything else."""
+    if pid == int(root):
+        return "obs" if exe_name(pid, proc).startswith("obs") else "engine"
+    args = cmdline(pid, proc)
+    if "source-host" in args:
+        i = args.index("source-host")
+        return f"source-{args[i + 1]}" if i + 1 < len(args) else "source-?"
+    exe = exe_name(pid, proc)
+    # A sandboxed page's exe link often can't be read and its argv[0] is /proc/self/exe, so a
+    # process that doesn't name itself counts as the browser helper it descends from.
+    up = pp.get(pid)
+    while exe not in RENDERER_EXES and up is not None and up != int(root):
+        name = exe_name(up, proc)
+        if name in RENDERER_EXES:
+            exe = name
+        up = pp.get(up)
+    if exe == "castwright-browser":
+        par = pp.get(pid)
+        if (proc_type(pid, proc) == "gpu-process" or
+                (par is not None and par != int(root) and "--no-zygote-sandbox" in cmdline(par, proc))):
+            return "browser-gpu"
+        return "browser"
+    if exe == "obs-browser-page":
+        return "browser"
+    return "other"
+
+
+def split_ticks(root, pids, proc="/proc"):
+    """{pid: (group, utime + stime)} for the app's tree."""
+    pp = ppid_map(proc)
+    return {p: (proc_group(p, root, pp, proc), proc_ticks(p, proc)) for p in pids}
+
+
+def split_cores(before, after, dt):
+    """CPU per group in cores between two `split_ticks` readings. Per process, so one that
+    exits drops out instead of pulling its group negative; one that's new counts from zero."""
+    out = {}
+    for p, (g, t) in after.items():
+        d = t - before[p][1] if p in before else t
+        out[g] = out.get(g, 0) + max(0, d)
+    return {g: round(v / CLK / dt, 3) for g, v in sorted(out.items())}
+
+
 def sample(root, out):
     root = int(root)
     ncpu = os.cpu_count()
     prev = None
+    prev_split = {}
     with open(out, "a") as f:
         while os.path.exists(f"/proc/{root}"):
             t = time.time()
             pids = tree(root)
-            ticks = sum(proc_ticks(p) for p in pids)
+            split = split_ticks(root, pids)
+            ticks = sum(t for _, t in split.values())
             stot, sidle = sys_ticks()
             gfx, enc, dec, vram, gtt = drm_clients(pids)
             cur = (t, ticks, stot, sidle, gfx, enc, dec)
@@ -559,10 +617,12 @@ def sample(root, out):
                     "vram_mib": round(vram / 1024, 1),  # fdinfo reports KiB
                     "gtt_mib": round(gtt / 1024, 1),
                     "ncpu": ncpu,
+                    # CPU per process group, in cores (see proc_group)
+                    "cpu_split": split_cores(prev_split, split, dt),
                 }
                 f.write(json.dumps(rec) + "\n")
                 f.flush()
-            prev = cur
+            prev, prev_split = cur, split
             time.sleep(max(0, 1 - (time.time() - t)))
 
 
@@ -1130,7 +1190,7 @@ def received(rd, nominal=30.0, sub=None):
                 cur = (e["scene"], e["t"])
             elif cur and e["scene"] == cur[0]:
                 # skip the first 2 s after a switch: transitions and sources waking up
-                windows.append((cur[0], first + (cur[1] + 2 - t_start), first + (e["t"] - t_start)))
+                windows.append((cur[0], first + (cur[1] + SCENE_SETTLE - t_start), first + (e["t"] - t_start)))
         for kind, pt in marks:
             for name, w0, w1 in windows:
                 if w0 <= pt <= w1:
@@ -1210,6 +1270,7 @@ def summarise(rd):
         "output_total": delta("outputTotalFrames"),
         "samples": len(smp),
         **summarise_dest2(rd),
+        **split_summary(smp),
     }
 
 
@@ -1282,9 +1343,104 @@ def report(run):
             cells.append("—" if m is None else f"{m} ({', '.join('—' if v is None else str(v) for v in vals)})")
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
     lines += long_report(run)
+    lines += split_report(run)
     text = "\n".join(lines) + "\n"
     open(os.path.join(run, "report.md"), "w").write(text)
     print(text)
+
+
+# ---------------------------------------------------------------- CPU by process
+
+SPLIT_HEAD = ("engine", "obs")
+SPLIT_TAIL = ("browser-gpu", "browser", "other")
+
+
+def group_order(groups):
+    """The app's own process first, then its source hosts, then the browser, then the rest."""
+    head = [g for g in SPLIT_HEAD if g in groups]
+    src = sorted(g for g in groups if g.startswith("source-"))
+    tail = [g for g in SPLIT_TAIL if g in groups]
+    return head + src + sorted(set(groups) - set(head) - set(src) - set(tail)) + tail
+
+
+def split_mean(smp):
+    """Mean cores per group over the samples that carry a split. A group missing from a sample
+    had no process then, so it counts as 0."""
+    splits = [s["cpu_split"] for s in smp if s.get("cpu_split") is not None]
+    if not splits:
+        return None
+    groups = group_order({g for x in splits for g in x})
+    return {g: round(statistics.fmean(x.get(g, 0) for x in splits), 3) for g in groups}
+
+
+def split_summary(smp):
+    """summary.json's per-group totals over the measured window; nothing for a run sampled
+    before the split existed, so its summary stays as it was."""
+    m = split_mean(smp)
+    return {"cpu_split_cores": m} if m else {}
+
+
+def scene_windows(ev, settle=SCENE_SETTLE):
+    """(scene, from, to) for every scene visit, from `settle` s after the switch to its end.
+    A fault's scene is left out."""
+    out, cur = [], None
+    for e in ev:
+        if e["ev"] == "scene":
+            cur = None if e.get("fault") else (e["scene"], e["t"])
+        elif e["ev"] == "scene_end" and cur and e["scene"] == cur[0]:
+            out.append((cur[0], cur[1] + settle, e["t"]))
+            cur = None
+    return out
+
+
+def split_by_scene(rds):
+    """{scene: [samples]} over every round in `rds`, scenes in the order first visited, plus
+    "" for every scene together."""
+    per = {"": []}
+    for rd in rds:
+        smp = sorted((s for s in jl(os.path.join(rd, "samples.jsonl")) if s.get("cpu_split") is not None),
+                     key=lambda s: s["t"])
+        ts = [s["t"] for s in smp]
+        for name, a, b in scene_windows(jl(os.path.join(rd, "drive.jsonl"))):
+            got = smp[bisect.bisect_left(ts, a):bisect.bisect_right(ts, b)]
+            per.setdefault(name, []).extend(got)
+            per[""].extend(got)
+    return per
+
+
+def split_report(run):
+    """Mean cores per process group, per scene, for each app. Empty for runs sampled before
+    the split existed."""
+    rounds = {}
+    for rd in sorted(glob.glob(os.path.join(run, "*-r[0-9]*"))):
+        rounds.setdefault(os.path.basename(rd).rsplit("-r", 1)[0], []).append(rd)
+    for rd in sorted(glob.glob(os.path.join(run, "*-long"))):
+        rounds.setdefault(os.path.basename(rd)[:-len("-long")] + ", long run", []).append(rd)
+    order = [a for a in ("obs", "castwright") if a in rounds] + sorted(
+        a for a in rounds if a not in ("obs", "castwright"))
+    L = []
+    for app in order:
+        per = split_by_scene(rounds[app])
+        if not per[""]:
+            continue
+        if not L:
+            L = ["", "## CPU by process", "",
+                 f"Mean cores per process group, every round together, leaving out the first "
+                 f"{SCENE_SETTLE} s after each switch and any fault's scene. `engine` is "
+                 "castwright-engine itself, `source-<name>` its source hosts, `browser-gpu` the "
+                 "browser helpers' GPU processes and `browser` the rest of them. OBS's `browser` "
+                 "is every obs-browser-page. `other` is anything else in the app's tree."]
+        groups = list(split_mean(per[""]))
+        L += ["", f"### {app}", "",
+              "| Scene | " + " | ".join(groups) + " | Total |", "|---|" + "---|" * (len(groups) + 1)]
+        for name in [n for n in per if n] + [""]:
+            m = split_mean(per[name])
+            if not m:
+                continue
+            vals = [m.get(g, 0) for g in groups]
+            L.append(f"| {name or 'All scenes'} | " + " | ".join(f"{v:.2f}" for v in vals)
+                     + f" | {sum(vals):.2f} |")
+    return L
 
 
 # ---------------------------------------------------------------- long run
@@ -1432,7 +1588,7 @@ def long_summary(rd):
             cur = None if e.get("fault") else (e["scene"], e["t"])
         elif e["ev"] == "scene_end" and cur and e["scene"] == cur[0]:
             if cur[0] in CAMERA_SCENES:
-                cams.append((cur[1] + 2, e["t"]))
+                cams.append((cur[1] + SCENE_SETTLE, e["t"]))
             cur = None
     fstart = {e["id"]: e for e in ev if e["ev"] == "fault_start"}
     fend = {e["id"]: e for e in ev if e["ev"] == "fault_end"}
@@ -1541,6 +1697,7 @@ def long_summary(rd):
         "dest2": dest2,
         "dests": {n: {k: v for k, v in d.items() if k not in ("tl", "gaps")} for n, d in dests.items()},
         "app_cpu_core_pct": mean([s.get("cpu_core_pct") for s in smp]),
+        **split_summary(smp),
         "sys_cpu_pct": mean([s.get("sys_cpu_pct") for s in smp]),
         "memory": mem, "windows": windows, "worst_window": worst, "faults": faults,
         "faults_skipped": [e["id"] for e in ev if e["ev"] == "fault_skipped"],

@@ -1,5 +1,5 @@
 {
- "_about": "A fake /proc for the renderer lookup. OBS: CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv) and a second OBS's renderer that isn't ours. Castwright: the layout mapped on the bench's live engine (smoke run 3): two helpers (CPU and GPU), each with a --no-zygote-sandbox zygote whose one child is the GPU process, a page zygote whose children are the renderers (their argv is the zygote's, --type=zygote), and utility processes. 'ticks' is utime; the GPU processes are the busiest on purpose.",
+ "_about": "A fake /proc for the renderer lookup. OBS: CEF's zygote-forked renderers (one titled the way Chromium rewrites it, as one string; one with a normal argv) and a second OBS's renderer that isn't ours. Castwright: the layout mapped on the bench's live engine (smoke run 3): two helpers (CPU and GPU), each with a --no-zygote-sandbox zygote whose one child is the GPU process, a page zygote whose children are the renderers (their argv is the zygote's, --type=zygote), and utility processes. 'ticks' is utime; the GPU processes are the busiest on purpose. For the CPU split: two source hosts (castwright-engine source-host <name>) and a helper child that says --type=gpu-process outright.",
  "procs": [
   {
    "pid": 1,
@@ -279,6 +279,41 @@
    ],
    "exe": "castwright-browser",
    "ticks": 5
+  },
+  {
+   "pid": 316,
+   "ppid": 311,
+   "comm": "castwright-brow",
+   "argv": [
+    "/proc/self/exe",
+    "--type=gpu-process"
+   ],
+   "exe": "castwright-browser",
+   "ticks": 30
+  },
+  {
+   "pid": 340,
+   "ppid": 300,
+   "comm": "castwright-engi",
+   "argv": [
+    "/usr/bin/castwright-engine",
+    "source-host",
+    "mevo"
+   ],
+   "exe": "castwright-engine",
+   "ticks": 200
+  },
+  {
+   "pid": 341,
+   "ppid": 300,
+   "comm": "castwright-engi",
+   "argv": [
+    "/usr/bin/castwright-engine",
+    "source-host",
+    "tiny2"
+   ],
+   "exe": "castwright-engine",
+   "ticks": 50
   }
  ]
 }
