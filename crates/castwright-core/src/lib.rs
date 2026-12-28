@@ -29,6 +29,7 @@ pub mod keep_layout;
 pub mod markers;
 pub mod mixer_patch;
 pub mod model;
+pub mod muted_talking;
 pub mod paths;
 pub mod plugin_url;
 pub mod plugins;

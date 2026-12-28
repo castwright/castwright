@@ -646,6 +646,10 @@ pub struct StripInfo {
     /// device going away. Never from silence: someone not talking isn't a lost mic.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<StripLost>,
+    /// While it's muted and someone's talking into it, live or recording (#874): since when.
+    /// The booth shows "Mic muted: you're talking". Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_talking: Option<StripMutedTalking>,
     /// Whether its noise gate is letting sound through right now (booth#143). Left out when
     /// the strip has no noise gate running; with more than one, the first in the chain.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -676,6 +680,13 @@ pub struct StripLost {
     /// no audio input: …".
     pub reason: String,
     /// When it went, Unix seconds. Kept through the source's retries and a change of reason.
+    pub since_unix: u64,
+}
+
+/// Someone talking into a muted strip (#874).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StripMutedTalking {
+    /// When it started, Unix seconds.
     pub since_unix: u64,
 }
 
@@ -2347,7 +2358,7 @@ impl Api {
     }
 
     /// A mic alert from the engine (#611), as `audio.alert`: a battery to swap, an input lost
-    /// or back.
+    /// or back, someone talking into a muted mic and that being over (#874).
     pub fn audio_alert(&self, data: serde_json::Value) {
         self.state.emit("audio.alert", data);
     }
@@ -3463,6 +3474,9 @@ name = "Overhead"
                 reason: "the DJI receiver is plugged in but has no audio input".into(),
                 since_unix: 1_766_000_000,
             }),
+            muted_talking: input.map(|_| StripMutedTalking {
+                since_unix: 1_766_000_100,
+            }),
             gate_open: None,
             kind: None,
         };
@@ -3471,6 +3485,7 @@ name = "Overhead"
             plain.get("battery").is_none()
                 && plain.get("input").is_none()
                 && plain.get("lost").is_none()
+                && plain.get("muted_talking").is_none()
         );
 
         let audio = Arc::new(FakeAudio(Mutex::new(vec![strip(
@@ -3506,6 +3521,11 @@ name = "Overhead"
                 "since_unix": 1_766_000_000u64,
             })
         );
+        // Talking into it muted (#874).
+        assert_eq!(
+            json["strips"][0]["muted_talking"],
+            serde_json::json!({"since_unix": 1_766_000_100u64})
+        );
 
         // The engine's announcements: the strip again, and the alert.
         let mut rx = api.state.events.subscribe();
@@ -3525,6 +3545,12 @@ name = "Overhead"
         );
         assert!(rx.try_recv().is_err(), "no strip, no event");
         assert_eq!(scopes::event("audio.alert"), Some(scopes::STATE_READ));
+        api.audio_alert(serde_json::json!({"source": "mic", "alert": "muted-talking"}));
+        let e = rx.recv().await.unwrap();
+        assert_eq!(
+            (e.event, e.data["alert"].clone()),
+            ("audio.alert", "muted-talking".into())
+        );
     }
 
     /// A whole mix for the meter push: a ducked strip with a gate, one without, a bus, the
@@ -3550,6 +3576,7 @@ name = "Overhead"
                 battery: None,
                 input: None,
                 lost: None,
+                muted_talking: None,
                 gate_open,
                 kind: None,
             };
@@ -3692,6 +3719,7 @@ name = "Overhead"
             battery: None,
             input: None,
             lost: None,
+            muted_talking: None,
             gate_open: None,
             kind: None,
         }])));
