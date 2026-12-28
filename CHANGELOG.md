@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.137](https://github.com/castwright/castwright/compare/v0.1.136...v0.1.137) (2026-12-28)
+
+
+### Features
+
+* **audio:** add and remove the guest send with a live, undoable edit ([ba995af](https://github.com/castwright/castwright/commit/ba995af76a78d7dba1982ef19953dfa06ce2665e))
+
+
+### Bug Fixes
+
+* **obs:** resolve screenshot targets and output names against the live catalog ([7c055da](https://github.com/castwright/castwright/commit/7c055da6d8e5d839f09ca42f865d50990d958cb9))
+* **obs:** resolve screenshot targets and output names against the live catalog ([6e65cc4](https://github.com/castwright/castwright/commit/6e65cc403b8b6f43b29380cb5cfba4b3dd07c20c))
+
 ## [0.1.136](https://github.com/castwright/castwright/compare/v0.1.135...v0.1.136) (2026-12-28)
 
 
