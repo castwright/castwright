@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.140](https://github.com/castwright/castwright/compare/v0.1.139...v0.1.140) (2026-12-28)
+
+
+### Features
+
+* **radio:** add an audio-only Icecast and SHOUTcast output ([5b96a39](https://github.com/castwright/castwright/commit/5b96a393b89f09ccdd21bfb43c00f09977287770))
+* **radio:** add obs-radio-output vendor requests, radio.* WebSocket methods and Now Playing from the CDJs ([c7c90be](https://github.com/castwright/castwright/commit/c7c90beba60dc1052c78a713e3e0c7e7a71ff6b9))
+
+
+### Bug Fixes
+
+* **uploads:** trim uploads to the stream; failed jobs can be cancelled, replaced and retried with the current config ([003b567](https://github.com/castwright/castwright/commit/003b5674a624cf869a2f209b6c4ad6d3c67765e8))
+
 ## [0.1.139](https://github.com/castwright/castwright/compare/v0.1.138...v0.1.139) (2026-12-28)
 
 
