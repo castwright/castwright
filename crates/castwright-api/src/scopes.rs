@@ -406,6 +406,12 @@ pub const METHODS: &[(&str, &str)] = &[
     ("stream-events.remove", PER_PLATFORM),
     ("providers.get", ADMIN),
     ("providers.set", ADMIN),
+    ("radio.list", STATE_READ),
+    ("radio.get", STATE_READ),
+    ("radio.start", LIVE),
+    ("radio.stop", LIVE),
+    ("radio.metadata", LIVE),
+    ("radio.listeners", STATE_READ),
 ];
 
 /// The scope `method path` needs, if the table has it.
