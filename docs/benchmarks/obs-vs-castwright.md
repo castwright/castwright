@@ -10,7 +10,9 @@ Since then, Castwright has run for an hour on loopback and two and a half hours 
 
 **A fifth run, on 0.1.89 on 2026-12-18,** came back the same: no frames lost by either app, Castwright's camera repeats at 0.0%, the bench about 21–23 points lighter, and VRAM flat where OBS's climbed. OBS started with less memory and VRAM than Castwright this time, but the two apps weren't running the same browser pages that night. A matched rerun that afternoon, with 9 pages each, put Castwright's memory about 97 MiB over OBS's, spread across processes with no single cause, and its VRAM about 13 MiB over, with the same CPU and the bench 21 points lighter. See [Fifth run](#fifth-run-0189-2026-12-18) and [the matched rerun](#matched-rerun-0191-2026-12-18).
 
-**A sixth run, at 1080p on 2026-12-24, is the first one where Castwright cost clearly more.** Engine 0.1.114, 13 browser pages in each app, both sending 1080p30. Castwright used 2.14 cores to OBS's 1.30 and about 310 MiB more memory, and the bench wasn't any lighter with it. It used about half the VRAM. On the picture, Castwright lost one frame in two rounds; OBS lost none, but fell behind for one whole round and repeated 16% of its camera frames. The gap was widest on the scene with the avatars and emotes, about 3.5 cores against 1.7, and [painting those two pages on the GPU](#follow-up-painting-the-overlays-on-the-gpu) takes about 1.1 cores off it. That isn't the default, and the rest of the gap isn't explained yet. See [Sixth run](#sixth-run-1080p-2026-12-24).
+**A sixth run, at 1080p on 2026-12-24, is the first one where Castwright cost clearly more.** Engine 0.1.114, 13 browser pages in each app, both sending 1080p30. Castwright used 2.14 cores to OBS's 1.30 and about 310 MiB more memory, and the bench wasn't any lighter with it. It used about half the VRAM. On the picture, Castwright lost one frame in two rounds; OBS lost none, but fell behind for one whole round and repeated 16% of its camera frames. The gap was widest on the scene with the avatars and emotes, about 3.5 cores against 1.7, and [painting those two pages on the GPU](#follow-up-painting-the-overlays-on-the-gpu) takes about 1.1 cores off it. See [Sixth run](#sixth-run-1080p-2026-12-24).
+
+**A seventh run, on 0.1.132 on 2026-12-27, closed most of that CPU gap.** With those two pages on the GPU, a frame rate set on one camera and a faster conversion for the other, Castwright used 1.40 cores to OBS's 1.30 at 1080p, and 1.38 to 1.25 at 720p. It lost nothing in four rounds. OBS fell behind in all four, repeating 17–26% of its camera frames. Castwright still used about 340 MiB more memory, and its VRAM lead is gone. See [Seventh run](#seventh-run-1080p-and-720p-2026-12-27).
 
 The table is the first three runs, all at 720p:
 
@@ -392,6 +394,64 @@ Castwright paints browser pages on the CPU unless a source sets [`paint = "gpu"`
 
 **It isn't a new OBS comparison.** OBS wasn't run alongside, and the sixth run's numbers stand as they are. We also haven't tried this at 720p, over a long run, or with a real crowd. The CPU is still the default.
 
+## Seventh run: 1080p and 720p, 2026-12-27
+
+The sixth run again, after the fixes it led to, and then once more at 720p. Engine 0.1.132 against OBS 33.0.0, 20:10–20:51, from frozen copies of both live configs. Same seven scenes, same 13 browser pages in each app, two rounds of 3½ minutes per app at each size. 1080p30 went out at 6000 kbps and 720p30 at 4500, both to loopback. Data in [`data/2026-12-27-obs-ab-1080p/`](data/2026-12-27-obs-ab-1080p/) and [`data/2026-12-27-obs-ab-720p/`](data/2026-12-27-obs-ab-720p/).
+
+Three things changed on Castwright's side:
+
+- **`paint = "gpu"` on the avatar and emote pages.** OBS already paints its pages on the GPU, so now both do.
+- **`fps = 30` on the PIXY**, which had been sending 60.
+- **A faster conversion for raw USB cameras** ([#836](https://github.com/castwright/castwright/pull/836)), in 0.1.129 and later.
+
+The engine also moved on 18 releases, and the Spritewright demo went from 0.15.0 to 0.18.0.
+
+### What viewers get
+
+| | OBS 1080p (r1, r2) | Castwright 1080p | OBS 720p | Castwright 720p |
+|---|---|---|---|---|
+| Received fps, average | 30.0, 30.0 | 30.0, 30.0 | 30.0, 30.0 | 30.0, 30.0 |
+| Frames lost | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| **Repeated frames on camera scenes** | **21.6%, 25.6%** | 0.0%, 0.0% | **21.5%, 17.2%** | 0.0%, 0.0% |
+| Self-reported output frames skipped | 3900, 2732 | 0, 0 | 2042, 1417 | 0, 0 |
+
+### What it costs
+
+| | OBS 1080p | Castwright 1080p | OBS 720p | Castwright 720p |
+|---|---|---|---|---|
+| App CPU, % of one core (p95) | **130** (156) | 140 (192) | **125** (157) | 138 (209) |
+| System CPU, % of all 8 cores | 81.4 | **67.2** | 82.8 | **70.4** |
+| App video-encoder time, % of wall | 41.0 | 47.5 | 18.9 | 21.8 |
+| App GPU (GFX) time, % of wall | 18.2 | 16.6 | 17.9 | 19.9 |
+| App memory (PSS) | **887 MiB** | 1236 MiB | **884 MiB** | 1219 MiB |
+| App VRAM + GTT | 578 MiB | 577 MiB | **527 MiB** | 599 MiB |
+
+VRAM and GTT are added together here because at 1080p both apps had a round where a chunk of one moved to the other. GTT is ordinary memory the GPU borrows.
+
+CPU by scene at 1080p, in cores, both rounds:
+
+| Scene | OBS | Castwright |
+|---|---|---|
+| Overhead Camera | 1.47, 1.54 | 1.83, 1.96 |
+| Starting Soon | 1.33, 1.40 | 1.50, 1.61 |
+| Overhead Mat | 1.27, 1.32 | 1.33, 1.35 |
+| Scope Camera | 1.28, 1.32 | 1.28, 1.35 |
+| Movable Cam | 1.29, 1.29 | 1.23, 1.31 |
+| Overhead Background | 1.14, 1.15 | 1.12, 1.15 |
+| Ending | 1.17, 1.19 | 1.19, 1.28 |
+
+### What it means
+
+**The CPU gap went from 0.84 of a core to 0.10.** Four of the seven scenes are level, give or take a few hundredths. Most of what's left is on Overhead Camera (about 0.4 of a core) and Starting Soon (about 0.2), the two scenes with full-screen animated pages. On Overhead Camera the browser is the biggest part of what Castwright uses, at about 0.8 of a core.
+
+**Stream size wasn't the problem.** Dropping to 720p barely moved either app's CPU. It cut video-encoder time by more than half.
+
+**OBS fell behind in every round.** By its own count it skipped 62% and 43% of its output frames at 1080p, and 32% and 22% at 720p. The stream still showed 30 fps, with the last frame repeated in the gaps. So read OBS's CPU as the cost of a picture that was stuttering, and the lighter bench under Castwright the same way: in the sixth run, the one round where OBS kept up was the lightest of the four.
+
+**The GPU painting isn't free.** In the sixth run Castwright used about half of OBS's VRAM. That lead is gone, and it still used about 340 MiB more memory.
+
+**What this run didn't cover:** a long run, a busy chat, captured windows, or OBS on a bench where it keeps up.
+
 ## Since then: longer runs and real platforms
 
 The A/B answers one question: is Castwright as good as OBS for five minutes on loopback? A real stream runs for hours, on Twitch and YouTube. So the next runs were longer, and two of them went live for real. They're Castwright only, with no OBS round, so nothing in this section is a comparison.
@@ -477,9 +537,10 @@ This isn't a performance number, but it's what YouTube viewers feel. Castwright 
 
 - **A multi-hour live run.** The longest live run so far is an hour.
 - **The one-second output stall** from the memory-fix run ([#588](https://github.com/castwright/castwright/issues/588)).
-- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): 2.14 cores against OBS's 1.30. Painting the Spritewright pages on the GPU takes about 1.1 cores off the worst scene. The other scenes' gap is still open. The USB cameras were the biggest cost there, and both have had work since this run, so it needs measuring again.
-- **The encoder-time gap that's left:** 24% against OBS's 20% at 720p, 47% against 41% at 1080p, with the same encode on the same video block.
-- **More OBS rounds** to put a number on how often it falls over. Two bad rounds in nineteen so far, plus four and three-quarter clean hours.
+- **The CPU gap at 1080p** ([#833](https://github.com/castwright/castwright/issues/833)): down from 0.84 of a core to 0.10. What's left is mostly the browser, on the two scenes with full-screen animated pages.
+- **Memory:** about 340 MiB more than OBS with 13 browser pages each.
+- **The encoder-time gap that's left:** 22% against OBS's 19% at 720p, 47% against 41% at 1080p, with the same encode on the same video block.
+- **More OBS rounds** to put a number on how often it falls over. Six bad rounds in twenty-three so far, plus four and three-quarter clean hours. Four of the six were on one evening, so something about the bench that night may matter.
 
 ## Running it yourself
 
