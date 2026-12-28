@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.133](https://github.com/castwright/castwright/compare/v0.1.132...v0.1.133) (2026-12-28)
+
+
+### Features
+
+* **bench:** split A/B CPU by process ([b7219e0](https://github.com/castwright/castwright/commit/b7219e0c59af63867260c1dbaf8de12c7f3d39f8))
+* **bench:** split A/B CPU by process ([3e9c580](https://github.com/castwright/castwright/commit/3e9c580b4ab07b7c27ce14390162c45d8d083807))
+
 ## [0.1.132](https://github.com/castwright/castwright/compare/v0.1.131...v0.1.132) (2026-12-28)
 
 
