@@ -9,7 +9,7 @@
 //!
 //! - **Icecast 2:** `PUT /mount HTTP/1.1` with Basic auth, `Content-Type`, the `Ice-*`
 //!   headers and `Expect: 100-continue`; a `100` or `200` answer, then the stream's bytes.
-//!   Now Playing is `GET /admin/metadata?mount=…&mode=updinfo&song=…` with the same auth;
+//!   Now Playing is `GET /admin/metadata?mount=…&mode=updinfo&charset=UTF-8&song=…` with the same auth;
 //!   listeners come from `/status-json.xsl`.
 //! - **SHOUTcast v1:** on the source port (the listener port + 1), the password and a line
 //!   break; an `OK2` answer, then `icy-*` headers, a blank line and the bytes. Now Playing is
@@ -301,10 +301,13 @@ pub fn url_encode(s: &str) -> String {
 }
 
 /// The path that sets Now Playing. SHOUTcast's holds the password: never log it.
+///
+/// Icecast reads `song` as Latin-1 on an MP3 mount unless told otherwise, so "Ü" showed as
+/// "Ãœ" on the bench's Icecast 2.5; `charset=UTF-8` says what the bytes are.
 pub fn metadata_path(r: &Radio, song: &str, password: &Password) -> String {
     match r.protocol {
         Protocol::Icecast => format!(
-            "/admin/metadata?mount={}&mode=updinfo&song={}",
+            "/admin/metadata?mount={}&mode=updinfo&charset=UTF-8&song={}",
             url_encode(&r.mount),
             url_encode(song)
         ),
@@ -413,11 +416,39 @@ fn status_code(head: &str) -> Option<u16> {
     first_line(head).split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Why a connection ended. A refused password is `fatal`: trying it again can't fix it, and
+/// with `retry_limit = 0` it would knock on the server with a bad password until stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub error: String,
+    pub fatal: bool,
+}
+
+impl Failure {
+    fn fatal(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            fatal: true,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            fatal: false,
+        }
+    }
+}
+
+const REFUSED_401: &str = "the server refused the source user or password (401)";
+
 /// What Icecast's answer to the `PUT` means: `Ok` to start sending.
 pub fn icecast_answer(head: &str) -> Result<(), String> {
     match status_code(head) {
         Some(100 | 200..=299) => Ok(()),
-        Some(401) => Err("the server refused the source user or password (401)".into()),
+        Some(401) => Err(REFUSED_401.into()),
         Some(403) => Err(
             "the server refused the mount (403): it may be in use, or not allowed for this user"
                 .into(),
@@ -436,7 +467,7 @@ fn handshake(
     password: &Password,
     t: &Timing,
     slot: &Mutex<Option<TcpStream>>,
-) -> Result<Transport, String> {
+) -> Result<Transport, Failure> {
     let port = source_port(r);
     let mut io = connect(&r.host, port, r.tls, t, Some(slot))?;
     match r.protocol {
@@ -445,7 +476,13 @@ fn handshake(
                 .and_then(|()| io.flush())
                 .map_err(|e| format!("sending to the server: {e}"))?;
             let (head, _) = read_head(&mut io)?;
-            icecast_answer(&head)?;
+            icecast_answer(&head).map_err(|e| {
+                if e == REFUSED_401 {
+                    Failure::fatal(e)
+                } else {
+                    Failure::from(e)
+                }
+            })?;
         }
         Protocol::Shoutcast => {
             io.write_all(format!("{}\r\n", password.expose()).as_bytes())
@@ -454,9 +491,9 @@ fn handshake(
             let line = read_line(&mut io)?;
             if !line.trim().starts_with("OK") {
                 return Err(if line.to_ascii_lowercase().contains("invalid password") {
-                    "the server refused the password".into()
+                    Failure::fatal("the server refused the password")
                 } else {
-                    format!("the server answered `{}`", line.trim())
+                    Failure::from(format!("the server answered `{}`", line.trim()))
                 });
             }
             io.write_all(shoutcast_headers(r).as_bytes())
@@ -937,7 +974,20 @@ fn run(
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let e = result.err().unwrap_or_else(|| "the stream ended".into());
+        let failure = result
+            .err()
+            .unwrap_or_else(|| Failure::from("the stream ended".to_string()));
+        let e = failure.error;
+        if failure.fatal {
+            shared.password.lock().unwrap().take();
+            warn!(radio = %radio.id, "radio stopped: {e}");
+            shared.update(|s| {
+                s.machine.fatal(e);
+                s.live_since = None;
+                s.listeners = None;
+            });
+            return;
+        }
         let mut next = Next::GiveUp;
         shared.update(|s| {
             next = s.machine.failed(e.clone());
@@ -968,7 +1018,7 @@ fn session(
     feed: &dyn Feed,
     stop: &AtomicBool,
     socket: &Mutex<Option<TcpStream>>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let t = shared.timing;
     let mut io = handshake(radio, password, &t, socket)?;
     if stop.load(Ordering::SeqCst) {
@@ -1015,7 +1065,7 @@ fn session(
     done.store(true, Ordering::SeqCst);
     drop(poller);
     drop(encode);
-    result
+    result.map_err(Failure::from)
 }
 
 /// Send the encode's chunks until a stop or a drop.
@@ -1485,7 +1535,7 @@ mod tests {
         let r = radio("");
         assert_eq!(
             metadata_path(&r, "Artist – Title & Co/2?", &pw()),
-            "/admin/metadata?mount=%2Flive&mode=updinfo&song=Artist%20%E2%80%93%20Title%20%26%20Co%2F2%3F"
+            "/admin/metadata?mount=%2Flive&mode=updinfo&charset=UTF-8&song=Artist%20%E2%80%93%20Title%20%26%20Co%2F2%3F"
         );
         let r = radio("protocol = \"shoutcast\"");
         assert_eq!(
@@ -1771,7 +1821,7 @@ mod tests {
         let mut saw_metadata = false;
         while let Ok(seen) = rx.recv_timeout(Duration::from_secs(2)) {
             if let Seen::Get { head } = seen
-                && head.starts_with("GET /admin/metadata?mount=%2Flive&mode=updinfo&song=Artist%20%E2%80%93%20Title HTTP/1.0\r\n")
+                && head.starts_with("GET /admin/metadata?mount=%2Flive&mode=updinfo&charset=UTF-8&song=Artist%20%E2%80%93%20Title HTTP/1.0\r\n")
             {
                 assert!(head.contains("Authorization: Basic c291cmNlOmhhY2ttZQ=="));
                 saw_metadata = true;
@@ -1809,6 +1859,41 @@ mod tests {
             0,
             "no encode without a server"
         );
+    }
+
+    /// A server that answers every source `PUT` with 401, counting them.
+    fn refusing_icecast() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = puts.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 && line.starts_with("PUT ") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n");
+                let _ = conn.shutdown(Shutdown::Both);
+            }
+        });
+        (port, puts)
+    }
+
+    #[test]
+    fn a_refused_password_stops_at_once_instead_of_retrying() {
+        let (port, puts) = refusing_icecast();
+        // retry_limit = 0 would otherwise keep trying the bad password until stopped.
+        let (radios, feed) = radios(radio(&format!("port = {port}\nretry_limit = 0")));
+        radios.start("night").unwrap();
+        wait_for("error", || radios.state("night").unwrap() == State::Error);
+        let s = radios.status("night").unwrap();
+        assert!(s["error"].as_str().unwrap().contains("(401)"), "{s}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(puts.load(Ordering::SeqCst), 1, "one try, no retries");
+        assert_eq!(*feed.opened.lock().unwrap(), 0);
     }
 
     #[test]

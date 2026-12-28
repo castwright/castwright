@@ -39,6 +39,7 @@ pub mod themes;
 pub mod tokens;
 pub mod twitch;
 pub mod twitch_counts;
+pub mod uploads;
 pub mod youtube;
 pub mod youtube_chat;
 pub mod youtube_counts;

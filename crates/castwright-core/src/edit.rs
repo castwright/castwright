@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::audio::Guest;
 use crate::config::{Config, ConfigError, Problem};
 use crate::model::{Crop, Fallback, Filter, Id, Scene, SceneItem, Source, Transform};
 
@@ -74,6 +75,12 @@ pub enum Op {
         #[serde(default)]
         profile: Option<Id>,
     },
+    /// Set up the guest send, `[audio.guest]` (#484), on a config without one. Its level, mute
+    /// and strips change through the mixer after that (`audio.guest.set`, a strip's `sends`).
+    AddGuest {
+        guest: Guest,
+    },
+    RemoveGuest,
     /// Several ops as one change: they apply in order, all or none, and undo together.
     Batch {
         ops: Vec<Op>,
@@ -171,6 +178,10 @@ pub enum EditError {
     Empty(&'static str),
     #[error("this config has no profiles")]
     NoProfiles,
+    #[error("there's a guest send already")]
+    HasGuest,
+    #[error("no guest send")]
+    NoGuest,
     #[error("no profile `{0}`")]
     NoProfile(Id),
     /// The running engine can't take the change.
@@ -346,6 +357,16 @@ impl Op {
                 let old = std::mem::replace(&mut c.active_profile, profile);
                 Op::SwitchProfile { profile: old }
             }
+            Op::AddGuest { guest } => {
+                if c.audio.guest.is_some() {
+                    return Err(EditError::HasGuest);
+                }
+                c.audio.guest = Some(guest);
+                Op::RemoveGuest
+            }
+            Op::RemoveGuest => Op::AddGuest {
+                guest: c.audio.guest.take().ok_or(EditError::NoGuest)?,
+            },
             Op::Batch { ops } => {
                 let mut inverses = Vec::with_capacity(ops.len());
                 for op in ops {
