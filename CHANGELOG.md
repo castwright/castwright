@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.139](https://github.com/castwright/castwright/compare/v0.1.138...v0.1.139) (2026-12-28)
+
+
+### Features
+
+* **ads:** Twitch ad breaks in the engine: event, schedule, snooze, break scene ([689809d](https://github.com/castwright/castwright/commit/689809d78ac8049f57635407f55a943e8b9d063e))
+* **audio:** warn when talking into a muted mic ([826715f](https://github.com/castwright/castwright/commit/826715f08c5044f35f70ebc23750394af5ac0fec))
+* **preflight:** say when a window capture is waiting for its window to be picked ([79e8818](https://github.com/castwright/castwright/commit/79e8818607fb91a0f2ece04b5741c0fc338cb49f))
+
 ## [0.1.138](https://github.com/castwright/castwright/compare/v0.1.137...v0.1.138) (2026-12-28)
 
 
