@@ -93,6 +93,7 @@ nav:
       - Viewer points: points.md
       - Bench streams: bench.md
       - DJ streams: dj.md
+      - Internet radio: radio.md
   - Platforms:
       - YouTube output: youtube-output.md
       - YouTube sign-in: youtube-sign-in.md
