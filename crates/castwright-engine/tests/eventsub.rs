@@ -795,3 +795,80 @@ async fn twitch_goals_reach_goals_get_and_the_goal_bar() {
     assert_eq!(code, 200);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A sign-in that takes every subscription and keeps its body.
+#[derive(Default)]
+struct Bodies(std::sync::Mutex<Vec<Value>>);
+
+impl Helix for Bodies {
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn broadcaster(&self) -> Result<String, String> {
+        Ok("1337".into())
+    }
+    fn subscribe(&self, body: &Value) -> Result<(), String> {
+        self.0.lock().unwrap().push(body.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ad_break_reaches_its_sink() {
+    // Twitch's own example event (EventSub reference, `channel.ad_break.begin`).
+    let addr = fake_twitch(|_| {
+        vec![serde_json::json!({
+            "metadata": {"message_id": "ad-1", "message_type": "notification",
+                         "message_timestamp": "2026-12-28T20:00:00Z",
+                         "subscription_type": "channel.ad_break.begin",
+                         "subscription_version": "1"},
+            "payload": {
+                "subscription": {"id": "f1c2a387-161a-49f9-a165-0f21d7a4e1c4",
+                                 "type": "channel.ad_break.begin", "version": "1",
+                                 "status": "enabled", "cost": 0,
+                                 "condition": {"broadcaster_user_id": "1337"},
+                                 "transport": {"method": "websocket", "session_id": "s1"},
+                                 "created_at": "2019-11-16T10:11:12.634234626Z"},
+                "event": {"duration_seconds": 60,
+                          "started_at": "2019-11-16T10:11:12.634234626Z",
+                          "is_automatic": false,
+                          "broadcaster_user_id": "1337", "broadcaster_user_login": "cool_user",
+                          "broadcaster_user_name": "Cool_User",
+                          "requester_user_id": "1337", "requester_user_login": "cool_user",
+                          "requester_user_name": "Cool_User"}}
+        })]
+    })
+    .await;
+    let helix = Arc::new(Bodies::default());
+    let client = EventSub::new();
+    let (tx, breaks) = channel();
+    let tx = std::sync::Mutex::new(tx);
+    client.on_ad_breaks(Arc::new(move |b| {
+        let _ = tx.lock().unwrap().send(b);
+    }));
+    client.spawn(
+        Config {
+            ws_url: format!("ws://{addr}/ws"),
+            ..Config::default()
+        },
+        helix.clone(),
+        Arc::new(|_| {}),
+    );
+    let b = breaks.recv_timeout(WAIT).expect("the break");
+    assert_eq!(b.duration_s, 60);
+    assert!(!b.automatic);
+    assert_eq!(b.started_at_ms, Some(1_573_899_072_000));
+    let sub = helix
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s["type"] == "channel.ad_break.begin")
+        .cloned()
+        .expect("subscribed");
+    assert_eq!(sub["version"], "1");
+    assert_eq!(
+        sub["condition"],
+        serde_json::json!({"broadcaster_user_id": "1337"})
+    );
+}

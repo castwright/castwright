@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.138](https://github.com/castwright/castwright/compare/v0.1.137...v0.1.138) (2026-12-28)
+
+
+### Features
+
+* **uploads:** upload the local recording to YouTube, SoundCloud and Mixcloud after a stream ([b74ab32](https://github.com/castwright/castwright/commit/b74ab324a451c6767d0dfc68101a5dfe4fcf3320))
+
 ## [0.1.137](https://github.com/castwright/castwright/compare/v0.1.136...v0.1.137) (2026-12-28)
 
 
