@@ -5,20 +5,20 @@
 //!
 //! | Scope | Allows |
 //! |---|---|
-//! | `state:read` | status, stats, program, live, radio outputs, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls and stream markers: read only |
+//! | `state:read` | status, stats, program, live, radio outputs, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls, stream markers and Twitch ad breaks: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686); what the CDJs play (#685) |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
-//! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the points leaderboard; overlay pages and the active theme's stylesheet |
+//! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the upload queue, the points leaderboard; overlay pages and the active theme's stylesheet |
 //! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
 //! | `points:award` | award viewers new points, within `[points]` `award_max` and `award_per_hour` |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
 //! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
-//! | `live:control` | `live.set`, `live.preflight`; starting and stopping radio outputs and setting their Now Playing (#857) |
+//! | `live:control` | `live.set`, `live.preflight`, `ads.snooze` (#870); starting and stopping radio outputs and setting their Now Playing (#857) |
 //! | `record:control` | `POST /record`; pausing and resuming it: `record.pause`, `record.resume` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `predictions:run` | open, lock, resolve and cancel the bench's "Will it live?" prediction (#686), so a deck key can run one |
@@ -27,7 +27,7 @@
 //! | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode`: the headphones' device, level and which strips are in them |
 //! | `audio:duck` | `audio.duck`: a strip's ducking on or off, so a deck key can flip it |
 //! | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, recap drafts and posting them, cutting clips and the review's decisions, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
+//! | `admin` | everything, including what no other scope reaches: tokens, sign-ins, the alert queue's controls, goals, polls, recap drafts and posting them, cutting clips and the review's decisions, retrying, cancelling and queueing uploads, the treat menu and queue, imports, profiles, shared memory, auto-switch calibration |
 //!
 //! Two markers sit in the tables beside the scopes: [`OPEN`] (no token at all, see
 //! [`crate::auth`]) and [`ANY`] (any good token; `/ws`, whose methods are checked one by one).
@@ -221,10 +221,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/predictions/cancel", PREDICTIONS_RUN),
     ("GET", "/markers", STATE_READ),
     ("POST", "/markers", MARKERS_WRITE),
+    ("GET", "/ads", STATE_READ),
+    ("POST", "/ads/snooze", LIVE),
     ("GET", "/clips", EVENTS_READ),
     ("POST", "/clips/cut", ADMIN),
     ("POST", "/clips/decide", ADMIN),
     ("GET", "/clips/{stream}/{file}", EVENTS_READ),
+    ("GET", "/uploads", EVENTS_READ),
+    ("POST", "/uploads/queue", ADMIN),
+    ("POST", "/uploads/{id}/retry", ADMIN),
+    ("POST", "/uploads/{id}/cancel", ADMIN),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
     ("GET", "/recaps", EVENTS_READ),
@@ -354,9 +360,15 @@ pub const METHODS: &[(&str, &str)] = &[
     ("predictions.cancel", PREDICTIONS_RUN),
     ("markers.get", STATE_READ),
     ("markers.add", MARKERS_WRITE),
+    ("ads.get", STATE_READ),
+    ("ads.snooze", LIVE),
     ("clips.list", EVENTS_READ),
     ("clips.cut", ADMIN),
     ("clips.decide", ADMIN),
+    ("uploads.list", EVENTS_READ),
+    ("uploads.retry", ADMIN),
+    ("uploads.cancel", ADMIN),
+    ("uploads.queue", ADMIN),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
     ("recaps.list", EVENTS_READ),
@@ -423,12 +435,12 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
         | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.bus" | "audio.program"
-        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" | "radio" => {
+        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" | "radio" | "ads" => {
             Some(STATE_READ)
         }
         "scene.edited" => Some(SCENES_EDIT),
         "goals" | "goals.test" | "poll" | "prediction" | "credits" | "recap" | "clips"
-        | "themes.active" => Some(EVENTS_READ),
+        | "upload" | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
         "chat.youtube.message"
         | "chat.youtube.delete"
@@ -483,7 +495,9 @@ mod tests {
             include_str!("goals.rs"),
             include_str!("polls.rs"),
             include_str!("markers.rs"),
+            include_str!("ads.rs"),
             include_str!("clips.rs"),
+            include_str!("uploads.rs"),
             include_str!("points.rs"),
             include_str!("bench.rs"),
             include_str!("dj.rs"),
@@ -711,7 +725,9 @@ mod tests {
             include_str!("polls.rs"),
             include_str!("predictions.rs"),
             include_str!("markers.rs"),
+            include_str!("ads.rs"),
             include_str!("clips.rs"),
+            include_str!("uploads.rs"),
             include_str!("providers.rs"),
             include_str!("stats.rs"),
             include_str!("stream_events.rs"),

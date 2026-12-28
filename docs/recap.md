@@ -54,9 +54,28 @@ The Twitch draft names the top three ("most chatty"); the Discord draft lists th
 their counts. Streams from before this have no counts and no top chatters. Needs engine
 0.1.120 or later.
 
+### How long the counts are kept
+
 **`top_chatters = 0` hides the list, not the counting.** The counts are still written, because
-points use them too, and nothing deletes them. They name your viewers, so if you'd rather not
-keep an old stream's, delete its `<session>.chatters.json` once the stream's over.
+points use them too. They name your viewers, and out of the box they're kept until you delete
+them. Two settings change that (engine 0.1.136 or later):
+
+```toml
+[recap]
+count_chatters = false    # don't count anyone; true by default
+keep_chatters_days = 30   # delete a stream's counts 30 days after it started; 0 keeps them
+```
+
+- **`count_chatters = false`** writes nothing about who chatted, so there are no top chatters.
+  [Points](points.md) still work, but after an engine restart mid-stream viewers have to chat
+  again before they earn. Turn it off mid-stream and what's already in that stream's file
+  stays; everything after that isn't written.
+- **`keep_chatters_days`** looks once an hour, and never touches the stream that's open. Only
+  the counts go. A saved recap keeps the top chatters it named, along with its followers, subs
+  and the rest.
+
+To drop one stream's counts by hand, delete its `<session>.chatters.json` once the stream's
+over.
 
 ## Chapters
 

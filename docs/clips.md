@@ -220,4 +220,5 @@ landscape file but not the vertical one.
 
 ## Not yet
 
-- Uploading. The decisions and the trimmed files are there for whatever does it next.
+- Uploading clips. The decisions and the trimmed files are there for whatever does it next.
+  The full stream can go up by itself: [Uploading recordings](uploads.md).

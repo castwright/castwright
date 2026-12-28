@@ -221,7 +221,7 @@ impl AppState {
     /// This session's stats (since the last reset).
     pub(crate) fn stats(&self) -> Value {
         let base = self.stats_base.lock().unwrap();
-        let mut v = build(&self.status(), &self.catalog, &base);
+        let mut v = build(&self.status(), &self.live_catalog(), &base);
         if base.at.is_none() {
             v["since_ms"] = json!(self.started.elapsed().as_millis() as u64);
         }
@@ -230,7 +230,7 @@ impl AppState {
 
     /// Whole-run stats, for obs-websocket: no baseline.
     pub(crate) fn stats_whole_run(&self) -> Value {
-        build(&self.status(), &self.catalog, &Baseline::default())
+        build(&self.status(), &self.live_catalog(), &Baseline::default())
     }
 
     /// Zero the session counters; replies with the stats from now.

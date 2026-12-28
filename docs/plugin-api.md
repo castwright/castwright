@@ -226,7 +226,7 @@ PR.
 | `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
-| `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
+| `live:control` | Going live, ending the stream, the go-live preflight, snoozing the next Twitch ad break, and starting, stopping and titling radio outputs. The plugin manager shows it in red. |
 | `record:control` | Starting, stopping, pausing and resuming recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
 | `predictions:run` | Opening, locking, resolving and cancelling the bench's "Will it live?" prediction, and nothing else: the deck's prediction keys. Resolving pays out viewer points. |
@@ -250,13 +250,13 @@ read them. They stay in the keyring.
 | Scope | WebSocket methods |
 |---|---|
 | none: a plugin token | `plugin.hello` |
-| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get` |
+| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get`, `ads.get` |
 | `data:read` | `data.get`, `data.watch`, `bench.job`, `dj.get` |
 | `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
 | `chat:read` | `chat.get` |
 | `events:publish:<platform>` | `stream-events.publish`, `stream-events.remove` (for the platform in the params) |
-| `events:read` | `stream-events.get`, `goals.get`, `polls.get`, `predictions.get`, `credits.get`, `points.leaderboard`, `recaps.list`, `recaps.get`, `clips.list` |
+| `events:read` | `stream-events.get`, `goals.get`, `polls.get`, `predictions.get`, `credits.get`, `points.leaderboard`, `recaps.list`, `recaps.get`, `clips.list`, `uploads.list` |
 | `actions:provide` | `plugin.action.result` |
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `points:read` | `points.get`, `points.balances` |
@@ -264,7 +264,7 @@ read them. They stay in the keyring.
 | `points:award` | `points.award` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
+| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry`, `ads.snooze` |
 | `record:control` | `record.pause`, `record.resume` |
 | `markers:write` | `markers.add` |
 | `predictions:run` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
@@ -273,7 +273,7 @@ read them. They stay in the keyring.
 | `audio:duck` | `audio.duck` |
 | `audio:monitor` | `audio.monitor.set`, `audio.monitor.mode` |
 | `themes:write` | `themes.check`, `themes.install`, `themes.use` |
-| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `stream-events.actions`, `stream-events.actions.set`, `stream-events.actions.test`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `points.ledger`, `points.rollback`, `points.export`, `points.import`, `points.links`, `points.link`, `points.unlink`, `recaps.edit`, `recaps.post`, `clips.cut`, `clips.decide`, `credits.roll`, `treats.menu.get`, `treats.menu.set`, `treats.queue.get`, `treats.queue.add`, `treats.queue.mark`, `treats.queue.swap`, `treats.queue.remove`, `treats.queue.threshold`, `treats.queue.food-run`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set` |
+| `admin` | `stats.reset`, `profiles.switch`, `profiles.layout.set`, `accounts.sign-in`, `accounts.cancel`, `stream-events.ack`, `stream-events.test`, `stream-events.alerts`, `stream-events.replay`, `stream-events.actions`, `stream-events.actions.set`, `stream-events.actions.test`, `goals.set`, `goals.reset`, `goals.delete`, `polls.start`, `polls.end`, `points.ledger`, `points.rollback`, `points.export`, `points.import`, `points.links`, `points.link`, `points.unlink`, `recaps.edit`, `recaps.post`, `clips.cut`, `clips.decide`, `credits.roll`, `treats.menu.get`, `treats.menu.set`, `treats.queue.get`, `treats.queue.add`, `treats.queue.mark`, `treats.queue.swap`, `treats.queue.remove`, `treats.queue.threshold`, `treats.queue.food-run`, `import.obs.collections`, `import.obs.preview`, `import.obs.apply`, `program.shm`, `program.shm.release`, `tokens.list`, `tokens.revoke`, `plugins.list`, `plugins.enable`, `plugins.disable`, `plugins.restart`, `plugins.grant`, `plugins.rescan`, `plugins.log`, `providers.get`, `providers.set`, `uploads.retry`, `uploads.cancel`, `uploads.queue` |
 
 `edit.get` is under `scenes:edit` and not `state:read` because the scene config is the whole
 config file. A plugin that wants the scene list reads `catalog.get` or `status.get`.
@@ -285,19 +285,19 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 |---|---|
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
-| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /audio/devices`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls`, `GET /markers` |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /audio/devices`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls`, `GET /markers`, `GET /ads`, `GET /radio`, `GET /radio/{id}`, `GET /radio/{id}/listeners` |
 | `data:read` | `GET /data`, `GET /data/{key}`, `GET /bench/job`, `GET /dj` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
 | `events:publish:<platform>` | `POST /stream-events` (for the event's platform) |
-| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /polls`, `GET /predictions`, `GET /points/leaderboard`, `GET /recaps`, `GET /recaps/{session}`, `GET /clips`, `GET /clips/{stream}/{file}`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
+| `events:read` | `GET /stream-events`, `GET /stream-events/totals`, `GET /goals`, `GET /polls`, `GET /predictions`, `GET /points/leaderboard`, `GET /recaps`, `GET /recaps/{session}`, `GET /clips`, `GET /uploads`, `GET /clips/{stream}/{file}`, `GET /credits`, `GET /overlays`, `GET /overlays/{name}`, `GET /overlays/sounds/{kind}`, `GET /themes/active.css` |
 | `actions:invoke` | `GET /actions`, `POST /plugins/{id}/actions/{action}` |
 | `points:read` | `GET /points/balances`, `GET /points/balances/{platform}/{user_id}` |
 | `points:spend` | `POST /points/spend` |
 | `points:award` | `POST /points/award` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
-| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
+| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry`, `POST /ads/snooze`, `POST /radio/{id}/start`, `POST /radio/{id}/stop`, `POST /radio/{id}/metadata` |
 | `record:control` | `POST /record`, `POST /record/pause`, `POST /record/resume` |
 | `markers:write` | `POST /markers` |
 | `predictions:run` | `POST /predictions`, `POST /predictions/close`, `POST /predictions/resolve`, `POST /predictions/cancel` |
@@ -306,7 +306,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `audio:duck` | `POST /audio/{source}/ducking` |
 | `audio:monitor` | `POST /monitor`, `POST /audio/{source}/monitor` |
 | `themes:write` | `POST /themes/check`, `POST /themes/install`, `POST /themes/active` |
-| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `GET /stream-events/actions`, `PUT /stream-events/actions`, `POST /stream-events/actions/test`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `GET /points/ledger`, `POST /points/rollback`, `GET /points/export`, `POST /points/import`, `GET /points/links`, `POST /points/link`, `POST /points/unlink`, `POST /recaps/{session}`, `POST /recaps/{session}/post`, `POST /clips/cut`, `POST /clips/decide`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /treats/queue`, `POST /treats/queue`, `POST /treats/queue/mark`, `POST /treats/queue/swap`, `POST /treats/queue/threshold`, `POST /treats/queue/food-run`, `DELETE /treats/queue/{id}`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, `POST /auto-switch/calibrate`, `POST /auto-switch/forget` |
+| `admin` | `POST /stats/reset`, `POST /profiles/switch`, `PUT /profiles/{profile}/layout`, `POST /accounts/{platform}/sign-in`, `POST /accounts/{platform}/cancel`, `POST /stream-events/alerts`, `POST /stream-events/replay`, `GET /stream-events/actions`, `PUT /stream-events/actions`, `POST /stream-events/actions/test`, `POST /goals`, `POST /goals/{id}/reset`, `DELETE /goals/{id}`, `POST /polls`, `POST /polls/end`, `GET /points/ledger`, `POST /points/rollback`, `GET /points/export`, `POST /points/import`, `GET /points/links`, `POST /points/link`, `POST /points/unlink`, `POST /recaps/{session}`, `POST /recaps/{session}/post`, `POST /clips/cut`, `POST /clips/decide`, `POST /credits/roll`, `GET /treats/menu`, `POST /treats/menu`, `GET /treats/queue`, `POST /treats/queue`, `POST /treats/queue/mark`, `POST /treats/queue/swap`, `POST /treats/queue/threshold`, `POST /treats/queue/food-run`, `DELETE /treats/queue/{id}`, `GET /import/obs/collections`, `POST /import/obs/preview`, `POST /import/obs/apply`, `POST /program/shm`, `DELETE /program/shm`, `GET /overlay-token`, `POST /overlay-token/rotate`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}`, `GET /plugins`, `POST /plugins/rescan`, `POST /plugins/{id}/enable`, `POST /plugins/{id}/disable`, `POST /plugins/{id}/restart`, `POST /plugins/{id}/grant`, `GET /plugins/{id}/log`, `GET /providers`, `POST /providers`, `POST /auto-switch/calibrate`, `POST /auto-switch/forget`, `POST /uploads/{id}/retry`, `POST /uploads/{id}/cancel`, `POST /uploads/queue` |
 
 obs-websocket is separate. It keeps its own password and stays on loopback by default.
 
@@ -316,12 +316,12 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker`, `ads`, `radio` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read), `bench.job`, `dj.track` |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
 | `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
-| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `stream.error`), `goals`, `goals.test`, `poll`, `prediction`, `credits`, `recap`, `clips`, `themes.active` |
+| `events:read` | every `stream.*` event (`stream.event`, `stream.ack`, `stream.removed`, `stream.linked`, `stream.totals`, `stream.alerts`, `stream.error`), `goals`, `goals.test`, `poll`, `prediction`, `credits`, `recap`, `clips`, `upload`, `themes.active` |
 | the plugin itself | `plugin.action` (with `actions:provide`), `plugin.shutdown`, `plugin.providers` |
 | `admin` | `hello`, `plugin.state`, `providers`, `tokens`, `scene.item`, `accounts`, `import.obs.applied`, `overlay-token.rotated`, and the rest |
 

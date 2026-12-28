@@ -50,6 +50,8 @@ pub mod srt;
 pub mod still;
 #[cfg(feature = "gst")]
 pub mod text;
+#[cfg(feature = "gst")]
+pub mod uploads;
 pub mod v4l2_controls;
 #[cfg(target_os = "linux")]
 pub mod v4l2_native;

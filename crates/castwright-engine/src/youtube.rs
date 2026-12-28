@@ -323,6 +323,28 @@ impl Api {
         }
     }
 
+    /// `call` with the access token, renewed once after a 401: [`Self::send`] for the
+    /// recording uploads (#858), which bring their own agent and count their own quota.
+    pub(crate) fn authorized(
+        &self,
+        call: impl Fn(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        self.send(call)
+    }
+
+    /// Whether spending `units` more keeps the day under the 90 % cut, so the next stream's
+    /// go-live, chat reading and ending still have quota (always, without a ledger).
+    pub(crate) fn quota_allows(&self, units: u64) -> bool {
+        self.ledger.as_ref().is_none_or(|l| l.allows(units))
+    }
+
+    /// Count `units` spent against the day's quota.
+    pub(crate) fn charge_units(&self, units: u64) {
+        if let Some(l) = &self.ledger {
+            l.charge(units);
+        }
+    }
+
     /// The live chat of broadcast `id`, if it has one (a broadcast's chat opens when it's
     /// scheduled, and goes once it ends).
     pub fn live_chat_id(&self, id: &str) -> Result<Option<String>, String> {
@@ -2316,7 +2338,7 @@ pub fn poll_device_login(
     }
 }
 
-fn random(n: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn random(n: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut b = vec![0u8; n];
     std::fs::File::open("/dev/urandom")
@@ -2326,7 +2348,7 @@ fn random(n: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Percent-encode a query value.
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -2338,7 +2360,7 @@ fn enc(s: &str) -> String {
 }
 
 /// Decode a percent-encoded query value.
-fn dec(s: &str) -> String {
+pub(crate) fn dec(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.1.140](https://github.com/castwright/castwright/compare/v0.1.139...v0.1.140) (2026-12-28)
+
+
+### Features
+
+* **radio:** add an audio-only Icecast and SHOUTcast output ([5b96a39](https://github.com/castwright/castwright/commit/5b96a393b89f09ccdd21bfb43c00f09977287770))
+* **radio:** add obs-radio-output vendor requests, radio.* WebSocket methods and Now Playing from the CDJs ([c7c90be](https://github.com/castwright/castwright/commit/c7c90beba60dc1052c78a713e3e0c7e7a71ff6b9))
+
+
+### Bug Fixes
+
+* **uploads:** trim uploads to the stream; failed jobs can be cancelled, replaced and retried with the current config ([003b567](https://github.com/castwright/castwright/commit/003b5674a624cf869a2f209b6c4ad6d3c67765e8))
+
+## [0.1.139](https://github.com/castwright/castwright/compare/v0.1.138...v0.1.139) (2026-12-28)
+
+
+### Features
+
+* **ads:** Twitch ad breaks in the engine: event, schedule, snooze, break scene ([689809d](https://github.com/castwright/castwright/commit/689809d78ac8049f57635407f55a943e8b9d063e))
+* **audio:** warn when talking into a muted mic ([826715f](https://github.com/castwright/castwright/commit/826715f08c5044f35f70ebc23750394af5ac0fec))
+* **preflight:** say when a window capture is waiting for its window to be picked ([79e8818](https://github.com/castwright/castwright/commit/79e8818607fb91a0f2ece04b5741c0fc338cb49f))
+
+## [0.1.138](https://github.com/castwright/castwright/compare/v0.1.137...v0.1.138) (2026-12-28)
+
+
+### Features
+
+* **uploads:** upload the local recording to YouTube, SoundCloud and Mixcloud after a stream ([b74ab32](https://github.com/castwright/castwright/commit/b74ab324a451c6767d0dfc68101a5dfe4fcf3320))
+
+## [0.1.137](https://github.com/castwright/castwright/compare/v0.1.136...v0.1.137) (2026-12-28)
+
+
+### Features
+
+* **audio:** add and remove the guest send with a live, undoable edit ([ba995af](https://github.com/castwright/castwright/commit/ba995af76a78d7dba1982ef19953dfa06ce2665e))
+
+
+### Bug Fixes
+
+* **obs:** resolve screenshot targets and output names against the live catalog ([7c055da](https://github.com/castwright/castwright/commit/7c055da6d8e5d839f09ca42f865d50990d958cb9))
+* **obs:** resolve screenshot targets and output names against the live catalog ([6e65cc4](https://github.com/castwright/castwright/commit/6e65cc403b8b6f43b29380cb5cfba4b3dd07c20c))
+
+## [0.1.136](https://github.com/castwright/castwright/compare/v0.1.135...v0.1.136) (2026-12-28)
+
+
+### Features
+
+* **recap:** turn chatter counts off, or delete them after so many days ([3f87f5c](https://github.com/castwright/castwright/commit/3f87f5c52bbaa46a2ade97111b2fb0df67c5190a))
+
 ## [0.1.135](https://github.com/castwright/castwright/compare/v0.1.134...v0.1.135) (2026-12-28)
 
 
