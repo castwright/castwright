@@ -58,7 +58,7 @@ their counts. Streams from before this have no counts and no top chatters. Needs
 
 **`top_chatters = 0` hides the list, not the counting.** The counts are still written, because
 points use them too. They name your viewers, and out of the box they're kept until you delete
-them. Two settings change that (engine 0.1.134 or later):
+them. Two settings change that (engines newer than 0.1.134):
 
 ```toml
 [recap]
