@@ -24,6 +24,7 @@ pub mod polls;
 pub mod preflight;
 pub mod profiles;
 pub mod relay;
+pub mod screen_lock;
 pub mod secrets;
 pub mod shutdown;
 pub(crate) mod socketio;
