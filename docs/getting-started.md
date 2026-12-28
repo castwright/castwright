@@ -196,7 +196,7 @@ What the pieces are:
     The first time the engine starts, the desktop shows its "share a window" picker. Pick the
     window you want on stream. The engine saves the choice, so later starts pick the same
     window with no prompt. The picker waits five minutes for an answer, then the engine
-    tries again. Window capture was written against KDE Plasma on Wayland. If the picker
+    tries again; preflight and the booth say which source is waiting. Window capture was written against KDE Plasma on Wayland. If the picker
     never shows on your desktop, delete the `game` source and its scene item, and carry on
     with just the webcam.
 

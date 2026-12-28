@@ -63,6 +63,10 @@ impl Facts for EngineFacts {
         vram()
     }
 
+    fn no_output_for(&self, id: &str) -> Option<Duration> {
+        self.units.get(id)?.no_output_for
+    }
+
     fn silent_for(&self, id: &str) -> Option<Duration> {
         self.silence.get(id).copied()
     }
@@ -293,6 +297,7 @@ mod tests {
             state,
             restarts: 0,
             down_for_ms: None,
+            no_output_for: None,
             metrics: BTreeMap::new(),
             labels: BTreeMap::new(),
         };
