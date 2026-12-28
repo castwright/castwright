@@ -150,7 +150,7 @@ button stays hidden for those. Booth 0.1.12 and older show it after any refusal.
 
 Any other failure shows as *Couldn't go live:* or *Couldn't end:* and the engine's reason.
 
-**The screen stays unlocked while you're live** (Linux, engine 0.1.134 or later). Hands on a
+**The screen stays unlocked while you're live** (Linux, engines newer than 0.1.134). Hands on a
 repair don't move the mouse, so the desktop would lock itself mid-stream, and desktop capture
 would show the lock screen. The engine holds that off from going live until you end the
 stream. Locking by hand still works. A screen that's already locked when you go live stays
