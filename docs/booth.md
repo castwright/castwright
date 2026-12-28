@@ -118,6 +118,10 @@ From left to right:
 - **The live button**, at the right.
 - **MIC LOST**, a red banner under the bar while a mic is gone — see
   [When a mic is lost](#when-a-mic-is-lost).
+- **Mic muted: you're talking**, another red one — see
+  [When you're talking into a muted mic](#when-youre-talking-into-a-muted-mic).
+- **Twitch ad breaks**, while you're live: the next one, the one running, and **Snooze** — see
+  [Twitch ad breaks](ads.md).
 
 ### Going live and ending
 
@@ -220,6 +224,19 @@ make it try at once.
 Needs booth 0.1.22 and engine 0.1.125 or later; with an older engine nothing shows. It hasn't been
 tried with a real mic yet.
 
+### When you're talking into a muted mic
+
+Talk into a muted mic while you're live or recording and a red banner says **Mic muted: you're
+talking**, with a line per mic, how long it's been going, and an **Unmute** button. It takes a
+second or two of actual talking, so a cough or steady noise won't set it off.
+
+It clears when you unmute, or a few seconds after you stop talking. To leave a mic out, watch a
+strip it doesn't watch by itself, or change how loud counts, see
+[Talking into a muted mic](audio.md#talking-into-a-muted-mic).
+
+Needs booth 0.1.25 or later and an engine newer than 0.1.138. It hasn't been tried with a real mic
+yet.
+
 ### When YouTube is stuck on its waiting screen
 
 Twitch can be live while YouTube viewers still see "starting soon". When that happens, a line
@@ -312,6 +329,27 @@ The health line under the name packs in what matters for that unit, separated by
 
 Both panels say **No sources configured.** or **No destinations configured.** when the config
 has none. For what each kind of source needs, see [Sources and cameras](sources.md).
+
+### Uploads
+
+Where each stream's recording is on its way to YouTube, SoundCloud or Mixcloud. The panel only
+shows once the engine has an `[[upload]]` set up — see [Uploading recordings](uploads.md).
+
+One row per upload, newest first, with the title it goes up with, where it's going, and how it's
+doing:
+
+- **Uploading** shows a bar, the speed and about how long is left.
+- **Waiting** is for the recording to stop, or for YouTube's daily quota.
+- **Paused while live** picks up again once you're off air.
+- **Trying again** and **Failed** give the engine's reason.
+- **Done** has an **Open** button that takes you to it.
+
+**Cancel** stops one that's waiting or running, and **Retry** puts a failed or cancelled one back in
+line. **Upload an earlier stream…** queues a stream that's already over. You can pick a destination
+that's off in the config too, which is handy for a first private test.
+
+Needs a booth newer than 0.1.25 and engine 0.1.138 or later. It hasn't been tried on a real upload
+yet.
 
 ### Stats
 
