@@ -65,6 +65,7 @@ Now press **Start** in the booth's [Radio panel](booth.md#radio), or
 | `reconnect_delay_s` | `5` | How long to wait before trying again |
 | `retry_limit` | `10` | Failed retries in a row before it gives up. `0` never gives up |
 | `with_go_live` | `false` | Also start with Go Live and stop when you go off air |
+| `now_playing` | `"cdj"` | `"cdj"` takes titles from the CDJs when there are any. `"manual"` only shows what you send. [More below](#now-playing) |
 
 It carries Program's mix — everything your stream's viewers hear, mic and alerts included. There's
 no way to pick a different [mix bus](audio.md) yet.
@@ -95,13 +96,25 @@ your own network, a bad idea over the internet.
 ## Now Playing
 
 Set the title from the booth's Radio panel or the API, up to 512 characters on one line. The engine
-sends it again after a reconnect, since the server forgets it.
+sends the current title again after a reconnect, since the server forgets it.
 
 - **MP3 and Vorbis** show it. On MP3, characters outside Western European ones — a long dash, `♫` —
   can come through as codes, so stick to a plain hyphen.
 - **Opus doesn't show it yet.** Icecast says yes and then ignores the title.
 
-Titles don't come from the [CDJs](dj.md) yet, so for now you set them yourself.
+### From the CDJs
+
+On a [DJ stream](dj.md), a radio that's live gets each new track as `Artist - Title`. There's
+nothing to switch on beyond the CDJ setup itself.
+
+- **It needs a video stream for now.** The engine only reads the CDJs while you're live with `DJ` in
+  the stream's title. On a radio-only show, set titles yourself.
+- **You can still send your own title.** It stays until the next track.
+- **A track with no title is skipped**, and the last one stays up.
+- **`now_playing = "manual"`** keeps the CDJs out of it. Use that when the radio should show one fixed
+  title all night.
+
+This hasn't been tried with real CDJs.
 
 ## When it can't connect
 
@@ -126,25 +139,45 @@ Common errors:
 
 ## From the API
 
-| HTTP | Scope | |
-|---|---|---|
-| `GET /radio` | `state:read` | Every radio: `{"radios": […]}` |
-| `GET /radio/{id}` | `state:read` | One radio |
-| `POST /radio/{id}/start` | `live:control` | Start it. Answers right away and connects afterwards |
-| `POST /radio/{id}/stop` | `live:control` | Stop it |
-| `POST /radio/{id}/metadata` | `live:control` | Set Now Playing: `{"song": "Artist - Title"}` |
-| `GET /radio/{id}/listeners` | `state:read` | Ask the server for its listener count now |
+| HTTP | WebSocket | Scope | |
+|---|---|---|---|
+| `GET /radio` | `radio.list` | `state:read` | Every radio: `{"radios": […]}` |
+| `GET /radio/{id}` | `radio.get` | `state:read` | One radio |
+| `POST /radio/{id}/start` | `radio.start` | `live:control` | Start it. Answers right away and connects afterwards |
+| `POST /radio/{id}/stop` | `radio.stop` | `live:control` | Stop it |
+| `POST /radio/{id}/metadata` | `radio.metadata` | `live:control` | Set Now Playing: `{"song": "Artist - Title"}` |
+| `GET /radio/{id}/listeners` | `radio.listeners` | `state:read` | Ask the server for its listener count now |
+
+The WebSocket methods take the `id` as a parameter.
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4466/radio/night/start
 ```
 
-- **Each radio** comes back with `id`, `name`, `protocol`, `server`, `tls`, `codec`,
-  `bitrate_kbps`, `with_go_live`, `state`, `error`, `retries`, `listeners`, `bytes_sent`,
-  `uptime_s`, `now_playing` and `started_by` (`api`, `live` or `null`).
+- **Each radio** comes back with `id`, `name`, `protocol`, `server`, `host`, `port`, `mount`,
+  `tls`, `codec`, `bitrate_kbps`, `with_go_live`, `state`, `error`, `retries`, `listeners`,
+  `bytes_sent`, `uptime_s`, `now_playing`, `now_playing_from` (`cdj` or `manual`) and `started_by`
+  (`api`, `live` or `null`).
 - **The `radio` event** (`state:read`) carries the same fields whenever the state, listeners or Now
   Playing change. While a radio is live, the engine asks the server for listeners every 15 seconds.
 - **An unknown `id` is a 404.** A server that refuses the title, or won't give a listener count, is
   a 409 with the reason.
 
-There are no WebSocket methods for radio yet, only the event.
+## Coming from obs-radio-output
+
+A tool that drives OBS's [obs-radio-output](https://github.com/Tech-Noid-Systems/obs-radio-output)
+plugin over obs-websocket can drive Castwright's radio the same way. Send `CallVendorRequest` with
+the vendor name `obs-radio-output`:
+
+| Request | |
+|---|---|
+| `radio.status` | Whether it's on, plus the server and codec. `state` says `connected` where Castwright says `live` |
+| `radio.start`, `radio.stop` | |
+| `radio.pushMetadata` | Set Now Playing: `{"title": "Artist - Title"}` |
+| `radio.getListeners` | The last count, up to 15 seconds old. `-1` when there isn't one |
+
+- **The plugin has one output and Castwright can have several.** These requests go to the first
+  `[[radio]]` in your config unless you add its `id` to the request data.
+- **`radio.applyConfig` is refused.** Radios are set up in the config file.
+- **Failures come back as `"ok": false`** with an `error`, inside a request that itself succeeded —
+  the way the plugin does it.

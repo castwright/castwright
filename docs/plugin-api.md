@@ -250,7 +250,7 @@ read them. They stay in the keyring.
 | Scope | WebSocket methods |
 |---|---|
 | none: a plugin token | `plugin.hello` |
-| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get`, `ads.get` |
+| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get`, `ads.get`, `radio.list`, `radio.get`, `radio.listeners` |
 | `data:read` | `data.get`, `data.watch`, `bench.job`, `dj.get` |
 | `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
@@ -264,7 +264,7 @@ read them. They stay in the keyring.
 | `points:award` | `points.award` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry`, `ads.snooze` |
+| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry`, `ads.snooze`, `radio.start`, `radio.stop`, `radio.metadata` |
 | `record:control` | `record.pause`, `record.resume` |
 | `markers:write` | `markers.add` |
 | `predictions:run` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
