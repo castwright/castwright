@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.132](https://github.com/castwright/castwright/compare/v0.1.131...v0.1.132) (2026-12-28)
+
+
+### Bug Fixes
+
+* **plugins:** a plugin never spends YouTube quota while off air ([fa2e524](https://github.com/castwright/castwright/commit/fa2e52419085b9fb1a412727e9c573d230ffbecb))
+
 ## [0.1.131](https://github.com/castwright/castwright/compare/v0.1.130...v0.1.131) (2026-12-26)
 
 
