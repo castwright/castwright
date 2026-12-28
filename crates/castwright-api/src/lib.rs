@@ -809,6 +809,8 @@ pub(crate) struct AppState {
     recaps: Option<recap::SharedRecaps>,
     /// The open stream's chatter counts (#688): who and how many, never what.
     chatters: recap::SharedChatters,
+    /// When old chatter counts were last looked for, in ms since the Unix epoch.
+    chatters_pruned: Arc<std::sync::atomic::AtomicU64>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     /// Twitch's own goals, as it last reported them (#279).
@@ -2087,6 +2089,7 @@ impl Api {
                     .as_ref()
                     .and_then(|s| recap::open(&s.lock().unwrap())),
                 chatters: Arc::default(),
+                chatters_pruned: Arc::default(),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
