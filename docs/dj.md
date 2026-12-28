@@ -42,7 +42,7 @@ unless you ask. Then either of these, checked every 5 seconds:
 - **A radio that follows the CDJs.** A `[[radio]]` with `now_playing = "cdj"` (the default) is
   connecting, live or reconnecting — video stream or not, whatever its title. Starting or
   stopping a radio checks again at once. That's the radio-only DJ show: no video, and Now
-  Playing still follows the decks.
+  Playing still follows the decks. Needs an engine newer than 0.1.140.
 
 **Never on a bench stream.** A title with the `[bench] title_keyword` (`BENCH`) doesn't count
 as a DJ stream, even if it also says DJ. A CDJ radio still runs the listener then.

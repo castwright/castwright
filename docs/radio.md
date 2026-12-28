@@ -106,11 +106,13 @@ sends the current title again after a reconnect, since the server forgets it.
 
 ### From the CDJs
 
-On a [DJ stream](dj.md), a radio that's live gets each new track as `Artist - Title`. There's
-nothing to switch on beyond the CDJ setup itself.
+With the [CDJs set up](dj.md#config), a radio that's live gets each new track as `Artist - Title`. There's
+nothing else to switch on.
 
-- **It needs a video stream for now.** The engine only reads the CDJs while you're live with `DJ` in
-  the stream's title. On a radio-only show, set titles yourself.
+- **You don't need a video stream.** Starting the radio is enough. Engine 0.1.140 is the exception:
+  it only reads the CDJs while you're live with `DJ` in the stream's title.
+- **A radio-only show doesn't keep a tracklist.** That, and `!id` in chat, still need a
+  [DJ stream](dj.md#when-it-runs).
 - **You can still send your own title.** It stays until the next track.
 - **A track with no title is skipped**, and the last one stays up.
 - **`now_playing = "manual"`** keeps the CDJs out of it. Use that when the radio should show one fixed
