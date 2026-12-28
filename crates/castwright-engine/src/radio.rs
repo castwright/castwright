@@ -9,7 +9,7 @@
 //!
 //! - **Icecast 2:** `PUT /mount HTTP/1.1` with Basic auth, `Content-Type`, the `Ice-*`
 //!   headers and `Expect: 100-continue`; a `100` or `200` answer, then the stream's bytes.
-//!   Now Playing is `GET /admin/metadata?mount=…&mode=updinfo&song=…` with the same auth;
+//!   Now Playing is `GET /admin/metadata?mount=…&mode=updinfo&charset=UTF-8&song=…` with the same auth;
 //!   listeners come from `/status-json.xsl`.
 //! - **SHOUTcast v1:** on the source port (the listener port + 1), the password and a line
 //!   break; an `OK2` answer, then `icy-*` headers, a blank line and the bytes. Now Playing is
@@ -295,10 +295,13 @@ pub fn url_encode(s: &str) -> String {
 }
 
 /// The path that sets Now Playing. SHOUTcast's holds the password: never log it.
+///
+/// Icecast reads `song` as Latin-1 on an MP3 mount unless told otherwise, so "Ü" showed as
+/// "Ãœ" on the bench's Icecast 2.5; `charset=UTF-8` says what the bytes are.
 pub fn metadata_path(r: &Radio, song: &str, password: &Password) -> String {
     match r.protocol {
         Protocol::Icecast => format!(
-            "/admin/metadata?mount={}&mode=updinfo&song={}",
+            "/admin/metadata?mount={}&mode=updinfo&charset=UTF-8&song={}",
             url_encode(&r.mount),
             url_encode(song)
         ),
@@ -1355,7 +1358,7 @@ mod tests {
         let r = radio("");
         assert_eq!(
             metadata_path(&r, "Artist – Title & Co/2?", &pw()),
-            "/admin/metadata?mount=%2Flive&mode=updinfo&song=Artist%20%E2%80%93%20Title%20%26%20Co%2F2%3F"
+            "/admin/metadata?mount=%2Flive&mode=updinfo&charset=UTF-8&song=Artist%20%E2%80%93%20Title%20%26%20Co%2F2%3F"
         );
         let r = radio("protocol = \"shoutcast\"");
         assert_eq!(
@@ -1641,7 +1644,7 @@ mod tests {
         let mut saw_metadata = false;
         while let Ok(seen) = rx.recv_timeout(Duration::from_secs(2)) {
             if let Seen::Get { head } = seen
-                && head.starts_with("GET /admin/metadata?mount=%2Flive&mode=updinfo&song=Artist%20%E2%80%93%20Title HTTP/1.0\r\n")
+                && head.starts_with("GET /admin/metadata?mount=%2Flive&mode=updinfo&charset=UTF-8&song=Artist%20%E2%80%93%20Title HTTP/1.0\r\n")
             {
                 assert!(head.contains("Authorization: Basic c291cmNlOmhhY2ttZQ=="));
                 saw_metadata = true;
