@@ -110,6 +110,11 @@ pub trait Radio: Send + Sync {
     fn dj_track(&self, line: Option<&str>) {
         let _ = line;
     }
+    /// Whether an output that follows the CDJs (`now_playing = "cdj"`) is connecting, live or
+    /// reconnecting: then the DJ listener runs for it, stream or no stream. Must not block.
+    fn follows_cdj(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Deserialize)]
