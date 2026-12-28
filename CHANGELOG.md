@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.136](https://github.com/castwright/castwright/compare/v0.1.135...v0.1.136) (2026-12-28)
+
+
+### Features
+
+* **recap:** turn chatter counts off, or delete them after so many days ([3f87f5c](https://github.com/castwright/castwright/commit/3f87f5c52bbaa46a2ade97111b2fb0df67c5190a))
+
 ## [0.1.135](https://github.com/castwright/castwright/compare/v0.1.134...v0.1.135) (2026-12-28)
 
 
