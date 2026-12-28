@@ -46,6 +46,7 @@ pub mod theme;
 pub mod theme_pack;
 pub mod treat_queue;
 pub mod unit;
+pub mod uploads;
 
 pub use config::{Config, ConfigError, Layer, Problem, SCHEMA_VERSION};
 

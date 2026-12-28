@@ -40,6 +40,7 @@ mod stream_type;
 mod tokens;
 mod treat_queue;
 pub mod treats;
+pub mod uploads;
 pub mod ws;
 
 use std::sync::Arc;
@@ -868,6 +869,10 @@ pub(crate) struct AppState {
     clips_config: castwright_core::clips::ClipsConfig,
     /// The cut running now, and what stops it when the stream goes live.
     clips_run: clips::ClipsRun,
+    /// Uploads the recording after a stream ([`uploads`], #858), once the engine hands it over.
+    uploader: uploads::SharedUploader,
+    /// The upload queue and its worker.
+    uploads: uploads::UploadsRun,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
     /// Treats waiting to be ordered ([`treat_queue`], booth#93).
@@ -1393,6 +1398,10 @@ impl AppState {
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.recap_videos(&videos);
         self.stream_live_changed(live, end_broadcast);
+        if !live {
+            // Off air: uploads held by going live carry on (#858).
+            self.kick_uploads();
+        }
         if live {
             self.recap_videos(&recap::youtube_videos(&data));
         }
@@ -1421,6 +1430,10 @@ impl AppState {
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.emit("record", data.clone());
+        // A stopped recording may be what held an upload.
+        if !on {
+            self.kick_uploads();
+        }
         Ok(data)
     }
 
@@ -2138,6 +2151,8 @@ impl Api {
                 clip_cutter: Arc::default(),
                 clips_config: controls.clips_config,
                 clips_run: Arc::default(),
+                uploader: Arc::default(),
+                uploads: Arc::default(),
                 treats: None,
                 treat_queue: None,
                 points: controls.points,
@@ -2272,6 +2287,20 @@ impl Api {
             // A trim an earlier run left queued or mid-render picks up now, unless live.
             self.state.kick_clips();
         }
+    }
+
+    /// Hands the API what uploads recordings after a stream ([`uploads`]). Only the first call
+    /// counts; without one, nothing uploads. Opens the queue and starts on what's waiting.
+    pub fn set_uploader(&self, u: Arc<dyn uploads::Uploader>) {
+        if self.state.uploader.set(u.clone()).is_ok() {
+            self.state.uploads_open(u.as_ref());
+        }
+    }
+
+    /// The upload queue's timer: forgets old jobs and starts what may run now (a retry whose
+    /// wait is over, a job a recording held).
+    pub fn uploads_tick(&self) {
+        self.state.uploads_tick();
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
@@ -2839,6 +2868,7 @@ fn native_router(state: AppState) -> Router {
         .merge(polls::routes())
         .merge(markers::routes())
         .merge(clips::routes())
+        .merge(uploads::routes())
         .merge(points::routes())
         .merge(bench::routes())
         .merge(dj::routes())

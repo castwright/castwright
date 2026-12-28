@@ -66,7 +66,7 @@ impl Titles {
 
     /// `platform`'s title; the other platform's when that one can't be read (a stream is
     /// one show on both).
-    fn get(&self, platform: Platform) -> Option<String> {
+    pub(crate) fn get(&self, platform: Platform) -> Option<String> {
         let (mine, other) = match platform {
             Platform::Twitch => (&self.twitch, &self.youtube),
             Platform::Youtube => (&self.youtube, &self.twitch),
