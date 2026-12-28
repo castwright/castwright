@@ -101,14 +101,16 @@ impl FrameWriter {
     /// The page didn't load: publish an empty frame, so nothing of it (or of what the view
     /// showed before) stays up, and say why. `code` is Chromium's net error, never 0.
     pub fn fail(&mut self, code: i32, name: &str) {
+        // The empty frame first: a reader that sees the error already gets it as the latest
+        // frame, never the old page.
+        let empty = vec![0; slot_len(self.width, self.height)];
+        self.write(&empty, self.width, self.height, self.width as usize * 4);
         let name = &name.as_bytes()[..name.len().min(HEADER - ERROR_NAME_AT)];
         self.map[ERROR_NAME_AT..HEADER].fill(0);
         self.map[ERROR_NAME_AT..ERROR_NAME_AT + name.len()].copy_from_slice(name);
-        // The code last: a reader that sees it sees the name too.
+        // The code last: a reader that sees it sees the name and the empty frame too.
         self.atomic(ERROR_AT)
             .store(u64::from(code as u32), Ordering::Release);
-        let empty = vec![0; slot_len(self.width, self.height)];
-        self.write(&empty, self.width, self.height, self.width as usize * 4);
     }
 
     /// Say "still alive" without a new frame.
