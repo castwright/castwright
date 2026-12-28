@@ -4,7 +4,7 @@ Castwright can send Program's audio to an Icecast or SHOUTcast server, with no v
 the job BUTT usually does. Each radio output starts and stops on its own, so a radio-only show
 works without going live anywhere else.
 
-Needs an engine newer than 0.1.139.
+Needs engine 0.1.140 or later.
 
 !!! note "What's been tried"
     MP3, Opus and Vorbis have run against a real Icecast 2.5 on the same machine: listeners,
@@ -98,9 +98,11 @@ your own network, a bad idea over the internet.
 Set the title from the booth's Radio panel or the API, up to 512 characters on one line. The engine
 sends the current title again after a reconnect, since the server forgets it.
 
-- **MP3 and Vorbis** show it. On MP3, characters outside Western European ones — a long dash, `♫` —
+- **MP3 and Vorbis** both work. On MP3, characters outside Western European ones — a long dash, `♫` —
   can come through as codes, so stick to a plain hyphen.
-- **Opus doesn't show it yet.** Icecast says yes and then ignores the title.
+- **Opus needs an engine newer than 0.1.140.** Icecast ignores a title sent alongside an Opus
+  stream, so newer engines put it inside the stream instead. It changes without reconnecting. That's
+  covered by automated tests, but hasn't been checked on a real Icecast yet.
 
 ### From the CDJs
 
