@@ -534,6 +534,41 @@ CI covers it with made-up failures — nobody's pulled a real receiver on it yet
 A mic that's open but sending exact zero is a different case: see
 [When a mic sends nothing](#when-a-mic-sends-nothing).
 
+## Talking into a muted mic
+
+You talk, chat hears nothing, and nobody says so for minutes. While live or recording, the
+engine watches every mic strip's level *before* its mute — the mixer meters each strip after
+its filters and before its volume, and Program still gets a muted strip silent. A muted strip
+that's above -40 dBFS for 1.5 s of the last 3 s, with the level coming and going like speech
+(pauses 12 dB or more under the loud parts, then loud again), raises it. Steady music doesn't
+dip like that and a cough is over too soon. It clears the moment the strip is unmuted, after
+3 s with nothing over the threshold, or when the stream and recording stop.
+
+Mics are watched by default: `pipewire-audio` input nodes (the DJI receiver is one) and
+`audio-input`. Not an output's `.monitor` or `@DEFAULT_MONITOR@`, not app audio, media or
+browsers — they're muted on purpose for long stretches. Turn a strip on or off, or tune it:
+
+```toml
+[audio.talk_while_muted]
+music = true                                 # opt a strip in
+desk = false                                 # or a mic out
+mic = { threshold_db = -35, for_ms = 1000 }  # on, with its own numbers
+```
+
+`threshold_db` is -80 to 0 and `for_ms` 100 to 3000. A table without `enabled = false` turns
+the strip on.
+
+What it raises:
+
+- `audio.alert` with `"alert": "muted-talking"`, `level: critical` and `message: "Mic muted:
+  you're talking"`; when it's over, `"muted-talking-over"`, `level: ok`, with `reason`:
+  `unmuted`, `quiet` or `disarmed` (off air, or the strip stopped being watched).
+- `muted_talking: {"since_unix": …}` on the strip in `audio.get`, sent as `audio.strip`, left
+  out otherwise.
+- `muted_talking: [{source, name, since_unix}]` in `status`.
+- The data key `mic.muted_talking`, `{"active": bool, "sources": [source id…]}`, for a deck
+  key. It's not on the default on-air whitelist: viewers never see it.
+
 ## When a mic won't open
 
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless
