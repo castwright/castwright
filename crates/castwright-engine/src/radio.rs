@@ -5,7 +5,8 @@
 //!
 //! **Why not `shout2send`:** libshout's TLS mode defaults to "auto", which quietly falls back
 //! to plain text, and GStreamer's `shout2send` has no property to change that. Here TLS on
-//! means TLS (rustls, the system's web roots) or an error, never a fallback.
+//! means TLS (rustls, checked against the bundled webpki roots, so a self-signed or
+//! private-CA certificate is refused) or an error, never a fallback.
 //!
 //! - **Icecast 2:** `PUT /mount HTTP/1.1` with Basic auth, `Content-Type`, the `Ice-*`
 //!   headers and `Expect: 100-continue`; a `100` or `200` answer, then the stream's bytes.
@@ -186,7 +187,7 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 /// Connect to `host:port`, over TLS when `tls`. With TLS on, the handshake has to finish
-/// (certificate checked against the web roots) before anything is sent: a server that
+/// (certificate checked against the bundled webpki roots) before anything is sent: a server that
 /// doesn't speak TLS is an error, never a plain-text connection. A handle on the socket goes
 /// in `slot` as soon as it's open, so a stop can shut it from another thread mid-handshake.
 pub fn connect(
