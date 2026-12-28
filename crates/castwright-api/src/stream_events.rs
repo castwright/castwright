@@ -503,6 +503,8 @@ impl AppState {
         // Going live stops a clip cut at once: the stream's encode comes first (#687).
         if live {
             self.clips_going_live();
+            // Uploads give the stream the upload bandwidth (#858).
+            self.uploads_going_live();
         }
         let Some(store) = &self.stream_events else {
             return;
@@ -539,6 +541,8 @@ impl AppState {
         // Clips around the stream's markers (#687), in the background.
         if let Some(stream) = ended {
             self.clips_after_stream(stream);
+            // The recording to YouTube, SoundCloud and Mixcloud (#858).
+            self.uploads_after_stream(stream);
         }
     }
 
