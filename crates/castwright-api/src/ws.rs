@@ -224,7 +224,7 @@ fn named_and<T: serde::de::DeserializeOwned>(
     Ok((name, change))
 }
 
-fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
+pub(crate) fn params<T: serde::de::DeserializeOwned>(p: serde_json::Value) -> Result<T, ApiError> {
     let p = if p.is_null() {
         serde_json::json!({})
     } else {
@@ -418,6 +418,12 @@ impl AppState {
             "stream-events.remove" => self.stream_remove(p, role),
             "providers.get" => self.providers_get(),
             "providers.set" => self.providers_set(params(p)?),
+            "radio.list" => self.radio_ws(method, p).await,
+            "radio.get" => self.radio_ws(method, p).await,
+            "radio.start" => self.radio_ws(method, p).await,
+            "radio.stop" => self.radio_ws(method, p).await,
+            "radio.metadata" => self.radio_ws(method, p).await,
+            "radio.listeners" => self.radio_ws(method, p).await,
             other => Err(ApiError::not_found(format!("no method `{other}`"))),
         }
     }
@@ -477,6 +483,9 @@ fn slow_call(text: &str) -> bool {
                 | "polls.end"
                 | "stream-events.actions.test"
                 | "markers.add"
+                // A radio's server may be slow to answer (#857).
+                | "radio.metadata"
+                | "radio.listeners"
         )
     })
 }

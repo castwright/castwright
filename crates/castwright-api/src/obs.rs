@@ -22,6 +22,9 @@
 //! - Scene items: `GetSceneItemList`, `GetSceneItemId`, `GetSceneItemEnabled`,
 //!   `SetSceneItemEnabled`. Item ids count up from 1 at the bottom of the scene.
 //!
+//! - Vendors: `CallVendorRequest` for the obs-radio-output plugin's `radio.*` requests
+//!   (`obs-radio-output`), on an engine with radio outputs ([`crate::radio`], #857)
+//!
 //! Anything else answers status 204 (unknown request type), as OBS does for requests it
 //! doesn't have. Events: `CurrentProgramSceneChanged` (Scenes), `StreamStateChanged`
 //! (Outputs), `RecordStateChanged` (Outputs), `InputMuteStateChanged` (Inputs),
@@ -140,6 +143,7 @@ const REQUESTS: &[&str] = &[
     "SetSourceFilterEnabled",
     "GetInputSettings",
     "SetInputSettings",
+    "CallVendorRequest",
 ];
 
 #[derive(Clone)]
@@ -852,6 +856,7 @@ impl AppState {
                 Ok(Some(json!({ "outputPaused": paused })))
             }
             "GetSourceScreenshot" => self.source_screenshot(data).await,
+            "CallVendorRequest" => self.obs_vendor(data).await,
             "GetSceneItemList" => {
                 let (_, items) = self.item_scene(data)?;
                 let list: Vec<Value> = items

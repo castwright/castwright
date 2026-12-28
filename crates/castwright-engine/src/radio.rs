@@ -21,6 +21,12 @@
 //! end in Error, which keeps the last error. Problems no retry can fix (no password) go to
 //! Error at once.
 //!
+//! **Now Playing from the CDJs** (#685): with `now_playing = "cdj"` (the default), each new
+//! track the DJ listener hears goes out as `Artist - Title` while the radio is live
+//! ([`Radios::dj_track`]), on a pusher thread of its own so the listener never waits on a
+//! server. A song already on the server isn't sent again, and a reconnect sends the track
+//! playing now. Pushes by hand work too; the next track change replaces them.
+//!
 //! Each output runs on its own thread, so a radio that can't connect never holds up going
 //! live or the video outputs. The source password is read from the keyring on that thread,
 //! kept in memory only while it runs, and never logged.
@@ -34,7 +40,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use castwright_core::radio::{Protocol, Radio};
+use castwright_core::radio::{NowPlayingFrom, Protocol, Radio};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -690,6 +696,8 @@ struct Shared {
     timing: Timing,
     /// The running session's password, for metadata pushes while live.
     password: Mutex<Option<Password>>,
+    /// The CDJs' track now, as `Artist - Title`: shared by every output of a [`Radios`].
+    cdj: Arc<Mutex<Option<String>>>,
 }
 
 impl Shared {
@@ -700,6 +708,9 @@ impl Shared {
             "id": r.id.as_str(),
             "name": r.name,
             "protocol": r.protocol,
+            "host": r.host,
+            "port": r.port,
+            "mount": r.mount,
             "server": match r.protocol {
                 Protocol::Icecast => format!("{}{}", host_header(&r.host, r.port), r.mount),
                 Protocol::Shoutcast => host_header(&r.host, r.port),
@@ -715,8 +726,22 @@ impl Shared {
             "bytes_sent": s.bytes_sent,
             "uptime_s": s.live_since.map(|t| t.elapsed().as_secs()),
             "now_playing": s.now_playing,
+            "now_playing_from": r.now_playing,
             "started_by": s.started_by,
         })
+    }
+
+    /// What to send as Now Playing once connected (a server forgets it with the source): the
+    /// CDJs' track when this radio follows them and one is playing, else the last one set.
+    /// `true` with it when it's the CDJs'.
+    fn song_on_connect(&self, radio: &Radio) -> Option<(String, bool)> {
+        if radio.now_playing == NowPlayingFrom::Cdj
+            && let Some(line) = self.cdj.lock().unwrap().clone()
+        {
+            return Some((line, true));
+        }
+        let song = self.status.lock().unwrap().now_playing.clone();
+        song.map(|s| (s, false))
     }
 
     fn changed(&self) {
@@ -752,6 +777,17 @@ impl RadioOutput {
         passwords: PasswordSource,
         timing: Timing,
     ) -> Self {
+        Self::following(radio, feed, passwords, timing, Arc::default())
+    }
+
+    /// As [`Self::new`], reading the CDJs' track from `cdj`.
+    fn following(
+        radio: Radio,
+        feed: Arc<dyn Feed>,
+        passwords: PasswordSource,
+        timing: Timing,
+        cdj: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 radio: Mutex::new(radio),
@@ -760,6 +796,7 @@ impl RadioOutput {
                 passwords,
                 timing,
                 password: Mutex::default(),
+                cdj,
             }),
             feed,
             worker: None,
@@ -874,7 +911,12 @@ fn nap(d: Duration, stop: &AtomicBool) -> bool {
 
 /// The worker: connect, send, and on a drop wait and connect again, until stopped or out of
 /// retries.
-fn run(shared: &Shared, feed: &dyn Feed, stop: &AtomicBool, socket: &Mutex<Option<TcpStream>>) {
+fn run(
+    shared: &Arc<Shared>,
+    feed: &dyn Feed,
+    stop: &AtomicBool,
+    socket: &Mutex<Option<TcpStream>>,
+) {
     let radio = shared.radio.lock().unwrap().clone();
     let password = match (shared.passwords)(&radio) {
         Ok(p) => p,
@@ -920,7 +962,7 @@ fn run(shared: &Shared, feed: &dyn Feed, stop: &AtomicBool, socket: &Mutex<Optio
 
 /// One connection, from hello to drop. `Ok` only when stopped.
 fn session(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     radio: &Radio,
     password: &Password,
     feed: &dyn Feed,
@@ -945,14 +987,19 @@ fn session(
         let done = done.clone();
         let radio = radio.clone();
         let password = password.clone();
-        let song = shared.status.lock().unwrap().now_playing.clone();
+        let song = shared.song_on_connect(&radio);
+        let shared = shared.clone();
         std::thread::Builder::new()
             .name(format!("radio-{}-poll", radio.id))
             .spawn(move || {
-                if let Some(song) = song
-                    && let Err(e) = push_metadata(&radio, &song, &password, &t)
-                {
-                    warn!(radio = %radio.id, "now playing wasn't set again after connecting: {e}");
+                if let Some((song, cdj)) = song {
+                    match push_metadata(&radio, &song, &password, &t) {
+                        Ok(()) if cdj => shared.update(|s| s.now_playing = Some(song)),
+                        Ok(()) => {}
+                        Err(e) => {
+                            warn!(radio = %radio.id, "now playing wasn't set after connecting: {e}");
+                        }
+                    }
                 }
                 while !done.load(Ordering::SeqCst) {
                     let n = fetch_listeners(&radio, &t).ok();
@@ -1009,6 +1056,9 @@ fn pump(
 // ---------------------------------------------------------------------------------------------
 // Every output
 
+/// A Now Playing push from the CDJs: the output and the song.
+type AutoPush = (Arc<Shared>, String);
+
 /// The config's `[[radio]]` outputs: started, stopped and followed by id.
 pub struct Radios {
     config: Arc<dyn Fn() -> Vec<Radio> + Send + Sync>,
@@ -1019,6 +1069,10 @@ pub struct Radios {
     notify: Mutex<Option<Notify>>,
     /// Go Live's ons and offs, in order, for the thread that follows them.
     follower: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
+    /// The CDJs' track now, as `Artist - Title`; every output reads it.
+    cdj: Arc<Mutex<Option<String>>>,
+    /// Now Playing pushes from the CDJs, for the thread that sends them.
+    pusher: Mutex<Option<std::sync::mpsc::Sender<AutoPush>>>,
 }
 
 impl Radios {
@@ -1038,6 +1092,8 @@ impl Radios {
             outputs: Mutex::default(),
             notify: Mutex::default(),
             follower: Mutex::default(),
+            cdj: Arc::default(),
+            pusher: Mutex::default(),
         }
     }
 
@@ -1069,11 +1125,12 @@ impl Radios {
             let radio = radio
                 .clone()
                 .ok_or_else(|| format!("no radio output `{id}`"))?;
-            let o = RadioOutput::new(
+            let o = RadioOutput::following(
                 radio,
                 self.feed.clone(),
                 self.passwords.clone(),
                 self.timing,
+                self.cdj.clone(),
             );
             if let Some(n) = self.notify.lock().unwrap().clone() {
                 o.on_change(n);
@@ -1194,11 +1251,81 @@ impl Radios {
         }
     }
 
+    /// The CDJs' track changed: `Artist - Title`, or `None` when nothing (or nothing known) is
+    /// playing. Every live output with `now_playing = "cdj"` that doesn't already show it gets
+    /// it, sent on the pusher thread: this never waits on a server. Outputs that connect later
+    /// send it once they're live.
+    pub fn dj_track(&self, line: Option<String>) {
+        *self.cdj.lock().unwrap() = line.clone();
+        let Some(line) = line else { return };
+        let due: Vec<Arc<Shared>> = self
+            .outputs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|o| auto_push_due(&o.shared, &line))
+            .map(|o| o.shared.clone())
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let mut p = self.pusher.lock().unwrap();
+        if p.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<AutoPush>();
+            let spawned = std::thread::Builder::new()
+                .name("radio-now-playing".into())
+                .spawn(move || {
+                    for (shared, line) in rx {
+                        auto_push(&shared, &line);
+                    }
+                });
+            if spawned.is_err() {
+                warn!("radio Now Playing can't follow the CDJs: no thread");
+                return;
+            }
+            *p = Some(tx);
+        }
+        if let Some(tx) = p.as_ref() {
+            for shared in due {
+                let _ = tx.send((shared, line.clone()));
+            }
+        }
+    }
+
     /// Stop every output.
     pub fn stop_all(&self) {
         for o in self.outputs.lock().unwrap().values_mut() {
             o.stop();
         }
+    }
+}
+
+/// Whether an output should be sent the CDJs' `line`: it follows them, it's live, and the
+/// server doesn't have that song already.
+fn auto_push_due(shared: &Shared, line: &str) -> bool {
+    if shared.radio.lock().unwrap().now_playing != NowPlayingFrom::Cdj {
+        return false;
+    }
+    let s = shared.status.lock().unwrap();
+    s.machine.state == State::Live && s.now_playing.as_deref() != Some(line)
+}
+
+/// One Now Playing push from the CDJs, on the pusher thread. Skipped when a newer track came
+/// meanwhile, or the output stopped or already shows it.
+fn auto_push(shared: &Shared, line: &str) {
+    if shared.cdj.lock().unwrap().as_deref() != Some(line) || !auto_push_due(shared, line) {
+        return;
+    }
+    let Some(password) = shared.password.lock().unwrap().clone() else {
+        return;
+    };
+    let radio = shared.radio.lock().unwrap().clone();
+    match push_metadata(&radio, line, &password, &shared.timing) {
+        Ok(()) => {
+            info!(radio = %radio.id, song = %line, "radio now playing, from the CDJs");
+            shared.update(|s| s.now_playing = Some(line.to_string()));
+        }
+        Err(e) => warn!(radio = %radio.id, "now playing from the CDJs wasn't set: {e}"),
     }
 }
 
@@ -1232,6 +1359,9 @@ impl castwright_api::radio::Radio for Radios {
     }
     fn watch(&self, notify: castwright_api::radio::Notify) {
         self.on_change(notify);
+    }
+    fn dj_track(&self, line: Option<&str>) {
+        Radios::dj_track(self, line.map(str::to_string));
     }
 }
 
@@ -1813,6 +1943,151 @@ mod tests {
         radios.follow_live(false);
         assert_eq!(radios.status("follow").unwrap()["started_by"], "api");
         radios.stop_all();
+    }
+
+    /// The songs of the metadata `GET`s the fake server got within `d`, URL-encoded.
+    fn songs_within(rx: &Receiver<Seen>, d: Duration) -> Vec<String> {
+        let until = Instant::now() + d;
+        let mut out = Vec::new();
+        while let Ok(seen) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if let Seen::Get { head } = seen
+                && let Some(rest) = head.strip_prefix("GET /admin/metadata?")
+                && let Some(song) = rest.split(' ').next().and_then(|q| q.split("song=").nth(1))
+            {
+                out.push(song.to_string());
+            }
+        }
+        out
+    }
+
+    /// Two radios on one fake server, one following the CDJs and one set by hand.
+    fn cdj_and_manual(port: u16) -> Arc<Radios> {
+        let cdj = radio(&format!("port = {port}\nretry_limit = 0"));
+        let mut manual = radio(&format!(
+            "port = {port}\nretry_limit = 0\nnow_playing = \"manual\""
+        ));
+        manual.id = castwright_core::model::Id::new("manual");
+        let feed = Arc::new(FakeFeed {
+            opened: Mutex::new(0),
+        });
+        Arc::new(Radios::new(
+            Arc::new(move || vec![cdj.clone(), manual.clone()]),
+            feed,
+            Arc::new(|_| Ok(pw())),
+            fast(),
+        ))
+    }
+
+    #[test]
+    fn the_cdjs_track_goes_out_once_to_live_radios_that_follow_them() {
+        // Takes the stream without dropping it, so nothing reconnects mid-test.
+        let (port, rx) = fake_icecast(usize::MAX, 0);
+        let radios = cdj_and_manual(port);
+        // Not live yet: nothing to push to.
+        radios.dj_track(Some("Early - Bird".into()));
+        radios.dj_track(None);
+        radios.start("night").unwrap();
+        radios.start("manual").unwrap();
+        wait_for("both live", || {
+            radios.state("night").unwrap() == State::Live
+                && radios.state("manual").unwrap() == State::Live
+        });
+        assert_eq!(radios.status("night").unwrap()["now_playing_from"], "cdj");
+        assert_eq!(
+            radios.status("manual").unwrap()["now_playing_from"],
+            "manual"
+        );
+        assert!(songs_within(&rx, Duration::from_millis(300)).is_empty());
+
+        radios.dj_track(Some("Señora Bassline - Drum Machine Ballet".into()));
+        wait_for("now playing from the CDJs", || {
+            radios.status("night").unwrap()["now_playing"]
+                == "Señora Bassline - Drum Machine Ballet"
+        });
+        // The same song again (another deck, the same track): no second push.
+        radios.dj_track(Some("Señora Bassline - Drum Machine Ballet".into()));
+        assert_eq!(
+            songs_within(&rx, Duration::from_millis(500)),
+            ["Se%C3%B1ora%20Bassline%20-%20Drum%20Machine%20Ballet"],
+            "one push, to the radio that follows the CDJs"
+        );
+        assert_eq!(radios.status("manual").unwrap()["now_playing"], Value::Null);
+
+        // A push by hand still works, on either, and the next track replaces it on `cdj`.
+        radios.push_metadata("night", "Live - Edit").unwrap();
+        radios.push_metadata("manual", "By - Hand").unwrap();
+        radios.dj_track(Some("The Subs - Low End Theory".into()));
+        wait_for("the next track", || {
+            radios.status("night").unwrap()["now_playing"] == "The Subs - Low End Theory"
+        });
+        radios.dj_track(None);
+        assert_eq!(
+            songs_within(&rx, Duration::from_millis(500)),
+            [
+                "Live%20-%20Edit",
+                "By%20-%20Hand",
+                "The%20Subs%20-%20Low%20End%20Theory"
+            ]
+        );
+        assert_eq!(
+            radios.status("night").unwrap()["now_playing"],
+            "The Subs - Low End Theory",
+            "nothing playing keeps the last song up"
+        );
+        assert_eq!(radios.status("manual").unwrap()["now_playing"], "By - Hand");
+        radios.stop_all();
+    }
+
+    #[test]
+    fn a_radio_that_connects_mid_track_sends_the_track_playing_now() {
+        let (port, rx) = fake_icecast(usize::MAX, 0);
+        let radios = cdj_and_manual(port);
+        radios.dj_track(Some("Artist - Title".into()));
+        radios.start("night").unwrap();
+        radios.start("manual").unwrap();
+        wait_for("now playing once live", || {
+            radios.status("night").unwrap()["now_playing"] == "Artist - Title"
+        });
+        assert_eq!(
+            songs_within(&rx, Duration::from_millis(500)),
+            ["Artist%20-%20Title"]
+        );
+        assert_eq!(radios.status("manual").unwrap()["now_playing"], Value::Null);
+        radios.stop_all();
+    }
+
+    #[test]
+    fn a_track_change_never_waits_on_a_slow_server() {
+        // Takes connections and never answers: a metadata push would hang to the timeout.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let h = held.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                h.lock().unwrap().push(c);
+            }
+        });
+        let radios = cdj_and_manual(port);
+        // Pretend it's live with a password, without a server that takes the stream.
+        radios
+            .with("night", |o| {
+                *o.shared.password.lock().unwrap() = Some(pw());
+                o.shared.update(|s| s.machine.live());
+            })
+            .unwrap();
+        let t = Instant::now();
+        for n in 0..20 {
+            radios.dj_track(Some(format!("Artist - Track {n}")));
+        }
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "dj_track waited {:?}",
+            t.elapsed()
+        );
+        wait_for("the push reached the server", || {
+            !held.lock().unwrap().is_empty()
+        });
     }
 
     /// Program's real encode (silence, with no mixer running) reaches the fake server.
