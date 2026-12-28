@@ -769,6 +769,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Mic batteries and lost inputs on the strips (#611).
     #[cfg(media)]
     let mics = Arc::new(castwright_engine::mic_watch::MicWatch::default());
+    // Talking into a muted mic (#874).
+    #[cfg(media)]
+    let muted_talking = Arc::new(castwright_engine::muted_talking::MutedTalking::default());
     #[allow(unused_mut)] // only the Linux build has a program compositor and mixer yet
     let mut program: Option<Arc<dyn castwright_api::Program>> = None;
     #[allow(unused_mut)] // set with the program compositor, on Linux
@@ -807,6 +810,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     current: current.clone(),
                 }),
                 mics.clone(),
+                muted_talking.clone(),
             );
             sup.add("mixer", unit, now);
             sync_bus_outputs(&mut sup, &Config::new(), &config, now);
@@ -932,6 +936,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (fallback_control, fallback_config) = (program_control.clone(), current.clone());
     #[cfg(media)]
     let battery_config = current.clone();
+    #[cfg(media)]
+    let talk_config = current.clone();
+    #[cfg(media)]
+    let talk_mix = mix_control.clone();
     #[cfg(all(media, target_os = "linux"))]
     let app_config = current.clone();
     #[cfg(media)]
@@ -988,6 +996,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let accounts = accounts.clone();
         #[cfg(media)]
         let (mics, events_api) = (mics.clone(), events_api.clone());
+        #[cfg(media)]
+        let muted_talking = muted_talking.clone();
 
         tokio::spawn(async move {
             let mut sampler = Sampler::default();
@@ -1040,6 +1050,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut report =
                     serde_json::json!({ "units": units, "stats": sampler.sample(now) });
+                // Strips someone's talking into muted (#874).
+                #[cfg(media)]
+                {
+                    report["muted_talking"] = muted_talking.status_json();
+                }
                 // The Twitch sign-in: who, its scopes, what events can read (never waits on
                 // Twitch), and a sign-in waiting for approval.
                 report["platforms"] = serde_json::json!({ "twitch": platforms.twitch_status() });
@@ -1259,6 +1274,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     info!(version = castwright_core::VERSION, %bind, token_file = %token_path.display(), "castwright engine listening (`castwright-engine control-url` prints the control page link)");
 
+    #[cfg(media)]
+    let talk_live = live.clone();
     let report = status.clone();
     let (api, problems) = castwright_api::Api::new(
         Arc::new(move || report.lock().unwrap().clone()),
@@ -1358,6 +1375,69 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let found = castwright_engine::mic_watch::mic_sources(&config);
                 let notices = mics.read_batteries(provider.as_ref(), &found).await;
                 castwright_engine::mic_watch::announce(&api, notices);
+            }
+        });
+    }
+    // Talking into a muted mic (#874): every strip's pre-mute level ten times a second, armed
+    // while live or recording.
+    #[cfg(media)]
+    {
+        use castwright_engine::muted_talking as mt;
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Live or recording, once a second. Going live holds the outputs' lock for as long as
+        // it takes, so it's read off the runtime and never in the sampling loop.
+        if let Some(live) = talk_live {
+            let armed = armed.clone();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    every.tick().await;
+                    let live = live.clone();
+                    let on = tokio::task::spawn_blocking(move || {
+                        live.live_since().is_some() || live.recording_since().is_some()
+                    });
+                    if let Ok(on) = on.await {
+                        armed.store(on, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        let (api, mix, data, muted) = (api.clone(), talk_mix, data.clone(), muted_talking.clone());
+        tokio::spawn(async move {
+            let start = Instant::now();
+            // There from the start, so a deck key bound to it reads "not talking", not missing.
+            let _ = data.set(mt::DATA_KEY, mt::data_value(&[]), mt::DATA_WRITER);
+            let mut every = tokio::time::interval(mt::EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                every.tick().await;
+                let watched = mt::watched(&talk_config.read().unwrap());
+                let levels: Vec<mt::Level> = mix
+                    .take_pre_fader()
+                    .into_iter()
+                    .map(|l| mt::Level {
+                        source: l.source,
+                        peak_db: l.peak_db,
+                        muted: l.muted,
+                    })
+                    .collect();
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let (notices, value) = muted.step(
+                    &watched,
+                    &levels,
+                    armed.load(std::sync::atomic::Ordering::Relaxed),
+                    start.elapsed(),
+                    now_unix,
+                );
+                castwright_engine::mic_watch::announce(&api, notices);
+                if let Some(v) = value
+                    && let Err(e) = data.set(mt::DATA_KEY, v, mt::DATA_WRITER)
+                {
+                    warn!("couldn't set {}: {e}", mt::DATA_KEY);
+                }
             }
         });
     }
@@ -2840,6 +2920,7 @@ fn mixer_unit(
     monitor_device: MonitorDevice,
     persist: Option<Persist>,
     mics: Arc<castwright_engine::mic_watch::MicWatch>,
+    muted_talking: Arc<castwright_engine::muted_talking::MutedTalking>,
 ) -> (
     Box<dyn castwright_core::unit::Unit>,
     Arc<dyn castwright_api::Audio>,
@@ -2857,6 +2938,8 @@ fn mixer_unit(
         Option<Persist>,
         /// Batteries and lost inputs on the strips (#611).
         Arc<castwright_engine::mic_watch::MicWatch>,
+        /// Strips someone's talking into muted (#874).
+        Arc<castwright_engine::muted_talking::MutedTalking>,
     );
     impl Mixer {
         /// Keep runtime changes: in the show file, and in the engine's copies of it.
@@ -2883,6 +2966,10 @@ fn mixer_unit(
                     s.battery = self.5.battery(&s.source);
                     s.input = self.5.input(&s.source);
                     s.lost = self.5.lost(&s.source);
+                    s.muted_talking = self
+                        .6
+                        .since(&s.source)
+                        .map(|since_unix| castwright_api::StripMutedTalking { since_unix });
                     s.kind = config
                         .sources
                         .iter()
@@ -3196,6 +3283,7 @@ fn mixer_unit(
             battery: None,
             input: None,
             lost: None,
+            muted_talking: None,
             gate_open: s.gate_open,
             kind: None,
             source: s.strip.source,
@@ -3241,6 +3329,7 @@ fn mixer_unit(
             monitor_device,
             persist,
             mics,
+            muted_talking,
         )),
         control,
     )

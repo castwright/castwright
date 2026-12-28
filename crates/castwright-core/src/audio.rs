@@ -198,6 +198,10 @@ pub struct AudioConfig {
     /// The guest send (#484). None: there's no guest bus and no virtual mic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<Guest>,
+    /// Warning when someone talks into a muted strip (#874), by source id: `true`, `false` or
+    /// tuned. A strip not named is watched if it's a mic; see [`crate::muted_talking`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub talk_while_muted: BTreeMap<Id, crate::muted_talking::TalkWhileMuted>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -380,6 +384,7 @@ impl AudioConfig {
             && self.monitor.is_default()
             && self.program.is_default()
             && self.guest.is_none()
+            && self.talk_while_muted.is_empty()
             && self.extra.is_empty()
     }
 }
@@ -676,6 +681,16 @@ pub fn audio_problems(audio: &AudioConfig, sources: &[&Id]) -> Vec<String> {
              gate_lufs -80 – -20, speed_s 1–120, ceiling_dbtp -12–0"
                 .into(),
         );
+    }
+    for (strip, t) in &audio.talk_while_muted {
+        if !sources.contains(&strip) {
+            out.push(format!(
+                "audio.talk_while_muted.{strip}: there's no source `{strip}`"
+            ));
+        }
+        if let Some(p) = t.problem() {
+            out.push(format!("audio.talk_while_muted.{strip}: {p}"));
+        }
     }
     for (strip, d) in &audio.ducking {
         if !sources.contains(&strip) {

@@ -15,6 +15,7 @@ pub mod malloc;
 pub mod mic_watch;
 pub mod missing_audio;
 pub mod mixer_save;
+pub mod muted_talking;
 pub mod obs_import;
 pub mod obs_password;
 pub mod patreon;
