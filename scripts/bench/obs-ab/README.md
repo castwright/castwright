@@ -30,6 +30,7 @@ Window captures aren't alike either. Castwright restores its own, and OBS's were
 |---|---|
 | Received fps (average and worst 3 s), gaps | Video timestamps of what reached the listener (`ffprobe`), so this is what viewers get |
 | App CPU | Every process in the app's tree, from `/proc/<pid>/stat`, as % of one core |
+| App CPU by process | The same ticks per group, in cores: `engine` (castwright-engine itself) or `obs`, `source-<name>` (each `castwright-engine source-host <name>`), `browser-gpu` (the browser helpers' GPU processes), `browser` (the rest of the helpers, and every `obs-browser-page` for OBS), and `other`. The report gives each app's mean per scene, without the first 2 s after a switch, and `summary.json` each round's totals |
 | System CPU | `/proc/stat`, as % of all 8 cores |
 | GPU busy | `gpu_busy_percent` for the whole GPU (KWin included) |
 | App GFX and encode time | amdgpu `fdinfo` engine time across the app's DRM clients |
@@ -109,6 +110,6 @@ OBS_CONF=scripts/bench/obs-ab/tests/fixtures/obs-studio CW_CONF=scripts/bench/ob
   HOURS=2 FAULTS=1 scripts/bench/obs-ab/obs-ab.sh --dry-run
 ```
 
-The tests prepare both apps' configs from the fixtures (fake keys) and check the refusals, the fault schedule, the long-run analysis on a synthetic run, that the short report is byte for byte what it was, and the driver against a fake obs-websocket playing OBS with Aitum (that one needs `websockets`), and the renderer lookup on a fake `/proc`. `test-stop.sh` runs `--stop` against stand-in processes. CI runs all of it, plus the dry run, in the `obs-ab harness` job. The dry run prints the listeners, both apps' outputs, the fault schedule, the bench time and the disk, from scratch copies of the configs. It starts nothing and needs no sudo.
+The tests prepare both apps' configs from the fixtures (fake keys) and check the refusals, the fault schedule, the long-run analysis on a synthetic run, that the short report is byte for byte what it was, and the driver against a fake obs-websocket playing OBS with Aitum (that one needs `websockets`), and the renderer lookup and the CPU split on a fake `/proc`. `test-stop.sh` runs `--stop` against stand-in processes. CI runs all of it, plus the dry run, in the `obs-ab harness` job. The dry run prints the listeners, both apps' outputs, the fault schedule, the bench time and the disk, from scratch copies of the configs. It starts nothing and needs no sudo.
 
 The first run, with what it found: [docs/benchmarks/obs-vs-castwright.md](../../../docs/benchmarks/obs-vs-castwright.md).
