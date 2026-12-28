@@ -1198,6 +1198,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let counts_platforms = platforms.clone();
     let poll_platforms = platforms.clone();
     let marker_platforms = platforms.clone();
+    let ad_platforms = platforms.clone();
     // Stream markers (#687) live beside the stream events whose sessions they belong to, one
     // file per stream in `markers/`. A store that can't open costs markers, not the stream.
     let markers = stream_events_dir().filter(|_| events_on).and_then(|dir| {
@@ -1289,6 +1290,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             markers,
             markers_config: config.markers.clone(),
             clips_config: config.clips.clone(),
+            ads_config: config.ads.clone(),
             catalog,
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),
@@ -1342,6 +1344,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 every.tick().await;
                 api.chatters_tick();
+            }
+        });
+    }
+    // Twitch ad breaks (#870): the countdown's end, the schedule on going live and every few
+    // minutes while live, all off one clock that ticks each second.
+    {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                every.tick().await;
+                api.ads_tick();
             }
         });
     }
@@ -1401,6 +1416,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Stream markers (#687): Twitch's own beside ours.
     api.set_marker_platforms(marker_platforms);
+    // Twitch ad breaks (#870): the schedule and snoozing, with the Twitch sign-in.
+    if !sign_ins.platforms_off {
+        api.set_ad_platforms(ad_platforms);
+    }
     // Clips around those markers, from the recordings (#687).
     #[cfg(media)]
     api.set_clip_cutter(clip_media);
@@ -1434,6 +1453,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         client.on_goals(Arc::new(move |u| goals.platform_goals(u)));
         let polls = api.clone();
         client.on_polls(Arc::new(move |u| polls.poll_update(&u)));
+        let ads = api.clone();
+        client.on_ad_breaks(Arc::new(move |b| ads.ad_break(b)));
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,

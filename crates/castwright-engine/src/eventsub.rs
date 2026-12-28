@@ -3,7 +3,8 @@
 //! redemptions, hype trains and charity donations, as [`StreamEvent`]s; and moderators'
 //! chat removals, as [`Removal`]s (#259); and Twitch's own goals, as [`PlatformGoalUpdate`]s
 //! (#279), seeded on each new socket from `GET /helix/goals`; and poll counts, as
-//! [`PollUpdate`]s (#443), from `channel.poll.progress` and `channel.poll.end`.
+//! [`PollUpdate`]s (#443), from `channel.poll.progress` and `channel.poll.end`; and ad breaks,
+//! as [`AdBreak`]s (#870), from `channel.ad_break.begin`.
 //!
 //! The engine connects out to Twitch (no public URL), and within the 10 seconds Twitch allows
 //! it subscribes to [`TOPICS`] with the broadcaster's own sign-in (each costs 0).
@@ -34,6 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use castwright_core::ads::AdBreak;
 use castwright_core::goals::{MAX_LABEL, MAX_PLATFORM_GOAL_ID, PlatformGoal, PlatformGoalUpdate};
 use castwright_core::polls::{PollUpdate, Side};
 use castwright_core::stream_events::{
@@ -83,8 +85,9 @@ const fn topic(name: &'static str, version: &'static str, cond: Cond) -> Topic {
 /// [`PlatformGoalUpdate`] (`channel.goal.*`, #279: goal state, not events). Not subscribed
 /// (#259): `channel.hype_train.progress` (one per contribution would flood the hit list;
 /// begin and end carry the level and total) and `stream.online`/`offline` (sessions follow
-/// the engine's own go-live). The poll types (#443) need `channel:manage:polls`; a sign-in
-/// from before polls has them refused and the rest carry on.
+/// the engine's own go-live). The poll types (#443) need `channel:manage:polls`, and the ad
+/// break type (#870) `channel:read:ads`; a sign-in from before them has them refused and the
+/// rest carry on.
 pub const TOPICS: &[Topic] = &[
     topic("channel.bits.use", "1", Cond::Broadcaster),
     topic("channel.subscribe", "1", Cond::Broadcaster),
@@ -111,7 +114,19 @@ pub const TOPICS: &[Topic] = &[
     topic("channel.goal.end", "1", Cond::Broadcaster),
     topic("channel.poll.progress", "1", Cond::Broadcaster),
     topic("channel.poll.end", "1", Cond::Broadcaster),
+    topic(AD_BREAK_TOPIC, "1", Cond::Broadcaster),
 ];
+
+/// Twitch's ad break type (#870).
+const AD_BREAK_TOPIC: &str = "channel.ad_break.begin";
+
+/// A `channel.ad_break.begin` notification as the break: its length, start and whether Ads
+/// Manager ran it. `None` for other types, or without a length.
+pub fn to_ad_break(sub_type: &str, e: &Value) -> Option<AdBreak> {
+    (sub_type == AD_BREAK_TOPIC)
+        .then(|| AdBreak::from_event(e))
+        .flatten()
+}
 
 /// Whether `t` is one of Twitch's poll types.
 fn is_poll_topic(t: &str) -> bool {
@@ -561,6 +576,8 @@ pub type RemovalSink = Arc<dyn Fn(Removal) + Send + Sync>;
 pub type GoalSink = Arc<dyn Fn(PlatformGoalUpdate) + Send + Sync>;
 /// Where poll counts go: the engine adds them up in the API (#443).
 pub type PollSink = Arc<dyn Fn(PollUpdate) + Send + Sync>;
+/// Where ad breaks go: the engine's ad state in the API (#870).
+pub type AdSink = Arc<dyn Fn(AdBreak) + Send + Sync>;
 
 /// Timings. The defaults are Twitch's; tests shorten them.
 #[derive(Debug, Clone)]
@@ -601,6 +618,7 @@ pub struct EventSub {
     removals: Arc<Mutex<Option<RemovalSink>>>,
     goals: Arc<Mutex<Option<GoalSink>>>,
     polls: Arc<Mutex<Option<PollSink>>>,
+    ads: Arc<Mutex<Option<AdSink>>>,
 }
 
 impl Default for EventSub {
@@ -620,7 +638,13 @@ impl EventSub {
             removals: Arc::default(),
             goals: Arc::default(),
             polls: Arc::default(),
+            ads: Arc::default(),
         }
+    }
+
+    /// Where ad breaks go, set before [`EventSub::spawn`]. Without one they're dropped.
+    pub fn on_ad_breaks(&self, sink: AdSink) {
+        *self.ads.lock().unwrap() = Some(sink);
     }
 
     /// Where poll counts go, set before [`EventSub::spawn`]. Without one they're dropped.
@@ -667,6 +691,7 @@ impl EventSub {
             removals: self.removals.lock().unwrap().clone(),
             goals: self.goals.lock().unwrap().clone(),
             polls: self.polls.lock().unwrap().clone(),
+            ads: self.ads.lock().unwrap().clone(),
             status: self.status.clone(),
             sessions: self.sessions.clone(),
         });
@@ -681,6 +706,7 @@ struct Ctx {
     removals: Option<RemovalSink>,
     goals: Option<GoalSink>,
     polls: Option<PollSink>,
+    ads: Option<AdSink>,
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
 }
@@ -864,6 +890,18 @@ fn handle(ctx: &Ctx, v: &Value) -> Then {
                         }
                     }
                     None => debug!(r#type = ty, "Twitch poll not kept"),
+                }
+                return Then::Carry;
+            }
+            if ty == AD_BREAK_TOPIC {
+                match to_ad_break(ty, &v["payload"]["event"]) {
+                    Some(b) => {
+                        debug!(duration_s = b.duration_s, "Twitch ad break");
+                        if let Some(sink) = &ctx.ads {
+                            sink(b);
+                        }
+                    }
+                    None => debug!(r#type = ty, "Twitch ad break not kept"),
                 }
                 return Then::Carry;
             }
@@ -1343,7 +1381,8 @@ mod tests {
                 map(t.name, sample.clone()).is_some()
                     || to_removal(t.name, &removal).is_some()
                     || to_goal(t.name, &goal).is_some()
-                    || to_poll(t.name, &poll).is_some(),
+                    || to_poll(t.name, &poll).is_some()
+                    || to_ad_break(t.name, &json!({"duration_seconds": 30})).is_some(),
                 "{}",
                 t.name
             );

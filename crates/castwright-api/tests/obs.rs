@@ -217,6 +217,7 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
             markers: None,
             markers_config: Default::default(),
             clips_config: Default::default(),
+            ads_config: Default::default(),
             catalog: Catalog {
                 plugin_sources: Vec::new(),
                 scenes: vec![

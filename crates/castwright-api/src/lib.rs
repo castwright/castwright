@@ -6,6 +6,7 @@
 
 pub mod accounts;
 mod actions;
+pub mod ads;
 mod alerts;
 mod auth;
 pub mod auto_switch;
@@ -862,6 +863,8 @@ pub(crate) struct AppState {
     markers_config: castwright_core::markers::MarkersConfig,
     /// Asks Twitch for its own marker, once the engine hands it over.
     marker_platforms: markers::SharedMarkerPlatforms,
+    /// Twitch ad breaks ([`ads`], #870): the state, what reads Twitch, the clock.
+    ads: ads::SharedAds,
     /// Cuts clips around the markers ([`clips`], #687), once the engine hands it over.
     clip_cutter: clips::SharedClipCutter,
     /// `[clips]` as the engine started, for an engine without an editable config.
@@ -1038,6 +1041,8 @@ pub struct Controls {
     pub markers_config: castwright_core::markers::MarkersConfig,
     /// `[clips]`: clips around the markers. The editable config's wins when there is one.
     pub clips_config: castwright_core::clips::ClipsConfig,
+    /// `[ads]`: the break scene. The editable config's wins when there is one.
+    pub ads_config: castwright_core::ads::AdsConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -2129,6 +2134,7 @@ impl Api {
                 markers: controls.markers,
                 markers_config: controls.markers_config,
                 marker_platforms: Arc::default(),
+                ads: Arc::new(ads::AdsRun::new(controls.ads_config)),
                 clip_cutter: Arc::default(),
                 clips_config: controls.clips_config,
                 clips_run: Arc::default(),
@@ -2257,6 +2263,24 @@ impl Api {
     /// Only the first call counts; without one, markers are only Castwright's.
     pub fn set_marker_platforms(&self, p: Arc<dyn markers::MarkerPlatforms>) {
         let _ = self.state.marker_platforms.set(p);
+    }
+
+    /// Hands the API what reads Twitch's ad schedule and snoozes it ([`ads`], #870). Only
+    /// the first call counts; without one, ad breaks still show but nothing is read or snoozed.
+    pub fn set_ad_platforms(&self, p: Arc<dyn ads::AdPlatforms>) {
+        self.state.ads.set_platforms(p);
+    }
+
+    /// A Twitch ad break began (EventSub's `channel.ad_break.begin`): announced as `ads`,
+    /// and the break scene goes up when the config names one.
+    pub fn ad_break(&self, b: castwright_core::ads::AdBreak) {
+        self.state.ad_break(b);
+    }
+
+    /// The ad state's clock, about once a second ([`ads`]): going live reads the schedule, a
+    /// break ends on time, the slow timer reads it again.
+    pub fn ads_tick(&self) {
+        let _ = self.state.ads_tick();
     }
 
     /// Hands the API what cuts clips from the recordings ([`clips`]). Only the first call
@@ -2832,6 +2856,7 @@ fn native_router(state: AppState) -> Router {
         .merge(goals::routes())
         .merge(polls::routes())
         .merge(markers::routes())
+        .merge(ads::routes())
         .merge(clips::routes())
         .merge(points::routes())
         .merge(bench::routes())
