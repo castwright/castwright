@@ -497,14 +497,25 @@ mod tests {
         f
     }
 
+    /// The next frame, polling through idle spells: a thread that starts before the sender
+    /// can see a poll or two go by on a busy machine.
+    fn next_frame(rx: &GpuReceiver) -> (GpuFrame, OwnedFd) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv().unwrap() {
+                Received::Frame(f, fd) => return (f, fd),
+                Received::Idle if Instant::now() < deadline => {}
+                other => panic!("no frame: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_frame_and_its_fd_cross_and_the_ack_comes_back() {
         let (helper, engine) = UnixStream::pair().unwrap();
         let rx = GpuReceiver::new(engine, Duration::from_millis(50)).unwrap();
         let engine = std::thread::spawn(move || {
-            let Received::Frame(f, fd) = rx.recv().unwrap() else {
-                panic!("no frame");
-            };
+            let (f, fd) = next_frame(&rx);
             // The buffer is readable through the fd we got: it's the same file.
             let mut file = std::fs::File::from(fd);
             file.rewind().unwrap();
@@ -550,9 +561,7 @@ mod tests {
         // The engine acks frame 1 late, then frame 2 on time: frame 2's ack is the one seen.
         rx.ack(f1.frame, AckStatus::Copied).unwrap();
         let engine = std::thread::spawn(move || {
-            let Received::Frame(f2, _) = rx.recv().unwrap() else {
-                panic!("no frame 2")
-            };
+            let (f2, _) = next_frame(&rx);
             rx.ack(f2.frame, AckStatus::Refused).unwrap();
             f2.frame
         });
