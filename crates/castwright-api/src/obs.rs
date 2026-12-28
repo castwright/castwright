@@ -322,7 +322,7 @@ impl AppState {
         {
             return s.name.clone();
         }
-        self.catalog
+        self.live_catalog()
             .scenes
             .iter()
             .find(|s| s.id == id)
@@ -338,9 +338,9 @@ impl AppState {
             return Some(s.id.to_string());
         }
         if let Some(n) = name
-            && let Some(s) = self.catalog.scenes.iter().find(|s| s.name == n)
+            && let Some(s) = self.live_catalog().scenes.into_iter().find(|s| s.name == n)
         {
-            return Some(s.id.clone());
+            return Some(s.id);
         }
         name.or(uuid).map(str::to_string)
     }
@@ -351,7 +351,7 @@ impl AppState {
         {
             return s.name.clone();
         }
-        self.catalog
+        self.live_catalog()
             .units
             .iter()
             .find(|u| u.id == source && u.role == "source")
@@ -434,7 +434,7 @@ impl AppState {
         let dropped = most("frames_dropped") as u64;
         json!({
             "outputActive": since.is_some(),
-            "outputReconnecting": self.catalog.units.iter().filter(|u| u.role == "output").any(|u| {
+            "outputReconnecting": self.live_catalog().units.iter().filter(|u| u.role == "output").any(|u| {
                 matches!(units["units"][&u.id]["state"].as_str(), Some("offline" | "stalled"))
             }),
             "outputTimecode": format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000),
@@ -464,7 +464,7 @@ impl AppState {
     fn output_list(&self) -> Value {
         let units = self.status();
         let outputs: Vec<Value> = self
-            .catalog
+            .live_catalog()
             .units
             .iter()
             .filter(|u| matches!(u.role, "output" | "recording"))
@@ -557,6 +557,8 @@ impl AppState {
 
     /// A source or scene by name or UUID, as a screenshot target: a video source's id, or
     /// [`PROGRAM`] for the scene on program. Other scenes aren't rendered, so they can't be.
+    /// Names come from what's running now, so scenes and sources added, renamed or removed
+    /// through `/edit` count without a restart (#872).
     fn screenshot_target(&self, data: &Value) -> Result<String, (u16, String)> {
         let name = data.get("sourceName").and_then(Value::as_str);
         let uuid = data.get("sourceUuid").and_then(Value::as_str);
@@ -566,8 +568,8 @@ impl AppState {
                 "Your request is missing the `sourceName` field.".into(),
             ));
         };
-        if let Some(scene) = self
-            .catalog
+        let catalog = self.live_catalog();
+        if let Some(scene) = catalog
             .scenes
             .iter()
             .find(|s| Some(s.name.as_str()) == name || Some(s.id.as_str()) == uuid.or(name))
@@ -584,14 +586,14 @@ impl AppState {
                 ))
             };
         }
-        self.catalog
+        catalog
             .units
-            .iter()
+            .into_iter()
             .find(|u| {
                 u.role == "source"
                     && (Some(u.name.as_str()) == name || Some(u.id.as_str()) == uuid.or(name))
             })
-            .map(|u| u.id.clone())
+            .map(|u| u.id)
             .ok_or_else(|| {
                 (
                     status::RESOURCE_NOT_FOUND,

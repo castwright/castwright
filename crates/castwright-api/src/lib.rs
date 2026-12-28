@@ -1575,13 +1575,19 @@ impl AppState {
         Ok(data)
     }
 
-    /// Names for what's running now: the editor's, when edits can change them.
-    pub(crate) fn get_catalog(&self) -> Catalog {
-        let mut c = self
-            .editor
+    /// Names for what's running now: the editor's, when edits can change them, else the
+    /// start-up catalog. Anything that looks a scene, source or output up by name reads this,
+    /// so what `/edit` adds, renames or removes counts at once (#872).
+    pub(crate) fn live_catalog(&self) -> Catalog {
+        self.editor
             .as_ref()
             .and_then(|e| e.catalog())
-            .unwrap_or_else(|| (*self.catalog).clone());
+            .unwrap_or_else(|| (*self.catalog).clone())
+    }
+
+    /// [`Self::live_catalog`] plus the sources running plugins offer.
+    pub(crate) fn get_catalog(&self) -> Catalog {
+        let mut c = self.live_catalog();
         c.plugin_sources = plugin_links::running_sources(self.plugins.as_ref(), &self.links);
         c
     }
