@@ -63,6 +63,41 @@ fn rig(config: PointsConfig) -> Rig {
 
 /// The engine over `dir`: what an engine start finds there (a restart, when it's been used).
 fn rig_in(dir: TempDir, config: PointsConfig) -> Rig {
+    rig_with(dir, config, None)
+}
+
+/// A config file whose text a test may change while the engine runs.
+struct FakeEditor(Mutex<String>);
+
+impl crate::Editor for FakeEditor {
+    fn state(&self) -> crate::EditState {
+        crate::EditState {
+            seq: 0,
+            can_undo: false,
+            can_redo: false,
+        }
+    }
+    fn config(&self) -> castwright_core::Config {
+        let recap = self.0.lock().unwrap();
+        castwright_core::Config::from_toml(&format!("schema_version = 1\n[recap]\n{recap}\n"))
+            .unwrap()
+    }
+    fn apply(&self, _: castwright_core::edit::Op) -> Result<castwright_core::edit::Change, String> {
+        Err("read-only".into())
+    }
+    fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+        Err("read-only".into())
+    }
+    fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+        Err("read-only".into())
+    }
+}
+
+fn recap_settings(s: &str) -> Arc<FakeEditor> {
+    Arc::new(FakeEditor(Mutex::new(s.into())))
+}
+
+fn rig_with(dir: TempDir, config: PointsConfig, editor: Option<Arc<FakeEditor>>) -> Rig {
     let points = Points::open(
         castwright_core::points::ledger_path(&dir.0),
         config,
@@ -83,6 +118,7 @@ fn rig_in(dir: TempDir, config: PointsConfig) -> Rig {
             live: Some(Arc::new(OnAir)),
             stream_events: Some(Arc::new(Mutex::new(store))),
             points: Some(Arc::new(Mutex::new(points))),
+            editor: editor.map(|e| e as Arc<dyn crate::Editor>),
             ..Default::default()
         },
     );
@@ -352,6 +388,87 @@ async fn who_chatted_is_saved_without_text_and_points_pick_it_up_after_a_restart
         got["result"]["recap"]["summary"]["top_chatters"][0]["messages"],
         3
     );
+}
+
+async fn top_chatters(api: &Api) -> Value {
+    let got = rpc(api, &Role::admin(), "recaps.get", json!({"session": 1000})).await;
+    got["result"]["recap"]["summary"]["top_chatters"].clone()
+}
+
+#[tokio::test]
+async fn with_counting_off_nobody_is_written_down_and_points_still_pay() {
+    let r = rig_with(
+        TempDir::new(),
+        on(),
+        Some(recap_settings("count_chatters = false")),
+    );
+    say(&r.api, "twitch", "Alice", "hello", &[]).await;
+    r.api.chatters_tick();
+    let file = r._dir.0.join("events/recaps/1000.chatters.json");
+    assert!(!file.exists());
+    assert_eq!(top_chatters(&r.api).await, json!([]));
+    // Points follow chat themselves; only a restart needs the counts.
+    let points = r.api.state.points.as_ref().unwrap().clone();
+    let now = super::now_ms();
+    points.lock().unwrap().tick(now, true).unwrap();
+    assert_eq!(points.lock().unwrap().tick(now + 60_000, true).unwrap(), 1);
+
+    let Rig { api, _dir: dir } = r;
+    drop(api);
+    let r = rig_with(dir, on(), Some(recap_settings("count_chatters = false")));
+    let points = r.api.state.points.as_ref().unwrap().clone();
+    r.api.points_tick();
+    assert_eq!(
+        points.lock().unwrap().tick(now + 60_000, true).unwrap(),
+        0,
+        "nothing says who chatted before the restart"
+    );
+}
+
+#[tokio::test]
+async fn turning_counting_off_mid_stream_writes_nothing_more() {
+    let settings = recap_settings("");
+    let r = rig_with(TempDir::new(), on(), Some(settings.clone()));
+    let file = r._dir.0.join("events/recaps/1000.chatters.json");
+    say(&r.api, "twitch", "Alice", "hello", &[]).await;
+    r.api.chatters_tick();
+    let before = std::fs::read_to_string(&file).unwrap();
+    say(&r.api, "twitch", "Bob", "hi", &[]).await;
+    *settings.0.lock().unwrap() = "count_chatters = false".into();
+    // The end of the stream saves without a sync first: Bob isn't written there either.
+    r.api.state.chatters_save(Some(1000));
+    say(&r.api, "twitch", "Carol", "hey", &[]).await;
+    r.api.chatters_tick();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(top_chatters(&r.api).await, json!([]));
+}
+
+#[tokio::test]
+async fn old_streams_counts_go_after_the_days_you_set() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let settings = recap_settings("");
+    let r = rig_with(TempDir::new(), on(), Some(settings.clone()));
+    let recaps = r._dir.0.join("events/recaps");
+    let now = super::now_ms();
+    let file = |age: u64| recaps.join(format!("{}.chatters.json", now - age));
+    let (old, recent) = (file(31 * DAY), file(29 * DAY));
+    let open = recaps.join("1000.chatters.json");
+    for f in [&old, &recent, &open] {
+        std::fs::write(f, "{}").unwrap();
+    }
+    r.api.state.chatters_prune(now);
+    assert!(old.exists(), "kept for good unless you say otherwise");
+    *settings.0.lock().unwrap() = "keep_chatters_days = 30".into();
+    r.api.chatters_tick();
+    assert!(!old.exists());
+    assert!(recent.exists());
+    assert!(open.exists(), "never the open stream's");
+    // Looked for once an hour, not on every tick.
+    std::fs::write(&old, "{}").unwrap();
+    r.api.state.chatters_prune(now + 60_000);
+    assert!(old.exists());
+    r.api.state.chatters_prune(now + 2 * 60 * 60 * 1000);
+    assert!(!old.exists());
 }
 
 #[tokio::test]

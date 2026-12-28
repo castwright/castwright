@@ -118,6 +118,10 @@ From left to right:
 - **The live button**, at the right.
 - **MIC LOST**, a red banner under the bar while a mic is gone — see
   [When a mic is lost](#when-a-mic-is-lost).
+- **Mic muted: you're talking**, another red one — see
+  [When you're talking into a muted mic](#when-youre-talking-into-a-muted-mic).
+- **Twitch ad breaks**, while you're live: the next one, the one running, and **Snooze** — see
+  [Twitch ad breaks](ads.md).
 
 ### Going live and ending
 
@@ -141,6 +145,14 @@ seconds, and lists anything they find under the bar. These checks never call You
 the booth open costs no API quota (engine 0.1.131 or later); YouTube is checked when you go live. Red lines are fatal: the engine won't go
 live with them. Amber lines are warnings — a [bandwidth test](getting-started.md#6-do-a-test-push)
 shows as one — and don't stop you.
+
+*…is waiting for you to pick a window* means a window capture has no window yet: the
+desktop's share dialog is open and nobody has answered it, maybe because it's behind something
+else. It's red when that source is in the scene on program and amber when it's in any other
+scene. Pick the window and the line clears at the next check. If you can't find a dialog, the
+desktop's screen-cast service may be stuck: on KDE, restart `plasma-xdg-desktop-portal-kde`.
+Don't leave the dialog open either — it redraws the whole time, and on a small graphics chip
+that's enough to make overlays skip frames.
 
 If you hold the button and the engine refuses, the bar says **Not going live until the problems
 are fixed.** If every red line is a source that's offline, a **Go live anyway** button shows
@@ -211,6 +223,19 @@ make it try at once.
 
 Needs booth 0.1.22 and engine 0.1.125 or later; with an older engine nothing shows. It hasn't been
 tried with a real mic yet.
+
+### When you're talking into a muted mic
+
+Talk into a muted mic while you're live or recording and a red banner says **Mic muted: you're
+talking**, with a line per mic, how long it's been going, and an **Unmute** button. It takes a
+second or two of actual talking, so a cough or steady noise won't set it off.
+
+It clears when you unmute, or a few seconds after you stop talking. To leave a mic out, watch a
+strip it doesn't watch by itself, or change how loud counts, see
+[Talking into a muted mic](audio.md#talking-into-a-muted-mic).
+
+Needs booth 0.1.25 or later and an engine newer than 0.1.138. It hasn't been tried with a real mic
+yet.
 
 ### When YouTube is stuck on its waiting screen
 
@@ -305,6 +330,27 @@ The health line under the name packs in what matters for that unit, separated by
 Both panels say **No sources configured.** or **No destinations configured.** when the config
 has none. For what each kind of source needs, see [Sources and cameras](sources.md).
 
+### Uploads
+
+Where each stream's recording is on its way to YouTube, SoundCloud or Mixcloud. The panel only
+shows once the engine has an `[[upload]]` set up — see [Uploading recordings](uploads.md).
+
+One row per upload, newest first, with the title it goes up with, where it's going, and how it's
+doing:
+
+- **Uploading** shows a bar, the speed and about how long is left.
+- **Waiting** is for the recording to stop, or for YouTube's daily quota.
+- **Paused while live** picks up again once you're off air.
+- **Trying again** and **Failed** give the engine's reason.
+- **Done** has an **Open** button that takes you to it.
+
+**Cancel** stops one that's waiting or running, and **Retry** puts a failed or cancelled one back in
+line. **Upload an earlier stream…** queues a stream that's already over. You can pick a destination
+that's off in the config too, which is handy for a first private test.
+
+Needs a booth newer than 0.1.25 and engine 0.1.138 or later. It hasn't been tried on a real upload
+yet.
+
 ### Stats
 
 The numbers OBS's Stats dock shows, for the whole engine:
@@ -394,8 +440,11 @@ Under the strips:
   the level and mute needs booth 0.1.17 and engine 0.1.116 or later. Before that they're greyed
   out, so set them in the show file.
 - **Guest send** — level, mute and meter for what a guest on a call hears, the Discord settings
-  to change, and which strips are left out. The booth can't create one; add `[audio.guest]` to
-  the show file first. See [Setting up a co-stream](audio.md#setting-up-a-co-stream).
+  to change, and which strips are left out. No guest send yet? Tick what the guest should hear and
+  press **Set up a guest send**. It's saved to the show, and undo in the scene editor takes it out
+  again. That needs a booth newer than 0.1.22 and an engine newer than 0.1.136; before that, add
+  `[audio.guest]` to the show file. See
+  [Setting up a co-stream](audio.md#setting-up-a-co-stream).
 - **Routing** — strips down the side, buses across the top. Each cell is **—**, **Pre** (before
   the fader) or **Post** (after the fader, mute and ducking). In the guest column, off reads
   **Left out**. Keep the guest's own strip that way, or they'll hear themselves come back late.

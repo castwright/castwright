@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.139](https://github.com/castwright/castwright/compare/v0.1.138...v0.1.139) (2026-12-28)
+
+
+### Features
+
+* **ads:** Twitch ad breaks in the engine: event, schedule, snooze, break scene ([689809d](https://github.com/castwright/castwright/commit/689809d78ac8049f57635407f55a943e8b9d063e))
+* **audio:** warn when talking into a muted mic ([826715f](https://github.com/castwright/castwright/commit/826715f08c5044f35f70ebc23750394af5ac0fec))
+* **preflight:** say when a window capture is waiting for its window to be picked ([79e8818](https://github.com/castwright/castwright/commit/79e8818607fb91a0f2ece04b5741c0fc338cb49f))
+
+## [0.1.138](https://github.com/castwright/castwright/compare/v0.1.137...v0.1.138) (2026-12-28)
+
+
+### Features
+
+* **uploads:** upload the local recording to YouTube, SoundCloud and Mixcloud after a stream ([b74ab32](https://github.com/castwright/castwright/commit/b74ab324a451c6767d0dfc68101a5dfe4fcf3320))
+
+## [0.1.137](https://github.com/castwright/castwright/compare/v0.1.136...v0.1.137) (2026-12-28)
+
+
+### Features
+
+* **audio:** add and remove the guest send with a live, undoable edit ([ba995af](https://github.com/castwright/castwright/commit/ba995af76a78d7dba1982ef19953dfa06ce2665e))
+
+
+### Bug Fixes
+
+* **obs:** resolve screenshot targets and output names against the live catalog ([7c055da](https://github.com/castwright/castwright/commit/7c055da6d8e5d839f09ca42f865d50990d958cb9))
+* **obs:** resolve screenshot targets and output names against the live catalog ([6e65cc4](https://github.com/castwright/castwright/commit/6e65cc403b8b6f43b29380cb5cfba4b3dd07c20c))
+
+## [0.1.136](https://github.com/castwright/castwright/compare/v0.1.135...v0.1.136) (2026-12-28)
+
+
+### Features
+
+* **recap:** turn chatter counts off, or delete them after so many days ([3f87f5c](https://github.com/castwright/castwright/commit/3f87f5c52bbaa46a2ade97111b2fb0df67c5190a))
+
 ## [0.1.135](https://github.com/castwright/castwright/compare/v0.1.134...v0.1.135) (2026-12-28)
 
 

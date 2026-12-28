@@ -82,6 +82,10 @@ pub struct UnitStatus {
     /// How long the unit has been without output (stalled or offline), if it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub down_for_ms: Option<u64>,
+    /// How long since the unit last gave output, counting a first start that hasn't given any
+    /// yet (`down_for_ms` waits for a failure). For preflight, not published.
+    #[serde(skip)]
+    pub no_output_for: Option<Duration>,
     /// What the unit measures beside its state (a destination's `kbps`, `backlog_ms`), while
     /// it runs.
     #[serde(flatten)]
@@ -100,6 +104,8 @@ struct Slot {
     backoff: Duration,
     /// When the unit last stopped producing output; cleared when it's live again.
     down_since: Option<Instant>,
+    /// When the unit was added or last went down; cleared when it's live.
+    no_output_since: Option<Instant>,
     /// The unit's metrics from its last poll.
     metrics: Vec<(&'static str, f64)>,
     labels: Vec<(&'static str, String)>,
@@ -146,6 +152,7 @@ fn mark_down(slot: &mut Slot, now: Instant, reason: &str) {
         return;
     }
     slot.down_since = Some(now);
+    slot.no_output_since.get_or_insert(now);
     slot.restarts_at_down = slot.restarts;
     tracing::warn!(unit = %slot.id, reason, "{} went down: {reason}", slot.id);
     slot.transitions.push(Transition::Down {
@@ -156,6 +163,7 @@ fn mark_down(slot: &mut Slot, now: Instant, reason: &str) {
 
 /// The unit is live again: say how long it was down and how many restarts it took.
 fn mark_back(slot: &mut Slot, now: Instant) {
+    slot.no_output_since = None;
     let Some(since) = slot.down_since.take() else {
         return;
     };
@@ -297,6 +305,7 @@ impl Supervisor {
             restarts: 0,
             backoff: self.policy.initial,
             down_since: None,
+            no_output_since: Some(now),
             metrics: Vec::new(),
             labels: Vec::new(),
             downs: Default::default(),
@@ -509,6 +518,9 @@ impl Supervisor {
                         state,
                         restarts: slot.restarts,
                         down_for_ms,
+                        no_output_for: slot
+                            .no_output_since
+                            .map(|t| now.saturating_duration_since(t)),
                         metrics: if matches!(slot.phase, Phase::Running { .. }) {
                             slot.metrics.iter().copied().collect()
                         } else {
@@ -703,6 +715,37 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    #[test]
+    fn no_output_counts_a_first_start_and_carries_through_retries() {
+        let (mut sup, f, t0) = (
+            Supervisor::new(Backoff::default()),
+            Fake::default(),
+            Instant::now(),
+        );
+        sup.add("window", Box::new(f.clone()), t0);
+        let quiet = |s: &Supervisor, n| s.snapshot(t0 + secs(n))["window"].no_output_for;
+        sup.tick(t0 + secs(20));
+        assert_eq!(quiet(&sup, 20), Some(secs(20)), "never live yet");
+        assert_eq!(sup.snapshot(t0 + secs(20))["window"].down_for_ms, None);
+        // The picker times out and it starts over: still the same wait.
+        f.set(UnitHealth::Failed("nobody picked".into()));
+        sup.tick(t0 + secs(300));
+        f.set(UnitHealth::Starting);
+        sup.tick(t0 + secs(302));
+        assert_eq!(state(&sup, "window", t0 + secs(303)), UnitState::Starting);
+        assert_eq!(quiet(&sup, 303), Some(secs(303)));
+        f.set(UnitHealth::Live { fps: None });
+        sup.tick(t0 + secs(310));
+        assert_eq!(quiet(&sup, 310), None);
+        f.set(UnitHealth::Failed("the window closed".into()));
+        sup.tick(t0 + secs(400));
+        assert_eq!(
+            quiet(&sup, 405),
+            Some(secs(5)),
+            "counted from when it went down"
+        );
     }
 
     fn state(sup: &Supervisor, id: &str, now: Instant) -> UnitState {
@@ -1237,6 +1280,7 @@ mod tests {
             state: UnitState::Live { fps: None },
             restarts: 0,
             down_for_ms: None,
+            no_output_for: None,
             metrics: BTreeMap::from([("frames_in", 300.0)]),
             labels: BTreeMap::from([("encoder", "vah264enc".to_string())]),
         };
@@ -1255,6 +1299,7 @@ mod tests {
             },
             restarts: 3,
             down_for_ms: Some(65000),
+            no_output_for: None,
             metrics: BTreeMap::new(),
             labels: BTreeMap::new(),
         };

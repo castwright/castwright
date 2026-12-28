@@ -163,7 +163,9 @@ sends = { mic = "post", music = "post" }
 
 ### Setting up a co-stream
 
-1. Add `[audio.guest]` with the strips the guest should hear — your mic and the music.
+1. Set up the guest send with the strips the guest should hear — your mic and the music. In the
+   booth's mixer, tick them and press **Set up a guest send**, or add `[audio.guest]` to the show
+   file.
 2. In Discord, **Settings → Voice & Video**: set **Input Device** to **Castwright guest**.
    Turn off Discord's **Noise Suppression**, **Echo Cancellation**, **Automatic Gain
    Control** and **Automatically determine input sensitivity** (set the sensitivity slider
@@ -195,6 +197,11 @@ Linux), level, mute and `peak_db` — `null` when there's no `[audio.guest]`. A 
 leaves it like any bus, with `audio.set` / `POST /audio/{source}` `{"sends": {"guest":
 "post"}}` or `{"sends": {"guest": null}}`. Level, mute and sends are saved back to
 `[audio.guest]`.
+
+Adding or removing the whole guest send is an edit, live and undoable like any other:
+`edit.apply` / `POST /edit` (scope `scenes:edit`) with
+`{"op": "add-guest", "guest": {"sends": {"mic": "post"}}}` or `{"op": "remove-guest"}`. Adding
+is refused while there's one already. Needs an engine newer than 0.1.136.
 
 ## Ducking
 
@@ -526,6 +533,45 @@ CI covers it with made-up failures — nobody's pulled a real receiver on it yet
 
 A mic that's open but sending exact zero is a different case: see
 [When a mic sends nothing](#when-a-mic-sends-nothing).
+
+## Talking into a muted mic
+
+You talk, chat hears nothing, and nobody says so for minutes. While live or recording, the
+engine watches every mic strip's level *before* its mute — the mixer meters each strip after
+its filters and before its volume, and Program still gets a muted strip silent. A muted strip
+that's above -40 dBFS for 1.5 s of the last 3 s, with the level coming and going like speech
+(pauses 12 dB or more under the loud parts, then loud again), raises it. Steady music doesn't
+dip like that and a cough is over too soon. It clears the moment the strip is unmuted, after
+3 s with nothing over the threshold, or when the stream and recording stop.
+
+Mics are watched by default: `pipewire-audio` input nodes (the DJI receiver is one) and
+`audio-input`. Not an output's `.monitor` or `@DEFAULT_MONITOR@`, not app audio, media or
+browsers — they're muted on purpose for long stretches. Turn a strip on or off, or tune it:
+
+```toml
+[audio.talk_while_muted]
+music = true                                 # opt a strip in
+desk = false                                 # or a mic out
+mic = { threshold_db = -35, for_ms = 1000 }  # on, with its own numbers
+```
+
+Needs an engine newer than 0.1.138; booth 0.1.25 and later show it as a
+[banner with an Unmute button](booth.md#when-youre-talking-into-a-muted-mic). It's tested in CI, not
+yet with a real mic.
+
+`threshold_db` is -80 to 0 and `for_ms` 100 to 3000. A table without `enabled = false` turns
+the strip on.
+
+What it raises:
+
+- `audio.alert` with `"alert": "muted-talking"`, `level: critical` and `message: "Mic muted:
+  you're talking"`; when it's over, `"muted-talking-over"`, `level: ok`, with `reason`:
+  `unmuted`, `quiet` or `disarmed` (off air, or the strip stopped being watched).
+- `muted_talking: {"since_unix": …}` on the strip in `audio.get`, sent as `audio.strip`, left
+  out otherwise.
+- `muted_talking: [{source, name, since_unix}]` in `status`.
+- The data key `mic.muted_talking`, `{"active": bool, "sources": [source id…]}`, for a deck
+  key. It's not on the default on-air whitelist: viewers never see it.
 
 ## When a mic won't open
 

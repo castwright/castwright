@@ -63,6 +63,7 @@
 //! posting need `admin`.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
@@ -85,6 +86,10 @@ pub(crate) type SharedRecaps = Arc<Mutex<Recaps>>;
 
 /// The open stream's chatter counts, in memory between writes.
 pub(crate) type SharedChatters = Arc<Mutex<Option<Chatters>>>;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// How often old chatter counts are looked for.
+const PRUNE_EVERY_MS: u64 = 60 * 60 * 1000;
 
 /// Opens the recaps folder inside the stream events' folder. `None` (and recaps are off)
 /// when it can't be made.
@@ -344,8 +349,11 @@ impl AppState {
         let timeline = recaps.timeline(session.id);
         let previous = recaps.load(session.id);
         drop(recaps);
-        let chatters = self.recap_chatters(session.id);
         let (names, rules) = self.recap_config();
+        let chatters = rules
+            .count_chatters
+            .then(|| self.recap_chatters(session.id))
+            .flatten();
         let now = now_ms();
         let from = timeline.started_ms().unwrap_or(session.id);
         let to = timeline.ended_ms().unwrap_or(now);
@@ -408,8 +416,15 @@ impl AppState {
     /// start mid-stream) or start empty. Counts read from disk also tell viewer points who
     /// chatted lately, so they keep earning after a restart. Never holds the stream events'
     /// lock while it takes the counts', and lets go of the counts before it takes the points'.
+    ///
+    /// With `[recap] count_chatters = false` there are no counts: what's in memory is dropped
+    /// unsaved, and nothing is read from disk or handed to points.
     pub(crate) fn chatters_sync(&self) {
         let Some(recaps) = &self.recaps else { return };
+        if !self.recap_config().1.count_chatters {
+            *self.chatters.lock().unwrap() = None;
+            return;
+        }
         let open = self.open_session_id();
         let restored = {
             let mut cur = self.chatters.lock().unwrap();
@@ -456,7 +471,12 @@ impl AppState {
     /// memory.
     pub(crate) fn chatters_save(&self, session: Option<u64>) {
         let Some(recaps) = &self.recaps else { return };
+        // Turned off since the last sync: what was counted before that isn't written either.
+        let counting = self.recap_config().1.count_chatters;
         let mut cur = self.chatters.lock().unwrap();
+        if !counting {
+            *cur = None;
+        }
         let Some(c) = cur
             .as_mut()
             .filter(|c| c.dirty() && session.is_none_or(|s| s == c.session()))
@@ -468,10 +488,30 @@ impl AppState {
         }
     }
 
-    /// The timer: follows the open stream, and writes the counts if they changed.
+    /// The timer: follows the open stream, writes the counts if they changed, and once an hour
+    /// deletes the ones past `[recap] keep_chatters_days`.
     pub(crate) fn chatters_tick(&self) {
         self.chatters_sync();
         self.chatters_save(None);
+        self.chatters_prune(now_ms());
+    }
+
+    /// Deletes past streams' counts older than `[recap] keep_chatters_days` (0 keeps them),
+    /// at most once an hour. Never the open stream's.
+    pub(crate) fn chatters_prune(&self, now: u64) {
+        let Some(recaps) = &self.recaps else { return };
+        let days = self.recap_config().1.keep_chatters_days;
+        if days == 0 || now.saturating_sub(self.chatters_pruned.load(Relaxed)) < PRUNE_EVERY_MS {
+            return;
+        }
+        self.chatters_pruned.store(now, Relaxed);
+        let open = self.open_session_id();
+        let before = now.saturating_sub(days * DAY_MS);
+        match recaps.lock().unwrap().prune_chatters(before, open) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("deleted {n} chatter counts older than {days} days"),
+            Err(e) => tracing::warn!("old chatter counts not deleted: {e}"),
+        }
     }
 
     /// The open stream's recap, worked out now, if `session` is it.

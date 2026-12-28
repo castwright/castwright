@@ -1174,3 +1174,113 @@ fn a_starved_program_never_holds_up_post_fader_sends() {
     );
     mixer.stop();
 }
+
+/// Talking into a muted mic (#874): a muted strip still shows its level before the mute, a
+/// modulated tone on it raises the warning and the same on an unmuted strip doesn't, and
+/// Program never hears the muted one.
+#[test]
+fn a_muted_strip_is_metered_before_its_mute_and_talking_into_it_raises() {
+    use castwright_core::muted_talking::{Change, Detector, Settings};
+    let _turn = program_turn();
+    // Loud on the muted strip, quiet (but well over -40 dBFS) on the open one, so Program's
+    // level says which it's hearing.
+    let Some(muted_src) = fake_source_at("tm-muted", 0.3, 300.0) else {
+        return;
+    };
+    let Some(open_src) = fake_source_at("tm-open", 0.05, 500.0) else {
+        return;
+    };
+    let (muted_src, open_src) = (Stops(muted_src), Stops(open_src));
+    // Syllables and pauses: 300 ms on, 150 ms near silence, like someone talking.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let talker = {
+        let stop = stop.clone();
+        let srcs = [
+            (muted_src.0.by_name("src").unwrap(), 0.3),
+            (open_src.0.by_name("src").unwrap(), 0.05),
+        ];
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for (s, v) in &srcs {
+                    s.set_property("volume", *v);
+                }
+                sleep(Duration::from_millis(300));
+                for (s, v) in &srcs {
+                    s.set_property("volume", *v / 300.0);
+                }
+                sleep(Duration::from_millis(150));
+            }
+        })
+    };
+    let mut muted = Strip::new("tm-muted");
+    muted.mute = true;
+    let ctl = Arc::new(MixerControl::new(vec![muted, Strip::new("tm-open")]));
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+
+    let mut detectors = [
+        Detector::new(Settings::default()),
+        Detector::new(Settings::default()),
+    ];
+    let (mut raised, mut open_raised) = (None, false);
+    let mut loudest_pre = f64::NEG_INFINITY;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(12) && raised.is_none() {
+        sleep(Duration::from_millis(100));
+        let at = t0.elapsed();
+        for l in ctl.take_pre_fader() {
+            let i = usize::from(l.source == "tm-open");
+            if i == 0 {
+                loudest_pre = loudest_pre.max(l.peak_db);
+            }
+            if detectors[i].feed(at, l.peak_db, l.muted, true) == Some(Change::Raised) {
+                if i == 0 {
+                    raised = Some(at);
+                } else {
+                    open_raised = true;
+                }
+            }
+        }
+    }
+    // Some more talking on the open strip, to be sure it never raises.
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        sleep(Duration::from_millis(100));
+        for l in ctl.take_pre_fader() {
+            if l.source == "tm-open" {
+                open_raised |= detectors[1].feed(t0.elapsed(), l.peak_db, l.muted, true)
+                    == Some(Change::Raised);
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    talker.join().unwrap();
+
+    assert!(
+        (loudest_pre - -10.5).abs() < 1.5,
+        "the muted strip is metered before its mute: {loudest_pre:.1} dB"
+    );
+    assert!(
+        raised.is_some(),
+        "talking into the muted strip raises: {:?}",
+        ctl.status()
+    );
+    assert!(!open_raised, "talking into an open mic never raises");
+    assert!(
+        wait(|| peak(&ctl, "tm-open") > -30.0),
+        "the open strip plays: {:?}",
+        ctl.status()
+    );
+    assert_eq!(
+        peak(&ctl, "tm-muted"),
+        f64::NEG_INFINITY,
+        "its post-mute meter is silent"
+    );
+    let heard = program_peak_since(&program, 0);
+    assert!(
+        heard > 0.02 && heard < 0.1,
+        "Program hears the open strip (0.05) and never the muted one (0.3): {heard}"
+    );
+    mixer.stop();
+}

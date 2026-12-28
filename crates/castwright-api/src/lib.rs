@@ -6,6 +6,7 @@
 
 pub mod accounts;
 mod actions;
+pub mod ads;
 mod alerts;
 mod auth;
 pub mod auto_switch;
@@ -41,6 +42,7 @@ mod stream_type;
 mod tokens;
 mod treat_queue;
 pub mod treats;
+pub mod uploads;
 pub mod ws;
 
 use std::sync::Arc;
@@ -645,6 +647,10 @@ pub struct StripInfo {
     /// device going away. Never from silence: someone not talking isn't a lost mic.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<StripLost>,
+    /// While it's muted and someone's talking into it, live or recording (#874): since when.
+    /// The booth shows "Mic muted: you're talking". Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_talking: Option<StripMutedTalking>,
     /// Whether its noise gate is letting sound through right now (booth#143). Left out when
     /// the strip has no noise gate running; with more than one, the first in the chain.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -675,6 +681,13 @@ pub struct StripLost {
     /// no audio input: …".
     pub reason: String,
     /// When it went, Unix seconds. Kept through the source's retries and a change of reason.
+    pub since_unix: u64,
+}
+
+/// Someone talking into a muted strip (#874).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StripMutedTalking {
+    /// When it started, Unix seconds.
     pub since_unix: u64,
 }
 
@@ -810,6 +823,8 @@ pub(crate) struct AppState {
     recaps: Option<recap::SharedRecaps>,
     /// The open stream's chatter counts (#688): who and how many, never what.
     chatters: recap::SharedChatters,
+    /// When old chatter counts were last looked for, in ms since the Unix epoch.
+    chatters_pruned: Arc<std::sync::atomic::AtomicU64>,
     /// Goals over the stream events ([`goals`]).
     goals: Option<goals::SharedGoals>,
     /// Twitch's own goals, as it last reported them (#279).
@@ -863,12 +878,18 @@ pub(crate) struct AppState {
     markers_config: castwright_core::markers::MarkersConfig,
     /// Asks Twitch for its own marker, once the engine hands it over.
     marker_platforms: markers::SharedMarkerPlatforms,
+    /// Twitch ad breaks ([`ads`], #870): the state, what reads Twitch, the clock.
+    ads: ads::SharedAds,
     /// Cuts clips around the markers ([`clips`], #687), once the engine hands it over.
     clip_cutter: clips::SharedClipCutter,
     /// `[clips]` as the engine started, for an engine without an editable config.
     clips_config: castwright_core::clips::ClipsConfig,
     /// The cut running now, and what stops it when the stream goes live.
     clips_run: clips::ClipsRun,
+    /// Uploads the recording after a stream ([`uploads`], #858), once the engine hands it over.
+    uploader: uploads::SharedUploader,
+    /// The upload queue and its worker.
+    uploads: uploads::UploadsRun,
     /// The treat menu for castwright-relay's `/treats` page ([`treats`], #442).
     treats: Option<treats::TreatMenu>,
     /// Treats waiting to be ordered ([`treat_queue`], booth#93).
@@ -1039,6 +1060,8 @@ pub struct Controls {
     pub markers_config: castwright_core::markers::MarkersConfig,
     /// `[clips]`: clips around the markers. The editable config's wins when there is one.
     pub clips_config: castwright_core::clips::ClipsConfig,
+    /// `[ads]`: the break scene. The editable config's wins when there is one.
+    pub ads_config: castwright_core::ads::AdsConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -1394,6 +1417,10 @@ impl AppState {
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.recap_videos(&videos);
         self.stream_live_changed(live, end_broadcast);
+        if !live {
+            // Off air: uploads held by going live carry on (#858).
+            self.kick_uploads();
+        }
         if live {
             self.recap_videos(&recap::youtube_videos(&data));
         }
@@ -1422,6 +1449,10 @@ impl AppState {
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let data = done.map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         self.emit("record", data.clone());
+        // A stopped recording may be what held an upload.
+        if !on {
+            self.kick_uploads();
+        }
         Ok(data)
     }
 
@@ -1576,13 +1607,19 @@ impl AppState {
         Ok(data)
     }
 
-    /// Names for what's running now: the editor's, when edits can change them.
-    pub(crate) fn get_catalog(&self) -> Catalog {
-        let mut c = self
-            .editor
+    /// Names for what's running now: the editor's, when edits can change them, else the
+    /// start-up catalog. Anything that looks a scene, source or output up by name reads this,
+    /// so what `/edit` adds, renames or removes counts at once (#872).
+    pub(crate) fn live_catalog(&self) -> Catalog {
+        self.editor
             .as_ref()
             .and_then(|e| e.catalog())
-            .unwrap_or_else(|| (*self.catalog).clone());
+            .unwrap_or_else(|| (*self.catalog).clone())
+    }
+
+    /// [`Self::live_catalog`] plus the sources running plugins offer.
+    pub(crate) fn get_catalog(&self) -> Catalog {
+        let mut c = self.live_catalog();
         c.plugin_sources = plugin_links::running_sources(self.plugins.as_ref(), &self.links);
         c
     }
@@ -2090,6 +2127,7 @@ impl Api {
                     .as_ref()
                     .and_then(|s| recap::open(&s.lock().unwrap())),
                 chatters: Arc::default(),
+                chatters_pruned: Arc::default(),
                 stream_events: controls.stream_events,
                 goals: controls.goals,
                 platform_goals: Arc::default(),
@@ -2130,9 +2168,12 @@ impl Api {
                 markers: controls.markers,
                 markers_config: controls.markers_config,
                 marker_platforms: Arc::default(),
+                ads: Arc::new(ads::AdsRun::new(controls.ads_config)),
                 clip_cutter: Arc::default(),
                 clips_config: controls.clips_config,
                 clips_run: Arc::default(),
+                uploader: Arc::default(),
+                uploads: Arc::default(),
                 treats: None,
                 treat_queue: None,
                 points: controls.points,
@@ -2269,6 +2310,24 @@ impl Api {
         let _ = self.state.marker_platforms.set(p);
     }
 
+    /// Hands the API what reads Twitch's ad schedule and snoozes it ([`ads`], #870). Only
+    /// the first call counts; without one, ad breaks still show but nothing is read or snoozed.
+    pub fn set_ad_platforms(&self, p: Arc<dyn ads::AdPlatforms>) {
+        self.state.ads.set_platforms(p);
+    }
+
+    /// A Twitch ad break began (EventSub's `channel.ad_break.begin`): announced as `ads`,
+    /// and the break scene goes up when the config names one.
+    pub fn ad_break(&self, b: castwright_core::ads::AdBreak) {
+        self.state.ad_break(b);
+    }
+
+    /// The ad state's clock, about once a second ([`ads`]): going live reads the schedule, a
+    /// break ends on time, the slow timer reads it again.
+    pub fn ads_tick(&self) {
+        let _ = self.state.ads_tick();
+    }
+
     /// Hands the API what cuts clips from the recordings ([`clips`]). Only the first call
     /// counts; without one, there are no clips.
     pub fn set_clip_cutter(&self, c: Arc<dyn clips::ClipCutter>) {
@@ -2276,6 +2335,20 @@ impl Api {
             // A trim an earlier run left queued or mid-render picks up now, unless live.
             self.state.kick_clips();
         }
+    }
+
+    /// Hands the API what uploads recordings after a stream ([`uploads`]). Only the first call
+    /// counts; without one, nothing uploads. Opens the queue and starts on what's waiting.
+    pub fn set_uploader(&self, u: Arc<dyn uploads::Uploader>) {
+        if self.state.uploader.set(u.clone()).is_ok() {
+            self.state.uploads_open(u.as_ref());
+        }
+    }
+
+    /// The upload queue's timer: forgets old jobs and starts what may run now (a retry whose
+    /// wait is over, a job a recording held).
+    pub fn uploads_tick(&self) {
+        self.state.uploads_tick();
     }
 
     /// A platform's counts for the current poll (#443): Twitch's EventSub progress and end,
@@ -2298,7 +2371,7 @@ impl Api {
     }
 
     /// A mic alert from the engine (#611), as `audio.alert`: a battery to swap, an input lost
-    /// or back.
+    /// or back, someone talking into a muted mic and that being over (#874).
     pub fn audio_alert(&self, data: serde_json::Value) {
         self.state.emit("audio.alert", data);
     }
@@ -2842,7 +2915,9 @@ fn native_router(state: AppState) -> Router {
         .merge(goals::routes())
         .merge(polls::routes())
         .merge(markers::routes())
+        .merge(ads::routes())
         .merge(clips::routes())
+        .merge(uploads::routes())
         .merge(points::routes())
         .merge(bench::routes())
         .merge(dj::routes())
@@ -3413,6 +3488,9 @@ name = "Overhead"
                 reason: "the DJI receiver is plugged in but has no audio input".into(),
                 since_unix: 1_766_000_000,
             }),
+            muted_talking: input.map(|_| StripMutedTalking {
+                since_unix: 1_766_000_100,
+            }),
             gate_open: None,
             kind: None,
         };
@@ -3421,6 +3499,7 @@ name = "Overhead"
             plain.get("battery").is_none()
                 && plain.get("input").is_none()
                 && plain.get("lost").is_none()
+                && plain.get("muted_talking").is_none()
         );
 
         let audio = Arc::new(FakeAudio(Mutex::new(vec![strip(
@@ -3456,6 +3535,11 @@ name = "Overhead"
                 "since_unix": 1_766_000_000u64,
             })
         );
+        // Talking into it muted (#874).
+        assert_eq!(
+            json["strips"][0]["muted_talking"],
+            serde_json::json!({"since_unix": 1_766_000_100u64})
+        );
 
         // The engine's announcements: the strip again, and the alert.
         let mut rx = api.state.events.subscribe();
@@ -3475,6 +3559,12 @@ name = "Overhead"
         );
         assert!(rx.try_recv().is_err(), "no strip, no event");
         assert_eq!(scopes::event("audio.alert"), Some(scopes::STATE_READ));
+        api.audio_alert(serde_json::json!({"source": "mic", "alert": "muted-talking"}));
+        let e = rx.recv().await.unwrap();
+        assert_eq!(
+            (e.event, e.data["alert"].clone()),
+            ("audio.alert", "muted-talking".into())
+        );
     }
 
     /// A whole mix for the meter push: a ducked strip with a gate, one without, a bus, the
@@ -3500,6 +3590,7 @@ name = "Overhead"
                 battery: None,
                 input: None,
                 lost: None,
+                muted_talking: None,
                 gate_open,
                 kind: None,
             };
@@ -3642,6 +3733,7 @@ name = "Overhead"
             battery: None,
             input: None,
             lost: None,
+            muted_talking: None,
             gate_open: None,
             kind: None,
         }])));

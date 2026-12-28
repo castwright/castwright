@@ -348,6 +348,21 @@ impl NowPlaying {
         line(self.title.as_deref(), self.artist.as_deref())
     }
 
+    /// Now Playing for a radio stream (#857): `Artist - Title` with a plain hyphen, the way
+    /// players split an ICY title, or the title alone. `None` until the title is known: an
+    /// "Unknown track" is no use to a listener.
+    pub fn stream_title(&self) -> Option<String> {
+        let title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())?;
+        Some(match self.artist.as_deref().map(str::trim) {
+            Some(a) if !a.is_empty() => format!("{a} - {title}"),
+            _ => title.to_string(),
+        })
+    }
+
     /// The data keys an overlay binds to, `dj.*`.
     pub fn keys(np: Option<&NowPlaying>) -> Vec<(&'static str, serde_json::Value)> {
         use serde_json::{Value, json};

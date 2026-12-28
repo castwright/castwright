@@ -171,6 +171,17 @@ impl BusSpec {
     }
 }
 
+/// A strip's level before its volume and mute since the last read, from
+/// [`MixerControl::take_pre_fader`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreFader {
+    pub source: String,
+    /// dBFS; -inf when it heard nothing or isn't running.
+    pub peak_db: f64,
+    /// The operator's mute (not whether it's off program).
+    pub muted: bool,
+}
+
 /// A bus and its current peak, for the API.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BusStatus {
@@ -293,6 +304,9 @@ struct Entry {
     heard: Arc<Mutex<Instant>>,
     /// The latest buffer's peak as metered, for strips this one ducks.
     level: Peak,
+    /// The loudest sample since [`MixerControl::take_pre_fader`] last read it, after the
+    /// filters and before volume and mute: what a muted mic hears (#874).
+    pre_fader: Arc<Mutex<f32>>,
     /// Its ducking, shared with the probe that applies it.
     duck: Arc<Mutex<Duck>>,
     /// Whether Program gets it, shared with the probe on its Program tap.
@@ -309,6 +323,7 @@ impl Entry {
             peak: new_meter(),
             heard: Arc::new(Mutex::new(Instant::now())),
             level: Arc::new(Mutex::new((0.0, Instant::now()))),
+            pre_fader: Arc::new(Mutex::new(0.0)),
             duck: Arc::new(Mutex::new(Duck::default())),
             to_program,
             live: None,
@@ -795,6 +810,30 @@ impl MixerControl {
                     .map(|l| l.dropped.clone())
                     .unwrap_or_default(),
                 gate_open: e.live.as_ref().and_then(|l| gate_open(&l.chain)),
+            })
+            .collect()
+    }
+
+    /// Every strip's loudest level since the last call, dBFS, before its volume and mute (after
+    /// its filters), with whether the operator has it muted: what the talk-while-muted
+    /// warning reads (#874). -inf for a strip that heard nothing or isn't running. Each call
+    /// starts the next stretch, so one reader only.
+    pub fn take_pre_fader(&self) -> Vec<PreFader> {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .map(|e| {
+                let p = std::mem::take(&mut *e.pre_fader.lock().unwrap());
+                PreFader {
+                    source: e.strip.source.clone(),
+                    peak_db: if e.live.is_some() && p > 0.0 {
+                        20.0 * f64::from(p).log10()
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                    muted: e.strip.mute,
+                }
             })
             .collect()
     }
@@ -1473,6 +1512,21 @@ fn attach(mix: &gst::Element, buses: &[BusEntry], e: &Entry) -> Result<LiveStrip
                 && let Ok(map) = buf.map_readable()
             {
                 *level.lock().unwrap() = (peak_f32(&map), Instant::now());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    // After the filters, before volume and mute: a muted mic still shows what it hears, for
+    // the talk-while-muted warning (#874). Program still gets the muted strip silent.
+    if let Some(sink) = vol.static_pad("sink") {
+        let pre_fader = e.pre_fader.clone();
+        sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buf) = info.buffer()
+                && let Ok(map) = buf.map_readable()
+            {
+                let p = peak_f32(&map);
+                let mut held = pre_fader.lock().unwrap();
+                *held = held.max(p);
             }
             gst::PadProbeReturn::Ok
         });

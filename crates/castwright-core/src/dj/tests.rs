@@ -375,6 +375,21 @@ fn now_playing_keys_for_the_overlay() {
 }
 
 #[test]
+fn a_radio_gets_artist_hyphen_title_once_the_title_is_known() {
+    let mut n = np("status_master_on_air", &metadata());
+    assert_eq!(
+        n.stream_title().as_deref(),
+        Some("Señora Bassline - Drum Machine Ballet")
+    );
+    n.artist = Some("  ".into());
+    assert_eq!(n.stream_title().as_deref(), Some("Drum Machine Ballet"));
+    n.artist = None;
+    assert_eq!(n.stream_title().as_deref(), Some("Drum Machine Ballet"));
+    let unknown = np("status_master_on_air", &FakeMetadata::default());
+    assert_eq!(unknown.stream_title(), None, "no title, nothing to push");
+}
+
+#[test]
 fn a_track_the_dbserver_can_t_name_is_unknown() {
     let n = np("status_master_on_air", &FakeMetadata::default());
     assert_eq!(n.line(), UNKNOWN);

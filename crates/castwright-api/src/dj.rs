@@ -93,6 +93,10 @@ impl AppState {
             changed
         };
         if changed {
+            // Radios that follow the CDJs push it as Now Playing (#857); never waits.
+            if let Some(r) = self.radio.get() {
+                r.dj_track(np.as_ref().and_then(NowPlaying::stream_title).as_deref());
+            }
             self.emit("dj.track", json!({ "now_playing": np }));
         }
         let min = self.dj.config.min_play_secs * 1000;

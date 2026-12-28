@@ -159,6 +159,14 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
 
 /// The API and obs-websocket listeners, over `live`.
 async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::SocketAddr) {
+    serve_full(live, None).await
+}
+
+/// As [`serve_with`], with the engine's radio outputs if given.
+async fn serve_full(
+    live: Arc<dyn Live>,
+    radio: Option<Arc<dyn castwright_api::radio::Radio>>,
+) -> (std::net::SocketAddr, std::net::SocketAddr) {
     let named = |id: &str, name: &str| Named {
         id: id.into(),
         name: name.into(),
@@ -187,6 +195,7 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
                 battery: None,
                 input: None,
                 lost: None,
+                muted_talking: None,
                 gate_open: None,
                 kind: None,
                 monitor: Default::default(),
@@ -217,6 +226,7 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
             markers: None,
             markers_config: Default::default(),
             clips_config: Default::default(),
+            ads_config: Default::default(),
             catalog: Catalog {
                 plugin_sources: Vec::new(),
                 scenes: vec![
@@ -254,6 +264,9 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
             },
         },
     );
+    if let Some(r) = radio {
+        api.set_radio(r);
+    }
     let mut addrs = Vec::new();
     for app in [api.router(), api.obs_router(Some(PASSWORD.into()))] {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1467,4 +1480,398 @@ async fn live_says_recorded_and_paused_time_as_get_record_status_does() {
     assert!(l.get("recording_ms").is_none(), "{l}");
     let r = request(&mut deck, "GetRecordStatus", json!({})).await;
     assert_eq!(r["responseData"]["outputDuration"], 0, "{r}");
+}
+
+/// One radio output, as the engine reports it, that remembers what it was asked.
+#[derive(Default)]
+struct FakeRadio(Mutex<Vec<String>>);
+impl castwright_api::radio::Radio for FakeRadio {
+    fn list(&self) -> Vec<Value> {
+        vec![self.status("night").unwrap()]
+    }
+    fn status(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        if id != "night" {
+            return Err(castwright_api::radio::RadioError::NotFound(format!(
+                "no radio output `{id}`"
+            )));
+        }
+        let live = self.0.lock().unwrap().last().is_some_and(|c| c != "stop");
+        Ok(json!({
+            "id": "night", "protocol": "icecast", "host": "127.0.0.1", "port": 8000,
+            "mount": "/live", "tls": false, "codec": "mp3", "bitrate_kbps": 128,
+            "state": if live { "live" } else { "disconnected" },
+            "listeners": if live { json!(4) } else { Value::Null },
+        }))
+    }
+    fn start(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        self.0.lock().unwrap().push("start".into());
+        self.status(id)
+    }
+    fn stop(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        self.0.lock().unwrap().push("stop".into());
+        self.status(id)
+    }
+    fn push_metadata(
+        &self,
+        id: &str,
+        song: &str,
+    ) -> Result<Value, castwright_api::radio::RadioError> {
+        self.0.lock().unwrap().push(format!("song {song}"));
+        self.status(id)
+    }
+    fn listeners(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        self.status(id)
+    }
+}
+
+async fn vendor(ws: &mut Socket, kind: &str, data: Value) -> Value {
+    request(
+        ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-radio-output", "requestType": kind, "requestData": data}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_tool_built_for_obs_radio_output_drives_the_radio() {
+    let radio = Arc::new(FakeRadio::default());
+    let (_, obs) = serve_full(Arc::new(FakeLive::default()), Some(radio.clone())).await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+
+    let r = request(&mut ws, "GetVersion", json!({})).await;
+    let available = r["responseData"]["availableRequests"].as_array().unwrap();
+    assert!(available.iter().any(|k| k == "CallVendorRequest"));
+
+    let r = vendor(&mut ws, "radio.status", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    let out = &r["responseData"];
+    assert_eq!(out["vendorName"], "obs-radio-output");
+    assert_eq!(out["requestType"], "radio.status");
+    assert_eq!(out["responseData"]["outputActive"], false);
+    assert_eq!(out["responseData"]["source"], "config");
+    assert_eq!(out["responseData"]["mount"], "/live");
+
+    let r = vendor(&mut ws, "radio.start", json!({})).await;
+    assert_eq!(r["responseData"]["responseData"], json!({"ok": true}));
+    let r = vendor(&mut ws, "radio.status", json!({})).await;
+    assert_eq!(r["responseData"]["responseData"]["state"], "connected");
+    let r = vendor(&mut ws, "radio.getListeners", json!({})).await;
+    assert_eq!(
+        r["responseData"]["responseData"],
+        json!({"listeners": 4, "valid": true})
+    );
+    let r = vendor(
+        &mut ws,
+        "radio.pushMetadata",
+        json!({"title": "Artist - Title"}),
+    )
+    .await;
+    assert_eq!(r["responseData"]["responseData"], json!({"ok": true}));
+    // No request data at all is fine, as in obs-websocket.
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-radio-output", "requestType": "radio.stop"}),
+    )
+    .await;
+    assert_eq!(r["responseData"]["responseData"], json!({"ok": true}));
+    assert_eq!(
+        *radio.0.lock().unwrap(),
+        ["start", "song Artist - Title", "stop"]
+    );
+
+    // What obs-websocket says for a vendor or request it doesn't have.
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-advanced-scene-switcher", "requestType": "x"}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 600);
+    let r = vendor(&mut ws, "radio.rewind", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 600);
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"requestType": "radio.status"}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 300);
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-radio-output", "requestType": "radio.status", "requestData": 3}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 401);
+}
+
+#[tokio::test]
+async fn without_radio_outputs_the_vendor_isnt_there() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let r = vendor(&mut ws, "radio.status", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 600);
+    assert_eq!(
+        r["requestStatus"]["comment"],
+        "No vendor was found by that name."
+    );
+}
+
+/// The engine's editor without an engine, naming what's running from its config as the
+/// engine's `catalog()` does: every scene, and every source as a `source` unit.
+struct LiveEditing(Mutex<castwright_core::edit::Document>);
+impl castwright_api::Editor for LiveEditing {
+    fn state(&self) -> castwright_api::EditState {
+        let d = self.0.lock().unwrap();
+        castwright_api::EditState {
+            seq: d.seq(),
+            can_undo: d.can_undo(),
+            can_redo: d.can_redo(),
+        }
+    }
+    fn config(&self) -> castwright_core::Config {
+        self.0.lock().unwrap().config().clone()
+    }
+    fn apply(
+        &self,
+        op: castwright_core::edit::Op,
+    ) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().apply(op).map_err(|e| e.to_string())
+    }
+    fn undo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().undo().map_err(|e| e.to_string())
+    }
+    fn redo(&self) -> Result<castwright_core::edit::Change, String> {
+        self.0.lock().unwrap().redo().map_err(|e| e.to_string())
+    }
+    fn catalog(&self) -> Option<Catalog> {
+        let c = self.config();
+        Some(Catalog {
+            plugin_sources: Vec::new(),
+            scenes: c
+                .scenes
+                .iter()
+                .map(|s| Named {
+                    id: s.id.as_str().into(),
+                    name: s.name.clone(),
+                })
+                .collect(),
+            units: c
+                .sources
+                .iter()
+                .map(|s| CatalogUnit {
+                    id: s.id.as_str().into(),
+                    name: s.name.clone(),
+                    role: "source",
+                })
+                .collect(),
+        })
+    }
+}
+
+/// A program switch over whatever scenes the editor has now, as the engine's is.
+struct EditedProgram {
+    editor: Arc<LiveEditing>,
+    current: Mutex<String>,
+}
+impl Program for EditedProgram {
+    fn scenes(&self) -> Vec<String> {
+        use castwright_api::Editor;
+        self.editor
+            .config()
+            .scenes
+            .iter()
+            .map(|s| s.id.as_str().to_string())
+            .collect()
+    }
+    fn current(&self) -> String {
+        self.current.lock().unwrap().clone()
+    }
+    fn switch(&self, scene: &str, _: Transition) -> Result<(), SwitchError> {
+        if !self.scenes().iter().any(|s| s == scene) {
+            return Err(SwitchError::UnknownScene(scene.into()));
+        }
+        *self.current.lock().unwrap() = scene.into();
+        Ok(())
+    }
+}
+
+/// Every source has a frame: the still says which one was asked for.
+struct AnyShots;
+impl Screenshots for AnyShots {
+    fn screenshot(&self, source: &str, _: Shot) -> Result<Vec<u8>, ScreenshotError> {
+        Ok(source.as_bytes().to_vec())
+    }
+}
+
+/// The API and obs-websocket listeners over a live editor: one camera in one scene at
+/// start-up, and an empty start-up catalog, so every name has to come from the editor.
+async fn serve_live_editing() -> (std::net::SocketAddr, std::net::SocketAddr) {
+    let config = castwright_core::Config::from_toml(
+        r#"
+schema_version = 1
+[[source]]
+id = "cam"
+name = "Overhead Cam"
+kind = "test-pattern"
+[[scene]]
+id = "scope"
+name = "Scope Camera"
+[[scene.items]]
+source = "cam"
+"#,
+    )
+    .unwrap();
+    let editor = Arc::new(LiveEditing(Mutex::new(
+        castwright_core::edit::Document::unsaved(config),
+    )));
+    let api = Api::new(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            program: Some(Arc::new(EditedProgram {
+                editor: editor.clone(),
+                current: Mutex::new("scope".into()),
+            })),
+            screenshots: Some(Arc::new(AnyShots)),
+            editor: Some(editor),
+            ..Controls::default()
+        },
+    );
+    let mut addrs = Vec::new();
+    for app in [api.router(), api.obs_router(Some(PASSWORD.into()))] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.push(l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    }
+    (addrs[0], addrs[1])
+}
+
+/// What a screenshot request got back: the still's text, or the status code and comment.
+async fn shot_of(ws: &mut Socket, data: Value) -> Result<String, (u64, String)> {
+    let mut data = data;
+    data["imageFormat"] = "png".into();
+    let r = request(ws, "GetSourceScreenshot", data).await;
+    match r["requestStatus"]["code"].as_u64().unwrap() {
+        100 => Ok(decoded(&r)
+            .trim_start_matches("data:image/png;base64,")
+            .to_string()),
+        code => Err((
+            code,
+            r["requestStatus"]["comment"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )),
+    }
+}
+
+async fn edit(api: std::net::SocketAddr, op: Value) {
+    let (code, body) = http(api, "POST", "/edit", &op.to_string()).await;
+    assert_eq!(code, 200, "{op} → {body}");
+}
+
+#[tokio::test]
+async fn scenes_and_sources_edited_live_can_be_screenshotted_without_a_restart() {
+    let (api, obs) = serve_live_editing().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+
+    // Added through the editor, as the booth adds them (#872).
+    edit(
+        api,
+        json!({"op": "add-source", "index": 1, "source":
+            {"id": "credits-bg", "name": "Credits Background", "kind": "test-pattern"}}),
+    )
+    .await;
+    edit(
+        api,
+        json!({"op": "add-scene", "index": 1, "scene":
+            {"id": "credits", "name": "Credits", "items": [{"source": "credits-bg"}]}}),
+    )
+    .await;
+    let r = request(
+        &mut ws,
+        "SetCurrentProgramScene",
+        json!({"sceneName": "Credits"}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+
+    let by_name = |n: &str| json!({ "sourceName": n });
+    assert_eq!(
+        shot_of(&mut ws, by_name("Credits")).await,
+        Ok("program".into())
+    );
+    assert_eq!(
+        shot_of(&mut ws, by_name("Credits Background")).await,
+        Ok("credits-bg".into())
+    );
+    assert_eq!(
+        shot_of(&mut ws, json!({"sourceUuid": "credits-bg"})).await,
+        Ok("credits-bg".into())
+    );
+    // The start-up camera still answers.
+    assert_eq!(
+        shot_of(&mut ws, by_name("Overhead Cam")).await,
+        Ok("cam".into())
+    );
+
+    // Renamed: the new names answer, the old ones don't.
+    edit(
+        api,
+        json!({"op": "rename-scene", "id": "credits", "name": "Roll Credits"}),
+    )
+    .await;
+    edit(
+        api,
+        json!({"op": "set-source", "source":
+            {"id": "credits-bg", "name": "Credits Plate", "kind": "test-pattern"}}),
+    )
+    .await;
+    assert_eq!(
+        shot_of(&mut ws, by_name("Roll Credits")).await,
+        Ok("program".into())
+    );
+    assert_eq!(
+        shot_of(&mut ws, by_name("Credits Plate")).await,
+        Ok("credits-bg".into())
+    );
+    for old in ["Credits", "Credits Background"] {
+        let r = shot_of(&mut ws, by_name(old)).await;
+        assert_eq!(r.as_ref().map_err(|e| e.0), Err(600), "{old}: {r:?}");
+    }
+    let r = request(&mut ws, "GetSceneList", json!({})).await;
+    assert_eq!(
+        r["responseData"]["currentProgramSceneName"], "Roll Credits",
+        "{r}"
+    );
+
+    // Off program, the scene is known but not rendered.
+    let r = request(
+        &mut ws,
+        "SetCurrentProgramScene",
+        json!({"sceneName": "Scope Camera"}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    let r = shot_of(&mut ws, by_name("Roll Credits")).await;
+    assert_eq!(r.as_ref().map_err(|e| e.0), Err(702), "{r:?}");
+
+    // Removed: refused cleanly, by name and by id, with the reason.
+    edit(api, json!({"op": "remove-scene", "id": "credits"})).await;
+    edit(api, json!({"op": "remove-source", "id": "credits-bg"})).await;
+    for gone in [
+        by_name("Roll Credits"),
+        by_name("Credits Plate"),
+        json!({"sourceUuid": "credits-bg"}),
+    ] {
+        let r = shot_of(&mut ws, gone.clone()).await;
+        let (code, why) = r.clone().unwrap_err();
+        assert_eq!(code, 600, "{gone}: {r:?}");
+        assert!(why.starts_with("No source named"), "{gone}: {why}");
+    }
 }

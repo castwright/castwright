@@ -342,3 +342,59 @@ async fn id_in_chat_answers_on_dj_streams() {
         Err(castwright_core::dj::Quiet::NotADjStream)
     );
 }
+
+/// Records what the radio outputs were told about the CDJs (#857).
+#[derive(Default)]
+struct Tracks(Mutex<Vec<Option<String>>>);
+
+impl crate::radio::Radio for Tracks {
+    fn list(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn status(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        Err(crate::radio::RadioError::NotFound(id.into()))
+    }
+    fn start(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn stop(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn push_metadata(&self, id: &str, _: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn listeners(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn dj_track(&self, line: Option<&str>) {
+        self.0.lock().unwrap().push(line.map(str::to_string));
+    }
+}
+
+#[tokio::test]
+async fn radios_hear_each_new_track_once_as_artist_hyphen_title() {
+    let r = rig("radio", "DJ set", on(30));
+    let radios = Arc::new(Tracks::default());
+    r.api.set_radio(radios.clone());
+    r.api.dj_update(
+        Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")),
+        true,
+    );
+    // The same track again (once a second, as the listener does): nothing new.
+    r.api.dj_update(
+        Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")),
+        true,
+    );
+    let mut unknown = np(2, 20, "x", "y");
+    unknown.title = None;
+    r.api.dj_update(Some(unknown), true);
+    r.api.dj_update(None, false);
+    assert_eq!(
+        *radios.0.lock().unwrap(),
+        [
+            Some("Señora Bassline - Drum Machine Ballet".to_string()),
+            None,
+            None
+        ]
+    );
+}
