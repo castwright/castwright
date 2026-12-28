@@ -12,7 +12,12 @@
 //! credits.roll {action?}        POST /credits/roll   {"action": "roll" | "stop"}
 //! ← {"action": "roll", "at_ms": 1765055000000}
 //! event credits: {"action": "roll" | "stop", "at_ms": …}
+//! credits.rested {at_ms}        (WebSocket; the page) ← {"moved": bool}
 //! ```
+//!
+//! A page whose roll came from the cue says when it's done (at rest, or rolled off) with
+//! `credits.rested` and the cue's `at_ms`: End stream's `until = "credits-rest"` waits on it
+//! ([`crate::end_stream`]).
 //!
 //! The credits also ride along in `stream.totals` and `hello` (under `stream_events`), so a
 //! page has them as soon as it connects and keeps up as names come in.

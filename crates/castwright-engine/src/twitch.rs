@@ -13,6 +13,10 @@
 //! polls" ([`Api::poll_access`]). Native polls need Affiliate or Partner; without, the poll
 //! counts chat votes instead ([`Api::native_polls`]).
 //!
+//! Raids (#878) need [`RAID_SCOPE`], checked apart like polls: a sign-in without it keeps
+//! everything else, and End stream's raid step fails with "sign in to Twitch again"
+//! ([`Api::raid_access`]).
+//!
 //! Stream markers (#687) use the stream info scope, [`MARKER_SCOPE`]: `POST
 //! /helix/streams/markers`. A sign-in without it keeps everything else; the marker says why
 //! Twitch has none ([`Api::marker_access`]).
@@ -55,11 +59,15 @@ pub const EVENT_SCOPES: &[&str] = &[
 /// without it still reads events.
 pub const POLL_SCOPE: &str = "channel:manage:polls";
 
+/// Start raids (#878), for End stream's raid step. Checked apart from the rest, like
+/// [`POLL_SCOPE`].
+pub const RAID_SCOPE: &str = "channel:manage:raids";
+
 /// Everything the sign-in asks for, space-separated as Twitch wants it.
 fn scope_param() -> String {
     std::iter::once(STREAM_INFO_SCOPE)
         .chain(EVENT_SCOPES.iter().copied())
-        .chain(std::iter::once(POLL_SCOPE))
+        .chain([POLL_SCOPE, RAID_SCOPE])
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -370,6 +378,49 @@ impl Api {
         } else {
             Err("Twitch needs re-authorizing for polls: sign in to Twitch again".into())
         }
+    }
+
+    /// Whether this sign-in can start raids: `Err` says how to fix it. When the scope check
+    /// failed at connect, it's let through, and starting the raid answers.
+    pub fn raid_access(&self) -> Result<(), String> {
+        if self.scopes.is_empty() || self.scopes.iter().any(|s| s == RAID_SCOPE) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Twitch raids need `{RAID_SCOPE}`: sign in to Twitch again (`castwright-engine twitch-login`)"
+            ))
+        }
+    }
+
+    /// The user id of channel `login` (`GET /helix/users?login=`). `Err` when Twitch has
+    /// no such channel.
+    pub fn user_id(&self, login: &str) -> Result<String, String> {
+        let v = self.get("users", &[("login", login)])?;
+        v["data"][0]["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("Twitch has no channel called `{login}`"))
+    }
+
+    /// `POST /helix/raids`: raid channel `login` from the signed-in one. Twitch counts down
+    /// for a while before the raid goes; this returns once it's accepted.
+    pub fn start_raid(&self, login: &str) -> Result<(), String> {
+        let to = self.user_id(login)?;
+        if to == self.broadcaster {
+            return Err("a channel can't raid itself".into());
+        }
+        let r = self
+            .agent
+            .post(format!(
+                "{}/raids?from_broadcaster_id={}&to_broadcaster_id={}",
+                self.endpoints.helix,
+                enc(&self.broadcaster),
+                enc(&to)
+            ))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .send_empty();
+        read_status(r, "raid").map(|_| ())
     }
 
     /// Whether this sign-in can make stream markers: `Err` says how to fix it. When the scope
@@ -1248,12 +1299,110 @@ mod tests {
             p.split(' ').any(|x| x == POLL_SCOPE),
             "polls ask for their own scope: {p}"
         );
+        assert!(
+            p.split(' ').any(|x| x == RAID_SCOPE),
+            "raids ask for their own scope: {p}"
+        );
         assert_eq!(
             p.matches("manage:").count(),
-            2,
-            "only stream info and polls write: {p}"
+            3,
+            "only stream info, polls and raids write: {p}"
         );
         assert!(!EVENT_SCOPES.contains(&POLL_SCOPE), "events don't need it");
+        assert!(!EVENT_SCOPES.contains(&RAID_SCOPE), "events don't need it");
+    }
+
+    /// Twitch for raids (#878): a sign-in with the raid scope, one channel to raid.
+    fn raid_sign_in(method: &str, path: &str, body: &str) -> (u16, String) {
+        match (method, path) {
+            ("GET", "/oauth2/validate") => (
+                200,
+                json!({"client_id": "cid", "login": "yolorepair", "user_id": "42",
+                       "scopes": [STREAM_INFO_SCOPE, RAID_SCOPE], "expires_in": 14000})
+                .to_string(),
+            ),
+            ("GET", "/helix/users?login=pal") => (
+                200,
+                json!({"data": [{"id": "77", "login": "pal"}]}).to_string(),
+            ),
+            ("GET", p) if p.starts_with("/helix/users?login=") => {
+                (200, json!({"data": []}).to_string())
+            }
+            ("POST", "/helix/raids?from_broadcaster_id=42&to_broadcaster_id=77") => (
+                200,
+                json!({"data": [{"created_at": "2026-12-28T22:00:00Z", "is_mature": false}]})
+                    .to_string(),
+            ),
+            _ => twitch(method, path, body),
+        }
+    }
+
+    #[test]
+    fn a_raid_resolves_the_login_then_starts_it() {
+        let (base, seen) = fake(raid_sign_in);
+        let (api, _) = connected(&base);
+        assert_eq!(api.raid_access(), Ok(()));
+        api.start_raid("pal").unwrap();
+        let seen = seen.lock().unwrap();
+        let users = seen
+            .iter()
+            .position(|r| r.starts_with("GET /helix/users?login=pal "))
+            .expect("looked up the login");
+        let raid = seen
+            .iter()
+            .position(|r| {
+                r.starts_with("POST /helix/raids?from_broadcaster_id=42&to_broadcaster_id=77 ")
+            })
+            .expect("started the raid");
+        assert!(users < raid);
+    }
+
+    #[test]
+    fn a_raid_to_an_unknown_login_says_so_and_never_posts() {
+        let (base, seen) = fake(raid_sign_in);
+        let (api, _) = connected(&base);
+        let e = api.start_raid("nobody").unwrap_err();
+        assert!(e.contains("no channel called `nobody`"), "{e}");
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /helix/raids"))
+        );
+    }
+
+    #[test]
+    fn a_sign_in_without_the_raid_scope_is_told_to_sign_in_again() {
+        // The full sign-in has stream info and events, but no raids.
+        let (base, _) = fake(full_sign_in);
+        let (api, _) = connected(&base);
+        let e = api.raid_access().unwrap_err();
+        assert!(e.contains(RAID_SCOPE) && e.contains("twitch-login"), "{e}");
+        // An unchecked sign-in is let through, and Twitch's own answer counts.
+        let (base, _) = fake(|m, p, b| match (m, p) {
+            ("POST", p) if p.starts_with("/helix/raids") => (
+                401,
+                json!({"message": "Missing scope: channel:manage:raids"}).to_string(),
+            ),
+            _ => raid_sign_in(m, p, b),
+        });
+        let (api, _) = connected(&base);
+        let e = api.start_raid("pal").unwrap_err();
+        assert!(e.contains("HTTP 401") && e.contains("Missing scope"), "{e}");
+    }
+
+    #[test]
+    fn a_channel_cant_raid_itself() {
+        let (base, _) = fake(|m, p, b| match (m, p) {
+            ("GET", "/helix/users?login=yolorepair") => (
+                200,
+                json!({"data": [{"id": "42", "login": "yolorepair"}]}).to_string(),
+            ),
+            _ => raid_sign_in(m, p, b),
+        });
+        let (api, _) = connected(&base);
+        assert!(api.start_raid("yolorepair").unwrap_err().contains("itself"));
     }
 
     fn connected(base: &str) -> (Api, Option<Credentials>) {

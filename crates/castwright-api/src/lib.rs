@@ -15,6 +15,7 @@ pub mod clips;
 mod credits;
 pub mod device_controls;
 mod dj;
+pub mod end_stream;
 mod event_actions;
 mod goals;
 pub mod import_obs;
@@ -892,6 +893,10 @@ pub(crate) struct AppState {
     /// What predictions said in chat, for tests to read.
     #[cfg(test)]
     predictions_said: Arc<std::sync::Mutex<Vec<castwright_core::predictions::Say>>>,
+    /// The End stream sequence ([`end_stream`], #878).
+    end_stream: end_stream::SharedEndStream,
+    /// `[end_stream]` as the engine started, for an engine without an editable config.
+    end_stream_config: Option<castwright_core::end_stream::EndStreamConfig>,
 }
 
 /// The engine's plugin registry, shared with whatever moves plugins through their states.
@@ -1058,6 +1063,9 @@ pub struct Controls {
     pub dj_tracklists: Option<Arc<castwright_core::dj::Store>>,
     /// "Will it live?" predictions ([`predictions`], #686); only with `points`.
     pub predictions: Option<predictions::SharedPredictions>,
+    /// `[end_stream]` (#878): the End stream sequence. The editable config's wins when there
+    /// is one; absent, End stream just stops the outputs and the recording.
+    pub end_stream: Option<castwright_core::end_stream::EndStreamConfig>,
 }
 
 /// The operations, one place for HTTP and WebSocket alike. Changes are announced as events.
@@ -1607,6 +1615,7 @@ impl AppState {
             "goals": self.goals_get().ok(),
             "polls": self.polls_get().ok(),
             "predictions": self.predictions_get().ok(),
+            "end_stream": self.end_stream_get().ok(),
         })
     }
 
@@ -2159,6 +2168,8 @@ impl Api {
                 predictions: controls.predictions,
                 #[cfg(test)]
                 predictions_said: Arc::default(),
+                end_stream: Arc::default(),
+                end_stream_config: controls.end_stream,
             },
         };
         // The job settles its prediction (#686).
@@ -2844,6 +2855,7 @@ fn native_router(state: AppState) -> Router {
         .merge(dj::routes())
         .merge(predictions::routes())
         .merge(credits::routes())
+        .merge(end_stream::routes())
         .merge(recap::routes())
         .merge(treats::routes())
         .merge(treat_queue::routes())

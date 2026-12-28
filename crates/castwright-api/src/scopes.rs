@@ -11,14 +11,14 @@
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
 //! | `chat:feed:youtube` | hear the engine's own YouTube chat feed: `chat.youtube.*` events (#529) |
 //! | `events:publish:<platform>` | publish and remove stream events for that platform; Twitch and YouTube also need the events slot (#238) |
-//! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the points leaderboard; overlay pages and the active theme's stylesheet |
+//! | `events:read` | read stream events, goals, polls, predictions, credits, recaps, clips and their files, the points leaderboard; overlay pages and the active theme's stylesheet; a credits page's `credits.rested` |
 //! | `points:read` / `points:spend` | read viewers' points balances / spend from them (#684) |
 //! | `points:award` | award viewers new points, within `[points]` `award_max` and `award_per_hour` |
 //! | `actions:provide` / `actions:invoke` | offer actions and answer `plugin.action` / call any running plugin's actions, list them (#236) |
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
 //! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
-//! | `live:control` | `live.set`, `live.preflight` |
+//! | `live:control` | `live.set`, `live.preflight`, End stream: `end-stream.*` and its `end_stream` event |
 //! | `record:control` | `POST /record`; pausing and resuming it: `record.pause`, `record.resume` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `predictions:run` | open, lock, resolve and cancel the bench's "Will it live?" prediction (#686), so a deck key can run one |
@@ -221,6 +221,12 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/clips/{stream}/{file}", EVENTS_READ),
     ("GET", "/credits", EVENTS_READ),
     ("POST", "/credits/roll", ADMIN),
+    ("GET", "/end-stream", LIVE),
+    ("POST", "/end-stream", LIVE),
+    ("POST", "/end-stream/skip", LIVE),
+    ("POST", "/end-stream/cancel", LIVE),
+    ("POST", "/end-stream/raid", LIVE),
+    ("POST", "/end-stream/raid/skip", LIVE),
     ("GET", "/recaps", EVENTS_READ),
     ("GET", "/recaps/{session}", EVENTS_READ),
     ("POST", "/recaps/{session}", ADMIN),
@@ -353,6 +359,15 @@ pub const METHODS: &[(&str, &str)] = &[
     ("clips.decide", ADMIN),
     ("credits.get", EVENTS_READ),
     ("credits.roll", ADMIN),
+    // A credits page's roll came to rest: it can only end End stream's wait for a roll the
+    // engine cued itself, so the overlay token may say so.
+    ("credits.rested", EVENTS_READ),
+    ("end-stream.get", LIVE),
+    ("end-stream.start", LIVE),
+    ("end-stream.skip", LIVE),
+    ("end-stream.cancel", LIVE),
+    ("end-stream.raid", LIVE),
+    ("end-stream.raid-skip", LIVE),
     ("recaps.list", EVENTS_READ),
     ("recaps.get", EVENTS_READ),
     ("recaps.edit", ADMIN),
@@ -413,6 +428,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.bus" | "audio.program"
         | "status" | "stats" | "audio.meters" | "source.controls" | "marker" => Some(STATE_READ),
         "scene.edited" => Some(SCENES_EDIT),
+        "end_stream" => Some(LIVE),
         "goals" | "goals.test" | "poll" | "prediction" | "credits" | "recap" | "clips"
         | "themes.active" => Some(EVENTS_READ),
         "chat.message" | "chat.delete" | "chat.delete-user" | "chat.clear" => Some(CHAT_READ),
@@ -475,6 +491,7 @@ mod tests {
             include_str!("dj.rs"),
             include_str!("predictions.rs"),
             include_str!("credits.rs"),
+            include_str!("end_stream.rs"),
             include_str!("recap.rs"),
             include_str!("treats.rs"),
             include_str!("treat_queue.rs"),
@@ -687,6 +704,7 @@ mod tests {
             include_str!("lib.rs"),
             include_str!("alerts.rs"),
             include_str!("credits.rs"),
+            include_str!("end_stream.rs"),
             include_str!("treats.rs"),
             include_str!("treat_queue.rs"),
             include_str!("goals.rs"),
@@ -761,6 +779,7 @@ mod tests {
             ("scene.edited", "edit.get"),
             ("program.scene", "program.get"),
             ("stream-info", "stream-info.get"),
+            ("end_stream", "end-stream.get"),
         ] {
             assert_eq!(event(event_name), method(read), "{event_name} vs {read}");
         }

@@ -209,6 +209,7 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
             dj: Default::default(),
             dj_tracklists: None,
             predictions: None,
+            end_stream: None,
             overlay_token: None,
             rotate_overlay_token: None,
             stream_events: None,

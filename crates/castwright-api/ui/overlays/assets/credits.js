@@ -13,6 +13,11 @@
 // The desk's cue, `credits.roll` (the `credits` event), starts the roll from the top or stops
 // it. With `start=command` the page waits for that cue; with `start=auto` it rolls as soon
 // as it has the credits.
+//
+// A roll the cue started reports back when it's done — at rest (`end=stop`) or rolled off
+// (`end=clear`) — with `credits.rested {at_ms}`, the cue's own time. End stream (#878) waits
+// on that for a `until = "credits-rest"` step; `end=loop` never rests, and End stream's
+// `max_s` covers it.
 "use strict";
 
 (function () {
@@ -69,6 +74,19 @@
   let last = 0;
   // The session the page last rolled for on its own (`start=auto`); unset until the first.
   let rolledFor;
+  // The cue (its `at_ms`) the running roll came from, to report when it's done; null for a
+  // roll the page started itself.
+  let cueAt = null;
+  // Sends a request once connected (`call` from overlay.js); null while not.
+  let call = null;
+
+  /// The roll is done: tell the engine, once, if a cue started it.
+  function rested() {
+    if (cueAt === null) return;
+    const at = cueAt;
+    cueAt = null;
+    if (call) call("credits.rested", { at_ms: at }).catch(() => {});
+  }
 
   function addTest(e) {
     const group = KIND_GROUP[e.kind];
@@ -175,20 +193,23 @@
     if (end === "stop" && y <= restAt()) {
       y = restAt();
       running = false;
+      rested();
     } else if (y <= -c) {
       if (end === "loop") {
         y = frameH();
       } else {
         running = false;
         root.hidden = true;
+        rested();
       }
     }
     place();
     if (running) requestAnimationFrame(tick);
   }
 
-  /// From the top.
-  function rollNow() {
+  /// From the top. `at`: the cue's `at_ms`, when a cue started it.
+  function rollNow(at) {
+    cueAt = typeof at === "number" ? at : null;
     render();
     root.hidden = false;
     y = frameH();
@@ -201,6 +222,7 @@
   }
 
   function stopNow() {
+    cueAt = null;
     running = false;
     root.hidden = true;
   }
@@ -237,9 +259,9 @@
     },
     credits(d) {
       if (d.action === "stop") stopNow();
-      else rollNow();
+      else rollNow(d.at_ms);
     },
-  });
+  }, { open: (c) => { call = c; } });
 
   // The roll is laid out against the frame: keep the resting place right on a resize.
   window.addEventListener("resize", () => {

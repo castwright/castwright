@@ -55,7 +55,11 @@
 //! [`crate::clips`]).
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
-//! [`crate::credits`]).
+//! [`crate::credits`]); `credits.rested` {at_ms} (a credits page: the roll cued at `at_ms`
+//! came to rest).
+//! `end-stream.get`, `end-stream.start`, `end-stream.skip`, `end-stream.cancel`,
+//! `end-stream.raid` {target} and `end-stream.raid-skip` (the End stream sequence: outro,
+//! credits, raid, stop; see [`crate::end_stream`]).
 //! `recaps.list`, `recaps.get` {session}, `recaps.edit` {session, youtube?, twitch?, discord?,
 //! clear?} and `recaps.post` {session, video_id?} (post-stream recaps and VOD chapters; only
 //! `recaps.post` writes to YouTube; see [`crate::recap`]).
@@ -88,7 +92,8 @@
 //! changed or was reinstalled), `accounts` ({platform, state, message}: a sign-in's progress), `goals` (every goal and its
 //! progress, after a change) and `goals.test` ({event, add: {goal id: n}}: what a test event
 //! would have added), `poll` ({poll}: the poll after any change, [`crate::polls`]),
-//! `credits` ({action: roll | stop, at_ms}: the credits cue), `recap` (a recap's listing,
+//! `credits` ({action: roll | stop, at_ms}: the credits cue), `end_stream` (the End stream
+//! sequence after every change, [`crate::end_stream`]), `recap` (a recap's listing,
 //! when it's saved, edited or posted), `marker` ({marker}: dropped, and again once Twitch
 //! answered),
 //! `import.obs.applied` ({name, mode, seq, scenes, sources, renamed}:
@@ -378,6 +383,13 @@ impl AppState {
             "goals.delete" => self.goals_delete(&params::<crate::goals::GoalId>(p)?.id),
             "credits.get" => self.credits_get(),
             "credits.roll" => self.credits_roll(params(p)?),
+            "credits.rested" => self.credits_rested(params(p)?),
+            "end-stream.get" => self.end_stream_get(),
+            "end-stream.start" => self.end_stream_start(),
+            "end-stream.skip" => self.end_stream_skip(),
+            "end-stream.cancel" => self.end_stream_cancel(),
+            "end-stream.raid" => self.end_stream_raid(params(p)?),
+            "end-stream.raid-skip" => self.end_stream_raid_skip(),
             "recaps.list" => self.recaps_list(),
             "recaps.get" => self.recaps_get(params(p)?),
             "recaps.edit" => self.recaps_edit(params(p)?),

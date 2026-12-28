@@ -1198,6 +1198,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let counts_platforms = platforms.clone();
     let poll_platforms = platforms.clone();
     let marker_platforms = platforms.clone();
+    let raid_platform = platforms.clone();
     // Stream markers (#687) live beside the stream events whose sessions they belong to, one
     // file per stream in `markers/`. A store that can't open costs markers, not the stream.
     let markers = stream_events_dir().filter(|_| events_on).and_then(|dir| {
@@ -1299,6 +1300,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             dj: dj.clone(),
             dj_tracklists,
             predictions,
+            end_stream: config.end_stream.clone(),
         },
     )
     .with_tokens_file(tokens_path())
@@ -1401,6 +1403,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Stream markers (#687): Twitch's own beside ours.
     api.set_marker_platforms(marker_platforms);
+    // End stream's raid step (#878): Twitch's Start a Raid.
+    api.set_raid_platform(raid_platform);
     // Clips around those markers, from the recordings (#687).
     #[cfg(media)]
     api.set_clip_cutter(clip_media);

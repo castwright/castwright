@@ -90,6 +90,10 @@ pub struct Config {
     /// and after, and vertical layouts.
     #[serde(default, skip_serializing_if = "crate::clips::ClipsConfig::is_empty")]
     pub clips: crate::clips::ClipsConfig,
+    /// The End stream sequence ([`crate::end_stream`], #878): outro, credits, raid, stop.
+    /// Absent: End stream just stops the outputs and the recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_stream: Option<crate::end_stream::EndStreamConfig>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -150,6 +154,8 @@ pub enum Problem {
     Alerts(String),
     /// Something wrong with `[clips]`, said in full.
     Clips(String),
+    /// Something wrong with `[end_stream]`, said in full.
+    EndStream(String),
     /// Something wrong with `[auto_switch]`, said in full.
     AutoSwitch(String),
     /// Something wrong with the mix buses, said in full.
@@ -280,6 +286,7 @@ impl fmt::Display for Problem {
             Problem::StreamType(why) => f.write_str(why),
             Problem::Alerts(why)
             | Problem::Clips(why)
+            | Problem::EndStream(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
             | Problem::Switch(why)
@@ -445,6 +452,7 @@ impl Config {
             audio: Default::default(),
             markers: Default::default(),
             clips: Default::default(),
+            end_stream: None,
             extra: toml::Table::new(),
         }
     }
@@ -757,6 +765,9 @@ impl Config {
                 .into_iter()
                 .map(Problem::Clips),
         );
+        if let Some(e) = &self.end_stream {
+            problems.extend(e.problems(&scene_ids).into_iter().map(Problem::EndStream));
+        }
         let sources: Vec<&Id> = self.sources.iter().map(|s| &s.id).collect();
         problems.extend(
             crate::audio::audio_problems(&self.audio, &sources)

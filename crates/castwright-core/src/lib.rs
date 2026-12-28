@@ -19,6 +19,7 @@ pub mod data;
 pub mod device_controls;
 pub mod dj;
 pub mod edit;
+pub mod end_stream;
 pub mod event_actions;
 pub mod frame_shm;
 pub mod goals;
