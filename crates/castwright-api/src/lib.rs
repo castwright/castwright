@@ -31,6 +31,7 @@ pub mod polls;
 pub mod predictions;
 mod preview;
 mod providers;
+pub mod radio;
 mod recap;
 pub mod scene_still;
 pub mod scopes;
@@ -865,6 +866,8 @@ pub(crate) struct AppState {
     auto_switch: Arc<std::sync::OnceLock<Arc<dyn auto_switch::AutoSwitch>>>,
     /// Camera controls on sources ([`device_controls`]).
     device_controls: Arc<std::sync::OnceLock<Arc<dyn device_controls::DeviceControls>>>,
+    /// Audio-only radio outputs ([`radio`], #857), once the engine hands them over.
+    radio: Arc<std::sync::OnceLock<Arc<dyn radio::Radio>>>,
     /// The poll and the last few ([`polls`]): in memory only.
     polls: polls::SharedPolls,
     /// Opens and closes polls on the platforms, once the engine hands it over.
@@ -2159,6 +2162,7 @@ impl Api {
                 renamed_data: Arc::default(),
                 auto_switch: Arc::default(),
                 device_controls: Arc::default(),
+                radio: Arc::default(),
                 polls: Arc::default(),
                 poll_platforms: Arc::default(),
                 markers: controls.markers,
@@ -2283,6 +2287,15 @@ impl Api {
     /// ([`device_controls`]). Only the first call counts.
     pub fn set_device_controls(&self, d: Arc<dyn device_controls::DeviceControls>) {
         let _ = self.state.device_controls.set(d);
+    }
+
+    /// Hands the API the engine's radio outputs, for `/radio` ([`radio`]); their changes go out
+    /// as `radio` events. Only the first call counts.
+    pub fn set_radio(&self, r: Arc<dyn radio::Radio>) {
+        if self.state.radio.set(r.clone()).is_ok() {
+            let state = self.state.clone();
+            r.watch(Arc::new(move |status| state.emit("radio", status)));
+        }
     }
 
     /// Hands the API the engine's poll platforms, for `/polls` ([`polls`]). Only the first
@@ -2923,6 +2936,7 @@ fn native_router(state: AppState) -> Router {
         .merge(providers::routes())
         .merge(auto_switch::routes())
         .merge(device_controls::routes())
+        .merge(radio::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

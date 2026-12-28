@@ -5,7 +5,7 @@
 //!
 //! | Scope | Allows |
 //! |---|---|
-//! | `state:read` | status, stats, program, live, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls, stream markers and Twitch ad breaks: read only |
+//! | `state:read` | status, stats, program, live, radio outputs, stream info, audio, profiles, stream type, catalog, themes, the preview, scene stills, auto switching, camera controls, stream markers and Twitch ad breaks: read only |
 //! | `data:read` | read data keys: on-air keys, and the token's own `plugin.<id>.*`; the bench's job card (#686); what the CDJs play (#685) |
 //! | `data:write:own` | write keys under `plugin.<id>.*` only, where `<id>` is the token's id |
 //! | `chat:publish` / `chat:read` | publish to (as the selected chat provider) / read the chat stream (#237) |
@@ -18,7 +18,7 @@
 //! | `sources:provide` / `docks:provide` | offer browser sources / desk docks (#239; no routes yet) |
 //! | `scenes:switch` | `program.switch`, `stream-type.set` |
 //! | `scenes:edit` | the scene editor: `edit.*`; setting camera controls |
-//! | `live:control` | `live.set`, `live.preflight`, `ads.snooze` (#870) |
+//! | `live:control` | `live.set`, `live.preflight`, `ads.snooze` (#870); starting and stopping radio outputs and setting their Now Playing (#857) |
 //! | `record:control` | `POST /record`; pausing and resuming it: `record.pause`, `record.resume` |
 //! | `markers:write` | `markers.add`: drop a stream marker (#687) |
 //! | `predictions:run` | open, lock, resolve and cancel the bench's "Will it live?" prediction (#686), so a deck key can run one |
@@ -144,6 +144,12 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/record", RECORD),
     ("POST", "/record/pause", RECORD),
     ("POST", "/record/resume", RECORD),
+    ("GET", "/radio", STATE_READ),
+    ("GET", "/radio/{id}", STATE_READ),
+    ("POST", "/radio/{id}/start", LIVE),
+    ("POST", "/radio/{id}/stop", LIVE),
+    ("POST", "/radio/{id}/metadata", LIVE),
+    ("GET", "/radio/{id}/listeners", STATE_READ),
     ("GET", "/edit", SCENES_EDIT),
     ("POST", "/edit", SCENES_EDIT),
     ("GET", "/edit/config", SCENES_EDIT),
@@ -423,7 +429,7 @@ pub(crate) fn event(name: &str) -> Option<&'static str> {
         "program.scene" | "live" | "record" | "preflight" | "stream-info" | "stream-type"
         | "profile.switched" | "profile.layout" | "themes.changed" | "audio.strip"
         | "audio.alert" | "audio.monitor" | "audio.guest" | "audio.bus" | "audio.program"
-        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" | "ads" => {
+        | "status" | "stats" | "audio.meters" | "source.controls" | "marker" | "radio" | "ads" => {
             Some(STATE_READ)
         }
         "scene.edited" => Some(SCENES_EDIT),
@@ -504,6 +510,7 @@ mod tests {
             include_str!("providers.rs"),
             include_str!("auto_switch.rs"),
             include_str!("device_controls.rs"),
+            include_str!("radio.rs"),
         ];
         let mut out = Vec::new();
         for src in sources {

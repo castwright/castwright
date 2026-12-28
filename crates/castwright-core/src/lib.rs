@@ -40,6 +40,7 @@ pub mod preflight;
 pub mod presets;
 pub mod profiles;
 pub mod program_shm;
+pub mod radio;
 pub mod recap;
 pub mod stream_events;
 pub mod stream_types;

@@ -90,6 +90,9 @@ pub struct Config {
     /// and after, and vertical layouts.
     #[serde(default, skip_serializing_if = "crate::clips::ClipsConfig::is_empty")]
     pub clips: crate::clips::ClipsConfig,
+    /// Audio-only outputs to Icecast and SHOUTcast servers ([`crate::radio`], #857).
+    #[serde(default, rename = "radio", skip_serializing_if = "Vec::is_empty")]
+    pub radios: Vec<crate::radio::Radio>,
     /// Twitch ad breaks ([`crate::ads`], #870): a scene to show while one runs.
     #[serde(default, skip_serializing_if = "crate::ads::AdsConfig::is_empty")]
     pub ads: crate::ads::AdsConfig,
@@ -153,6 +156,8 @@ pub enum Problem {
     Alerts(String),
     /// Something wrong with `[clips]`, said in full.
     Clips(String),
+    /// Something wrong with a `[[radio]]`, said in full.
+    Radio(String),
     /// `[ads]` (#870): a break scene that isn't a scene.
     Ads(String),
     /// Something wrong with `[auto_switch]`, said in full.
@@ -285,6 +290,7 @@ impl fmt::Display for Problem {
             Problem::StreamType(why) => f.write_str(why),
             Problem::Alerts(why)
             | Problem::Clips(why)
+            | Problem::Radio(why)
             | Problem::Ads(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
@@ -451,6 +457,7 @@ impl Config {
             audio: Default::default(),
             markers: Default::default(),
             clips: Default::default(),
+            radios: Vec::new(),
             ads: Default::default(),
             extra: toml::Table::new(),
         }
@@ -757,6 +764,11 @@ impl Config {
                 .map(Problem::StreamType),
         );
         problems.extend(self.alerts.problems().into_iter().map(Problem::Alerts));
+        problems.extend(
+            crate::radio::problems(&self.radios)
+                .into_iter()
+                .map(Problem::Radio),
+        );
         let scene_ids: Vec<&Id> = self.scenes.iter().map(|s| &s.id).collect();
         problems.extend(
             self.clips
