@@ -11,10 +11,17 @@
 //!   headers and `Expect: 100-continue`; a `100` or `200` answer, then the stream's bytes.
 //!   Now Playing is `GET /admin/metadata?mount=…&mode=updinfo&charset=UTF-8&song=…` with the same auth;
 //!   listeners come from `/status-json.xsl`.
+//! - **Now Playing on Ogg (Opus, Vorbis):** the encode ends its Ogg chain and starts a new one
+//!   whose comment header carries `TITLE`, on the same connection — what BUTT and other Ogg
+//!   source clients do, and the only way an Opus mount takes a title (Icecast answers 200 to
+//!   the admin endpoint for one and changes nothing). Vorbis also gets the admin call, which
+//!   Icecast honours for it, so the server's status page and its listeners agree straight
+//!   away; Opus skips it.
 //! - **SHOUTcast v1:** on the source port (the listener port + 1), the password and a line
 //!   break; an `OK2` answer, then `icy-*` headers, a blank line and the bytes. Now Playing is
 //!   `GET /admin.cgi?pass=…&mode=updinfo&song=…` and listeners come from `/7.html`, both on the
-//!   listener port.
+//!   listener port. SHOUTcast v1 reads no titles from inside a stream, so `admin.cgi` is sent
+//!   for every codec; an Ogg stream gets its new chain as well, for players that read it.
 //!
 //! **States:** Disconnected → Connecting → Live; a drop goes to Reconnecting, and after
 //! `reconnect_delay_s` back to Connecting. `retry_limit` failed tries in a row (0: no limit)
@@ -692,13 +699,25 @@ impl Machine {
 /// Where the encoded audio comes from: the media layer's encode of Program in the engine, a
 /// fake in tests.
 pub trait Feed: Send + Sync {
-    /// Start a fresh encode for `r` (each connection gets one, so Ogg's headers come first).
-    fn open(&self, r: &Radio) -> Result<Box<dyn FeedStream>, String>;
+    /// Start a fresh encode for `r` (each connection gets one, so Ogg's headers come first),
+    /// with Now Playing's `title` in an Ogg stream's first comment header.
+    fn open(&self, r: &Radio, title: Option<&str>) -> Result<Box<dyn FeedStream>, String>;
 }
 
 pub trait FeedStream: Send {
     /// The next chunk, or `Ok(None)` when none came within `timeout`.
     fn next(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String>;
+
+    /// Now Playing changed: an Ogg encode starts a new chain carrying `title`.
+    fn set_title(&mut self, _title: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Whether Now Playing goes to the server's admin endpoint. Not for Opus on Icecast: the
+/// title goes inside the stream, and the admin call there is answered and ignored.
+pub fn titles_to_server(r: &Radio) -> bool {
+    r.protocol == Protocol::Shoutcast || r.codec != castwright_core::radio::RadioCodec::Opus
 }
 
 /// Reads a radio's password: the keyring in the engine, a fixed one in tests.
@@ -722,6 +741,8 @@ struct Status {
     bytes_sent: u64,
     live_since: Option<Instant>,
     now_playing: Option<String>,
+    /// Counts Now Playing changes, so the sender knows when to start a new Ogg chain.
+    title_seq: u64,
     started_by: Option<StartedBy>,
 }
 
@@ -1024,7 +1045,11 @@ fn session(
     if stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let mut encode = feed.open(radio)?;
+    // The CDJs' track for an output that follows them, else the last one set. An Ogg stream's
+    // first chain carries it; the server is told it too, unless it's Opus on Icecast.
+    let seq = shared.status.lock().unwrap().title_seq;
+    let song = shared.song_on_connect(radio);
+    let mut encode = feed.open(radio, song.as_ref().map(|(s, _)| s.as_str()))?;
     info!(radio = %radio.id, host = %radio.host, tls = radio.tls, "radio live");
     shared.update(|s| {
         s.machine.live();
@@ -1037,13 +1062,19 @@ fn session(
         let done = done.clone();
         let radio = radio.clone();
         let password = password.clone();
-        let song = shared.song_on_connect(&radio);
+        let to_server = titles_to_server(&radio);
+        let song = song.clone();
         let shared = shared.clone();
         std::thread::Builder::new()
             .name(format!("radio-{}-poll", radio.id))
             .spawn(move || {
                 if let Some((song, cdj)) = song {
-                    match push_metadata(&radio, &song, &password, &t) {
+                    let sent = if to_server {
+                        push_metadata(&radio, &song, &password, &t)
+                    } else {
+                        Ok(())
+                    };
+                    match sent {
                         Ok(()) if cdj => shared.update(|s| s.now_playing = Some(song)),
                         Ok(()) => {}
                         Err(e) => {
@@ -1060,7 +1091,9 @@ fn session(
             })
             .ok()
     };
-    let result = pump(shared, &mut io, encode.as_mut(), stop, &listeners);
+    // MP3 carries no title in the stream: only Ogg follows Now Playing's changes.
+    let seq = castwright_media::radio::titles_in_stream(radio.codec).then_some(seq);
+    let result = pump(shared, &mut io, encode.as_mut(), stop, &listeners, seq);
     // Not joined: it may be waiting on the server, and a stop shouldn't. It ends on its own.
     done.store(true, Ordering::SeqCst);
     drop(poller);
@@ -1075,10 +1108,23 @@ fn pump(
     encode: &mut dyn FeedStream,
     stop: &AtomicBool,
     listeners: &std::sync::mpsc::Receiver<Option<u64>>,
+    mut title_seq: Option<u64>,
 ) -> Result<(), String> {
     loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if let Some(applied) = title_seq.as_mut() {
+            let title = {
+                let s = shared.status.lock().unwrap();
+                (s.title_seq != *applied).then(|| (s.title_seq, s.now_playing.clone()))
+            };
+            if let Some((seq, song)) = title {
+                *applied = seq;
+                if let Some(song) = song {
+                    encode.set_title(&song)?;
+                }
+            }
         }
         while let Ok(n) = listeners.try_recv() {
             let mut status = shared.status.lock().unwrap();
@@ -1233,19 +1279,26 @@ impl Radios {
         self.with(id, |o| o.state())
     }
 
-    /// Blocks on the server.
+    /// Set Now Playing: through the server's admin endpoint (blocking on it) unless it's an
+    /// Opus stream on Icecast, and inside an Ogg stream as a new chain, which the sender
+    /// starts on its own thread. Not running, an Ogg stream's first chain carries it.
     pub fn push_metadata(&self, id: &str, song: &str) -> Result<Value, String> {
         // Not under the lock: the server may take a while.
         let (radio, password) = self.with(id, |o| {
             (o.config(), o.shared.password.lock().unwrap().clone())
         })?;
-        let password = match password {
-            Some(p) => p,
-            None => (self.passwords)(&radio)?,
-        };
-        push_metadata(&radio, song, &password, &self.timing)?;
+        if titles_to_server(&radio) {
+            let password = match password {
+                Some(p) => p,
+                None => (self.passwords)(&radio)?,
+            };
+            push_metadata(&radio, song, &password, &self.timing)?;
+        }
         self.with(id, |o| {
-            o.shared.update(|s| s.now_playing = Some(song.to_string()));
+            o.shared.update(|s| {
+                s.now_playing = Some(song.to_string());
+                s.title_seq += 1;
+            });
             o.status()
         })
     }
@@ -1366,17 +1419,23 @@ fn auto_push(shared: &Shared, line: &str) {
     if shared.cdj.lock().unwrap().as_deref() != Some(line) || !auto_push_due(shared, line) {
         return;
     }
-    let Some(password) = shared.password.lock().unwrap().clone() else {
-        return;
-    };
     let radio = shared.radio.lock().unwrap().clone();
-    match push_metadata(&radio, line, &password, &shared.timing) {
-        Ok(()) => {
-            info!(radio = %radio.id, song = %line, "radio now playing, from the CDJs");
-            shared.update(|s| s.now_playing = Some(line.to_string()));
+    // Through the server's admin endpoint unless it's Opus on Icecast, which ignores it; an
+    // Ogg stream also carries it as a new chain (the title sequence moving starts one).
+    if titles_to_server(&radio) {
+        let Some(password) = shared.password.lock().unwrap().clone() else {
+            return;
+        };
+        if let Err(e) = push_metadata(&radio, line, &password, &shared.timing) {
+            warn!(radio = %radio.id, "now playing from the CDJs wasn't set: {e}");
+            return;
         }
-        Err(e) => warn!(radio = %radio.id, "now playing from the CDJs wasn't set: {e}"),
     }
+    info!(radio = %radio.id, song = %line, "radio now playing, from the CDJs");
+    shared.update(|s| {
+        s.now_playing = Some(line.to_string());
+        s.title_seq += 1;
+    });
 }
 
 impl castwright_api::radio::Radio for Radios {
@@ -1432,12 +1491,12 @@ pub struct ProgramFeed;
 
 #[cfg(media)]
 impl Feed for ProgramFeed {
-    fn open(&self, r: &Radio) -> Result<Box<dyn FeedStream>, String> {
+    fn open(&self, r: &Radio, title: Option<&str>) -> Result<Box<dyn FeedStream>, String> {
         // `audio` is Program for now; a bus (#486) would pick another tap here.
         let castwright_core::radio::RadioAudio::Program = r.audio;
         let spec = castwright_media::radio::RadioSpec::of(r);
         Ok(Box::new(castwright_media::radio::RadioEncoder::start(
-            &spec,
+            &spec, title,
         )?))
     }
 }
@@ -1446,6 +1505,10 @@ impl Feed for ProgramFeed {
 impl FeedStream for castwright_media::radio::RadioEncoder {
     fn next(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         castwright_media::radio::RadioEncoder::next(self, timeout)
+    }
+
+    fn set_title(&mut self, title: &str) -> Result<(), String> {
+        castwright_media::radio::RadioEncoder::set_title(self, title)
     }
 }
 
@@ -1629,17 +1692,23 @@ mod tests {
         assert_eq!((m.state, m.error.clone()), (State::Disconnected, None));
     }
 
-    /// Chunks of a counting byte, every few milliseconds.
+    /// Chunks of a counting byte, every few milliseconds. Notes the title each encode
+    /// opened with, and each title change it was told of.
+    #[derive(Default)]
     struct FakeFeed {
         opened: Mutex<u32>,
+        titles: Arc<Mutex<Vec<String>>>,
     }
 
-    struct FakeStream(u8);
+    struct FakeStream(u8, Arc<Mutex<Vec<String>>>);
 
     impl Feed for FakeFeed {
-        fn open(&self, _: &Radio) -> Result<Box<dyn FeedStream>, String> {
+        fn open(&self, _: &Radio, title: Option<&str>) -> Result<Box<dyn FeedStream>, String> {
             *self.opened.lock().unwrap() += 1;
-            Ok(Box::new(FakeStream(0)))
+            if let Some(t) = title {
+                self.titles.lock().unwrap().push(format!("open {t}"));
+            }
+            Ok(Box::new(FakeStream(0, self.titles.clone())))
         }
     }
 
@@ -1648,6 +1717,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             self.0 = self.0.wrapping_add(1);
             Ok(Some(vec![self.0; 1024]))
+        }
+
+        fn set_title(&mut self, title: &str) -> Result<(), String> {
+            self.1.lock().unwrap().push(format!("chain {title}"));
+            Ok(())
         }
     }
 
@@ -1658,6 +1732,9 @@ mod tests {
         Source {
             head: String,
             bytes: usize,
+            /// The stream's bytes as sent.
+            #[cfg_attr(not(media), allow(dead_code))]
+            data: Vec<u8>,
         },
         Get {
             head: String,
@@ -1696,17 +1773,18 @@ mod tests {
         }
         if head.starts_with("PUT ") {
             conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
-            let mut bytes = reader.buffer().len();
-            reader.consume(bytes);
+            let mut data = reader.buffer().to_vec();
+            reader.consume(data.len());
             let mut buf = [0u8; 4096];
-            while bytes < limit {
+            while data.len() < limit {
                 match conn.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => bytes += n,
+                    Ok(n) => data.extend_from_slice(&buf[..n]),
                 }
             }
             let _ = conn.shutdown(Shutdown::Both);
-            let _ = tx.send(Seen::Source { head, bytes });
+            let bytes = data.len();
+            let _ = tx.send(Seen::Source { head, bytes, data });
         } else if head.starts_with("GET /admin/metadata") {
             let ok = head.contains("Authorization: Basic c291cmNlOmhhY2ttZQ==");
             let body = if ok {
@@ -1743,9 +1821,7 @@ mod tests {
     }
 
     fn radios(r: Radio) -> (Arc<Radios>, Arc<FakeFeed>) {
-        let feed = Arc::new(FakeFeed {
-            opened: Mutex::new(0),
-        });
+        let feed = Arc::new(FakeFeed::default());
         let config = Arc::new(move || vec![r.clone()]);
         let radios = Radios::new(config, feed.clone(), Arc::new(|_| Ok(pw())), fast());
         (Arc::new(radios), feed)
@@ -1765,7 +1841,7 @@ mod tests {
         while out.len() < n {
             let left = until.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left).expect("the source connections") {
-                Seen::Source { head, bytes } => out.push((head, bytes)),
+                Seen::Source { head, bytes, .. } => out.push((head, bytes)),
                 Seen::Get { .. } => {}
             }
         }
@@ -1829,12 +1905,98 @@ mod tests {
             }
         }
         assert!(saw_metadata);
+        assert!(
+            !feed
+                .titles
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.starts_with("chain")),
+            "MP3 starts no new chain for a title"
+        );
         assert_eq!(radios.listeners("night").unwrap()["listeners"], 3);
 
         let s = radios.stop("night").unwrap();
         assert_eq!(s["state"], "disconnected");
         assert_eq!(s["started_by"], Value::Null);
         assert!(!radios.status("night").unwrap()["error"].is_string());
+    }
+
+    /// Now Playing on Ogg goes inside the stream: a title set before the start is in the
+    /// first chain, and a change while live starts a new chain on the same connection. Opus
+    /// never calls the admin endpoint (Icecast answers it and ignores it for Opus); Vorbis
+    /// calls it as well.
+    #[test]
+    fn ogg_now_playing_goes_inside_the_stream() {
+        for (codec, admin) in [("opus", false), ("vorbis", true)] {
+            let (port, rx) = fake_icecast(usize::MAX, 0);
+            let r = radio(&format!(
+                "port = {port}\nretry_limit = 0\ncodec = \"{codec}\""
+            ));
+            let (radios, feed) = radios(r);
+            radios.push_metadata("night", "Before").unwrap();
+            radios.start("night").unwrap();
+            wait_for("live", || radios.state("night").unwrap() == State::Live);
+            let s = radios.push_metadata("night", "Artist – After").unwrap();
+            assert_eq!(s["now_playing"], "Artist – After");
+            wait_for("the new chain", || feed.titles.lock().unwrap().len() == 2);
+            assert_eq!(
+                *feed.titles.lock().unwrap(),
+                ["open Before", "chain Artist – After"],
+                "{codec}"
+            );
+            assert_eq!(
+                *feed.opened.lock().unwrap(),
+                1,
+                "{codec}: no reconnect for a title"
+            );
+            radios.stop_all();
+            std::thread::sleep(Duration::from_millis(300));
+            let songs: Vec<String> = rx
+                .try_iter()
+                .filter_map(|s| match s {
+                    Seen::Get { head } if head.starts_with("GET /admin/metadata") => Some(head),
+                    _ => None,
+                })
+                .collect();
+            if admin {
+                assert!(
+                    songs
+                        .iter()
+                        .any(|h| h.contains("song=Artist%20%E2%80%93%20After ")),
+                    "{codec}: {songs:?}"
+                );
+            } else {
+                assert!(songs.is_empty(), "{codec}: {songs:?}");
+            }
+        }
+    }
+
+    /// The CDJs' track on an Opus stream that follows them: the track playing at the start is
+    /// in the first chain, the next one starts a new chain, and Icecast's admin endpoint is
+    /// never called (it ignores titles for Opus).
+    #[test]
+    fn the_cdjs_track_goes_inside_an_opus_stream() {
+        let (port, rx) = fake_icecast(usize::MAX, 0);
+        let (radios, feed) = radios(radio(&format!(
+            "port = {port}\nretry_limit = 0\ncodec = \"opus\""
+        )));
+        radios.dj_track(Some("Early - Bird".into()));
+        radios.start("night").unwrap();
+        wait_for("live", || radios.state("night").unwrap() == State::Live);
+        wait_for("the first title recorded", || {
+            radios.status("night").unwrap()["now_playing"] == "Early - Bird"
+        });
+        radios.dj_track(Some("Next - One".into()));
+        wait_for("the new chain", || feed.titles.lock().unwrap().len() == 2);
+        assert_eq!(
+            *feed.titles.lock().unwrap(),
+            ["open Early - Bird", "chain Next - One"]
+        );
+        assert_eq!(radios.status("night").unwrap()["now_playing"], "Next - One");
+        assert_eq!(*feed.opened.lock().unwrap(), 1, "no reconnect for a title");
+        radios.stop_all();
+        assert!(songs_within(&rx, Duration::from_millis(300)).is_empty());
     }
 
     #[test]
@@ -1898,9 +2060,7 @@ mod tests {
 
     #[test]
     fn a_missing_password_is_an_error_at_once() {
-        let feed = Arc::new(FakeFeed {
-            opened: Mutex::new(0),
-        });
+        let feed = Arc::new(FakeFeed::default());
         let r = radio("");
         let radios = Radios::new(
             Arc::new(move || vec![r.clone()]),
@@ -2000,9 +2160,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let feed = Arc::new(FakeFeed {
-            opened: Mutex::new(0),
-        });
+        let feed = Arc::new(FakeFeed::default());
         let mut follow: Radio = radio(&format!(
             "port = {port}\nretry_limit = 0\nwith_go_live = true"
         ));
@@ -2054,6 +2212,7 @@ mod tests {
         manual.id = castwright_core::model::Id::new("manual");
         let feed = Arc::new(FakeFeed {
             opened: Mutex::new(0),
+            titles: Arc::default(),
         });
         Arc::new(Radios::new(
             Arc::new(move || vec![cdj.clone(), manual.clone()]),
@@ -2191,5 +2350,68 @@ mod tests {
         let seen = sources(&rx, 1);
         assert!(seen[0].1 >= 8_000, "read {} bytes", seen[0].1);
         radios.stop_all();
+    }
+
+    /// Program's real Opus encode, with Now Playing changed while live: what reaches the
+    /// server holds a second chain (a BOS page with a fresh serial) whose OpusTags carry the
+    /// title, with audio after it, all on one connection.
+    #[cfg(media)]
+    #[test]
+    fn an_opus_title_change_reaches_a_fake_icecast_as_a_new_chain() {
+        let (port, rx) = fake_icecast(48_000, 0);
+        let r = radio(&format!("port = {port}\nretry_limit = 0\ncodec = \"opus\""));
+        let radios = Radios::new(
+            Arc::new(move || vec![r.clone()]),
+            Arc::new(ProgramFeed),
+            Arc::new(|_| Ok(pw())),
+            fast(),
+        );
+        radios.push_metadata("night", "First").unwrap();
+        radios.start("night").unwrap();
+        wait_for("live", || radios.state("night").unwrap() == State::Live);
+        std::thread::sleep(Duration::from_millis(800));
+        radios.push_metadata("night", "Artist – Second").unwrap();
+        let data = loop {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the source")
+            {
+                Seen::Source { data, .. } => break data,
+                Seen::Get { .. } => {}
+            }
+        };
+        radios.stop_all();
+        // Each BOS page: "OggS", version 0, the BOS flag; its serial at bytes 14..18.
+        let starts: Vec<usize> = data
+            .windows(6)
+            .enumerate()
+            .filter(|(_, w)| *w == b"OggS\0\x02")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(starts.len(), 2, "two chains in {} bytes", data.len());
+        let serial = |i: usize| &data[i + 14..i + 18];
+        assert_ne!(serial(starts[0]), serial(starts[1]), "a fresh serial");
+        let after = &data[starts[1]..];
+        let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+        let tags = find(after, b"OpusTags").expect("the new chain's OpusTags");
+        let title = "TITLE=Artist – Second".as_bytes();
+        assert!(
+            find(&after[tags..], title).is_some(),
+            "the title in its comment header"
+        );
+        assert!(
+            find(&data[..starts[1]], b"TITLE=First").is_some(),
+            "the first chain's title"
+        );
+        // An EOS page ends the first chain before the second starts.
+        let eos = data[..starts[1]]
+            .windows(6)
+            .any(|w| w[..4] == *b"OggS" && w[4] == 0 && w[5] & 4 != 0);
+        assert!(eos, "the first chain ends with an EOS page");
+        assert!(
+            after.len() > 4_000,
+            "audio after the change: {} bytes",
+            after.len()
+        );
     }
 }
