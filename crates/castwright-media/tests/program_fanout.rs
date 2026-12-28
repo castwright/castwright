@@ -7,7 +7,7 @@
 #![cfg(feature = "gst")]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -53,6 +53,10 @@ const HOLE: f32 = 0.001;
 /// its limit and the longest hole's are for silence that comes some other way.
 const MAX_HOLES_PER_S: f64 = 14.0;
 const MAX_HOLE_SHARE: f64 = 0.2;
+///
+/// The longest hole may also be as long as the machine itself froze ([`Freezes`]): nothing can
+/// play through that. GitHub's macOS runner left one of 400 ms (#556). A long hole with no
+/// freeze to match is a real cut, and fails.
 const MAX_HOLE_MS: f64 = 100.0;
 /// How much checked audio a paused recording needs before its hole rate and share count.
 const RATE_OVER: Duration = Duration::from_secs(3);
@@ -121,6 +125,45 @@ fn pictures(feeds: &ProgramFeeds, stop: Arc<AtomicBool>) -> std::thread::JoinHan
         }
         let _ = p.set_state(gst::State::Null);
     })
+}
+
+/// Watches for the machine freezing: a thread that only sleeps, and notes how late it wakes.
+/// It shares nothing with GStreamer or the mixer, so a stall of theirs never shows here.
+struct Freezes {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+    longest_us: Arc<AtomicU64>,
+}
+
+impl Freezes {
+    fn watch() -> Self {
+        const NAP: Duration = Duration::from_millis(5);
+        let (stop, longest_us) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::<AtomicU64>::default(),
+        );
+        let (st, longest) = (stop.clone(), longest_us.clone());
+        let thread = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                let from = Instant::now();
+                sleep(NAP);
+                let late = from.elapsed().saturating_sub(NAP).as_micros() as u64;
+                longest.fetch_max(late, Ordering::Relaxed);
+            }
+        });
+        Self {
+            stop,
+            thread,
+            longest_us,
+        }
+    }
+
+    /// The longest freeze seen, in ms.
+    fn longest_ms(self) -> f64 {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.thread.join();
+        self.longest_us.load(Ordering::Relaxed) as f64 / 1000.0
+    }
 }
 
 /// A program running: a tone through the mixer, test pictures from the "compositor".
@@ -249,6 +292,8 @@ struct Holes {
     /// All the holes together, and the longest.
     total_ms: f64,
     longest_ms: f64,
+    /// When the longest starts, in seconds into what's checked.
+    longest_at_s: f64,
     count: usize,
     /// When the first holes start, in seconds into what's checked.
     at_s: Vec<f64>,
@@ -257,6 +302,11 @@ struct Holes {
 impl Holes {
     fn per_s(&self) -> f64 {
         self.count as f64 / self.checked_s.max(0.001)
+    }
+
+    /// No longer than a starved machine leaves, or than it froze for.
+    fn short_enough(&self, froze_ms: f64) -> bool {
+        self.longest_ms < MAX_HOLE_MS + froze_ms
     }
 
     /// Few enough, and little enough in all, for a starved machine.
@@ -279,6 +329,7 @@ fn holes(samples: &[f32]) -> Holes {
         .get(skip..windows.len().saturating_sub(tail))
         .unwrap_or_default();
     let (mut total, mut longest, mut run, mut count) = (0usize, 0usize, 0usize, 0usize);
+    let mut longest_at = 0usize;
     let mut at_s = Vec::new();
     for (i, &peak) in checked.iter().enumerate() {
         if peak < HOLE {
@@ -290,7 +341,9 @@ fn holes(samples: &[f32]) -> Holes {
                     at_s.push((i as f64 * ms_per).round() / 1000.0);
                 }
             }
-            longest = longest.max(run);
+            if run > longest {
+                (longest, longest_at) = (run, i + 1 - run);
+            }
         } else {
             run = 0;
         }
@@ -299,18 +352,20 @@ fn holes(samples: &[f32]) -> Holes {
         checked_s: checked.len() as f64 * ms_per / 1000.0,
         total_ms: total as f64 * ms_per,
         longest_ms: longest as f64 * ms_per,
+        longest_at_s: longest_at as f64 * ms_per / 1000.0,
         count,
         at_s,
     }
 }
 
 /// `what` carries the tone the whole time it ran: about `ran` of it, and no more holes than a
-/// starved machine leaves.
-fn assert_continuous(what: &str, dir: &Path, ran: Duration) {
+/// starved machine leaves. `froze_ms`: the longest the machine froze meanwhile.
+fn assert_continuous(what: &str, dir: &Path, ran: Duration, froze_ms: f64) {
     let h = holes(&decode(dir));
     eprintln!(
-        "{what}: {} holes, {:.0} ms in all in {:.1} s, the first at {:?} s",
-        h.count, h.total_ms, h.checked_s, h.at_s
+        "{what}: {} holes, {:.0} ms in all in {:.1} s, the longest {:.0} ms at {:.2} s, the first \
+         at {:?} s; the machine froze for up to {froze_ms:.0} ms",
+        h.count, h.total_ms, h.checked_s, h.longest_ms, h.longest_at_s, h.at_s
     );
     let expected = ran.saturating_sub(START_UP + TAIL).as_secs_f64();
     assert!(
@@ -319,13 +374,14 @@ fn assert_continuous(what: &str, dir: &Path, ran: Duration) {
         h.checked_s
     );
     assert!(
-        h.starved_at_most() && h.longest_ms < MAX_HOLE_MS,
+        h.starved_at_most() && h.short_enough(froze_ms),
         "{what}: {} holes in the audio ({:.1} a second), {:.0} ms in all, the longest \
-         {:.0} ms, the first at {:?} s",
+         {:.0} ms at {:.2} s, the first at {:?} s; the machine froze for up to {froze_ms:.0} ms",
         h.count,
         h.per_s(),
         h.total_ms,
         h.longest_ms,
+        h.longest_at_s,
         h.at_s
     );
 }
@@ -347,11 +403,15 @@ fn holed(every_ms: usize, hole_ms: usize) -> Holes {
 #[test]
 fn the_limits_tell_a_starved_mix_from_a_split_channel() {
     let starved = holed(140, 20); // 7.1 a second, 14 %
-    assert!(starved.starved_at_most() && starved.longest_ms < MAX_HOLE_MS);
+    assert!(starved.starved_at_most() && starved.short_enough(0.0));
     let split = holed(40, 5); // 25 a second, only 12.5 %
     assert!(!split.starved_at_most());
     let stalled = holed(1000, 150); // one a second, 15 %
-    assert!(stalled.starved_at_most() && stalled.longest_ms >= MAX_HOLE_MS);
+    assert!(stalled.starved_at_most() && !stalled.short_enough(0.0));
+    // A long hole passes only when the machine froze for about as long.
+    let cut = holed(3000, 400);
+    assert!(cut.starved_at_most() && (cut.longest_at_s - 2.0).abs() < 0.01);
+    assert!(!cut.short_enough(0.0) && !cut.short_enough(200.0) && cut.short_enough(390.0));
 }
 
 #[test]
@@ -360,6 +420,7 @@ fn streaming_and_recording_at_once_both_hear_all_of_program() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let freezes = Freezes::watch();
     let program = Program::start("fanout-both");
     let (stream_dir, own_dir) = (folder("stream"), folder("own"));
 
@@ -380,9 +441,10 @@ fn streaming_and_recording_at_once_both_hear_all_of_program() {
     enc.stop();
     assert!(program_tap::channels().is_empty(), "both channels gone");
     drop(program);
+    let froze_ms = freezes.longest_ms();
 
-    assert_continuous("the stream", &stream_dir, ran);
-    assert_continuous("the recording", &own_dir, ran);
+    assert_continuous("the stream", &stream_dir, ran, froze_ms);
+    assert_continuous("the recording", &own_dir, ran, froze_ms);
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
 }
@@ -393,6 +455,7 @@ fn a_stream_starting_and_stopping_never_cuts_into_a_recording() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let freezes = Freezes::watch();
     let program = Program::start("fanout-cycle");
     let dir = folder("cycle");
 
@@ -417,8 +480,9 @@ fn a_stream_starting_and_stopping_never_cuts_into_a_recording() {
     }
     own.stop();
     drop(program);
+    let froze_ms = freezes.longest_ms();
 
-    assert_continuous("the recording", &dir, ran);
+    assert_continuous("the recording", &dir, ran, froze_ms);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -514,12 +578,14 @@ const AT_SPLICE_S: f64 = 0.3;
 /// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
 /// the video with no gap and no frame shown twice as long, the audio with no hole, and the
 /// two ending together. `splice`: where the cut was, in the file's time, from its sidecar.
+/// `froze_ms`: the longest the machine froze meanwhile.
 fn assert_spliced(
     what: &str,
     dir: &Path,
     kept: Duration,
     extra_cut: Duration,
     splice: Option<f64>,
+    froze_ms: f64,
 ) {
     let d = decode_av(dir);
     let (first, last) = (d.frames[0], *d.frames.last().unwrap());
@@ -587,14 +653,15 @@ fn assert_spliced(
     let h = holes(&d.samples);
     let rated = h.checked_s < RATE_OVER.as_secs_f64() || h.starved_at_most();
     assert!(
-        rated && h.longest_ms < MAX_HOLE_MS,
+        rated && h.short_enough(froze_ms),
         "{what}: {} holes in the audio ({:.1} a second) in {:.1} s, {:.0} ms in all, the longest \
-         {:.0} ms, at {:?} s",
+         {:.0} ms at {:.2} s, the first at {:?} s; the machine froze for up to {froze_ms:.0} ms",
         h.count,
         h.per_s(),
         h.checked_s,
         h.total_ms,
         h.longest_ms,
+        h.longest_at_s,
         h.at_s
     );
 }
@@ -605,6 +672,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let freezes = Freezes::watch();
     let program = Program::start("fanout-pause");
     let (stream_dir, own_dir) = (folder("pause-stream"), folder("pause-own"));
 
@@ -646,6 +714,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     stream.stop();
     enc.stop();
     drop(program);
+    let froze_ms = freezes.longest_ms();
 
     let paused = resumed_at - paused_at;
     let after = stopped_at - resumed_at;
@@ -675,6 +744,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         (paused_at - own_from) + after,
         Duration::ZERO,
         splice(&sidecar(&own_dir)),
+        froze_ms,
     );
     // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
     // from the pause to the resume; the stream's runs on to its first keyframe drawn at or
@@ -711,6 +781,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         Duration::from_millis(kept),
         Duration::ZERO,
         splice(&s),
+        froze_ms,
     );
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
@@ -722,6 +793,7 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let freezes = Freezes::watch();
     let program = Program::start("fanout-pause-stop");
     let dir = folder("pause-stop");
     let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &dir);
@@ -733,7 +805,15 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
     run(&mut [&mut own], Duration::from_millis(1000));
     own.stop();
     drop(program);
+    let froze_ms = freezes.longest_ms();
     eprintln!("recorded {:.3} s, then paused", before.as_secs_f64());
-    assert_spliced("stopped while paused", &dir, before, Duration::ZERO, None);
+    assert_spliced(
+        "stopped while paused",
+        &dir,
+        before,
+        Duration::ZERO,
+        None,
+        froze_ms,
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
