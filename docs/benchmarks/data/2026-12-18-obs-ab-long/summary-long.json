@@ -1,0 +1,343 @@
+{
+ "castwright": {
+  "hours": 0.75,
+  "cycles": 9,
+  "samples": 2708,
+  "measured_to_s": 2709,
+  "stop_at_s": 2714,
+  "dest2": {
+   "outputs": [
+    "A/B loopback",
+    "A/B loopback 2"
+   ],
+   "active_at_start": true,
+   "active_checks": "9/9"
+  },
+  "dests": {
+   "1": {
+    "frames": 81263,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.0,
+    "connections": 1
+   },
+   "2": {
+    "frames": 81263,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.0,
+    "connections": 1
+   }
+  },
+  "app_cpu_core_pct": 134.3,
+  "sys_cpu_pct": 46.5,
+  "memory": {
+   "pss_mib": {
+    "start": 1078.1,
+    "end": 1036.2,
+    "per_hour": -96.4
+   },
+   "vram_mib": {
+    "start": 366.8,
+    "end": 366.8,
+    "per_hour": 0.0
+   },
+   "gtt_mib": {
+    "start": 105.4,
+    "end": 112.8,
+    "per_hour": 9.0
+   }
+  },
+  "windows": [
+   {
+    "from_s": 0,
+    "to_s": 600,
+    "app_cpu_core_pct": 138.0,
+    "sys_cpu_pct": 46.7,
+    "pss_mib": 1092.3,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   },
+   {
+    "from_s": 600,
+    "to_s": 1200,
+    "app_cpu_core_pct": 135.3,
+    "sys_cpu_pct": 46.7,
+    "pss_mib": 1092.2,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   },
+   {
+    "from_s": 1200,
+    "to_s": 1800,
+    "app_cpu_core_pct": 136.3,
+    "sys_cpu_pct": 47.0,
+    "pss_mib": 1083.4,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   },
+   {
+    "from_s": 1800,
+    "to_s": 2400,
+    "app_cpu_core_pct": 127.9,
+    "sys_cpu_pct": 45.8,
+    "pss_mib": 1035.5,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   },
+   {
+    "from_s": 2400,
+    "to_s": 2709,
+    "app_cpu_core_pct": 133.6,
+    "sys_cpu_pct": 45.8,
+    "pss_mib": 1036.5,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   }
+  ],
+  "worst_window": {
+   "from_s": 0,
+   "to_s": 600,
+   "app_cpu_core_pct": 138.0,
+   "sys_cpu_pct": 46.7,
+   "pss_mib": 1092.3,
+   "lost_1": 0,
+   "cam_rep_1": 0.0,
+   "lost_2": 0,
+   "cam_rep_2": 0.0
+  },
+  "faults": [
+   {
+    "id": "f1",
+    "kind": "browser",
+    "at_s": 607,
+    "detail": {
+     "pid": 991092,
+     "exe": "castwright-browser",
+     "found_as": "child of page zygote 990857 (helper 990777)",
+     "cpu_core_pct": 2.0,
+     "renderers_before": 13
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 12 at +2.1s"
+   },
+   {
+    "id": "f2",
+    "kind": "browser",
+    "at_s": 1813,
+    "detail": {
+     "pid": 991106,
+     "exe": "castwright-browser",
+     "found_as": "child of page zygote 990857 (helper 990777)",
+     "cpu_core_pct": 3.0,
+     "renderers_before": 12
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 11 at +2.1s"
+   }
+  ],
+  "faults_skipped": [],
+  "render_skipped": 0,
+  "output_skipped": 0
+ },
+ "obs": {
+  "hours": 0.76,
+  "cycles": 9,
+  "samples": 2717,
+  "measured_to_s": 2718,
+  "stop_at_s": 2723,
+  "dest2": {
+   "outputs": [
+    "aitum_multi_output_YouTube Output"
+   ],
+   "active_at_start": true,
+   "active_checks": "9/9"
+  },
+  "dests": {
+   "1": {
+    "frames": 81542,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.05,
+    "connections": 1
+   },
+   "2": {
+    "frames": 81542,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.17,
+    "connections": 1
+   }
+  },
+  "app_cpu_core_pct": 135.0,
+  "sys_cpu_pct": 69.4,
+  "memory": {
+   "pss_mib": {
+    "start": 916.5,
+    "end": 929.4,
+    "per_hour": -2.5
+   },
+   "vram_mib": {
+    "start": 354.4,
+    "end": 394.0,
+    "per_hour": 40.9
+   },
+   "gtt_mib": {
+    "start": 70.0,
+    "end": 76.2,
+    "per_hour": 4.9
+   }
+  },
+  "windows": [
+   {
+    "from_s": 0,
+    "to_s": 600,
+    "app_cpu_core_pct": 142.5,
+    "sys_cpu_pct": 70.1,
+    "pss_mib": 911.2,
+    "lost_1": 0,
+    "cam_rep_1": 0.03,
+    "lost_2": 0,
+    "cam_rep_2": 0.24
+   },
+   {
+    "from_s": 600,
+    "to_s": 1200,
+    "app_cpu_core_pct": 136.0,
+    "sys_cpu_pct": 71.6,
+    "pss_mib": 910.7,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.09
+   },
+   {
+    "from_s": 1200,
+    "to_s": 1800,
+    "app_cpu_core_pct": 137.7,
+    "sys_cpu_pct": 69.1,
+    "pss_mib": 911.4,
+    "lost_1": 0,
+    "cam_rep_1": 0.03,
+    "lost_2": 0,
+    "cam_rep_2": 0.06
+   },
+   {
+    "from_s": 1800,
+    "to_s": 2400,
+    "app_cpu_core_pct": 125.8,
+    "sys_cpu_pct": 68.0,
+    "pss_mib": 898.3,
+    "lost_1": 0,
+    "cam_rep_1": 0.03,
+    "lost_2": 0,
+    "cam_rep_2": 0.15
+   },
+   {
+    "from_s": 2400,
+    "to_s": 2718,
+    "app_cpu_core_pct": 131.6,
+    "sys_cpu_pct": 67.5,
+    "pss_mib": 926.5,
+    "lost_1": 0,
+    "cam_rep_1": 0.3,
+    "lost_2": 0,
+    "cam_rep_2": 0.48
+   }
+  ],
+  "worst_window": {
+   "from_s": 2400,
+   "to_s": 2718,
+   "app_cpu_core_pct": 131.6,
+   "sys_cpu_pct": 67.5,
+   "pss_mib": 926.5,
+   "lost_1": 0,
+   "cam_rep_1": 0.3,
+   "lost_2": 0,
+   "cam_rep_2": 0.48
+  },
+  "faults": [
+   {
+    "id": "f1",
+    "kind": "browser",
+    "at_s": 609,
+    "detail": {
+     "pid": 976939,
+     "exe": "obs-browser-page",
+     "found_as": "--type=renderer",
+     "cpu_core_pct": 4.0,
+     "renderers_before": 10
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 9 at +2.1s; render skipped +21; output skipped +28; 1 log line(s)"
+   },
+   {
+    "id": "f2",
+    "kind": "browser",
+    "at_s": 1820,
+    "detail": {
+     "pid": 976957,
+     "exe": "obs-browser-page",
+     "found_as": "--type=renderer",
+     "cpu_core_pct": 4.0,
+     "renderers_before": 9
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 8 at +2.1s; 1 log line(s)"
+   }
+  ],
+  "faults_skipped": [],
+  "render_skipped": 367,
+  "output_skipped": 523
+ }
+}

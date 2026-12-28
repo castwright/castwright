@@ -1,0 +1,557 @@
+{
+ "castwright": {
+  "hours": 2.0,
+  "cycles": 24,
+  "samples": 7216,
+  "measured_to_s": 7218,
+  "stop_at_s": 7223,
+  "dest2": {
+   "outputs": [
+    "A/B loopback",
+    "A/B loopback 2"
+   ],
+   "active_at_start": true,
+   "active_checks": "24/24"
+  },
+  "dests": {
+   "1": {
+    "frames": 216526,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 93.34,
+    "connections": 1
+   },
+   "2": {
+    "frames": 216526,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 93.34,
+    "connections": 1
+   }
+  },
+  "app_cpu_core_pct": 129.2,
+  "sys_cpu_pct": 43.3,
+  "memory": {
+   "pss_mib": {
+    "start": 986.6,
+    "end": 970.8,
+    "per_hour": -32.8
+   },
+   "vram_mib": {
+    "start": 366.8,
+    "end": 366.8,
+    "per_hour": 0.0
+   },
+   "gtt_mib": {
+    "start": 110.2,
+    "end": 112.8,
+    "per_hour": 0.5
+   }
+  },
+  "windows": [
+   {
+    "from_s": 0,
+    "to_s": 600,
+    "app_cpu_core_pct": 134.4,
+    "sys_cpu_pct": 43.6,
+    "pss_mib": 1003.4,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 600,
+    "to_s": 1200,
+    "app_cpu_core_pct": 133.6,
+    "sys_cpu_pct": 43.7,
+    "pss_mib": 1027.6,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 1200,
+    "to_s": 1800,
+    "app_cpu_core_pct": 134.6,
+    "sys_cpu_pct": 44.3,
+    "pss_mib": 1030.8,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 1800,
+    "to_s": 2400,
+    "app_cpu_core_pct": 126.6,
+    "sys_cpu_pct": 43.2,
+    "pss_mib": 987.2,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 2400,
+    "to_s": 3000,
+    "app_cpu_core_pct": 132.1,
+    "sys_cpu_pct": 43.4,
+    "pss_mib": 990.6,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 3000,
+    "to_s": 3600,
+    "app_cpu_core_pct": 133.1,
+    "sys_cpu_pct": 43.2,
+    "pss_mib": 992.2,
+    "lost_1": 0,
+    "cam_rep_1": 93.31,
+    "lost_2": 0,
+    "cam_rep_2": 93.31
+   },
+   {
+    "from_s": 3600,
+    "to_s": 4200,
+    "app_cpu_core_pct": 117.9,
+    "sys_cpu_pct": 42.5,
+    "pss_mib": 967.9,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 4200,
+    "to_s": 4800,
+    "app_cpu_core_pct": 130.0,
+    "sys_cpu_pct": 42.7,
+    "pss_mib": 967.9,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 4800,
+    "to_s": 5400,
+    "app_cpu_core_pct": 131.0,
+    "sys_cpu_pct": 43.8,
+    "pss_mib": 970.2,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 5400,
+    "to_s": 6000,
+    "app_cpu_core_pct": 115.6,
+    "sys_cpu_pct": 42.7,
+    "pss_mib": 953.3,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 6000,
+    "to_s": 6600,
+    "app_cpu_core_pct": 130.4,
+    "sys_cpu_pct": 42.9,
+    "pss_mib": 968.5,
+    "lost_1": 0,
+    "cam_rep_1": 93.34,
+    "lost_2": 0,
+    "cam_rep_2": 93.34
+   },
+   {
+    "from_s": 6600,
+    "to_s": 7200,
+    "app_cpu_core_pct": 130.9,
+    "sys_cpu_pct": 43.0,
+    "pss_mib": 971.5,
+    "lost_1": 0,
+    "cam_rep_1": 93.35,
+    "lost_2": 0,
+    "cam_rep_2": 93.35
+   },
+   {
+    "from_s": 7200,
+    "to_s": 7218,
+    "app_cpu_core_pct": 126.3,
+    "sys_cpu_pct": 41.9,
+    "pss_mib": 972.6,
+    "lost_1": 0,
+    "cam_rep_1": null,
+    "lost_2": 0,
+    "cam_rep_2": null
+   }
+  ],
+  "worst_window": {
+   "from_s": 6600,
+   "to_s": 7200,
+   "app_cpu_core_pct": 130.9,
+   "sys_cpu_pct": 43.0,
+   "pss_mib": 971.5,
+   "lost_1": 0,
+   "cam_rep_1": 93.35,
+   "lost_2": 0,
+   "cam_rep_2": 93.35
+  },
+  "faults": [
+   {
+    "id": "f1",
+    "kind": "browser",
+    "at_s": 1807,
+    "detail": {
+     "pid": 3908378,
+     "exe": "castwright-browser",
+     "found_as": "child of page zygote 3908126 (helper 3908074)",
+     "cpu_core_pct": 4.0,
+     "renderers_before": 12
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 11 at +2.1s"
+   },
+   {
+    "id": "f2",
+    "kind": "browser",
+    "at_s": 3614,
+    "detail": {
+     "pid": 3908356,
+     "exe": "castwright-browser",
+     "found_as": "child of page zygote 3908126 (helper 3908074)",
+     "cpu_core_pct": 2.0,
+     "renderers_before": 11
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 10 at +2.1s"
+   },
+   {
+    "id": "f3",
+    "kind": "browser",
+    "at_s": 5421,
+    "detail": {
+     "pid": 3908449,
+     "exe": "castwright-browser",
+     "found_as": "child of page zygote 3908126 (helper 3908074)",
+     "cpu_core_pct": 1.0,
+     "renderers_before": 10
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 9 at +2.1s"
+   }
+  ],
+  "faults_skipped": [],
+  "render_skipped": 6,
+  "output_skipped": 0
+ },
+ "obs": {
+  "hours": 2.0,
+  "cycles": 24,
+  "samples": 7214,
+  "measured_to_s": 7216,
+  "stop_at_s": 7221,
+  "dest2": {
+   "outputs": [
+    "aitum_multi_output_YouTube Output"
+   ],
+   "active_at_start": true,
+   "active_checks": "24/24"
+  },
+  "dests": {
+   "1": {
+    "frames": 216466,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.07,
+    "connections": 1
+   },
+   "2": {
+    "frames": 216467,
+    "avg_fps": 30.0,
+    "worst_3s_fps": 30.0,
+    "gaps_over_1_5x": 0,
+    "frames_lost": 0,
+    "frames_lost_steady": 0,
+    "longest_gap_ms_steady": 0,
+    "longest_gap_ms": 0,
+    "camera_repeats_pct": 0.48,
+    "connections": 1
+   }
+  },
+  "app_cpu_core_pct": 129.6,
+  "sys_cpu_pct": 66.0,
+  "memory": {
+   "pss_mib": {
+    "start": 1057.9,
+    "end": 996.0,
+    "per_hour": -33.7
+   },
+   "vram_mib": {
+    "start": 453.1,
+    "end": 482.8,
+    "per_hour": 0.1
+   },
+   "gtt_mib": {
+    "start": 72.1,
+    "end": 72.2,
+    "per_hour": -0.2
+   }
+  },
+  "windows": [
+   {
+    "from_s": 0,
+    "to_s": 600,
+    "app_cpu_core_pct": 137.5,
+    "sys_cpu_pct": 67.5,
+    "pss_mib": 1042.2,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.24
+   },
+   {
+    "from_s": 600,
+    "to_s": 1200,
+    "app_cpu_core_pct": 137.1,
+    "sys_cpu_pct": 67.9,
+    "pss_mib": 1049.3,
+    "lost_1": 0,
+    "cam_rep_1": 0.03,
+    "lost_2": 0,
+    "cam_rep_2": 1.28
+   },
+   {
+    "from_s": 1200,
+    "to_s": 1800,
+    "app_cpu_core_pct": 137.0,
+    "sys_cpu_pct": 67.3,
+    "pss_mib": 1052.8,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.03
+   },
+   {
+    "from_s": 1800,
+    "to_s": 2400,
+    "app_cpu_core_pct": 125.4,
+    "sys_cpu_pct": 66.1,
+    "pss_mib": 1057.2,
+    "lost_1": 0,
+    "cam_rep_1": 0.12,
+    "lost_2": 0,
+    "cam_rep_2": 0.3
+   },
+   {
+    "from_s": 2400,
+    "to_s": 3000,
+    "app_cpu_core_pct": 132.8,
+    "sys_cpu_pct": 65.9,
+    "pss_mib": 1065.1,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.3
+   },
+   {
+    "from_s": 3000,
+    "to_s": 3600,
+    "app_cpu_core_pct": 133.8,
+    "sys_cpu_pct": 66.0,
+    "pss_mib": 1069.2,
+    "lost_1": 0,
+    "cam_rep_1": 0.06,
+    "lost_2": 0,
+    "cam_rep_2": 0.39
+   },
+   {
+    "from_s": 3600,
+    "to_s": 4200,
+    "app_cpu_core_pct": 113.6,
+    "sys_cpu_pct": 65.1,
+    "pss_mib": 1056.1,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.42
+   },
+   {
+    "from_s": 4200,
+    "to_s": 4800,
+    "app_cpu_core_pct": 129.6,
+    "sys_cpu_pct": 65.5,
+    "pss_mib": 1053.8,
+    "lost_1": 0,
+    "cam_rep_1": 0.24,
+    "lost_2": 0,
+    "cam_rep_2": 0.45
+   },
+   {
+    "from_s": 4800,
+    "to_s": 5400,
+    "app_cpu_core_pct": 129.2,
+    "sys_cpu_pct": 65.5,
+    "pss_mib": 1067.4,
+    "lost_1": 0,
+    "cam_rep_1": 0.06,
+    "lost_2": 0,
+    "cam_rep_2": 0.21
+   },
+   {
+    "from_s": 5400,
+    "to_s": 6000,
+    "app_cpu_core_pct": 123.2,
+    "sys_cpu_pct": 64.9,
+    "pss_mib": 983.9,
+    "lost_1": 0,
+    "cam_rep_1": 0.14,
+    "lost_2": 0,
+    "cam_rep_2": 1.21
+   },
+   {
+    "from_s": 6000,
+    "to_s": 6600,
+    "app_cpu_core_pct": 128.5,
+    "sys_cpu_pct": 65.0,
+    "pss_mib": 990.0,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.33
+   },
+   {
+    "from_s": 6600,
+    "to_s": 7200,
+    "app_cpu_core_pct": 127.9,
+    "sys_cpu_pct": 65.0,
+    "pss_mib": 984.2,
+    "lost_1": 0,
+    "cam_rep_1": 0.21,
+    "lost_2": 0,
+    "cam_rep_2": 0.82
+   },
+   {
+    "from_s": 7200,
+    "to_s": 7216,
+    "app_cpu_core_pct": 123.8,
+    "sys_cpu_pct": 66.8,
+    "pss_mib": 1037.1,
+    "lost_1": 0,
+    "cam_rep_1": 0.0,
+    "lost_2": 0,
+    "cam_rep_2": 0.0
+   }
+  ],
+  "worst_window": {
+   "from_s": 4200,
+   "to_s": 4800,
+   "app_cpu_core_pct": 129.6,
+   "sys_cpu_pct": 65.5,
+   "pss_mib": 1053.8,
+   "lost_1": 0,
+   "cam_rep_1": 0.24,
+   "lost_2": 0,
+   "cam_rep_2": 0.45
+  },
+  "faults": [
+   {
+    "id": "f1",
+    "kind": "browser",
+    "at_s": 1815,
+    "detail": {
+     "pid": 3877285,
+     "exe": "obs-browser-page",
+     "found_as": "--type=renderer",
+     "cpu_core_pct": 4.0,
+     "renderers_before": 12
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 11 at +2.1s; 1 log line(s)"
+   },
+   {
+    "id": "f2",
+    "kind": "browser",
+    "at_s": 3629,
+    "detail": {
+     "pid": 3877269,
+     "exe": "obs-browser-page",
+     "found_as": "--type=renderer",
+     "cpu_core_pct": 3.0,
+     "renderers_before": 11
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 10 at +2.1s; render skipped +20; output skipped +25; 1 log line(s)"
+   },
+   {
+    "id": "f3",
+    "kind": "browser",
+    "at_s": 5413,
+    "detail": {
+     "pid": 3877325,
+     "exe": "obs-browser-page",
+     "found_as": "--type=renderer",
+     "cpu_core_pct": 1.0,
+     "renderers_before": 10
+    },
+    "lost_1": 0,
+    "longest_gap_ms_1": 0,
+    "flowing_again_s_1": 0,
+    "lost_2": 0,
+    "longest_gap_ms_2": 0,
+    "flowing_again_s_2": 0,
+    "noticed": "renderers 9 at +2.1s; 1 log line(s)"
+   }
+  ],
+  "faults_skipped": [],
+  "render_skipped": 814,
+  "output_skipped": 1147
+ }
+}

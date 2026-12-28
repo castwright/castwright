@@ -1,0 +1,28 @@
+{
+ "castwright-v77": [
+  {
+   "recv_avg_fps": 30.0,
+   "recv_worst_3s": 29.67,
+   "recv_gaps": 0,
+   "recv_longest_gap_ms": 34.0,
+   "recv_repeated_pct": 8.7,
+   "recv_camera_repeats_pct": 0.0,
+   "app_cpu_core_pct": 131.7,
+   "app_cpu_core_p95": 156.0,
+   "sys_cpu_pct": 42.6,
+   "gpu_busy_pct": 99.0,
+   "gpu_busy_p95": 99,
+   "app_gfx_pct": 15.5,
+   "app_enc_pct": 24.3,
+   "pss_mib": 998.7,
+   "vram_mib": 366.8,
+   "gtt_mib": 104.1,
+   "procs": 28,
+   "render_skipped": 0,
+   "render_total": 9000,
+   "output_skipped": 0,
+   "output_total": 9000,
+   "samples": 300
+  }
+ ]
+}

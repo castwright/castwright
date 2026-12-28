@@ -1,0 +1,23 @@
+{
+ "file": "received-1.flv",
+ "frames": 9026,
+ "seconds": 300.83,
+ "avg_fps": 30.0,
+ "worst_3s_fps": 30.0,
+ "gaps_over_1_5x": 0,
+ "longest_gap_ms": 34.0,
+ "repeats_by_scene_pct": {
+  "starting-soon": 2.5,
+  "overhead-camera": 0.0,
+  "scope-camera": 0.1,
+  "browser": 0.0,
+  "terminal": 0.0,
+  "overhead-background": 0.0,
+  "chip-programmer": 0.0,
+  "board-view": 0.0,
+  "logic-analyzer": 0.1,
+  "ending": 86.0
+ },
+ "camera_repeats_pct": 0.06,
+ "repeated_frames_pct": 8.4
+}
