@@ -216,6 +216,11 @@ Two keys on `kind = "browser"`, both off by default:
   `DISPLAY` (Xwayland is fine). Without one, or if the picture check that runs before the page
   shows fails, the source paints on the CPU and the log says why. `CASTWRIGHT_BROWSER_GPU=0`
   puts every source back on the CPU.
+  **Only use it on pages 1920 px wide for now.** On engine 0.1.133 and older, a page at some other
+  widths can crash the whole engine a few seconds after it starts, not only its own source. A 400 px
+  one did it on our bench, and the 1920 px ones never have
+  ([#852](https://github.com/castwright/castwright/issues/852)). If yours won't stay up, take
+  the line out or start it with `CASTWRIGHT_BROWSER_GPU=0`.
 - **`reload_when_active = true`** reloads the page each time a scene showing it goes on
   program, so a page that starts something when it loads — a countdown — starts it again.
   It's OBS's "Refresh browser when scene becomes active", and `import-obs` carries that
