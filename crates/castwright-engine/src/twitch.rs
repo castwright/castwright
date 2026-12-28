@@ -13,6 +13,10 @@
 //! polls" ([`Api::poll_access`]). Native polls need Affiliate or Partner; without, the poll
 //! counts chat votes instead ([`Api::native_polls`]).
 //!
+//! Ad breaks (#870) need [`AD_READ_SCOPE`] for the break event and the schedule and
+//! [`AD_MANAGE_SCOPE`] for snoozing, checked apart like polls: a sign-in without them keeps
+//! everything else, and the ad state says "sign in again" ([`Api::ad_access`]).
+//!
 //! Stream markers (#687) use the stream info scope, [`MARKER_SCOPE`]: `POST
 //! /helix/streams/markers`. A sign-in without it keeps everything else; the marker says why
 //! Twitch has none ([`Api::marker_access`]).
@@ -55,11 +59,20 @@ pub const EVENT_SCOPES: &[&str] = &[
 /// without it still reads events.
 pub const POLL_SCOPE: &str = "channel:manage:polls";
 
+/// Ad breaks (#870): the `channel.ad_break.begin` event and Get Ad Schedule.
+pub const AD_READ_SCOPE: &str = "channel:read:ads";
+/// Ad breaks (#870): Snooze Next Ad.
+pub const AD_MANAGE_SCOPE: &str = "channel:manage:ads";
+/// Both ad scopes. Checked apart from [`EVENT_SCOPES`], so a sign-in without them still reads
+/// events.
+pub const AD_SCOPES: &[&str] = &[AD_READ_SCOPE, AD_MANAGE_SCOPE];
+
 /// Everything the sign-in asks for, space-separated as Twitch wants it.
 fn scope_param() -> String {
     std::iter::once(STREAM_INFO_SCOPE)
         .chain(EVENT_SCOPES.iter().copied())
         .chain(std::iter::once(POLL_SCOPE))
+        .chain(AD_SCOPES.iter().copied())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -370,6 +383,58 @@ impl Api {
         } else {
             Err("Twitch needs re-authorizing for polls: sign in to Twitch again".into())
         }
+    }
+
+    /// Whether this sign-in has both ad scopes (#870): `Err` says which are missing and how to
+    /// fix it. When the scope check failed at connect, it's let through, and Twitch answers.
+    pub fn ad_access(&self) -> Result<(), String> {
+        let missing: Vec<&str> = AD_SCOPES
+            .iter()
+            .copied()
+            .filter(|a| !self.scopes.iter().any(|s| s == a))
+            .collect();
+        if self.scopes.is_empty() || missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Twitch ad breaks need {}: sign in to Twitch again (`castwright-engine twitch-login`)",
+                missing.join(" and ")
+            ))
+        }
+    }
+
+    /// `GET /helix/channels/ads` (#870): the channel's ad schedule.
+    pub fn ad_schedule(&self) -> Result<castwright_core::ads::AdSchedule, AdCallError> {
+        let r = self
+            .agent
+            .get(format!(
+                "{}/channels/ads?broadcaster_id={}",
+                self.endpoints.helix,
+                enc(&self.broadcaster)
+            ))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .call();
+        let v = read_ad(r, "ad schedule")?;
+        castwright_core::ads::AdSchedule::from_helix(&v).map_err(AdCallError::Other)
+    }
+
+    /// `POST /helix/channels/ads/schedule/snooze` (#870): pushes the next scheduled break
+    /// back. Twitch says 400 when nothing's scheduled or the channel isn't live, 429 when no
+    /// snooze is left.
+    pub fn snooze_ad(&self) -> Result<castwright_core::ads::Snoozed, AdCallError> {
+        let r = self
+            .agent
+            .post(format!(
+                "{}/channels/ads/schedule/snooze?broadcaster_id={}",
+                self.endpoints.helix,
+                enc(&self.broadcaster)
+            ))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .send_empty();
+        let v = read_ad(r, "ad snooze")?;
+        castwright_core::ads::Snoozed::from_helix(&v).map_err(AdCallError::Other)
     }
 
     /// Whether this sign-in can make stream markers: `Err` says how to fix it. When the scope
@@ -744,6 +809,50 @@ fn read_status(
             "Twitch {what}: HTTP {status}: {}",
             api_error(&body, status)
         ))
+    }
+}
+
+/// Why an ad call (#870) failed, with the HTTP status kept apart so the caller can tell a
+/// refused token from a missing scope from Twitch saying no.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdCallError {
+    /// 401 or 403: Twitch's message. A scope message means a missing scope; anything else, a
+    /// refused token.
+    Unauthorized(String),
+    /// 400 (not live, nothing scheduled) or 429 (no snoozes left, or another request running).
+    Refused(String),
+    /// The network, a bad answer, Twitch's other errors.
+    Other(String),
+}
+
+impl AdCallError {
+    /// Whether it says the sign-in lacks a scope.
+    pub fn missing_scope(&self) -> bool {
+        matches!(self, Self::Unauthorized(m) if m.to_lowercase().contains("scope"))
+    }
+}
+
+impl std::fmt::Display for AdCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(m) | Self::Refused(m) | Self::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+fn read_ad(
+    r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    what: &str,
+) -> Result<Value, AdCallError> {
+    let mut resp = r.map_err(|e| AdCallError::Other(format!("Twitch {what}: {e}")))?;
+    let status = resp.status().as_u16();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    let message = || format!("Twitch {what}: HTTP {status}: {}", api_error(&body, status));
+    match status {
+        200..=299 => Ok(body),
+        401 | 403 => Err(AdCallError::Unauthorized(message())),
+        400 | 429 => Err(AdCallError::Refused(message())),
+        _ => Err(AdCallError::Other(message())),
     }
 }
 
@@ -1248,10 +1357,14 @@ mod tests {
             p.split(' ').any(|x| x == POLL_SCOPE),
             "polls ask for their own scope: {p}"
         );
+        for s in AD_SCOPES {
+            assert!(p.split(' ').any(|x| x == *s), "ads ask for {s}: {p}");
+            assert!(!EVENT_SCOPES.contains(s), "events don't need {s}");
+        }
         assert_eq!(
             p.matches("manage:").count(),
-            2,
-            "only stream info and polls write: {p}"
+            3,
+            "only stream info, polls and snoozing ads write: {p}"
         );
         assert!(!EVENT_SCOPES.contains(&POLL_SCOPE), "events don't need it");
     }

@@ -195,6 +195,7 @@ async fn serve_full(
                 battery: None,
                 input: None,
                 lost: None,
+                muted_talking: None,
                 gate_open: None,
                 kind: None,
                 monitor: Default::default(),
@@ -225,6 +226,7 @@ async fn serve_full(
             markers: None,
             markers_config: Default::default(),
             clips_config: Default::default(),
+            ads_config: Default::default(),
             catalog: Catalog {
                 plugin_sources: Vec::new(),
                 scenes: vec![
