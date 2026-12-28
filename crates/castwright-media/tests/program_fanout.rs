@@ -57,6 +57,119 @@ const MAX_HOLE_MS: f64 = 100.0;
 /// How much checked audio a paused recording needs before its hole rate and share count.
 const RATE_OVER: Duration = Duration::from_secs(3);
 
+/// A runner that stalls outright — every thread in the process stopped for a while (a VM
+/// descheduled, the host swapping) — leaves a hole in every reader at that moment, up to as
+/// long as the stall and a little more while the pipelines catch up. CI has done it: a 400 ms
+/// hole in a recording with nothing else wrong (#556). Stopping the test process with SIGSTOP
+/// for 0.4–1.5 s does the same here: holes of up to 1.07 s, and a frozen video frame nearly as
+/// long. That's not Program's fault, and no limit can tell it from Program going silent for
+/// as long by looking at the file alone.
+///
+/// So each test measures it. [`Stalls`] runs a thread that only sleeps `STALL_TICK` and looks
+/// at the clock: when it wakes more than `STALL` late, nothing in the process ran for that
+/// long, and that stretch of wall time goes down as a stall. Its own work is nothing, so a
+/// starved machine that still schedules the process doesn't make it late; only a stall does.
+/// Each stall is then placed in the file's time, from its sidecar (its start and the pauses
+/// cut out of it), and a hole or a video step that overlaps a stall and is no longer than the
+/// stall plus `CATCH_UP` is put down to it and left out of the limits. Everything else is
+/// judged as before, so a split channel (a hole every 20–30 ms, all the way through) still
+/// fails on the holes outside the stall, and a pause left in still makes the file a pause too
+/// long. Nothing is excused when nothing stalled: 100 test runs with 13 of 14 cores kept busy
+/// measured no stall at all.
+const STALL_TICK: Duration = Duration::from_millis(2);
+const STALL: Duration = Duration::from_millis(40);
+/// How much longer than the stall its hole may be, and how far after it: the pipelines
+/// catching up. Measured with SIGSTOP: up to 180 ms.
+const CATCH_UP: f64 = 0.3;
+/// How far before a stall, in the file's time, its hole may start: where the sidecar puts
+/// the file's start against where its first sample is.
+const STALL_LEAD: f64 = 0.15;
+
+/// Wall-clock stretches, ms since the Unix epoch, when the whole process stopped.
+struct Stalls {
+    stop: Arc<AtomicBool>,
+    meter: Option<std::thread::JoinHandle<Vec<(u64, u64)>>>,
+}
+
+impl Stalls {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let meter = std::thread::spawn(move || {
+            let (base, base_ms) = (Instant::now(), wall_ms());
+            let at = |i: Instant| base_ms + (i - base).as_millis() as u64;
+            let mut seen = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                let before = Instant::now();
+                sleep(STALL_TICK);
+                let after = Instant::now();
+                if after - before > STALL_TICK + STALL {
+                    seen.push((at(before), at(after)));
+                }
+            }
+            seen
+        });
+        Self {
+            stop,
+            meter: Some(meter),
+        }
+    }
+
+    /// The stalls so far, and stop measuring.
+    fn stop(mut self) -> Vec<(u64, u64)> {
+        self.stop.store(true, Ordering::Relaxed);
+        let seen = self.meter.take().unwrap().join().unwrap();
+        if !seen.is_empty() {
+            eprintln!(
+                "the process stalled: {:?}",
+                seen.iter()
+                    .map(|(a, b)| format!("{} ms", b - a))
+                    .collect::<Vec<_>>()
+            );
+        }
+        seen
+    }
+}
+
+/// `stalls` in the time of the file with sidecar `s`: seconds from its start, with the
+/// pauses it cut out taken out of them too.
+fn stalls_in(s: &castwright_core::clips::Sidecar, stalls: &[(u64, u64)]) -> Vec<(f64, f64)> {
+    let file_ms = |w: u64| {
+        let mut t = w.saturating_sub(s.started_ms);
+        for p in s.pauses.iter().rev() {
+            let (from, to) = (p.at_ms.saturating_sub(s.started_ms), p.for_ms);
+            if t > from {
+                t = from.max(t.saturating_sub(to));
+            }
+        }
+        t as f64 / 1000.0
+    };
+    stalls
+        .iter()
+        .filter(|&&(_, to)| to > s.started_ms)
+        // A stall inside a pause is no time at all in the file, but the pipelines still catch up
+        // from it just after the splice.
+        .map(|&(from, to)| (file_ms(from), file_ms(to)))
+        .collect()
+}
+
+/// Whether a hole or step from `at` for `len`, in the file's time, is a stall's doing.
+fn stalled(stalls: &[(f64, f64)], at: f64, len: f64) -> bool {
+    stalls.iter().any(|&(from, to)| {
+        at < to + CATCH_UP && at + len > from - STALL_LEAD && len <= to - from + CATCH_UP
+    })
+}
+
+/// The sidecar beside the recording in `dir`.
+fn sidecar(dir: &Path) -> castwright_core::clips::Sidecar {
+    let f = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .expect("a sidecar");
+    serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap()
+}
+
 /// One test at a time: the mixer's Program is one per process.
 static TURN: Mutex<()> = Mutex::new(());
 
@@ -196,8 +309,9 @@ fn run(units: &mut [&mut dyn Unit], for_: Duration) {
     }
 }
 
-/// The audio in the recording in `dir`, decoded to the mix format.
-fn decode(dir: &Path) -> Vec<f32> {
+/// The audio in the recording in `dir`, decoded to the mix format, and where it starts in the
+/// file's time.
+fn decode(dir: &Path) -> (f64, Vec<f32>) {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -222,9 +336,11 @@ fn decode(dir: &Path) -> Vec<f32> {
         .downcast::<gst_app::AppSink>()
         .unwrap();
     p.set_state(gst::State::Playing).unwrap();
-    let mut out = Vec::new();
+    let (mut out, mut from) = (Vec::new(), None);
     while let Ok(s) = sink.pull_sample() {
-        let map = s.buffer().unwrap().map_readable().unwrap();
+        let b = s.buffer().unwrap();
+        from.get_or_insert(b.pts().unwrap().nseconds() as f64 / 1e9);
+        let map = b.map_readable().unwrap();
         out.extend(
             map.as_chunks::<4>()
                 .0
@@ -239,7 +355,7 @@ fn decode(dir: &Path) -> Vec<f32> {
         .map(|m| format!("{m:?}"));
     let _ = p.set_state(gst::State::Null);
     assert!(err.is_none(), "decoding {}: {err:?}", files[0].display());
-    out
+    (from.unwrap_or(0.0), out)
 }
 
 /// The holes in decoded stereo audio, past the start-up and before the tail.
@@ -250,8 +366,11 @@ struct Holes {
     total_ms: f64,
     longest_ms: f64,
     count: usize,
-    /// When the first holes start, in seconds into what's checked.
+    /// When the first holes start, in the file's time.
     at_s: Vec<f64>,
+    /// The holes a stall made, left out of all the above, and how long they were in all.
+    excused: usize,
+    excused_ms: f64,
 }
 
 impl Holes {
@@ -265,7 +384,9 @@ impl Holes {
     }
 }
 
-fn holes(samples: &[f32]) -> Holes {
+/// The holes in `samples`, which start `from_s` into their file, less those `stalls` (in the
+/// file's time) made.
+fn holes(samples: &[f32], from_s: f64, stalls: &[(f64, f64)]) -> Holes {
     let ms_per = WINDOW as f64 / 48.0;
     let windows: Vec<f32> = samples
         .as_chunks::<{ WINDOW * 2 }>()
@@ -278,39 +399,54 @@ fn holes(samples: &[f32]) -> Holes {
     let checked = windows
         .get(skip..windows.len().saturating_sub(tail))
         .unwrap_or_default();
-    let (mut total, mut longest, mut run, mut count) = (0usize, 0usize, 0usize, 0usize);
-    let mut at_s = Vec::new();
+    // Each hole: its first window and how many.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     for (i, &peak) in checked.iter().enumerate() {
-        if peak < HOLE {
-            total += 1;
-            run += 1;
-            if run == 1 {
-                count += 1;
-                if at_s.len() < 12 {
-                    at_s.push((i as f64 * ms_per).round() / 1000.0);
-                }
-            }
-            longest = longest.max(run);
-        } else {
-            run = 0;
+        if peak >= HOLE {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((at, n)) if *at + *n == i => *n += 1,
+            _ => runs.push((i, 1)),
         }
     }
-    Holes {
+    let mut h = Holes {
         checked_s: checked.len() as f64 * ms_per / 1000.0,
-        total_ms: total as f64 * ms_per,
-        longest_ms: longest as f64 * ms_per,
-        count,
-        at_s,
+        total_ms: 0.0,
+        longest_ms: 0.0,
+        count: 0,
+        at_s: Vec::new(),
+        excused: 0,
+        excused_ms: 0.0,
+    };
+    for (i, n) in runs {
+        let at = from_s + (skip + i) as f64 * ms_per / 1000.0;
+        let ms = n as f64 * ms_per;
+        if stalled(stalls, at, ms / 1000.0) {
+            h.excused += 1;
+            h.excused_ms += ms;
+            continue;
+        }
+        h.count += 1;
+        h.total_ms += ms;
+        h.longest_ms = h.longest_ms.max(ms);
+        if h.at_s.len() < 12 {
+            h.at_s.push((at * 1000.0).round() / 1000.0);
+        }
     }
+    h
 }
 
 /// `what` carries the tone the whole time it ran: about `ran` of it, and no more holes than a
 /// starved machine leaves.
-fn assert_continuous(what: &str, dir: &Path, ran: Duration) {
-    let h = holes(&decode(dir));
+/// `stalls`: when the whole process stopped, from [`Stalls`].
+fn assert_continuous(what: &str, dir: &Path, ran: Duration, stalls: &[(u64, u64)]) {
+    let (from, samples) = decode(dir);
+    let h = holes(&samples, from, &stalls_in(&sidecar(dir), stalls));
     eprintln!(
-        "{what}: {} holes, {:.0} ms in all in {:.1} s, the first at {:?} s",
-        h.count, h.total_ms, h.checked_s, h.at_s
+        "{what}: {} holes, {:.0} ms in all in {:.1} s, the first at {:?} s; {} more, {:.0} ms, \
+         when the process stalled",
+        h.count, h.total_ms, h.checked_s, h.at_s, h.excused, h.excused_ms
     );
     let expected = ran.saturating_sub(START_UP + TAIL).as_secs_f64();
     assert!(
@@ -339,7 +475,7 @@ fn holed(every_ms: usize, hole_ms: usize) -> Holes {
             std::iter::repeat_n(v, 96) // 48 stereo frames
         })
         .collect();
-    holes(&samples)
+    holes(&samples, 0.0, &[])
 }
 
 /// The limits against what has been measured: the worst a starved runner did passes, and the
@@ -354,12 +490,51 @@ fn the_limits_tell_a_starved_mix_from_a_split_channel() {
     assert!(stalled.starved_at_most() && stalled.longest_ms >= MAX_HOLE_MS);
 }
 
+/// Five seconds of tone, checked from 1 s in, silent wherever `quiet` says (by ms), with
+/// `stalls` in the file's time.
+fn holed_with(quiet: impl Fn(usize) -> bool, stalls: &[(f64, f64)]) -> Holes {
+    let ran = START_UP + TAIL + Duration::from_secs(5);
+    let samples: Vec<f32> = (0..ran.as_millis() as usize)
+        .flat_map(|ms| std::iter::repeat_n(if quiet(ms) { 0.0 } else { 0.3 }, 96))
+        .collect();
+    holes(&samples, 0.0, stalls)
+}
+
+/// A hole is a stall's only if it lines up with one and is no longer than it plus the catch-up.
+/// The split channel's holes outside a stall still count.
+#[test]
+fn only_a_hole_that_lines_up_with_a_stall_is_put_down_to_it() {
+    let long = |ms: usize| (3000..3400).contains(&ms);
+    let h = holed_with(long, &[(2.95, 3.3)]);
+    assert_eq!(
+        (h.count, h.excused),
+        (0, 1),
+        "a 400 ms hole in a 350 ms stall"
+    );
+    let h = holed_with(long, &[(1.0, 1.4)]);
+    assert!(
+        h.count == 1 && h.longest_ms >= MAX_HOLE_MS,
+        "a stall elsewhere"
+    );
+    let h = holed_with(long, &[(3.0, 3.05)]);
+    assert!(
+        h.longest_ms >= MAX_HOLE_MS,
+        "a stall far shorter than the hole"
+    );
+    let h = holed_with(|ms| ms % 40 < 5, &[(3.0, 3.5)]);
+    assert!(
+        h.excused > 0 && !h.starved_at_most(),
+        "a split channel through a stall"
+    );
+}
+
 #[test]
 fn streaming_and_recording_at_once_both_hear_all_of_program() {
     if !available() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let stalls = Stalls::start();
     let program = Program::start("fanout-both");
     let (stream_dir, own_dir) = (folder("stream"), folder("own"));
 
@@ -380,9 +555,10 @@ fn streaming_and_recording_at_once_both_hear_all_of_program() {
     enc.stop();
     assert!(program_tap::channels().is_empty(), "both channels gone");
     drop(program);
+    let stalls = stalls.stop();
 
-    assert_continuous("the stream", &stream_dir, ran);
-    assert_continuous("the recording", &own_dir, ran);
+    assert_continuous("the stream", &stream_dir, ran, &stalls);
+    assert_continuous("the recording", &own_dir, ran, &stalls);
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
 }
@@ -393,6 +569,7 @@ fn a_stream_starting_and_stopping_never_cuts_into_a_recording() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let stalls = Stalls::start();
     let program = Program::start("fanout-cycle");
     let dir = folder("cycle");
 
@@ -417,8 +594,9 @@ fn a_stream_starting_and_stopping_never_cuts_into_a_recording() {
     }
     own.stop();
     drop(program);
+    let stalls = stalls.stop();
 
-    assert_continuous("the recording", &dir, ran);
+    assert_continuous("the recording", &dir, ran, &stalls);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -514,18 +692,39 @@ const AT_SPLICE_S: f64 = 0.3;
 /// A paused recording plays straight through: about `kept` long (up to `extra_cut` less),
 /// the video with no gap and no frame shown twice as long, the audio with no hole, and the
 /// two ending together. `splice`: where the cut was, in the file's time, from its sidecar.
+/// `stalls`: when the whole process stopped, from [`Stalls`].
 fn assert_spliced(
     what: &str,
     dir: &Path,
     kept: Duration,
     extra_cut: Duration,
     splice: Option<f64>,
+    stalls: &[(u64, u64)],
 ) {
     let d = decode_av(dir);
+    let stalls = stalls_in(&sidecar(dir), stalls);
     let (first, last) = (d.frames[0], *d.frames.last().unwrap());
     let video_s = last - first;
-    // Each step between frames, and where it starts.
-    let steps: Vec<(f64, f64)> = d.frames.windows(2).map(|w| (w[0], w[1] - w[0])).collect();
+    // Each step between frames, and where it starts. A frame frozen through a stall is the
+    // stall's, not the file's: left out, as its holes are below. The file's length isn't
+    // touched by a stall (the frames keep the clock's time), so a pause left in still fails
+    // on that.
+    let steps: Vec<(f64, f64)> = d
+        .frames
+        .windows(2)
+        .map(|w| (w[0], w[1] - w[0]))
+        .filter(|&(at, step)| {
+            // Two frame periods or less is a frame on time, stall or not.
+            let by_stall = step > 0.07 && stalled(&stalls, at, step);
+            if by_stall {
+                eprintln!(
+                    "{what}: a {:.0} ms step at {at:.3} s, when the process stalled",
+                    step * 1000.0
+                );
+            }
+            !by_stall
+        })
+        .collect();
     let longest_of = |near: bool| {
         steps
             .iter()
@@ -584,7 +783,13 @@ fn assert_spliced(
     // limits are the starved machine's, as for any reader of Program, plus no long hole.
     // A rate over a second or so of audio is noise (one 55 ms starve is 4% of it), so the
     // rate and share limits wait for RATE_OVER of checked audio; a long hole fails anywhere.
-    let h = holes(&d.samples);
+    let h = holes(&d.samples, d.audio_from_s, &stalls);
+    if h.excused > 0 {
+        eprintln!(
+            "{what}: {} holes, {:.0} ms, when the process stalled",
+            h.excused, h.excused_ms
+        );
+    }
     let rated = h.checked_s < RATE_OVER.as_secs_f64() || h.starved_at_most();
     assert!(
         rated && h.longest_ms < MAX_HOLE_MS,
@@ -605,6 +810,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let stalls = Stalls::start();
     let program = Program::start("fanout-pause");
     let (stream_dir, own_dir) = (folder("pause-stream"), folder("pause-own"));
 
@@ -633,6 +839,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         Duration::from_millis(1500),
     );
     let resumed_at = Instant::now();
+    let resumed_ms = wall_ms();
     assert!(sp.resume() && op.resume());
     assert!(!op.resume());
     run(
@@ -646,6 +853,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
     stream.stop();
     enc.stop();
     drop(program);
+    let stalls = stalls.stop();
 
     let paused = resumed_at - paused_at;
     let after = stopped_at - resumed_at;
@@ -655,14 +863,6 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         paused.as_secs_f64(),
         after.as_secs_f64()
     );
-    let sidecar = |dir: &Path| -> castwright_core::clips::Sidecar {
-        let f = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .expect("a sidecar");
-        serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap()
-    };
     // Where the cut is in each file: its sidecar's pause, from the file's start.
     let splice = |s: &castwright_core::clips::Sidecar| {
         s.pauses
@@ -675,12 +875,18 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         (paused_at - own_from) + after,
         Duration::ZERO,
         splice(&sidecar(&own_dir)),
+        &stalls,
     );
     // The sidecars list the pause, so clips find their place in the file. Its own encode cuts
     // from the pause to the resume; the stream's runs on to its first keyframe drawn at or
-    // after the resume (#803).
+    // after the resume (#803). A stall after the resume holds that keyframe back by as long.
     let paused_ms = paused.as_millis() as u64;
-    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, KEYFRAMES_MS)] {
+    let stalled_ms: u64 = stalls
+        .iter()
+        .filter(|&&(from, _)| from >= resumed_ms)
+        .map(|&(from, to)| to - from)
+        .sum();
+    for (dir, longer_by) in [(&own_dir, 0), (&stream_dir, KEYFRAMES_MS + stalled_ms)] {
         let s = sidecar(dir);
         assert_eq!(s.pauses.len(), 1, "{}: {s:?}", dir.display());
         let for_ms = s.pauses[0].for_ms;
@@ -711,6 +917,7 @@ fn a_paused_recording_plays_straight_through_without_the_pause() {
         Duration::from_millis(kept),
         Duration::ZERO,
         splice(&s),
+        &stalls,
     );
     let _ = std::fs::remove_dir_all(&stream_dir);
     let _ = std::fs::remove_dir_all(&own_dir);
@@ -722,6 +929,7 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
         return;
     }
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let stalls = Stalls::start();
     let program = Program::start("fanout-pause-stop");
     let dir = folder("pause-stop");
     let mut own = RecordingUnit::new(SPEC, CANVAS, MediaCaps::default(), &program.feeds, &dir);
@@ -733,7 +941,15 @@ fn stopping_a_paused_recording_still_finishes_its_file() {
     run(&mut [&mut own], Duration::from_millis(1000));
     own.stop();
     drop(program);
+    let stalls = stalls.stop();
     eprintln!("recorded {:.3} s, then paused", before.as_secs_f64());
-    assert_spliced("stopped while paused", &dir, before, Duration::ZERO, None);
+    assert_spliced(
+        "stopped while paused",
+        &dir,
+        before,
+        Duration::ZERO,
+        None,
+        &stalls,
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
