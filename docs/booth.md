@@ -138,7 +138,7 @@ the off-air states as **Go live** / **hold** and **Go live** / **no outputs**.
 
 **Preflight.** While you're off air, the booth asks the engine's preflight checks every 30
 seconds, and lists anything they find under the bar. These checks never call YouTube, so leaving
-the booth open costs no API quota; YouTube is checked when you go live. Red lines are fatal: the engine won't go
+the booth open costs no API quota (engine 0.1.131 or later); YouTube is checked when you go live. Red lines are fatal: the engine won't go
 live with them. Amber lines are warnings — a [bandwidth test](getting-started.md#6-do-a-test-push)
 shows as one — and don't stop you.
 
