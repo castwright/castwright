@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.134](https://github.com/castwright/castwright/compare/v0.1.133...v0.1.134) (2026-12-28)
+
+
+### Bug Fixes
+
+* **media:** size implicit GPU frame imports from CEF's coded size, not the stride ([3c9e3f3](https://github.com/castwright/castwright/commit/3c9e3f3ed2394785f36884dce4865b29c4a50647))
+* **media:** size implicit GPU frame imports from CEF's coded size, not the stride ([0f1f5f8](https://github.com/castwright/castwright/commit/0f1f5f8bd416f57c73da01f3b58670e0add55e00))
+
 ## [0.1.133](https://github.com/castwright/castwright/compare/v0.1.132...v0.1.133) (2026-12-28)
 
 
