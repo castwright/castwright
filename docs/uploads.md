@@ -12,7 +12,7 @@ It needs engine 0.1.138 or later and a recording output (`[[output]]` with
     first upload private and check it before you count on this.
 
 !!! warning "Engines 0.1.138 and 0.1.139 upload whole recording files"
-    Newer engines [trim the upload to the stream](#only-the-stream-goes-up). These two don't: if
+    Engines 0.1.140 and later [trim the upload to the stream](#only-the-stream-goes-up). These two don't: if
     the recording was running before you went live or after you ended, that footage goes up too.
     On those, start recording when you go live, or keep `privacy` on `private` and check the
     video before you publish it.
@@ -49,7 +49,7 @@ description = "Recorded {date}."
 | `privacy` | Who can see it. See the table below. |
 | `title`, `description` | [Templates](#titles-and-descriptions). |
 | `tags` | A list. Mixcloud takes five at most. |
-| `trim` | `stream` by default: only the time you were live goes up. `none` uploads the recording files whole. [More below](#only-the-stream-goes-up). Needs an engine newer than 0.1.139. |
+| `trim` | `stream` by default: only the time you were live goes up. `none` uploads the recording files whole. [More below](#only-the-stream-goes-up). Needs engine 0.1.140 or later. |
 
 You don't need `audio_only`: it's always on for SoundCloud and Mixcloud, always off for YouTube,
 and a config that says otherwise is a problem.
@@ -68,7 +68,7 @@ still work.
 ## Only the stream goes up
 
 With `trim = "stream"`, the upload runs from going live to ending the stream, even if the recording
-started earlier or carried on after. Needs an engine newer than 0.1.139.
+started earlier or carried on after. Needs engine 0.1.140 or later.
 
 - **Video starts a touch early** — up to 2 seconds before you went live. Without re-encoding, a
   video can only be cut at certain frames, so the engine picks the last one before go-live rather
@@ -193,8 +193,8 @@ The booth's [Uploads panel](booth.md#uploads) does all of this with buttons.
   `{"id", "progress": {"sent", "total"}}` at most once a second while it uploads. `{"removed": id}`
   means a new upload replaced that one.
 
-Cancelling a failed upload, replacing one and re-reading the config all need an engine newer than
-0.1.139.
+Cancelling a failed upload, replacing one and re-reading the config all need engine
+0.1.140 or later.
 
 Finished uploads drop off the list after 30 days.
 

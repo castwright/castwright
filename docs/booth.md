@@ -365,7 +365,7 @@ under the last two. You also get listeners, uptime and how much has been sent.
 **Start** and **Stop** work whether or not you're live. **Now Playing** has a text field and a
 **Send** button, which works while that radio is live.
 
-Needs booth 0.1.24 or later and an engine newer than 0.1.139.
+Needs booth 0.1.24 or later and engine 0.1.140 or later.
 
 ### Stats
 
