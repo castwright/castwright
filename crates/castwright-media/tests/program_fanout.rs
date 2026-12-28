@@ -42,12 +42,18 @@ const HOLE: f32 = 0.001;
 /// has a few when the machine is starved and the mix falls behind for a moment, so the reader
 /// plays silence:
 /// - an M-series Mac with every core busy, debug build: up to 1 a second, 1.3 % of the audio;
-/// - GitHub's small macOS runner: about 4 a second, 5–7 %, the longest 45 ms.
+/// - GitHub's small macOS runner: up to 7.3 a second, 14.5 %, the longest 65 ms.
+/// - far slower than either (background cores only, two suites at once): 10 a second. A third
+///   of the audio is gone by then, so these tests fail, and should.
 ///
 /// Two readers splitting one channel take turns at it: a hole every 20–30 ms while both read,
-/// 24–38 a second and a fifth to a third of the audio. The limits sit between the two.
-const MAX_HOLES_PER_S: f64 = 10.0;
-const MAX_HOLE_SHARE: f64 = 0.12;
+/// 24–43 a second for at least one of them, and from 16 % of the audio.
+///
+/// So the rate is what tells the two apart, and its limit sits midway. The share barely does:
+/// its limit and the longest hole's are for silence that comes some other way.
+const MAX_HOLES_PER_S: f64 = 14.0;
+const MAX_HOLE_SHARE: f64 = 0.2;
+const MAX_HOLE_MS: f64 = 100.0;
 /// How much checked audio a paused recording needs before its hole rate and share count.
 const RATE_OVER: Duration = Duration::from_secs(3);
 
@@ -248,6 +254,17 @@ struct Holes {
     at_s: Vec<f64>,
 }
 
+impl Holes {
+    fn per_s(&self) -> f64 {
+        self.count as f64 / self.checked_s.max(0.001)
+    }
+
+    /// Few enough, and little enough in all, for a starved machine.
+    fn starved_at_most(&self) -> bool {
+        self.per_s() <= MAX_HOLES_PER_S && self.total_ms <= self.checked_s * 1000.0 * MAX_HOLE_SHARE
+    }
+}
+
 fn holes(samples: &[f32]) -> Holes {
     let ms_per = WINDOW as f64 / 48.0;
     let windows: Vec<f32> = samples
@@ -301,16 +318,40 @@ fn assert_continuous(what: &str, dir: &Path, ran: Duration) {
         "{what}: only {:.1} s of audio in about {expected:.1} s",
         h.checked_s
     );
-    let per_s = h.count as f64 / h.checked_s;
     assert!(
-        per_s <= MAX_HOLES_PER_S && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE,
-        "{what}: {} holes in the audio ({per_s:.1} a second), {:.0} ms in all, the longest \
+        h.starved_at_most() && h.longest_ms < MAX_HOLE_MS,
+        "{what}: {} holes in the audio ({:.1} a second), {:.0} ms in all, the longest \
          {:.0} ms, the first at {:?} s",
         h.count,
+        h.per_s(),
         h.total_ms,
         h.longest_ms,
         h.at_s
     );
+}
+
+/// Five seconds of tone with a `hole_ms` hole every `every_ms`, measured.
+fn holed(every_ms: usize, hole_ms: usize) -> Holes {
+    let ran = START_UP + TAIL + Duration::from_secs(5);
+    let samples: Vec<f32> = (0..ran.as_millis() as usize)
+        .flat_map(|ms| {
+            let v = if ms % every_ms < hole_ms { 0.0 } else { 0.3 };
+            std::iter::repeat_n(v, 96) // 48 stereo frames
+        })
+        .collect();
+    holes(&samples)
+}
+
+/// The limits against what has been measured: the worst a starved runner did passes, and the
+/// mildest split doesn't.
+#[test]
+fn the_limits_tell_a_starved_mix_from_a_split_channel() {
+    let starved = holed(140, 20); // 7.1 a second, 14 %
+    assert!(starved.starved_at_most() && starved.longest_ms < MAX_HOLE_MS);
+    let split = holed(40, 5); // 25 a second, only 12.5 %
+    assert!(!split.starved_at_most());
+    let stalled = holed(1000, 150); // one a second, 15 %
+    assert!(stalled.starved_at_most() && stalled.longest_ms >= MAX_HOLE_MS);
 }
 
 #[test]
@@ -544,13 +585,14 @@ fn assert_spliced(
     // A rate over a second or so of audio is noise (one 55 ms starve is 4% of it), so the
     // rate and share limits wait for RATE_OVER of checked audio; a long hole fails anywhere.
     let h = holes(&d.samples);
-    let per_s = h.count as f64 / h.checked_s.max(0.001);
-    let rated = h.checked_s < RATE_OVER.as_secs_f64()
-        || (per_s <= MAX_HOLES_PER_S && h.total_ms <= h.checked_s * 1000.0 * MAX_HOLE_SHARE);
+    let rated = h.checked_s < RATE_OVER.as_secs_f64() || h.starved_at_most();
     assert!(
-        rated && h.longest_ms < 100.0,
-        "{what}: {} holes in the audio, {:.0} ms in all, the longest {:.0} ms, at {:?} s",
+        rated && h.longest_ms < MAX_HOLE_MS,
+        "{what}: {} holes in the audio ({:.1} a second) in {:.1} s, {:.0} ms in all, the longest \
+         {:.0} ms, at {:?} s",
         h.count,
+        h.per_s(),
+        h.checked_s,
         h.total_ms,
         h.longest_ms,
         h.at_s
