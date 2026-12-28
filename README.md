@@ -81,6 +81,7 @@ The friendly way in is the docs site, **[castwright.github.io/castwright](https:
 - [Stream markers](docs/markers.md) — saving a moment from the deck, the API or `!clip`, and Twitch's own markers
 - [Clips](docs/clips.md) — clips cut around markers after the stream, vertical crops, and the review page
 - [Uploading recordings](docs/uploads.md) — the recording to YouTube, SoundCloud and Mixcloud once the stream ends
+- [Twitch ad breaks](docs/ads.md) — the countdown, snoozing, and a scene for the break
 - [Viewer points](docs/points.md) — earning on Twitch and YouTube, the chat commands, linking accounts, the ledger and rollbacks, the leaderboard overlay, and spending from a plugin
 - [Bench streams](docs/bench.md) — the job card overlay, the four statuses, `!volts`, `!amps` and `!temp` in chat, and "Will it live?" predictions
 - [DJ streams](docs/dj.md) — now playing read off Pioneer CDJs, `!id` in chat, and a tracklist that becomes VOD chapters

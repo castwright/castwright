@@ -3,7 +3,7 @@
 Stream ends → the recording goes up on its own. The video to YouTube, the audio to SoundCloud
 and Mixcloud, with the title, chapters and tracklist filled in.
 
-It needs an engine newer than 0.1.137 and a recording output (`[[output]]` with
+It needs engine 0.1.138 or later and a recording output (`[[output]]` with
 `kind = "recording"`) that was running during the stream. Nothing uploads until you add an
 `[[upload]]`.
 
@@ -45,7 +45,7 @@ description = "Recorded {date}."
 |---|---|
 | `id` | Your name for it: letters, digits, `-` and `_`. Each one needs its own. |
 | `site` | `youtube`, `soundcloud` or `mixcloud`. |
-| `enabled` | `true` by default. `false` skips it when a stream ends; you can still queue it [by hand](#from-the-api). |
+| `enabled` | `true` by default. `false` skips it when a stream ends; you can still queue it by hand, from the [booth](booth.md#uploads) or the [API](#from-the-api). |
 | `privacy` | Who can see it. See the table below. |
 | `title`, `description` | [Templates](#titles-and-descriptions). |
 | `tags` | A list. Mixcloud takes five at most. |
@@ -141,12 +141,12 @@ sections, or the chapters when there's no tracklist.
 |---|---|
 | The network, a site error, a rate limit | Waits and tries again, a minute at first and longer each time. It gives up after five tries. |
 | YouTube's daily quota is low | Waits an hour and looks again. Starting an upload costs 100 units, and it won't start one that would eat into what's kept for going live and ending. |
-| Not signed in, or the site refused it | Fails at once and says why. Fix it, then retry it [by hand](#from-the-api). |
+| Not signed in, or the site refused it | Fails at once and says why. Fix it, then press **Retry** in the [booth](booth.md#uploads). |
 | `no recording holds this stream` | There's nothing to upload: no recording output was running. |
 
 ## From the API
 
-There's no booth panel for this yet.
+The booth's [Uploads panel](booth.md#uploads) does all of this with buttons.
 
 | HTTP | WebSocket | Scope | |
 |---|---|---|---|

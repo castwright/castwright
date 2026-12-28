@@ -226,7 +226,7 @@ PR.
 | `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
-| `live:control` | Going live, ending the stream, and the go-live preflight. The plugin manager shows it in red. |
+| `live:control` | Going live, ending the stream, the go-live preflight, and snoozing the next Twitch ad break. The plugin manager shows it in red. |
 | `record:control` | Starting, stopping, pausing and resuming recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
 | `predictions:run` | Opening, locking, resolving and cancelling the bench's "Will it live?" prediction, and nothing else: the deck's prediction keys. Resolving pays out viewer points. |
@@ -250,7 +250,7 @@ read them. They stay in the keyring.
 | Scope | WebSocket methods |
 |---|---|
 | none: a plugin token | `plugin.hello` |
-| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get` |
+| `state:read` | `status.get`, `stats.get`, `catalog.get`, `filters.list`, `program.get`, `live.get`, `stream-info.get`, `audio.get`, `audio.devices`, `audio.filters`, `profiles.get`, `profiles.layout.get`, `stream-type.get`, `themes.list`, `themes.get`, `themes.active`, `scene.still`, `markers.get`, `ads.get` |
 | `data:read` | `data.get`, `data.watch`, `bench.job`, `dj.get` |
 | `data:write:own` | `data.set` (inside its prefix; `admin` writes any key) |
 | `chat:publish` | `chat.publish` |
@@ -264,7 +264,7 @@ read them. They stay in the keyring.
 | `points:award` | `points.award` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry` |
+| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry`, `ads.snooze` |
 | `record:control` | `record.pause`, `record.resume` |
 | `markers:write` | `markers.add` |
 | `predictions:run` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
@@ -285,7 +285,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 |---|---|
 | open, no token | `GET /`, `GET /health`, `GET /ui/*`, `GET /overlays/assets/{file}`, `GET /themes/{id}/fonts/{file}`, `GET /themes/{id}/images/{file}` |
 | any valid token | `GET /ws` (each method is then checked as above) |
-| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /audio/devices`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls`, `GET /markers` |
+| `state:read` | `GET /status`, `GET /stats`, `GET /filters`, `GET /program`, `GET /live`, `GET /stream-info`, `GET /audio`, `GET /audio/filters`, `GET /audio/devices`, `GET /profiles`, `GET /profiles/{profile}/layout`, `GET /stream-type`, `GET /themes`, `GET /themes/active`, `GET /themes/{file}`, `GET /stream-events/alerts`, `GET /preview`, `GET /scenes/{id}/still`, `GET /auto-switch`, `GET /auto-switch/kinds`, `GET /sources/{id}/controls`, `GET /markers`, `GET /ads` |
 | `data:read` | `GET /data`, `GET /data/{key}`, `GET /bench/job`, `GET /dj` |
 | `data:write:own` | `POST /data` (inside its prefix) |
 | `chat:read` | `GET /chat` |
@@ -297,7 +297,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `points:award` | `POST /points/award` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
-| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry` |
+| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry`, `POST /ads/snooze` |
 | `record:control` | `POST /record`, `POST /record/pause`, `POST /record/resume` |
 | `markers:write` | `POST /markers` |
 | `predictions:run` | `POST /predictions`, `POST /predictions/close`, `POST /predictions/resolve`, `POST /predictions/cancel` |
@@ -316,7 +316,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 
 | Scope | Events |
 |---|---|
-| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker` |
+| `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker`, `ads` |
 | `scenes:edit` | `scene.edited` |
 | `data:read` | `data.changed` (for keys it watches and may read), `bench.job`, `dj.track` |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |

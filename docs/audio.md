@@ -555,6 +555,10 @@ desk = false                                 # or a mic out
 mic = { threshold_db = -35, for_ms = 1000 }  # on, with its own numbers
 ```
 
+Needs an engine newer than 0.1.138; booth 0.1.25 and later show it as a
+[banner with an Unmute button](booth.md#when-youre-talking-into-a-muted-mic). It's tested in CI, not
+yet with a real mic.
+
 `threshold_db` is -80 to 0 and `for_ms` 100 to 3000. A table without `enabled = false` turns
 the strip on.
 
