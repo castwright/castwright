@@ -6,7 +6,7 @@ coming, counts down the one that's running, and can put a scene up while it play
 It never starts an ad, and it never snoozes one on its own. Twitch only — YouTube's ads aren't
 covered.
 
-Needs an engine newer than 0.1.138, and booth 0.1.25 or later for the banner. It's tested against
+Needs engine 0.1.139 or later, and booth 0.1.25 or later for the banner. It's tested against
 a stand-in for Twitch, not a real ad break yet.
 
 ## Turn it on

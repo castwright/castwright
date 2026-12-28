@@ -2305,7 +2305,11 @@ impl Api {
     pub fn set_radio(&self, r: Arc<dyn radio::Radio>) {
         if self.state.radio.set(r.clone()).is_ok() {
             let state = self.state.clone();
-            r.watch(Arc::new(move |status| state.emit("radio", status)));
+            r.watch(Arc::new(move |status| {
+                // A radio that follows the CDJs may have started or stopped (#857).
+                state.dj.wake.notify_one();
+                state.emit("radio", status);
+            }));
         }
     }
 
@@ -2524,10 +2528,17 @@ impl Api {
         self.state.points_tick();
     }
 
-    /// Whether the CDJ listener ([`dj`], #685) should run now: `[dj] enabled`, on air, and a
-    /// DJ title that isn't a bench one.
+    /// Whether the CDJ listener ([`dj`], #685) should run now: `[dj] enabled`, and either on
+    /// air with a DJ title that isn't a bench one, or a radio that follows the CDJs running
+    /// (#857).
     pub async fn dj_should_run(&self) -> bool {
         self.state.dj_should_run().await
+    }
+
+    /// Returns once something [`Self::dj_should_run`] depends on may have changed (a radio
+    /// started or stopped), so the listener needn't wait for its next check.
+    pub async fn dj_wake(&self) {
+        self.state.dj_wake().await;
     }
 
     /// What the CDJ listener sees, about once a second: the deck now playing (`None` for

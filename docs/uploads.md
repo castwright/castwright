@@ -11,11 +11,11 @@ It needs engine 0.1.138 or later and a recording output (`[[output]]` with
     It's tested against stand-ins for all three sites, not the sites themselves. Keep your
     first upload private and check it before you count on this.
 
-!!! warning "It uploads whole recording files"
-    An upload isn't trimmed to the stream. If the recording was already running before you
-    went live, or carried on after you ended, that footage is in the upload too. Start
-    recording when you go live, or keep `privacy` on `private` and check the video before you
-    publish it.
+!!! warning "Engines 0.1.138 and 0.1.139 upload whole recording files"
+    Engines 0.1.140 and later [trim the upload to the stream](#only-the-stream-goes-up). These two don't: if
+    the recording was running before you went live or after you ended, that footage goes up too.
+    On those, start recording when you go live, or keep `privacy` on `private` and check the
+    video before you publish it.
 
 ## Set it up
 
@@ -49,6 +49,7 @@ description = "Recorded {date}."
 | `privacy` | Who can see it. See the table below. |
 | `title`, `description` | [Templates](#titles-and-descriptions). |
 | `tags` | A list. Mixcloud takes five at most. |
+| `trim` | `stream` by default: only the time you were live goes up. `none` uploads the recording files whole. [More below](#only-the-stream-goes-up). Needs engine 0.1.140 or later. |
 
 You don't need `audio_only`: it's always on for SoundCloud and Mixcloud, always off for YouTube,
 and a config that says otherwise is a problem.
@@ -63,6 +64,25 @@ still work.
 | YouTube | `public`, `unlisted`, `private` | `private` |
 | SoundCloud | `public`, `private` | `private` |
 | Mixcloud | `public`, `unlisted` | `unlisted` — it has no private setting for uploads |
+
+## Only the stream goes up
+
+With `trim = "stream"`, the upload runs from going live to ending the stream, even if the recording
+started earlier or carried on after. Needs engine 0.1.140 or later.
+
+- **Video starts a touch early** — up to 2 seconds before you went live. Without re-encoding, a
+  video can only be cut at certain frames, so the engine picks the last one before go-live rather
+  than lose the start of your stream. If something can't be seen, don't have it on program in those
+  last two seconds.
+- **Audio is exact** to about a fiftieth of a second.
+- **Your recording isn't cut.** The trimmed copy is a separate file.
+
+**It can only trim a recording it has timing for.** The engine writes a small timing file beside
+each recording. If that's missing, the files go up whole, and the upload's `note` in the
+[API](#from-the-api) says so. The booth doesn't show the note yet. So don't delete those files, and
+keep `privacy` on `private` if footage from outside the stream would be a problem.
+
+This has been tested on generated recordings, not on a real stream yet.
 
 ## Sign in
 
@@ -126,8 +146,8 @@ sections, or the chapters when there's no tracklist.
   upload on the spot and puts it back in line. Your uplink belongs to the stream.
 - **It waits for the recording to stop.** If you end the stream and keep recording, the upload
   holds until those files are finished.
-- **Nothing's re-encoded.** Hour-long files are joined as they are, and the audio is copied out
-  to an M4A. Joined files and M4As go in an `uploads` folder inside your recording folder, so
+- **Nothing's re-encoded.** Hour-long files are joined and trimmed as they are, and the audio is
+  copied out to an M4A. The files it makes go in an `uploads` folder inside your recording folder, so
   leave room for a second copy of a long stream. They're deleted once no upload needs them. Your
   recordings are never touched.
 - **A restart doesn't lose the line.** YouTube carries on from where it stopped. SoundCloud and
@@ -144,6 +164,10 @@ sections, or the chapters when there's no tracklist.
 | Not signed in, or the site refused it | Fails at once and says why. Fix it, then press **Retry** in the [booth](booth.md#uploads). |
 | `no recording holds this stream` | There's nothing to upload: no recording output was running. |
 
+**If the mistake was in the `[[upload]]`** — wrong privacy, a title you don't like — fix the config,
+restart the engine, then retry. The upload picks up the new settings and starts over. On engine
+0.1.139 and older, a retry keeps the settings the upload was first queued with.
+
 ## From the API
 
 The booth's [Uploads panel](booth.md#uploads) does all of this with buttons.
@@ -153,18 +177,24 @@ The booth's [Uploads panel](booth.md#uploads) does all of this with buttons.
 | `GET /uploads` | `uploads.list` | `events:read` | Every upload, newest first, with the destinations and any config problems |
 | `POST /uploads/queue` | `uploads.queue` | `admin` | Queue a stream that has ended: `{stream?, destination?}` |
 | `POST /uploads/{id}/retry` | `uploads.retry` | `admin` | Put a failed or cancelled upload back in line |
-| `POST /uploads/{id}/cancel` | `uploads.cancel` | `admin` | Cancel one that's waiting or running |
+| `POST /uploads/{id}/cancel` | `uploads.cancel` | `admin` | Cancel one that's waiting, running or failed |
 
 - **`uploads.queue`** takes the newest stream when you leave out `stream`, and every enabled
   destination when you leave out `destination`. Name a destination and it's queued even with
-  `enabled = false` — a good way to do a first private test. A stream only goes to each
-  destination once.
-- **`uploads.retry`** uses the settings the upload was queued with, so a config change since then
-  doesn't reach it.
+  `enabled = false` — a good way to do a first private test. A failed or cancelled upload of the
+  same stream is replaced, and its id comes back under `replaced`. One that's waiting, running or
+  done stays, and that destination comes back under `skipped` with the reason.
+- **`uploads.retry`** reads the destination's config again. If the privacy, title, description,
+  tags, trim or site changed, the upload starts over. If not, YouTube carries on from where it
+  stopped. It's a 409 when the `[[upload]]` is gone from the config or has a mistake in it.
 - **A job's `state`** is `queued`, `preparing`, `uploading`, `done`, `failed` or `cancelled`.
   While it waits, `waiting` says what for: `live`, `recording`, `quota` or `retry`.
 - **The `upload` event** (`events:read`) carries `{"job": …}` each time one changes state, and
-  `{"id", "progress": {"sent", "total"}}` at most once a second while it uploads.
+  `{"id", "progress": {"sent", "total"}}` at most once a second while it uploads. `{"removed": id}`
+  means a new upload replaced that one.
+
+Cancelling a failed upload, replacing one and re-reading the config all need engine
+0.1.140 or later.
 
 Finished uploads drop off the list after 30 days.
 
@@ -172,4 +202,4 @@ Finished uploads drop off the list after 30 days.
 
 - **Mixcloud and M4A.** Mixcloud doesn't document which audio formats it takes. If it refuses
   M4A, uploads there won't work until the engine can make an MP3.
-- **Uploading [clips](clips.md).** This is the whole recording only.
+- **Uploading [clips](clips.md).** This is the stream's recording only.

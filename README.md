@@ -52,7 +52,7 @@ Full numbers, method and caveats: [docs/benchmarks/obs-vs-castwright.md](docs/be
 
 | Path | What it is |
 |---|---|
-| [`crates/castwright-engine`](crates/castwright-engine) | The engine binary — the supervisor that keeps units running, platform readers (Twitch, YouTube, StreamElements, Streamlabs, the relay) and the CLI (`control-url`, `overlay-token`, `import-obs`, `set-stream-key`, `auto-switch`, the `*-login` and `*-status` commands) |
+| [`crates/castwright-engine`](crates/castwright-engine) | The engine binary — the supervisor that keeps units running, platform readers (Twitch, YouTube, StreamElements, Streamlabs, the relay) and the CLI (`control-url`, `overlay-token`, `import-obs`, `set-stream-key`, `set-radio-password`, `auto-switch`, the `*-login` and `*-status` commands) |
 | [`crates/castwright-core`](crates/castwright-core) | The core model — scenes, sources, outputs, stream events, goals, themes and the config. No media, no network |
 | [`crates/castwright-media`](crates/castwright-media) | GStreamer pipelines for sources, the mixer and outputs, each wrapped as a supervised unit |
 | [`crates/castwright-compositor`](crates/castwright-compositor) | The wgpu program compositor — every layer of the program in one render pass |
@@ -85,6 +85,7 @@ The friendly way in is the docs site, **[castwright.github.io/castwright](https:
 - [Viewer points](docs/points.md) — earning on Twitch and YouTube, the chat commands, linking accounts, the ledger and rollbacks, the leaderboard overlay, and spending from a plugin
 - [Bench streams](docs/bench.md) — the job card overlay, the four statuses, `!volts`, `!amps` and `!temp` in chat, and "Will it live?" predictions
 - [DJ streams](docs/dj.md) — now playing read off Pioneer CDJs, `!id` in chat, and a tracklist that becomes VOD chapters
+- [Internet radio](docs/radio.md) — Program's audio to an Icecast or SHOUTcast server, with or without a video stream
 - [Switch rules and transitions](docs/auto-switch.md) — per-scene rules, cuts and fades, the arm detector and window focus
 - [The alert box](docs/alerts.md) — which events alert, the page options, and moving from StreamElements alerts
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off
@@ -166,7 +167,7 @@ Hardware encode wants your GPU's VA-API (Linux) or VideoToolbox (macOS) plugins.
 
 Twitch and YouTube sign-ins live in the system keyring, under the service `castwright`. Twitch rotates its refresh token on every sign-in, and the engine writes the new one back. So a test engine on the same machine as your show engine would rewrite the show's sign-in. Two variables keep it out, and two more keep an engine off VA-API on a machine where it's suspect:
 
-- `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements, Streamlabs and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`.
+- `CASTWRIGHT_KEYRING_SERVICE=<name>` reads and writes every Twitch, YouTube, StreamElements, Streamlabs and relay sign-in under `<name>` instead. That covers the counts, chat, EventSub, `accounts.sign-in` and the `*-login` commands. The Twitch client ID then comes only from the config's `[twitch] client_id`. Stream keys don't move: a `stream_key_ref` names its own service, and `set-stream-key` stores under `castwright`. Radio passwords from `set-radio-password` do move.
 - `CASTWRIGHT_PLATFORMS=off` leaves Twitch, YouTube, StreamElements, Streamlabs and the Ko-fi relay ([docs/relay.md](docs/relay.md)) out. No sign-in is read or written, the readers don't start, `status.platforms` shows them as `disabled`, and `accounts.sign-in` refuses with a reason.
 - `CASTWRIGHT_COMPOSITOR_VA=off` keeps the compositor off VA-API. It reads the program back to system memory instead of rendering into VA frames. Without it, the compositor uses VA frames only when the encoders are VA too. With software encoders (`x264enc`, `x265enc`) it always reads back. Use it on a machine where VA is suspect (castwright/castwright#186). It doesn't change `CASTWRIGHT_VA_JPEG` or `CASTWRIGHT_VA_DMABUF`.
 - `CASTWRIGHT_SOURCE_VA=off` keeps the sources off VA-API. SRT and RTSP cameras decode on the CPU (`avdec_h265`, `avdec_h264`), and window captures convert with `videoconvert`, so no source host opens a VA context. The encoders and the compositor still use VA. Use it on a machine where VA is suspect (castwright/castwright#186).

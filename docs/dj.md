@@ -33,18 +33,26 @@ as `Unknown track`, with its BPM. So does one whose dbserver didn't answer.
 
 ## When it runs
 
-All three, checked every 5 seconds while idle and every 30 while running:
+`[dj] enabled = true` first — off by default, so the engine never touches UDP 50000–50002
+unless you ask. Then either of these, checked every 5 seconds:
 
-- `[dj] enabled = true` — off by default, so the engine never touches UDP 50000–50002 unless
-  you ask.
-- You're live (a stream is open).
-- The stream's title has `DJ` as a whole word, in capitals: `DJ set: garage` and `Friday
-  night DJ` count, `DJing tips` and `dj set` don't.
+- **A DJ stream.** You're live (a stream is open), and the stream's title has `DJ` as a whole
+  word, in capitals: `DJ set: garage` and `Friday night DJ` count, `DJing tips` and `dj set`
+  don't.
+- **A radio that follows the CDJs.** A `[[radio]]` with `now_playing = "cdj"` (the default) is
+  connecting, live or reconnecting — video stream or not, whatever its title. Starting or
+  stopping a radio checks again at once. That's the radio-only DJ show: no video, and Now
+  Playing still follows the decks. Needs an engine newer than 0.1.140.
 
-**Never on a bench stream.** A title with the `[bench] title_keyword` (`BENCH`) doesn't run it,
-even if it also says DJ.
+**Never on a bench stream.** A title with the `[bench] title_keyword` (`BENCH`) doesn't count
+as a DJ stream, even if it also says DJ. A CDJ radio still runs the listener then.
 
-When it stops it closes its sockets and clears the `dj.*` keys.
+It's one listener either way: a DJ stream and a radio share it, and it stops when neither
+needs it. Then it closes its sockets and clears the `dj.*` keys.
+
+**The tracklist and `!id` stay with the DJ stream.** While the listener runs for a radio alone
+(no stream, or a stream that isn't a DJ one), the radios and the `dj.*` keys get the track,
+but nothing joins a tracklist and `!id` stays quiet.
 
 ## Now playing on an overlay
 
@@ -62,6 +70,8 @@ Data keys, written by `dj`, on air by default (`dj.*` is on the default whitelis
 Put them in a text source with `{{key}}` placeholders (`Now playing: {{dj.line}}`), the same
 way as `nowplaying.*`. They change when the deck or track does; the BPM follows the pitch
 fader.
+
+An [internet radio](radio.md#from-the-cdjs) output that's live gets each track's title too.
 
 ## `!id`
 

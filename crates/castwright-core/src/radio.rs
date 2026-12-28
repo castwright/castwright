@@ -26,6 +26,7 @@
 //! reconnect_delay_s = 5
 //! retry_limit = 10              # 0: keep trying until stopped
 //! with_go_live = false          # also start and stop with Go Live
+//! now_playing = "cdj"           # or "manual": Now Playing from the CDJs (#685) or only by hand
 //! ```
 //!
 //! The source password lives in the keyring, never the config: `password_ref` names it
@@ -93,6 +94,10 @@ pub struct Radio {
     /// Also start with Go Live and stop with off air. Its own start and stop work either way.
     #[serde(default, skip_serializing_if = "is_false")]
     pub with_go_live: bool,
+    /// Where Now Playing comes from. Default [`NowPlayingFrom::Cdj`]: the CDJs' track
+    /// whenever the DJ listener (`[dj]`, #685) hears one, else only what's pushed by hand.
+    #[serde(default, skip_serializing_if = "NowPlayingFrom::is_cdj")]
+    pub now_playing: NowPlayingFrom,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -197,6 +202,26 @@ pub enum RadioAudio {
 impl RadioAudio {
     fn is_program(&self) -> bool {
         *self == Self::Program
+    }
+}
+
+/// Where a radio's Now Playing comes from. A push by hand (API, booth, obs-websocket) works
+/// either way; with `cdj` the next track change replaces it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NowPlayingFrom {
+    /// Follow the CDJs: each new track goes out as `Artist - Title` while the radio is live.
+    /// With `[dj] enabled` the DJ listener runs while such a radio does, stream or not; with
+    /// `[dj]` off nothing comes, so it's the same as `manual`.
+    #[default]
+    Cdj,
+    /// Only what's pushed by hand.
+    Manual,
+}
+
+impl NowPlayingFrom {
+    fn is_cdj(&self) -> bool {
+        *self == Self::Cdj
     }
 }
 
@@ -334,10 +359,18 @@ mod tests {
         assert_eq!(r.reconnect_delay_s, 5);
         assert_eq!(r.retry_limit, 10);
         assert!(!r.tls && !r.public && !r.with_go_live);
+        assert_eq!(r.now_playing, NowPlayingFrom::Cdj);
         assert!(r.extra.is_empty());
         assert!(r.problems().is_empty(), "{:?}", r.problems());
         let text = toml::to_string(&r).unwrap();
-        for absent in ["tls", "mode", "audio", "with_go_live", "public"] {
+        for absent in [
+            "tls",
+            "mode",
+            "audio",
+            "with_go_live",
+            "public",
+            "now_playing",
+        ] {
             assert!(!text.contains(absent), "{absent} in {text}");
         }
         let back: Radio = toml::from_str(&text).unwrap();
@@ -392,6 +425,28 @@ mod tests {
         let mut r = radio("protocol = \"shoutcast\"");
         r.mount.clear();
         assert!(r.problems().is_empty(), "{:?}", r.problems());
+    }
+
+    #[test]
+    fn now_playing_is_cdj_or_manual() {
+        let r = radio("now_playing = \"manual\"");
+        assert_eq!(r.now_playing, NowPlayingFrom::Manual);
+        assert!(r.extra.is_empty(), "a known key, not an extra one");
+        assert!(
+            toml::to_string(&r)
+                .unwrap()
+                .contains("now_playing = \"manual\"")
+        );
+        assert_eq!(
+            radio("now_playing = \"cdj\"").now_playing,
+            NowPlayingFrom::Cdj
+        );
+        assert!(
+            toml::from_str::<Radio>(
+                "id = \"a\"\nname = \"A\"\nhost = \"h\"\nport = 1\nnow_playing = \"spotify\""
+            )
+            .is_err()
+        );
     }
 
     #[test]

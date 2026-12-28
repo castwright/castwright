@@ -159,6 +159,14 @@ async fn serve() -> (std::net::SocketAddr, std::net::SocketAddr) {
 
 /// The API and obs-websocket listeners, over `live`.
 async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::SocketAddr) {
+    serve_full(live, None).await
+}
+
+/// As [`serve_with`], with the engine's radio outputs if given.
+async fn serve_full(
+    live: Arc<dyn Live>,
+    radio: Option<Arc<dyn castwright_api::radio::Radio>>,
+) -> (std::net::SocketAddr, std::net::SocketAddr) {
     let named = |id: &str, name: &str| Named {
         id: id.into(),
         name: name.into(),
@@ -257,6 +265,9 @@ async fn serve_with(live: Arc<dyn Live>) -> (std::net::SocketAddr, std::net::Soc
             },
         },
     );
+    if let Some(r) = radio {
+        api.set_radio(r);
+    }
     let mut addrs = Vec::new();
     for app in [api.router(), api.obs_router(Some(PASSWORD.into()))] {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1470,6 +1481,145 @@ async fn live_says_recorded_and_paused_time_as_get_record_status_does() {
     assert!(l.get("recording_ms").is_none(), "{l}");
     let r = request(&mut deck, "GetRecordStatus", json!({})).await;
     assert_eq!(r["responseData"]["outputDuration"], 0, "{r}");
+}
+
+/// One radio output, as the engine reports it, that remembers what it was asked.
+#[derive(Default)]
+struct FakeRadio(Mutex<Vec<String>>);
+impl castwright_api::radio::Radio for FakeRadio {
+    fn list(&self) -> Vec<Value> {
+        vec![self.status("night").unwrap()]
+    }
+    fn status(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        if id != "night" {
+            return Err(castwright_api::radio::RadioError::NotFound(format!(
+                "no radio output `{id}`"
+            )));
+        }
+        let live = self.0.lock().unwrap().last().is_some_and(|c| c != "stop");
+        Ok(json!({
+            "id": "night", "protocol": "icecast", "host": "127.0.0.1", "port": 8000,
+            "mount": "/live", "tls": false, "codec": "mp3", "bitrate_kbps": 128,
+            "state": if live { "live" } else { "disconnected" },
+            "listeners": if live { json!(4) } else { Value::Null },
+        }))
+    }
+    fn start(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        self.0.lock().unwrap().push("start".into());
+        self.status(id)
+    }
+    fn stop(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        self.0.lock().unwrap().push("stop".into());
+        self.status(id)
+    }
+    fn push_metadata(
+        &self,
+        id: &str,
+        song: &str,
+    ) -> Result<Value, castwright_api::radio::RadioError> {
+        self.0.lock().unwrap().push(format!("song {song}"));
+        self.status(id)
+    }
+    fn listeners(&self, id: &str) -> Result<Value, castwright_api::radio::RadioError> {
+        self.status(id)
+    }
+}
+
+async fn vendor(ws: &mut Socket, kind: &str, data: Value) -> Value {
+    request(
+        ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-radio-output", "requestType": kind, "requestData": data}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_tool_built_for_obs_radio_output_drives_the_radio() {
+    let radio = Arc::new(FakeRadio::default());
+    let (_, obs) = serve_full(Arc::new(FakeLive::default()), Some(radio.clone())).await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+
+    let r = request(&mut ws, "GetVersion", json!({})).await;
+    let available = r["responseData"]["availableRequests"].as_array().unwrap();
+    assert!(available.iter().any(|k| k == "CallVendorRequest"));
+
+    let r = vendor(&mut ws, "radio.status", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 100, "{r}");
+    let out = &r["responseData"];
+    assert_eq!(out["vendorName"], "obs-radio-output");
+    assert_eq!(out["requestType"], "radio.status");
+    assert_eq!(out["responseData"]["outputActive"], false);
+    assert_eq!(out["responseData"]["source"], "config");
+    assert_eq!(out["responseData"]["mount"], "/live");
+
+    let r = vendor(&mut ws, "radio.start", json!({})).await;
+    assert_eq!(r["responseData"]["responseData"], json!({"ok": true}));
+    let r = vendor(&mut ws, "radio.status", json!({})).await;
+    assert_eq!(r["responseData"]["responseData"]["state"], "connected");
+    let r = vendor(&mut ws, "radio.getListeners", json!({})).await;
+    assert_eq!(
+        r["responseData"]["responseData"],
+        json!({"listeners": 4, "valid": true})
+    );
+    let r = vendor(
+        &mut ws,
+        "radio.pushMetadata",
+        json!({"title": "Artist - Title"}),
+    )
+    .await;
+    assert_eq!(r["responseData"]["responseData"], json!({"ok": true}));
+    // No request data at all is fine, as in obs-websocket.
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-radio-output", "requestType": "radio.stop"}),
+    )
+    .await;
+    assert_eq!(r["responseData"]["responseData"], json!({"ok": true}));
+    assert_eq!(
+        *radio.0.lock().unwrap(),
+        ["start", "song Artist - Title", "stop"]
+    );
+
+    // What obs-websocket says for a vendor or request it doesn't have.
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-advanced-scene-switcher", "requestType": "x"}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 600);
+    let r = vendor(&mut ws, "radio.rewind", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 600);
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"requestType": "radio.status"}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 300);
+    let r = request(
+        &mut ws,
+        "CallVendorRequest",
+        json!({"vendorName": "obs-radio-output", "requestType": "radio.status", "requestData": 3}),
+    )
+    .await;
+    assert_eq!(r["requestStatus"]["code"], 401);
+}
+
+#[tokio::test]
+async fn without_radio_outputs_the_vendor_isnt_there() {
+    let (_, obs) = serve().await;
+    let mut ws = identify(obs, PASSWORD, None).await;
+    next_op(&mut ws, 2, |_| true).await;
+    let r = vendor(&mut ws, "radio.status", json!({})).await;
+    assert_eq!(r["requestStatus"]["code"], 600);
+    assert_eq!(
+        r["requestStatus"]["comment"],
+        "No vendor was found by that name."
+    );
 }
 
 /// The engine's editor without an engine, naming what's running from its config as the

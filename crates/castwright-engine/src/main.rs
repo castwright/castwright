@@ -1611,8 +1611,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             dirs: Arc::new(move || recording_dirs(&dirs_from.read().unwrap())),
             queue_file,
             probe: Arc::new(|p| castwright_media::clips::probe(p).map(|p| p.duration_ms)),
-            join: Arc::new(|files, out, audio_only, stop| {
-                castwright_media::uploads::join(files, out, audio_only, stop)
+            join: Arc::new(|files, out, audio_only, cut, stop| {
+                castwright_media::uploads::join(files, out, audio_only, cut, stop)
             }),
         }));
         let api = api.clone();

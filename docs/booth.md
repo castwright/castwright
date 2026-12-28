@@ -149,7 +149,9 @@ shows as one — and don't stop you.
 *…is waiting for you to pick a window* means a window capture has no window yet: the
 desktop's share dialog is open and nobody has answered it, maybe because it's behind something
 else. It's red when that source is in the scene on program and amber when it's in any other
-scene. Pick the window and the line clears at the next check. If you can't find a dialog, the
+scene. Pick the window and the line clears at the next check. Closing a captured app's window and
+opening it again brings the dialog back; restarting the engine doesn't. This warning needs engine
+0.1.139 or later. If you can't find a dialog, the
 desktop's screen-cast service may be stuck: on KDE, restart `plasma-xdg-desktop-portal-kde`.
 Don't leave the dialog open either — it redraws the whole time, and on a small graphics chip
 that's enough to make overlays skip frames.
@@ -162,7 +164,7 @@ button stays hidden for those. Booth 0.1.12 and older show it after any refusal.
 
 Any other failure shows as *Couldn't go live:* or *Couldn't end:* and the engine's reason.
 
-**The screen stays unlocked while you're live** (Linux, engines newer than 0.1.134). Hands on a
+**The screen stays unlocked while you're live** (Linux, engine 0.1.135 or later). Hands on a
 repair don't move the mouse, so the desktop would lock itself mid-stream, and desktop capture
 would show the lock screen. The engine holds that off from going live until you end the
 stream. Locking by hand still works. A screen that's already locked when you go live stays
@@ -234,7 +236,7 @@ It clears when you unmute, or a few seconds after you stop talking. To leave a m
 strip it doesn't watch by itself, or change how loud counts, see
 [Talking into a muted mic](audio.md#talking-into-a-muted-mic).
 
-Needs booth 0.1.25 or later and an engine newer than 0.1.138. It hasn't been tried with a real mic
+Needs booth 0.1.25 or later and engine 0.1.139 or later. It hasn't been tried with a real mic
 yet.
 
 ### When YouTube is stuck on its waiting screen
@@ -348,8 +350,22 @@ doing:
 line. **Upload an earlier stream…** queues a stream that's already over. You can pick a destination
 that's off in the config too, which is handy for a first private test.
 
-Needs a booth newer than 0.1.25 and engine 0.1.138 or later. It hasn't been tried on a real upload
+Needs booth 0.1.26 or later and engine 0.1.138 or later. It hasn't been tried on a real upload
 yet.
+
+### Radio
+
+Your audio-only outputs to Icecast and SHOUTcast. The panel only shows once the engine has a
+`[[radio]]` set up — see [Internet radio](radio.md).
+
+One row per radio, with its server, codec and bitrate, and a badge for how it's doing:
+**Disconnected**, **Connecting**, **Live**, **Reconnecting** or **Error**, with the engine's reason
+under the last two. You also get listeners, uptime and how much has been sent.
+
+**Start** and **Stop** work whether or not you're live. **Now Playing** has a text field and a
+**Send** button, which works while that radio is live.
+
+Needs booth 0.1.24 or later and engine 0.1.140 or later.
 
 ### Stats
 
@@ -442,7 +458,7 @@ Under the strips:
 - **Guest send** — level, mute and meter for what a guest on a call hears, the Discord settings
   to change, and which strips are left out. No guest send yet? Tick what the guest should hear and
   press **Set up a guest send**. It's saved to the show, and undo in the scene editor takes it out
-  again. That needs a booth newer than 0.1.22 and an engine newer than 0.1.136; before that, add
+  again. That needs booth 0.1.23 or later and engine 0.1.137 or later; before that, add
   `[audio.guest]` to the show file. See
   [Setting up a co-stream](audio.md#setting-up-a-co-stream).
 - **Routing** — strips down the side, buses across the top. Each cell is **—**, **Pre** (before

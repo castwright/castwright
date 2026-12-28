@@ -342,3 +342,230 @@ async fn id_in_chat_answers_on_dj_streams() {
         Err(castwright_core::dj::Quiet::NotADjStream)
     );
 }
+
+/// Records what the radio outputs were told about the CDJs (#857).
+#[derive(Default)]
+struct Tracks(Mutex<Vec<Option<String>>>);
+
+impl crate::radio::Radio for Tracks {
+    fn list(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn status(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        Err(crate::radio::RadioError::NotFound(id.into()))
+    }
+    fn start(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn stop(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn push_metadata(&self, id: &str, _: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn listeners(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn dj_track(&self, line: Option<&str>) {
+        self.0.lock().unwrap().push(line.map(str::to_string));
+    }
+}
+
+#[tokio::test]
+async fn radios_hear_each_new_track_once_as_artist_hyphen_title() {
+    let r = rig("radio", "DJ set", on(30));
+    let radios = Arc::new(Tracks::default());
+    r.api.set_radio(radios.clone());
+    r.api.dj_update(
+        Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")),
+        true,
+    );
+    // The same track again (once a second, as the listener does): nothing new.
+    r.api.dj_update(
+        Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")),
+        true,
+    );
+    let mut unknown = np(2, 20, "x", "y");
+    unknown.title = None;
+    r.api.dj_update(Some(unknown), true);
+    r.api.dj_update(None, false);
+    assert_eq!(
+        *radios.0.lock().unwrap(),
+        [
+            Some("Señora Bassline - Drum Machine Ballet".to_string()),
+            None,
+            None
+        ]
+    );
+}
+
+/// A radio that follows the CDJs (or not), switched on and off by the test (#857). Its
+/// `watch` callback is kept so the test can say "my status changed", as the engine's does.
+#[derive(Default)]
+struct CdjRadio {
+    running: std::sync::atomic::AtomicBool,
+    tracks: Mutex<Vec<Option<String>>>,
+    notify: Mutex<Option<crate::radio::Notify>>,
+}
+
+impl CdjRadio {
+    fn set(&self, on: bool) {
+        self.running.store(on, std::sync::atomic::Ordering::SeqCst);
+        if let Some(n) = self.notify.lock().unwrap().as_ref() {
+            n(json!({"id": "night", "state": if on { "live" } else { "disconnected" }}));
+        }
+    }
+}
+
+impl crate::radio::Radio for CdjRadio {
+    fn list(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn status(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        Err(crate::radio::RadioError::NotFound(id.into()))
+    }
+    fn start(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn stop(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn push_metadata(&self, id: &str, _: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn listeners(&self, id: &str) -> Result<Value, crate::radio::RadioError> {
+        self.status(id)
+    }
+    fn watch(&self, notify: crate::radio::Notify) {
+        *self.notify.lock().unwrap() = Some(notify);
+    }
+    fn dj_track(&self, line: Option<&str>) {
+        self.tracks.lock().unwrap().push(line.map(str::to_string));
+    }
+    fn follows_cdj(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn with_radio(r: &Rig) -> Arc<CdjRadio> {
+    let radio = Arc::new(CdjRadio::default());
+    r.api.set_radio(radio.clone());
+    radio
+}
+
+#[tokio::test]
+async fn a_cdj_radio_runs_the_listener_with_no_stream() {
+    let r = rig("radio-only", "", on(0));
+    let radio = with_radio(&r);
+    assert!(!r.api.dj_should_run().await, "nothing needs it yet");
+
+    radio.set(true);
+    assert!(r.api.dj_should_run().await, "a radio-only show runs it");
+    r.api.dj_update(
+        Some(np(1, 10, "Drum Machine Ballet", "Señora Bassline")),
+        true,
+    );
+    assert_eq!(
+        *radio.tracks.lock().unwrap(),
+        [Some("Señora Bassline - Drum Machine Ballet".to_string())],
+        "the track reaches the radio"
+    );
+    assert_eq!(r.data.on_air("dj.playing"), Some(json!(true)));
+
+    radio.set(false);
+    assert!(
+        !r.api.dj_should_run().await,
+        "the radio stopped: so does the listener"
+    );
+}
+
+#[tokio::test]
+async fn a_radio_change_wakes_the_listener() {
+    let r = rig("radio-wake", "", on(0));
+    let radio = with_radio(&r);
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(100), r.api.dj_wake());
+    assert!(waiting.await.is_err(), "nothing changed yet");
+    radio.set(true);
+    tokio::time::timeout(std::time::Duration::from_secs(1), r.api.dj_wake())
+        .await
+        .expect("the radio's start wakes it");
+}
+
+#[tokio::test]
+async fn a_dj_stream_and_a_cdj_radio_share_one_listener() {
+    let r = rig("radio-and-stream", "DJ set: garage", on(0));
+    let radio = with_radio(&r);
+    let session = r.events.lock().unwrap().open_session(now_ms()).unwrap().id;
+    radio.set(true);
+    assert!(r.api.dj_should_run().await);
+
+    // Both need it; the stream still keeps its tracklist.
+    r.api.dj_update(Some(np(1, 10, "A", "X")), true);
+    assert_eq!(r.store.list(session).unwrap().len(), 1);
+
+    // The radio stops: the stream still needs it.
+    radio.set(false);
+    assert!(r.api.dj_should_run().await, "kept for the stream");
+
+    // The radio again, and the stream ends: kept for the radio, and no tracklist now.
+    radio.set(true);
+    r.events.lock().unwrap().close_session(now_ms()).unwrap();
+    assert!(r.api.dj_should_run().await, "kept for the radio");
+    r.api.dj_update(Some(np(2, 20, "B", "Y")), true);
+    assert_eq!(
+        r.store.list(session).unwrap().len(),
+        1,
+        "no stream, no tracklist"
+    );
+    assert_eq!(
+        radio
+            .tracks
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Y - B")
+    );
+
+    radio.set(false);
+    assert!(!r.api.dj_should_run().await, "neither needs it");
+}
+
+#[tokio::test]
+async fn a_cdj_radio_beside_a_non_dj_stream_keeps_no_tracklist() {
+    let r = rig("radio-not-dj", "Friday repair night", on(0));
+    let radio = with_radio(&r);
+    let session = r.events.lock().unwrap().open_session(now_ms()).unwrap().id;
+    assert!(
+        !r.api.dj_should_run().await,
+        "not a DJ stream, no CDJ radio: unchanged"
+    );
+
+    radio.set(true);
+    assert!(r.api.dj_should_run().await, "the radio runs it");
+    r.api.dj_update(Some(np(1, 10, "A", "X")), true);
+    r.api.dj_update(Some(np(1, 10, "A", "X")), true);
+    assert!(
+        r.store.list(session).unwrap().is_empty(),
+        "a repair stream's recap gets no DJ chapters"
+    );
+    assert_eq!(radio.tracks.lock().unwrap().len(), 1);
+    // `!id` still follows the stream's title, not the radio.
+    assert_eq!(
+        r.api.state.dj_command(&message("twitch", "!id")).await,
+        Err(castwright_core::dj::Quiet::NotADjStream)
+    );
+}
+
+#[tokio::test]
+async fn a_cdj_radio_needs_dj_enabled() {
+    let r = rig("radio-dj-off", "", DjConfig::default());
+    let radio = with_radio(&r);
+    radio.set(true);
+    assert!(
+        !r.api.dj_should_run().await,
+        "[dj] off: never touches the network"
+    );
+}
