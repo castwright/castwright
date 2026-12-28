@@ -307,11 +307,7 @@ impl GpuFeed {
             offset: u64::from(f.offset),
             stride: u64::from(f.stride),
         };
-        // The size CEF allocated: its own word for it, or what the stride says.
-        let allocated = (
-            f.coded_width.max(f.stride / 4),
-            f.coded_height.max(f.height),
-        );
+        let allocated = implicit_size(f);
         let src = w
             .imported
             .get_or_import(key, || {
@@ -375,6 +371,15 @@ impl GpuFrameSink for GpuFeed {
             w.imported.clear();
             w.texture = None;
             w.copier = Some(copier.clone());
+        }
+        // Before the first import, so a driver that takes the engine down with it (#852) still
+        // leaves the buffer's shape in the log.
+        if w.frames == 0 && w.said.insert("first frame") {
+            eprintln!(
+                "castwright-media: browser source {id}: first GPU frame {}×{} in a {}×{} buffer, \
+                 stride {}, offset {}, modifier {:#x}",
+                f.width, f.height, f.coded_width, f.coded_height, f.stride, f.offset, f.modifier
+            );
         }
         let now = Instant::now();
         match self.copy(&mut w, &copier, f, fd) {
@@ -479,6 +484,20 @@ impl GpuFrameSink for GpuFeed {
     }
 }
 
+/// The size to make an implicit-layout image at: the size CEF allocated the buffer at, its
+/// coded size, or the frame's own if it didn't say. radv reads the buffer's size from the
+/// metadata attached to it and, on GFX10 and newer, wants the image to match exactly. A
+/// mismatch fails inside `vkAllocateMemory`, and Mesa 26.0 frees the buffer twice on that path,
+/// so a wrong size crashes the engine instead of dropping a frame (#852). Never the stride:
+/// CEF pads a small view's rows (400 px at 1664 bytes) without making the buffer any wider.
+fn implicit_size(f: &GpuFrame) -> (u32, u32) {
+    let or = |coded: u32, frame: u32| if coded > 0 { coded } else { frame };
+    (
+        or(f.coded_width, f.width).max(f.width),
+        or(f.coded_height, f.height).max(f.height),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +525,34 @@ mod tests {
             fourcc: wire::DRM_FORMAT_ARGB8888,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn implicit_images_take_the_coded_size_never_the_stride() {
+        // The 400×140 card from #852: rows padded to 1664 bytes, buffer still 400 wide.
+        let card = GpuFrame {
+            width: 400,
+            height: 140,
+            stride: 1664,
+            coded_width: 400,
+            coded_height: 140,
+            ..bgra_frame()
+        };
+        assert_eq!(implicit_size(&card), (400, 140));
+        // CEF rounded the buffer up and said so.
+        let rounded = GpuFrame {
+            coded_width: 512,
+            coded_height: 144,
+            ..card
+        };
+        assert_eq!(implicit_size(&rounded), (512, 144));
+        // CEF didn't say: the frame's own size, still not the stride.
+        let unsaid = GpuFrame {
+            coded_width: 0,
+            coded_height: 0,
+            ..card
+        };
+        assert_eq!(implicit_size(&unsaid), (400, 140));
     }
 
     #[test]

@@ -96,8 +96,9 @@ pub struct GpuFrame {
     pub modifier: u64,
     /// A DRM fourcc ([`DRM_FORMAT_ARGB8888`] or [`DRM_FORMAT_ABGR8888`]).
     pub fourcc: u32,
-    /// The buffer's size as CEF allocated it (0 if it didn't say): for diagnosing imports.
-    /// CEF rounds small views' buffers up (400 px wide → stride 2048, 512 px).
+    /// The buffer's size as CEF allocated it (0 if it didn't say). An implicit-layout import
+    /// makes its image at this size, which must match the buffer's own metadata (#852). Rows
+    /// can be padded past it: a 400 px view at stride 1664 is still a 400 px buffer.
     pub coded_width: u32,
     pub coded_height: u32,
 }
