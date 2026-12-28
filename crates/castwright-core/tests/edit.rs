@@ -608,3 +608,51 @@ fn event_rules_are_an_edit_saved_checked_and_undone() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_guest_send_is_added_saved_and_taken_out_again() {
+    let dir = std::env::temp_dir().join(format!("cw-edit-guest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("show.toml");
+    std::fs::write(&path, format!("# my bench\n{BENCH}")).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let before = doc.config().clone();
+    assert!(before.audio.guest.is_none());
+    let strip = before.sources[0].id.clone();
+
+    let add = |strip: &str| -> Op {
+        serde_json::from_value(serde_json::json!({
+            "op": "add-guest", "guest": {"sends": {strip: "post"}},
+        }))
+        .unwrap()
+    };
+    assert!(!add("mic").admin_only());
+    // A strip that isn't there is refused, and nothing changes.
+    let err = doc.apply(add("ghost")).unwrap_err().to_string();
+    assert!(err.contains("there's no source `ghost`"), "{err}");
+    assert_eq!(doc.config(), &before);
+
+    doc.apply(add(strip.as_str())).unwrap();
+    let saved = Config::load(&path).unwrap().audio.guest.unwrap();
+    assert_eq!((saved.volume, saved.mute), (1.0, false));
+    assert_eq!(saved.sends.keys().collect::<Vec<_>>(), [&strip]);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("# my bench")
+    );
+    // One at a time: a second would throw away the strips the first has.
+    let err = doc.apply(add(strip.as_str())).unwrap_err().to_string();
+    assert_eq!(err, "there's a guest send already");
+
+    doc.undo().unwrap();
+    assert_eq!(Config::load(&path).unwrap().audio.guest, None);
+    doc.redo().unwrap();
+    assert_eq!(doc.config().audio.guest.as_ref(), Some(&saved));
+    doc.apply(serde_json::from_value(serde_json::json!({"op": "remove-guest"})).unwrap())
+        .unwrap();
+    assert_eq!(doc.config(), &before);
+    let err = doc.apply(Op::RemoveGuest).unwrap_err().to_string();
+    assert_eq!(err, "no guest send");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

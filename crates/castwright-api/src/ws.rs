@@ -53,6 +53,9 @@
 //! `clips.list` {stream?}, `clips.cut` {stream?, marker?} and `clips.decide` {stream, marker,
 //! action, in_ms?, out_ms?} (clips around the markers, cut after the stream; see
 //! [`crate::clips`]).
+//! `uploads.list`, `uploads.retry` {id}, `uploads.cancel` {id} and `uploads.queue` {stream?,
+//! destination?} (the recording uploaded to YouTube, SoundCloud and Mixcloud after a stream;
+//! see [`crate::uploads`]).
 //! `credits.get` (this stream's credits, grouped by kind, names only) and `credits.roll`
 //! {action?: roll | stop} (the cue that starts or stops every credits page; see
 //! [`crate::credits`]).
@@ -369,6 +372,10 @@ impl AppState {
             "clips.list" => self.clips_list(params(p)?),
             "clips.cut" => self.clips_cut(params(p)?),
             "clips.decide" => self.clips_decide(params(p)?),
+            "uploads.list" => self.uploads_list(),
+            "uploads.retry" => self.uploads_retry(params(p)?),
+            "uploads.cancel" => self.uploads_cancel(params(p)?),
+            "uploads.queue" => self.uploads_queue(params(p)?),
             "import.obs.collections" => self.import_obs_collections().await,
             "import.obs.preview" => self.import_obs_preview(params(p)?).await,
             "import.obs.apply" => self.import_obs_apply(params(p)?).await,

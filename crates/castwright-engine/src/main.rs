@@ -67,6 +67,10 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["streamlabs-login"] => return streamlabs_login(),
         ["relay-login"] => return relay_login(),
         ["patreon-login"] => return patreon_login(),
+        ["soundcloud-login"] => return upload_login("soundcloud", None),
+        ["soundcloud-login", port] => return upload_login("soundcloud", Some(port)),
+        ["mixcloud-login"] => return upload_login("mixcloud", None),
+        ["mixcloud-login", port] => return upload_login("mixcloud", Some(port)),
         ["control-url"] => return control_url(),
         ["overlay-token"] => return overlay_token(),
         ["auto-switch", "status"] => return auto_switch_cli("status", None),
@@ -83,7 +87,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | set-radio-password <radio id> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | patreon-login | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | set-radio-password <radio id> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | patreon-login | soundcloud-login [<port>] | mixcloud-login [<port>] | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -492,6 +496,50 @@ fn youtube_login() -> Result<(), Box<dyn std::error::Error>> {
     }
     castwright_engine::youtube::login(client)?;
     eprintln!("signed in — add `[output.youtube]` to the YouTube destination in the config");
+    Ok(())
+}
+
+/// `castwright-engine soundcloud-login [<port>]` and `mixcloud-login [<port>]`: sign in for
+/// uploading recordings after a stream (#858) and keep it in the keyring. Asks for the app's
+/// client id and secret; from a pipe, reads them as two lines. Prints neither. The app's
+/// redirect URI must be `http://127.0.0.1:<port>/callback` (8977 unless given).
+fn upload_login(site: &str, port: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let port = match port {
+        Some(p) => p
+            .parse::<u16>()
+            .map_err(|_| format!("`{p}` isn't a port number"))?,
+        None => castwright_engine::uploads::LOGIN_PORT,
+    };
+    let name = if site == "soundcloud" {
+        "SoundCloud"
+    } else {
+        "Mixcloud"
+    };
+    let (id, secret) = if std::io::stdin().is_terminal() {
+        eprintln!(
+            "{name} app client ID (its redirect URI must be http://127.0.0.1:{port}/callback):"
+        );
+        let mut id = String::new();
+        std::io::stdin().lock().read_line(&mut id)?;
+        eprintln!("Client secret (it won't be shown):");
+        (id, rpassword_line()?)
+    } else {
+        let mut lines = std::io::stdin().lock().lines();
+        let id = lines.next().transpose()?.unwrap_or_default();
+        let secret = lines.next().transpose()?.unwrap_or_default();
+        (id, secret)
+    };
+    let (id, secret) = (id.trim(), secret.trim());
+    if id.is_empty() || secret.is_empty() {
+        return Err("both the client ID and the client secret are needed".into());
+    }
+    if site == "soundcloud" {
+        castwright_engine::uploads::soundcloud_login(id, secret, port)?;
+    } else {
+        castwright_engine::uploads::mixcloud_login(id, secret, port)?;
+    }
+    eprintln!("signed in — add an [[upload]] with site = \"{site}\" to the config");
     Ok(())
 }
 
@@ -934,6 +982,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let clip_media = Arc::new(ClipMedia {
         current: current.clone(),
     });
+    // The same folders, for the recording uploads (#858).
+    #[cfg(media)]
+    let upload_dirs = current.clone();
     #[cfg(media)]
     let live: Option<Arc<dyn castwright_api::Live>> = live_control
         .clone()
@@ -1365,6 +1416,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    for p in castwright_core::recap::Rules::from_config(&config.extra)
+        .1
+        .into_iter()
+        .chain(castwright_core::recap::VodRules::from_config(&config.extra).1)
+    {
+        warn!("{p}");
+    }
     // Who chatted this stream (#688): the counts go to disk every 15 s when they changed,
     // never once per message. The first tick also hands points who chatted lately after a
     // restart mid-stream (#684).
@@ -1437,6 +1495,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Clips around those markers, from the recordings (#687).
     #[cfg(media)]
     api.set_clip_cutter(clip_media);
+    // The recording to YouTube, SoundCloud and Mixcloud after a stream (#858): the queue is
+    // kept beside the stream events, and looked at every minute for retries that are due.
+    for p in castwright_core::uploads::destinations(&config.extra).1 {
+        warn!("uploads: {p}");
+    }
+    #[cfg(media)]
+    if let Some(queue_file) = stream_events_dir().map(|d| d.with_file_name("uploads.json")) {
+        let dirs_from = upload_dirs;
+        api.set_uploader(Arc::new(castwright_engine::uploads::EngineUploader {
+            sites: castwright_engine::uploads::Sites::new(),
+            dirs: Arc::new(move || recording_dirs(&dirs_from.read().unwrap())),
+            queue_file,
+            probe: Arc::new(|p| castwright_media::clips::probe(p).map(|p| p.duration_ms)),
+            join: Arc::new(|files, out, audio_only, stop| {
+                castwright_media::uploads::join(files, out, audio_only, stop)
+            }),
+        }));
+        let api = api.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                every.tick().await;
+                api.uploads_tick();
+            }
+        });
+    }
     let _ = PLUGIN_URLS.set(api.plugin_urls());
     // Plugins run beside the engine on a supervisor of their own: one that hangs or dies
     // never touches program output.
@@ -3556,21 +3640,28 @@ impl castwright_api::clips::ClipCutter for ClipMedia {
     /// Every recording output's folder, enabled or not: an output switched off since still
     /// holds the recordings it made.
     fn recording_dirs(&self) -> Vec<std::path::PathBuf> {
-        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-        for o in &self.current.read().unwrap().outputs {
-            if let castwright_core::model::OutputKind::Recording { dir } = &o.kind
-                && !dirs.contains(dir)
-            {
-                dirs.push(dir.clone());
-            }
-        }
-        dirs
+        recording_dirs(&self.current.read().unwrap())
     }
 
     fn canvas(&self) -> (u32, u32) {
         let c = self.current.read().unwrap();
         (c.canvas.width, c.canvas.height)
     }
+}
+
+/// Every recording output's folder, enabled or not: an output switched off since still holds
+/// the recordings it made.
+#[cfg(media)]
+fn recording_dirs(config: &Config) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for o in &config.outputs {
+        if let castwright_core::model::OutputKind::Recording { dir } = &o.kind
+            && !dirs.contains(dir)
+        {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
 }
 
 /// Going live and back: starts the encoders, destinations and recordings, and removes them
