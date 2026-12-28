@@ -394,8 +394,11 @@ Under the strips:
   the level and mute needs booth 0.1.17 and engine 0.1.116 or later. Before that they're greyed
   out, so set them in the show file.
 - **Guest send** — level, mute and meter for what a guest on a call hears, the Discord settings
-  to change, and which strips are left out. The booth can't create one; add `[audio.guest]` to
-  the show file first. See [Setting up a co-stream](audio.md#setting-up-a-co-stream).
+  to change, and which strips are left out. No guest send yet? Tick what the guest should hear and
+  press **Set up a guest send**. It's saved to the show, and undo in the scene editor takes it out
+  again. That needs a booth newer than 0.1.22 and an engine newer than 0.1.136; before that, add
+  `[audio.guest]` to the show file. See
+  [Setting up a co-stream](audio.md#setting-up-a-co-stream).
 - **Routing** — strips down the side, buses across the top. Each cell is **—**, **Pre** (before
   the fader) or **Post** (after the fader, mute and ducking). In the guest column, off reads
   **Left out**. Keep the guest's own strip that way, or they'll hear themselves come back late.

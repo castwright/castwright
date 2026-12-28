@@ -163,7 +163,9 @@ sends = { mic = "post", music = "post" }
 
 ### Setting up a co-stream
 
-1. Add `[audio.guest]` with the strips the guest should hear — your mic and the music.
+1. Set up the guest send with the strips the guest should hear — your mic and the music. In the
+   booth's mixer, tick them and press **Set up a guest send**, or add `[audio.guest]` to the show
+   file.
 2. In Discord, **Settings → Voice & Video**: set **Input Device** to **Castwright guest**.
    Turn off Discord's **Noise Suppression**, **Echo Cancellation**, **Automatic Gain
    Control** and **Automatically determine input sensitivity** (set the sensitivity slider
@@ -195,6 +197,11 @@ Linux), level, mute and `peak_db` — `null` when there's no `[audio.guest]`. A 
 leaves it like any bus, with `audio.set` / `POST /audio/{source}` `{"sends": {"guest":
 "post"}}` or `{"sends": {"guest": null}}`. Level, mute and sends are saved back to
 `[audio.guest]`.
+
+Adding or removing the whole guest send is an edit, live and undoable like any other:
+`edit.apply` / `POST /edit` (scope `scenes:edit`) with
+`{"op": "add-guest", "guest": {"sends": {"mic": "post"}}}` or `{"op": "remove-guest"}`. Adding
+is refused while there's one already. Needs an engine newer than 0.1.136.
 
 ## Ducking
 
