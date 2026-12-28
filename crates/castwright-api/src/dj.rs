@@ -18,14 +18,24 @@
 //! Data keys for data-bound overlays, written by `dj`: `dj.playing`, `dj.deck`, `dj.title`,
 //! `dj.artist`, `dj.line` (`Artist – Title`) and `dj.bpm`. They're on air by default (`dj.*`).
 //!
-//! **When it runs** ([`AppState::dj_should_run`]): `[dj] enabled`, a stream is on (a stream
-//! events session is open), and its title has `[dj] title_keyword` but not `[bench]
-//! title_keyword`. The title is the one the bench's gate keeps, read again when it's over
-//! five minutes old.
+//! **When it runs** ([`AppState::dj_should_run`]): `[dj] enabled`, and either of
+//!
+//! - a DJ stream: a stream is on (a stream events session is open), and its title has `[dj]
+//!   title_keyword` but not `[bench] title_keyword`. The title is the one the bench's gate
+//!   keeps, read again when it's over five minutes old;
+//! - a radio that follows the CDJs (`now_playing = "cdj"`, #857) is connecting, live or
+//!   reconnecting ([`crate::radio::Radio::follows_cdj`]), whatever the stream is doing.
+//!
+//! One listener serves both: it runs while either needs it and stops when neither does.
+//! [`AppState::dj_wake`] tells it a radio changed, so a radio-only show starts it at once.
 //!
 //! **The tracklist** is one JSON-lines file per stream in `<stream events>/tracklists/`. The
 //! recap reads it for chapters ([`crate::recap`]), so it reaches the YouTube chapters draft.
+//! Only a DJ stream keeps one: while the listener runs for a radio alone (no stream, or a
+//! stream that isn't a DJ one), the radios get the track and the `dj.*` keys follow it, but
+//! nothing joins a tracklist.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use castwright_core::chat::{ChatMessage, Platform};
@@ -46,6 +56,11 @@ pub(crate) struct Dj {
     pub now: Mutex<Option<NowPlaying>>,
     pub tracklist: Mutex<Tracklist>,
     pub running: Mutex<bool>,
+    /// The last [`AppState::dj_should_run`] ran the listener for a radio alone: no DJ stream,
+    /// so no tracklist.
+    pub radio_only: AtomicBool,
+    /// Poked when a radio's status changes, so the listener checks again without waiting.
+    pub wake: tokio::sync::Notify,
 }
 
 pub(crate) type SharedDj = Arc<Dj>;
@@ -58,19 +73,34 @@ fn ident(
 }
 
 impl AppState {
-    /// Whether the CDJ listener should run now (see the module docs). Off air it's false
-    /// without reading the title.
+    /// Whether the CDJ listener should run now (see the module docs): for a DJ stream, or
+    /// for a radio that follows the CDJs. With no stream open it doesn't read the title.
     pub(crate) async fn dj_should_run(&self) -> bool {
         if !self.dj.config.enabled {
+            self.dj.radio_only.store(false, Ordering::SeqCst);
             return false;
         }
-        let Some(_session) = self.open_session_id() else {
+        let stream = self.dj_stream_on().await;
+        let radio = !stream && self.radio.get().is_some_and(|r| r.follows_cdj());
+        self.dj.radio_only.store(radio, Ordering::SeqCst);
+        stream || radio
+    }
+
+    /// A DJ stream is on: a session is open and its title passes `[dj]`'s gate.
+    async fn dj_stream_on(&self) -> bool {
+        if self.open_session_id().is_none() {
             return false;
-        };
+        }
         let title = self.bench_title(Platform::Twitch).await;
         self.dj
             .config
             .runs_for(title.as_deref(), &self.bench.config.title_keyword)
+    }
+
+    /// Waits until a radio's status changes (or has changed since the last wait): the
+    /// listener's cue to call [`Self::dj_should_run`] again.
+    pub(crate) async fn dj_wake(&self) {
+        self.dj.wake.notified().await;
     }
 
     /// What the listener sees now: `None` when nothing's playing or it stopped. Sets the
@@ -100,12 +130,14 @@ impl AppState {
             self.emit("dj.track", json!({ "now_playing": np }));
         }
         let min = self.dj.config.min_play_secs * 1000;
-        let played = self
-            .dj
-            .tracklist
-            .lock()
-            .unwrap()
-            .observe(np.as_ref(), now_ms(), min);
+        // Running for a radio alone: no stream to keep a tracklist for. Forgetting the track
+        // means a DJ stream that opens mid-track counts it from then, as it always has.
+        let for_stream = !self.dj.radio_only.load(Ordering::SeqCst);
+        let played = self.dj.tracklist.lock().unwrap().observe(
+            np.as_ref().filter(|_| for_stream),
+            now_ms(),
+            min,
+        );
         if let Some(p) = played {
             self.dj_log(p);
         }

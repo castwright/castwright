@@ -211,7 +211,8 @@ impl RadioAudio {
 #[serde(rename_all = "lowercase")]
 pub enum NowPlayingFrom {
     /// Follow the CDJs: each new track goes out as `Artist - Title` while the radio is live.
-    /// With no DJ listener running nothing comes, so it's the same as `manual` until one is.
+    /// With `[dj] enabled` the DJ listener runs while such a radio does, stream or not; with
+    /// `[dj]` off nothing comes, so it's the same as `manual`.
     #[default]
     Cdj,
     /// Only what's pushed by hand.

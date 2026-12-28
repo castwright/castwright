@@ -4,8 +4,11 @@
 //! [`castwright_core::dj`]; this is the sockets.
 //!
 //! - Every 5 s it asks the API whether it should run ([`castwright_api::Api::dj_should_run`]:
-//!   `[dj] enabled`, live, and a DJ title that isn't a bench one). While it runs it checks
-//!   again every 30 s, and stops (closing its sockets) when the answer turns.
+//!   `[dj] enabled`, and either live with a DJ title that isn't a bench one, or a radio that
+//!   follows the CDJs running, #857). It asks at once when a radio starts or stops
+//!   ([`castwright_api::Api::dj_wake`]). While it runs it keeps asking every 5 s (and on a
+//!   radio change), and stops (closing its sockets) when the answer turns. One task owns the
+//!   sockets, so a DJ stream and a radio share one listener, and start and stop can't race.
 //! - It binds UDP 50000 (keep-alives), 50001 (beats) and 50002 (status) on every interface,
 //!   and broadcasts a keep-alive as player `[dj] player_number` every 1.5 s so the players
 //!   send it their status. A rekordbox (or another beat-link app) on the same machine holds
@@ -36,19 +39,37 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// How often it asks whether it should run, idle or running.
+const GATE: Duration = Duration::from_secs(5);
+
 /// Runs the listener for as long as the engine does: idle until the API says a DJ stream is
-/// on, listening while it is.
+/// on or a radio follows the CDJs, listening while either is.
 pub async fn run(api: castwright_api::Api, config: DjConfig) {
-    let md: Arc<dyn Metadata> = Arc::new(DbServer);
-    let mut every = tokio::time::interval(Duration::from_secs(5));
+    run_with(api, config, Arc::new(DbServer), listen).await;
+}
+
+/// [`run`], with the metadata source and the listening loop handed in (the tests' fakes).
+pub(crate) async fn run_with<F, Fut>(
+    api: castwright_api::Api,
+    config: DjConfig,
+    md: Arc<dyn Metadata>,
+    listen: F,
+) where
+    F: Fn(castwright_api::Api, DjConfig, Arc<dyn Metadata>) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut every = tokio::time::interval(GATE);
     loop {
-        every.tick().await;
+        tokio::select! {
+            _ = every.tick() => {}
+            _ = api.dj_wake() => {}
+        }
         if !api.dj_should_run().await {
             continue;
         }
         info!(player = config.player_number, "dj: listening for the CDJs");
-        match listen(&api, &config, md.clone()).await {
-            Ok(()) => info!("dj: stopped listening (not a DJ stream now)"),
+        match listen(api.clone(), config.clone(), md.clone()).await {
+            Ok(()) => info!("dj: stopped listening (no DJ stream or CDJ radio now)"),
             Err(e) => warn!("dj: can't listen for the CDJs: {e}"),
         }
         api.dj_update(None, false);
@@ -66,10 +87,11 @@ fn local_ip_toward(peer: Ipv4Addr) -> Option<Ipv4Addr> {
 }
 
 async fn listen(
-    api: &castwright_api::Api,
-    config: &DjConfig,
+    api: castwright_api::Api,
+    config: DjConfig,
     md: Arc<dyn Metadata>,
 ) -> std::io::Result<()> {
+    let (api, config) = (&api, &config);
     let bind = |port| UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)));
     let announce = bind(packets::ANNOUNCE_PORT).await?;
     announce.set_broadcast(true)?;
@@ -85,7 +107,7 @@ async fn listen(
 
     let mut keepalive = tokio::time::interval(Duration::from_millis(1500));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let mut gate = tokio::time::interval(Duration::from_secs(30));
+    let mut gate = tokio::time::interval(GATE);
     gate.tick().await;
     let (mut a, mut b, mut s) = ([0u8; 1500], [0u8; 1500], [0u8; 1500]);
     let mut clash_warned = false;
@@ -156,6 +178,11 @@ async fn listen(
             }
             Some((track, got)) = rx.recv() => l.metadata(track, got),
             _ = gate.tick() => {
+                if !api.dj_should_run().await {
+                    return Ok(());
+                }
+            }
+            _ = api.dj_wake() => {
                 if !api.dj_should_run().await {
                     return Ok(());
                 }

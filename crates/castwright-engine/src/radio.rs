@@ -32,7 +32,9 @@
 //! track the DJ listener hears goes out as `Artist - Title` while the radio is live
 //! ([`Radios::dj_track`]), on a pusher thread of its own so the listener never waits on a
 //! server. A song already on the server isn't sent again, and a reconnect sends the track
-//! playing now. Pushes by hand work too; the next track change replaces them.
+//! playing now. Pushes by hand work too; the next track change replaces them. While such an
+//! output runs ([`Radios::follows_cdj`]) the DJ listener runs for it, video stream or not, so
+//! a radio-only DJ show gets Now Playing too.
 //!
 //! Each output runs on its own thread, so a radio that can't connect never holds up going
 //! live or the video outputs. The source password is read from the keyring on that thread,
@@ -1395,6 +1397,16 @@ impl Radios {
         }
     }
 
+    /// Whether an output that follows the CDJs is connecting, live or reconnecting: the DJ
+    /// listener runs for it, with or without a stream (#857).
+    pub fn follows_cdj(&self) -> bool {
+        self.outputs.lock().unwrap().values().any(|o| {
+            let cdj = o.shared.radio.lock().unwrap().now_playing == NowPlayingFrom::Cdj;
+            let state = o.shared.status.lock().unwrap().machine.state;
+            cdj && matches!(state, State::Connecting | State::Live | State::Reconnecting)
+        })
+    }
+
     /// Stop every output.
     pub fn stop_all(&self) {
         for o in self.outputs.lock().unwrap().values_mut() {
@@ -1471,6 +1483,9 @@ impl castwright_api::radio::Radio for Radios {
     }
     fn dj_track(&self, line: Option<&str>) {
         Radios::dj_track(self, line.map(str::to_string));
+    }
+    fn follows_cdj(&self) -> bool {
+        Radios::follows_cdj(self)
     }
 }
 
@@ -2350,6 +2365,137 @@ mod tests {
         let seen = sources(&rx, 1);
         assert!(seen[0].1 >= 8_000, "read {} bytes", seen[0].1);
         radios.stop_all();
+    }
+
+    /// The DJ listener as `run` drives it, for a radio-only show (#857): no stream, no video,
+    /// only a radio that follows the CDJs. The listening loop is a fake that "hears" one
+    /// track and asks the gate the way the real one does; no Pro DJ Link sockets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_radio_only_show_runs_the_cdj_listener_and_gets_now_playing() {
+        use std::sync::atomic::AtomicUsize;
+
+        use castwright_core::dj::packets::{Slot, TrackRef, TrackType};
+        use castwright_core::dj::{DjConfig, Metadata, NowPlaying, TrackInfo};
+
+        struct NoTitles;
+        impl Metadata for NoTitles {
+            fn lookup(
+                &self,
+                _: &TrackRef,
+                _: std::net::Ipv4Addr,
+                _: u8,
+            ) -> Result<TrackInfo, String> {
+                Err("no players here".into())
+            }
+        }
+
+        let (port, rx) = fake_icecast(usize::MAX, 0);
+        let radios = cdj_and_manual(port);
+        let dj = DjConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        // No stream events at all: nothing can open a stream session.
+        let api = castwright_api::Api::new(
+            Arc::new(|| serde_json::json!({})),
+            castwright_api::Controls {
+                dj: dj.clone(),
+                ..Default::default()
+            },
+        );
+        api.set_radio(radios.clone());
+
+        let listens = Arc::new(AtomicUsize::new(0));
+        let listening = Arc::new(AtomicBool::new(false));
+        let (l, on) = (listens.clone(), listening.clone());
+        let task = tokio::spawn(crate::dj::run_with(
+            api.clone(),
+            dj,
+            Arc::new(NoTitles),
+            move |api: castwright_api::Api, _, _| {
+                let (l, on) = (l.clone(), on.clone());
+                async move {
+                    l.fetch_add(1, Ordering::SeqCst);
+                    on.store(true, Ordering::SeqCst);
+                    let np = NowPlaying {
+                        deck: 2,
+                        track: TrackRef {
+                            player: 2,
+                            slot: Slot::Usb,
+                            kind: TrackType::Rekordbox,
+                            id: 42,
+                        },
+                        title: Some("Low End Theory".into()),
+                        artist: Some("The Subs".into()),
+                        bpm: Some(130.0),
+                        pitch_percent: 0.0,
+                        master: true,
+                        on_air: true,
+                    };
+                    loop {
+                        api.dj_update(Some(np.clone()), true);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        if !api.dj_should_run().await {
+                            on.store(false, Ordering::SeqCst);
+                            return Ok(());
+                        }
+                    }
+                }
+            },
+        ));
+
+        // A radio set by hand doesn't need the CDJs.
+        tokio::task::block_in_place(|| {
+            radios.start("manual").unwrap();
+            wait_for("manual live", || {
+                radios.state("manual").unwrap() == State::Live
+            });
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            listens.load(Ordering::SeqCst),
+            0,
+            "no CDJ radio, no listener"
+        );
+
+        // A CDJ radio starts: the listener starts at once (well inside the 5 s idle check),
+        // and the track it hears goes out as Now Playing.
+        tokio::task::block_in_place(|| radios.start("night").unwrap());
+        let until = Instant::now() + Duration::from_secs(2);
+        while listens.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < until,
+                "the listener didn't start on the radio's start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::task::block_in_place(|| {
+            wait_for("now playing from the CDJs", || {
+                radios.status("night").unwrap()["now_playing"] == "The Subs - Low End Theory"
+            });
+            assert_eq!(
+                songs_within(&rx, Duration::from_millis(300)),
+                ["The%20Subs%20-%20Low%20End%20Theory"],
+                "one push, to the CDJ radio only"
+            );
+        });
+        assert_eq!(radios.status("manual").unwrap()["now_playing"], Value::Null);
+        assert_eq!(listens.load(Ordering::SeqCst), 1, "one listener");
+
+        // The CDJ radio stops: nothing needs the listener, so it stops, though the manual
+        // radio is still on.
+        tokio::task::block_in_place(|| radios.stop("night").unwrap());
+        let until = Instant::now() + Duration::from_secs(2);
+        while listening.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "the listener kept running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(radios.state("manual").unwrap(), State::Live);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(listens.load(Ordering::SeqCst), 1, "and it stays stopped");
+
+        task.abort();
+        tokio::task::block_in_place(|| radios.stop_all());
     }
 
     /// Program's real Opus encode, with Now Playing changed while live: what reaches the
