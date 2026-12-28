@@ -70,7 +70,8 @@ PLUGINS = [
     "png",  # pngenc: screenshots
 ]
 # Bundled when the framework has them; the engine works without them.
-OPTIONAL_PLUGINS = ["x265", "opus", "audiorate", "autodetect"]
+# lame, opus, vorbis and ogg: the radio outputs' encoders (#857).
+OPTIONAL_PLUGINS = ["x265", "opus", "audiorate", "autodetect", "lame", "vorbis", "ogg"]
 
 SYSTEM = ("/usr/lib/", "/System/")
 

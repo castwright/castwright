@@ -42,6 +42,8 @@ getrandom = "0.3"
 dirs = "6"
 # Auto switching's reference pictures (#415).
 image = { version = "0.25", default-features = false, features = ["png"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust", "apple-native", "windows-native"] }
 
 [dev-dependencies]

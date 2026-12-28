@@ -55,6 +55,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     {
         [] => {}
         ["set-stream-key", account] => return set_stream_key(account),
+        ["set-radio-password", id] => return set_radio_password(id),
         ["youtube-login"] => return youtube_login(),
         ["youtube-status"] => return youtube_status(),
         ["youtube-device-client"] => return youtube_device_client(),
@@ -86,7 +87,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         ["source-host", ..] => std::process::exit(castwright_media::host::serve()),
         _ => {
             eprintln!(
-                "usage: castwright-engine [set-stream-key <name> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | patreon-login | soundcloud-login [<port>] | mixcloud-login [<port>] | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
+                "usage: castwright-engine [set-stream-key <name> | set-radio-password <radio id> | youtube-login | youtube-device-client | youtube-status | twitch-login [<client-id>] | twitch-status | streamelements-login [jwt|oauth2|apikey] | streamlabs-login | relay-login | patreon-login | soundcloud-login [<port>] | mixcloud-login [<port>] | control-url | overlay-token | auto-switch status | auto-switch calibrate|forget in|parked | import-obs <collection.json> …]"
             );
             std::process::exit(2);
         }
@@ -431,6 +432,34 @@ fn set_stream_key(account: &str) -> Result<(), Box<dyn std::error::Error>> {
     castwright_engine::secrets::store(account, key)?;
     eprintln!(
         "stored as \"keyring:castwright/{account}\": use it as a destination's stream_key_ref or an RTSP camera's credentials_ref"
+    );
+    Ok(())
+}
+
+/// `castwright-engine set-radio-password <id>`: read a radio output's source password from
+/// stdin (one line, nothing echoed back) and store it as `keyring:<service>/radio-<id>`, under
+/// the sign-in service, so it follows `CASTWRIGHT_KEYRING_SERVICE` (#857). Never prints it.
+fn set_radio_password(id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    let account = format!("radio-{id}");
+    let raw = if std::io::stdin().is_terminal() {
+        eprintln!(
+            "Paste the source password for radio output `{id}` and press Enter (it won't be shown):"
+        );
+        rpassword_line()?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let password = raw.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        return Err("no password given".into());
+    }
+    castwright_engine::secrets::store_under_service(&account, password)?;
+    eprintln!(
+        "stored as {}: the radio output `{id}` reads it at its next start",
+        castwright_engine::secrets::sign_in_ref(&account)
     );
     Ok(())
 }
@@ -921,9 +950,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The first `[output.youtube]` destination's live chat reader, while live: YouTube polls
     // (#443) go in its chat.
     let youtube_chat: Arc<Mutex<Option<castwright_engine::youtube_chat::Reader>>> = Arc::default();
+    // Radio outputs (#857): each starts and stops on its own, and `with_go_live` ones follow
+    // Go Live too. They read the running config's `[[radio]]` each time one starts.
+    #[cfg(media)]
+    let radios = {
+        let config = current.clone();
+        Arc::new(castwright_engine::radio::Radios::with_keyring(
+            Arc::new(move || config.read().unwrap().radios.clone()),
+            Arc::new(castwright_engine::radio::ProgramFeed),
+        ))
+    };
     #[cfg(media)]
     let live_control: Option<Arc<LiveControl>> = any_outputs.then(|| {
         Arc::new(LiveControl {
+            radios: radios.clone(),
             supervisor: supervisor.clone(),
             current: current.clone(),
             program: program_control.clone(),
@@ -1724,6 +1764,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Mevos' status over mDNS, then every camera's controls (#439, #444).
     castwright_engine::camera_controls::start_mevo();
     api.set_device_controls(Arc::new(castwright_engine::camera_controls::Cameras::new()));
+    #[cfg(media)]
+    api.set_radio(radios.clone());
     // Ctrl-C and SIGTERM both stop the engine the same way: units stop, and the program's
     // shared-memory file goes with the compositor (castwright/castwright#207).
     let stop = castwright_engine::shutdown::signal()?;
@@ -1764,6 +1806,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(saver) = &mixer_saver {
         saver.flush().await;
     }
+    #[cfg(media)]
+    tokio::task::block_in_place(|| radios.stop_all());
     supervisor.lock().unwrap().stop_all();
     Ok(())
 }
@@ -3739,6 +3783,9 @@ fn recording_dirs(config: &Config) -> Vec<std::path::PathBuf> {
 #[cfg(media)]
 struct LiveControl {
     supervisor: Arc<Mutex<Supervisor>>,
+    /// Radio outputs (#857): `with_go_live` ones start and stop with Go Live, on their own
+    /// thread, so a radio never holds up or fails the video outputs.
+    radios: Arc<castwright_engine::radio::Radios>,
     /// The running config, as edited and switched since: sources, destinations and keys.
     current: Current,
     /// Which scene is on program, for preflight.
@@ -4806,6 +4853,7 @@ impl castwright_api::Live for LiveControl {
                 // Starts the YouTube outputs' pushes once their broadcasts are bound (#523).
                 *since = Some(std::time::SystemTime::now());
                 self.start_youtube();
+                self.radios.follow_live_later(true);
             }
             (false, true) => {
                 {
@@ -4819,6 +4867,7 @@ impl castwright_api::Live for LiveControl {
                 }
                 info!("off air");
                 *since = None;
+                self.radios.follow_live_later(false);
                 // Whatever is still setting up a broadcast stops here.
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

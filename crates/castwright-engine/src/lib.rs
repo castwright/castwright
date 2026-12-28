@@ -24,6 +24,7 @@ pub mod plugins;
 pub mod polls;
 pub mod preflight;
 pub mod profiles;
+pub mod radio;
 pub mod relay;
 pub mod screen_lock;
 pub mod secrets;

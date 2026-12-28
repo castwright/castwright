@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::model::{AudioPolicy, Id, OutputKind, SourceKind};
+use crate::model::{AudioPolicy, Id, OutputKind, Source, SourceKind};
 
 /// A PipeWire node that captures what an output plays (`@DEFAULT_MONITOR@`, `<sink>.monitor`)
 /// rather than a microphone.
@@ -56,6 +56,14 @@ impl PreflightConfig {
         }
     }
 }
+
+/// How a window capture's failure starts when nobody has picked its window: the share dialog
+/// went unanswered or was closed.
+pub const NO_WINDOW: &str = "no window shared";
+
+/// How long a window capture may take to come up before it's waiting on a person. Bringing
+/// back a window picked before takes a second or two.
+pub const PICK_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -136,6 +144,11 @@ pub trait Facts {
     fn free_bytes(&self, dir: &Path) -> Result<u64, String>;
     /// GPU memory used and total, in bytes, if the GPU says.
     fn vram(&self) -> Option<(u64, u64)>;
+    /// How long since a source last gave output, its first start included; `None` while it's
+    /// live.
+    fn no_output_for(&self, _id: &str) -> Option<Duration> {
+        None
+    }
     /// How long a source's audio has been exact digital zero, if the mixer hears it.
     fn silent_for(&self, _id: &str) -> Option<Duration> {
         None
@@ -148,6 +161,20 @@ pub const RECORD_HOURS: u64 = 3;
 pub const MIN_FREE: u64 = 1 << 30;
 /// Warn when the GPU's memory is fuller than this.
 pub const VRAM_WARN: f64 = 0.9;
+
+/// Whether `src` is a window capture waiting for someone to pick its window. The desktop's
+/// share dialog can sit behind other windows for days, and its unit goes back and forth
+/// between starting and offline meanwhile.
+fn waits_for_a_window(src: &Source, facts: &dyn Facts) -> bool {
+    matches!(src.kind, SourceKind::WindowCapture { .. })
+        && match facts.source(src.id.as_str()) {
+            Some(SourceState::Starting) => facts
+                .no_output_for(src.id.as_str())
+                .is_some_and(|t| t >= PICK_AFTER),
+            Some(SourceState::Down(why)) => why.starts_with(NO_WINDOW),
+            _ => false,
+        }
+}
 
 /// Check going live with `scene` on program.
 pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
@@ -198,6 +225,10 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                 sentence(format!("{name} has no camera login: {e}")),
             );
         }
+        if waits_for_a_window(src, facts) {
+            add(down, Area::Source, src.id.as_str(), pick_a_window(name));
+            continue;
+        }
         match facts.source(src.id.as_str()) {
             // A live mic that sends exact zero: the device is up but nothing reaches it. A
             // real mic's noise floor is never exact zero; music files can be, so only inputs.
@@ -243,6 +274,19 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
                 src.id.as_str(),
                 format!("{name} isn't running."),
             ),
+        }
+    }
+
+    // A window capture in another scene that nobody has picked a window for: that scene has a
+    // hole in it, and the desktop's dialog is still up, redrawing the whole time.
+    for src in &config.sources {
+        if seen.insert(src.id.clone()) && waits_for_a_window(src, facts) {
+            add(
+                Severity::Warning,
+                Area::Source,
+                src.id.as_str(),
+                pick_a_window(&src.name),
+            );
         }
     }
 
@@ -387,6 +431,12 @@ pub fn check(config: &Config, scene: &Id, facts: &dyn Facts) -> Report {
     }
 }
 
+fn pick_a_window(name: &str) -> String {
+    format!(
+        "{name} is waiting for you to pick a window: answer the desktop's share dialog (it may be behind other windows)."
+    )
+}
+
 /// `s` ending in a full stop, unless it already ends a sentence (a reason may end in `?`).
 fn sentence(s: String) -> String {
     if s.ends_with(['.', '?', '!']) {
@@ -514,6 +564,7 @@ dir = "/rec"
         free: Option<u64>,
         vram: Option<(u64, u64)>,
         silent: BTreeMap<&'static str, Duration>,
+        no_output: BTreeMap<&'static str, Duration>,
     }
 
     impl Facts for Fake {
@@ -542,6 +593,9 @@ dir = "/rec"
         }
         fn silent_for(&self, id: &str) -> Option<Duration> {
             self.silent.get(id).copied()
+        }
+        fn no_output_for(&self, id: &str) -> Option<Duration> {
+            self.no_output.get(id).copied()
         }
     }
 
@@ -794,6 +848,59 @@ dir = "/rec"
             );
             assert_eq!(r.clear(), severity == Severity::Warning);
         }
+    }
+
+    #[test]
+    fn a_window_capture_nobody_picked_a_window_for_says_so() {
+        let window = "[[source]]\nid = \"browser\"\nname = \"Browser Window\"\n\
+             kind = \"window-capture\"\n\n[[scene]]";
+        let text = CONFIG.replacen("[[scene]]", window, 1);
+        let elsewhere = Config::from_toml(&text).unwrap();
+        let on_program = Config::from_toml(&text.replacen(
+            "[[scene.items]]\nsource = \"pixy\"",
+            "[[scene.items]]\nsource = \"pixy\"\n\n[[scene.items]]\nsource = \"browser\"",
+            1,
+        ))
+        .unwrap();
+        let waiting = "Browser Window is waiting for you to pick a window: answer the desktop's share dialog (it may be behind other windows).";
+        let said = |c: &Config, state: SourceState, secs: u64| {
+            let mut f = all_well();
+            f.sources.insert("browser", state);
+            f.no_output = [("browser", Duration::from_secs(secs))].into();
+            check(c, &Id::new("main"), &f)
+                .problems
+                .into_iter()
+                .map(|p| (p.severity, p.area, p.message))
+                .collect::<Vec<_>>()
+        };
+        let down = || SourceState::Down(format!("{NO_WINDOW} yet — if no share dialog…"));
+        // Both halves of its retry loop say the same thing.
+        for (config, severity) in [
+            (&elsewhere, Severity::Warning),
+            (&on_program, Severity::Fatal),
+        ] {
+            for (state, secs) in [(SourceState::Starting, 10), (down(), 300)] {
+                assert_eq!(
+                    said(config, state, secs),
+                    [(severity, Area::Source, waiting.to_string())]
+                );
+            }
+        }
+        // A window picked before is coming back, or something else is wrong with one that
+        // isn't on program: no word about picking.
+        assert_eq!(said(&elsewhere, SourceState::Starting, 2), []);
+        let broken = || SourceState::Down("screen-cast portal unavailable: no service".into());
+        assert_eq!(said(&elsewhere, broken(), 60), []);
+        assert_eq!(
+            said(&on_program, broken(), 60)[0].2,
+            "Browser Window is offline: screen-cast portal unavailable: no service."
+        );
+        // Only window captures wait on a person.
+        let mut f = all_well();
+        f.sources.insert("cam", SourceState::Starting);
+        f.no_output = [("cam", Duration::from_secs(60))].into();
+        let r = check(&config(), &Id::new("main"), &f);
+        assert_eq!(r.problems[0].message, "Camera is still starting.");
     }
 
     #[test]

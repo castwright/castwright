@@ -871,6 +871,7 @@ mod tests {
                 state,
                 restarts: 0,
                 down_for_ms: None,
+                no_output_for: None,
                 metrics: BTreeMap::new(),
                 labels: BTreeMap::new(),
             },
