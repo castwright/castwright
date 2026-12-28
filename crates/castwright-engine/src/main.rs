@@ -1307,6 +1307,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    for p in castwright_core::recap::Rules::from_config(&config.extra)
+        .1
+        .into_iter()
+        .chain(castwright_core::recap::VodRules::from_config(&config.extra).1)
+    {
+        warn!("{p}");
+    }
     // Who chatted this stream (#688): the counts go to disk every 15 s when they changed,
     // never once per message. The first tick also hands points who chatted lately after a
     // restart mid-stream (#684).

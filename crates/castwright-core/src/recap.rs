@@ -80,6 +80,8 @@ pub const BLOCK_END: &str = "--- End of chapters ---";
 pub const NOT_RECORDED: &[&str] = &[];
 /// How many top chatters a recap names, unless the config says otherwise.
 pub const DEFAULT_TOP_CHATTERS: usize = 10;
+/// The longest `[recap] keep_chatters_days` may be: ten years.
+pub const MAX_KEEP_DAYS: u64 = 3650;
 /// The most top chatters a recap may name.
 pub const MAX_TOP_CHATTERS: usize = 50;
 
@@ -350,6 +352,12 @@ pub struct Rules {
     /// Chatters never named as top chatters (bots): logins, display names or user ids,
     /// ignoring case. [`crate::chatters::DEFAULT_IGNORE`] unless the config sets its own.
     pub ignore_chatters: Vec<String>,
+    /// Whether chatters are counted at all (#793). Off, nothing about who chatted is kept or
+    /// written, no top chatters are named, and points can't pick up who chatted lately after
+    /// an engine restart.
+    pub count_chatters: bool,
+    /// Days to keep a past stream's chatter counts, from when it started; 0 keeps them.
+    pub keep_chatters_days: u64,
 }
 
 impl Default for Rules {
@@ -359,13 +367,17 @@ impl Default for Rules {
             auto_switches: false,
             top_chatters: DEFAULT_TOP_CHATTERS,
             ignore_chatters: crate::chatters::default_ignore(),
+            count_chatters: true,
+            keep_chatters_days: 0,
         }
     }
 }
 
 impl Rules {
     /// From the config's `[recap]` table: `min_chapter_secs`, `auto_switch_chapters`,
-    /// `top_chatters`, `ignore_chatters`. Bad values keep the default and are reported.
+    /// `top_chatters`, `ignore_chatters`, `count_chatters`, `keep_chatters_days`. Bad values
+    /// keep the default and are reported, except a bad `count_chatters`: that turns counting
+    /// off, since whoever wrote it was most likely trying to.
     pub fn from_config(extra: &toml::Table) -> (Self, Vec<String>) {
         let mut r = Self::default();
         let mut problems = Vec::new();
@@ -413,6 +425,25 @@ impl Rules {
             }
             Some(v) => problems.push(format!(
                 "[recap] ignore_chatters = {v}: must be a list of names"
+            )),
+        }
+        match t.get("count_chatters") {
+            None => {}
+            Some(toml::Value::Boolean(b)) => r.count_chatters = *b,
+            Some(v) => {
+                r.count_chatters = false;
+                problems.push(format!(
+                    "[recap] count_chatters = {v}: must be true or false; chatters aren't counted until it is"
+                ));
+            }
+        }
+        match t.get("keep_chatters_days") {
+            None => {}
+            Some(toml::Value::Integer(n)) if (0..=MAX_KEEP_DAYS as i64).contains(n) => {
+                r.keep_chatters_days = *n as u64
+            }
+            Some(v) => problems.push(format!(
+                "[recap] keep_chatters_days = {v}: must be a whole number of days from 0 (keep them) to {MAX_KEEP_DAYS}"
             )),
         }
         (r, problems)
@@ -1356,6 +1387,30 @@ impl Recaps {
     pub fn load_chatters(&self, session: u64) -> Option<Chatters> {
         let bytes = std::fs::read(self.chatters_path(session)).ok()?;
         Chatters::from_bytes(&bytes).filter(|c| c.session() == session)
+    }
+
+    /// Deletes the chatter counts of streams that started before `before_ms`, except the open
+    /// stream's; returns how many files went. A session's id is when it started, so the file's
+    /// name says how old it is. Recaps and timelines stay.
+    pub fn prune_chatters(&self, before_ms: u64, open: Option<u64>) -> std::io::Result<usize> {
+        let mut gone = 0;
+        for e in std::fs::read_dir(&self.dir)? {
+            let e = e?;
+            let name = e.file_name();
+            let session = name.to_str().and_then(|n| {
+                // A crash mid-write can leave the temporary file behind.
+                n.strip_suffix(".tmp")
+                    .unwrap_or(n)
+                    .strip_suffix(".chatters.json")?
+                    .parse::<u64>()
+                    .ok()
+            });
+            if session.is_some_and(|s| s < before_ms && Some(s) != open) {
+                std::fs::remove_file(e.path())?;
+                gone += 1;
+            }
+        }
+        Ok(gone)
     }
 
     /// Adds `mark` to the stream's timeline.

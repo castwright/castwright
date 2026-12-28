@@ -459,10 +459,57 @@ fn the_recap_config_takes_top_chatters_and_an_ignore_list() {
         "top_chatters = -1",
         "ignore_chatters = \"nightbot\"",
         "ignore_chatters = [1]",
+        "keep_chatters_days = -1",
+        "keep_chatters_days = 3651",
+        "keep_chatters_days = \"30\"",
     ] {
         let t: toml::Table = toml::from_str(&format!("[recap]\n{bad}\n")).unwrap();
         let (r, problems) = Rules::from_config(&t);
         assert_eq!(problems.len(), 1, "{bad}");
         assert_eq!(r, Rules::default(), "{bad} keeps the default");
     }
+}
+
+#[test]
+fn chatters_are_counted_and_kept_unless_the_config_says_not_to() {
+    let rules = |s: &str| Rules::from_config(&toml::from_str(s).unwrap());
+    let d = Rules::default();
+    assert!(d.count_chatters);
+    assert_eq!(d.keep_chatters_days, 0, "kept for good");
+    let (r, problems) = rules("[recap]\ncount_chatters = false\nkeep_chatters_days = 30\n");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(!r.count_chatters);
+    assert_eq!(r.keep_chatters_days, 30);
+    // Someone who wrote this wanted it off, so it's off, and it's reported.
+    let (r, problems) = rules("[recap]\ncount_chatters = \"false\"\n");
+    assert_eq!(problems.len(), 1);
+    assert!(!r.count_chatters);
+}
+
+#[test]
+fn pruning_deletes_only_old_streams_chatter_counts() {
+    let dir = TempDir::new("prune");
+    let recaps = Recaps::open(dir.0.join("recaps")).unwrap();
+    let path = |name: &str| recaps.dir().join(name);
+    let gone = ["1000.chatters.json", "1000.chatters.json.tmp"];
+    let kept = [
+        "1000.json",
+        "1000.timeline.jsonl",
+        "2000.chatters.json", // the open stream, however old
+        "3000.chatters.json", // exactly at the limit
+        "4000.chatters.json",
+        "notes.chatters.json",
+        "chatters.json",
+    ];
+    for name in gone.iter().chain(&kept) {
+        std::fs::write(path(name), "{}").unwrap();
+    }
+    assert_eq!(recaps.prune_chatters(3000, Some(2000)).unwrap(), 2);
+    for name in gone {
+        assert!(!path(name).exists(), "{name} should be gone");
+    }
+    for name in kept {
+        assert!(path(name).exists(), "{name} should be kept");
+    }
+    assert_eq!(recaps.prune_chatters(3000, Some(2000)).unwrap(), 0);
 }
