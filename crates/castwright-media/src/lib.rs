@@ -36,6 +36,7 @@ pub mod pipeline;
 pub mod pixy_hid;
 #[cfg(feature = "gst")]
 pub mod program_tap;
+pub mod radio;
 #[cfg(feature = "gst")]
 pub mod record_pause;
 pub mod rtsp;

@@ -283,6 +283,23 @@ pub fn resolve(reference: &str) -> Result<String, String> {
     }
 }
 
+/// The secret a reference names: `Ok(None)` when there's no such keyring entry or variable.
+/// For secrets that aren't stream keys (a radio output's source password, #857), whose
+/// errors say what to store where.
+pub fn lookup(reference: &str) -> Result<Option<String>, String> {
+    match parse(reference)? {
+        KeyRef::Env(var) => Ok(std::env::var(var).ok()),
+        KeyRef::Keyring { service, account } => store_backend().get(service, account),
+    }
+}
+
+/// Keep `value` as `account` under the sign-in service ([`SignIns::service`]), whether or not
+/// platforms are off: for secrets that follow `CASTWRIGHT_KEYRING_SERVICE` but aren't platform
+/// sign-ins, like a radio output's source password (#857).
+pub fn store_under_service(account: &str, value: &str) -> Result<(), String> {
+    store_backend().set(&sign_ins().service, account, value)
+}
+
 /// Store a key under `keyring:castwright/<account>`.
 pub fn store(account: &str, key: &str) -> Result<(), String> {
     store_backend().set(DEFAULT_SERVICE, account, key)

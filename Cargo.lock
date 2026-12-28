@@ -604,6 +604,7 @@ dependencies = [
  "libc",
  "rpassword",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -613,6 +614,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "webpki-roots 1.0.12",
  "zbus 6.6.0",
 ]
 
