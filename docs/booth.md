@@ -353,6 +353,20 @@ that's off in the config too, which is handy for a first private test.
 Needs booth 0.1.26 or later and engine 0.1.138 or later. It hasn't been tried on a real upload
 yet.
 
+### Radio
+
+Your audio-only outputs to Icecast and SHOUTcast. The panel only shows once the engine has a
+`[[radio]]` set up — see [Internet radio](radio.md).
+
+One row per radio, with its server, codec and bitrate, and a badge for how it's doing:
+**Disconnected**, **Connecting**, **Live**, **Reconnecting** or **Error**, with the engine's reason
+under the last two. You also get listeners, uptime and how much has been sent.
+
+**Start** and **Stop** work whether or not you're live. **Now Playing** has a text field and a
+**Send** button, which works while that radio is live.
+
+Needs booth 0.1.24 or later and an engine newer than 0.1.139.
+
 ### Stats
 
 The numbers OBS's Stats dock shows, for the whole engine:
