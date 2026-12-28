@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use castwright_core::preflight::NO_WINDOW;
 use castwright_core::unit::{Unit, UnitHealth};
 
 use crate::MediaCaps;
@@ -191,7 +192,7 @@ fn spawn_handshake(token: Option<String>) -> Handshake {
                         .start(&session, None, Default::default())
                         .await
                         .and_then(|r| r.response())
-                        .map_err(|e| format!("no window shared ({e})"))?;
+                        .map_err(|e| format!("{NO_WINDOW} ({e})"))?;
                     let node = streams
                         .streams()
                         .first()
@@ -279,11 +280,10 @@ impl Unit for WindowCaptureUnit {
                     .started
                     .is_some_and(|t| t.elapsed() > self.pick_timeout)
                 {
-                    UnitHealth::Failed(
-                        "no window shared yet — if no share dialog is showing, the desktop's screen-cast \
+                    UnitHealth::Failed(format!(
+                        "{NO_WINDOW} yet — if no share dialog is showing, the desktop's screen-cast \
                          service may be stuck (restart plasma-xdg-desktop-portal-kde)"
-                            .into(),
-                    )
+                    ))
                 } else {
                     UnitHealth::Starting
                 }

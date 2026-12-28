@@ -142,6 +142,14 @@ the booth open costs no API quota (engine 0.1.131 or later); YouTube is checked 
 live with them. Amber lines are warnings — a [bandwidth test](getting-started.md#6-do-a-test-push)
 shows as one — and don't stop you.
 
+*…is waiting for you to pick a window* means a window capture has no window yet: the
+desktop's share dialog is open and nobody has answered it, maybe because it's behind something
+else. It's red when that source is in the scene on program and amber when it's in any other
+scene. Pick the window and the line clears at the next check. If you can't find a dialog, the
+desktop's screen-cast service may be stuck: on KDE, restart `plasma-xdg-desktop-portal-kde`.
+Don't leave the dialog open either — it redraws the whole time, and on a small graphics chip
+that's enough to make overlays skip frames.
+
 If you hold the button and the engine refuses, the bar says **Not going live until the problems
 are fixed.** If every red line is a source that's offline, a **Go live anyway** button shows
 beside it. That one is a plain click, and it asks the engine to go live with the source still offline.
