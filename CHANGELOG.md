@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.135](https://github.com/castwright/castwright/compare/v0.1.134...v0.1.135) (2026-12-28)
+
+
+### Features
+
+* **engine:** keep the desktop from locking itself while live ([da76836](https://github.com/castwright/castwright/commit/da768362a12261c08b0296cc1a2fdbedfba20777))
+
 ## [0.1.134](https://github.com/castwright/castwright/compare/v0.1.133...v0.1.134) (2026-12-28)
 
 
