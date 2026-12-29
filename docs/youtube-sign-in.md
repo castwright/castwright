@@ -152,7 +152,8 @@ once each. We haven't run out a real 10,000-unit day.
 you're on — it's Unlisted, or on a channel that isn't in Chatwright's list — YouTube chat stops at
 90 %, and chat from another channel in the list can show up instead
 ([chatwright#249](https://github.com/castwright/chatwright/issues/249)). 2.3.1 reads the engine's own
-broadcast there. That's been tested against a stand-in for YouTube, not on a live stream yet.
+broadcast there. We tested it on a live Unlisted stream on 2026-12-29: chat carried on past the cut,
+each message once, and no other channel's chat showed.
 
 Twitch isn't affected by any of this.
 
