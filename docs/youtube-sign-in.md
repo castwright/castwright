@@ -114,7 +114,7 @@ and every reopen costs 5 units, however quiet the chat is.
 | What | Units |
 | --- | --- |
 | An hour live, with chat and counts | 1,397 and 1,580 on two test streams (2026-12-28) |
-| Going live | under 100, worked out from Google's costs |
+| Going live | 41 on a test stream (2026-12-28), by the engine's own count |
 | Opening or closing a poll | 20 each |
 | Changing the video's category, or writing chapters | about 50 |
 | Starting a recording upload | none — uploads have their own limit of 100 a day |
@@ -142,10 +142,17 @@ Engines up to 0.1.142 count live-broadcast calls at 50 units instead of 1, a pol
   subscriber counts stop. The last 10 % is kept for going live
   and ending the broadcast. Reading picks up again after midnight Pacific.
 
-**Chat on screen should carry on if you run
-[Chatwright](https://github.com/castwright/chatwright#with-castwright).** When the engine's chat
-feed pauses, Chatwright goes back to reading YouTube's chat page, which costs no quota. That's
-how it's built; we haven't run a day's quota out to watch it happen.
+**Chat on screen carries on if you run
+[Chatwright](https://github.com/castwright/chatwright#with-castwright) and one of its sources reads
+the broadcast you're live on.** When the engine's chat feed pauses, Chatwright goes back to reading
+YouTube's chat page, which costs no quota. We watched it happen on a public stream on 2026-12-28,
+with `daily_quota` set low to reach the 90 % mark early: the next YouTube messages still showed up,
+once each. We haven't run out a real 10,000-unit day.
+
+**An Unlisted broadcast is the catch.** With Chatwright 2.3.0, if no source reads the broadcast
+you're on — it's Unlisted, or on a channel that isn't in Chatwright's list — YouTube chat stops at
+90 %, and chat from another channel in the list can show up instead
+([chatwright#249](https://github.com/castwright/chatwright/issues/249)).
 
 Twitch isn't affected by any of this.
 
