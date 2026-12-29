@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.144](https://github.com/castwright/castwright/compare/v0.1.143...v0.1.144) (2026-12-29)
+
+
+### Bug Fixes
+
+* **audio:** don't count the silence before a sound as a pause in it ([19601ae](https://github.com/castwright/castwright/commit/19601ae3c4a2394a7158f19e21818893bea13055))
+* **audio:** don't count the silence before a sound as a pause in it ([#914](https://github.com/castwright/castwright/issues/914)) ([898fd87](https://github.com/castwright/castwright/commit/898fd87af71978082e5c19f3172988d240e06ff8))
+* **credits:** roll the credits on a page that was still loading when End stream cued them ([2bb7cab](https://github.com/castwright/castwright/commit/2bb7cab34270e09077ade31b288843497d1d5d5a))
+* **credits:** roll the credits on a page that was still loading when End stream cued them ([#911](https://github.com/castwright/castwright/issues/911)) ([c3d6cb6](https://github.com/castwright/castwright/commit/c3d6cb6fe2ce5a17ecf6b0be607ded0b84925060))
+
 ## [0.1.143](https://github.com/castwright/castwright/compare/v0.1.142...v0.1.143) (2026-12-29)
 
 
