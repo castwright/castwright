@@ -108,13 +108,6 @@ What each reads, by default:
 While benchhud's meter feed is down (`benchhud.meter` is `false`), its last PSU and DMM values
 are stale, so they aren't given.
 
-The PSU and DMM readings come from benchhud, so point the engine at it, then restart the engine:
-
-```toml
-[data]
-benchhud = "http://127.0.0.1:8780"
-```
-
 Engines up to 0.1.144 leave the unit off benchhud's PSU readings and leave its DMM out.
 
 ### Thermals
