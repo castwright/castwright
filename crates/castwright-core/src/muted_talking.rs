@@ -16,7 +16,8 @@
 //! hold the short-term peak within a few dB of its top, and even a four-on-the-floor kick only
 //! swings it by about 6. So on top of the time above the threshold, the window has to hold at
 //! least [`MIN_DIP`] spent [`DIP_DB`] or more under its own loud level (its 90th percentile),
-//! with the level coming back up after a dip: a voice that stops and starts again. A song
+//! with the level coming back up after a dip: a voice that stops and starts again. Only a dip
+//! after something loud counts, so the silence before a sound starts isn't a pause in it. A song
 //! fading out dips once and never comes back; a cough is loud for a few hundred ms and then
 //! gone. It's a guard, not a classifier: the real guard against music is that only mics are
 //! watched unless a strip opts in ([`watched_by_default`]).
@@ -277,16 +278,21 @@ impl Detector {
         levels.sort_by(f64::total_cmp);
         let top = levels[(levels.len() - 1) * 9 / 10];
         let dip_under = top - DIP_DB;
+        // A pause only counts after something loud: quiet at the start of the window is
+        // whatever came before the sound, not a pause in it. Without this, steady music that
+        // starts from silence looks like a voice that stopped and started again (#914).
         let mut dipped = Duration::ZERO;
         let mut in_dip = false;
         let mut came_back = false;
+        let mut seen_loud = false;
         for s in &self.samples {
-            if s.db <= dip_under {
+            if seen_loud && s.db <= dip_under {
                 dipped += s.step;
                 in_dip = true;
             } else if s.db >= threshold {
                 came_back |= in_dip;
                 in_dip = false;
+                seen_loud = true;
             }
         }
         dipped >= MIN_DIP && came_back
@@ -363,6 +369,30 @@ mod tests {
     fn steady_music_on_a_muted_strip_never_raises() {
         let mut d = fresh();
         assert_eq!(run(&mut d, Duration::ZERO, &music(60), true), vec![]);
+    }
+
+    #[test]
+    fn steady_music_starting_from_silence_never_raises() {
+        // The bench trace from #914: quiet, then a steady chord with noise under it.
+        let mut d = fresh();
+        let mut trace = silence(6);
+        trace.extend(vec![-16.0; 120]);
+        trace.extend(silence(5));
+        trace.extend(room(3));
+        trace.extend(music(30));
+        assert_eq!(run(&mut d, Duration::ZERO, &trace, true), vec![]);
+    }
+
+    #[test]
+    fn talking_after_silence_still_raises_within_two_seconds() {
+        let mut d = fresh();
+        let mut trace = silence(6);
+        trace.extend(speech(5));
+        let changes = run(&mut d, Duration::ZERO, &trace, true);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        let (at, change) = changes[0];
+        assert_eq!(change, Change::Raised);
+        assert!(at <= Duration::from_secs(8), "raised at {at:?}");
     }
 
     #[test]
