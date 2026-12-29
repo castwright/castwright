@@ -25,12 +25,91 @@
 //!   are read ([`Credits::with_roster`]). A pledge made during the stream (#434) goes under its
 //!   tier even before the next roster fetch, and never under subs. A patron who hid their name
 //!   isn't shown.
+//! - **Logos** (`[credits] logos`): pictures the credits page shows at the end, under "Made
+//!   with", each a local file the engine serves to the page. They're the streamer's own (a
+//!   channel's mark, a shop's, a label's), so they live in the config, not in the engine.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::stream_events::{ANONYMOUS, Kind, Platform, Session, StreamEvent};
+
+/// The most `[credits] logos` there may be.
+pub const MAX_LOGOS: usize = 16;
+
+/// The picture files a logo may be.
+pub const LOGO_TYPES: &[&str] = &["svg", "png", "jpg", "jpeg", "webp"];
+
+/// `[credits]` in the config.
+///
+/// ```toml
+/// [credits]
+/// logos = [
+///   { name = "YOLO Electronics Repair", file = "/home/me/logos/yolo.svg" },
+///   { name = "Audiophore", file = "/home/me/logos/audiophore.png" },
+/// ]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditsConfig {
+    /// Shown at the end of the roll, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logos: Vec<CreditLogo>,
+}
+
+/// One `[credits] logos` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditLogo {
+    /// Who or what it is: the picture's alt text.
+    pub name: String,
+    /// The picture: SVG, PNG, JPEG or WebP.
+    pub file: PathBuf,
+}
+
+impl CreditsConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What's wrong with it, each said in full. Whether the files are there is checked when
+    /// they're asked for: a missing logo shouldn't stop the engine.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.logos.len() > MAX_LOGOS {
+            out.push(format!(
+                "credits.logos: {} logos, at most {MAX_LOGOS}",
+                self.logos.len()
+            ));
+        }
+        for (i, l) in self.logos.iter().enumerate() {
+            let name = l.name.trim();
+            if name.is_empty() {
+                out.push(format!("credits.logos[{i}]: needs a name"));
+            } else if name.chars().count() > 60 {
+                out.push(format!(
+                    "credits.logos[{i}]: the name is over 60 characters"
+                ));
+            }
+            if logo_type(&l.file).is_none() {
+                out.push(format!(
+                    "credits.logos[{i}]: `{}` isn't one of {}",
+                    l.file.display(),
+                    LOGO_TYPES.join(", ")
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// A logo file's type, from its extension, if it's one the page can show.
+pub fn logo_type(file: &std::path::Path) -> Option<&'static str> {
+    let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+    LOGO_TYPES.iter().copied().find(|t| *t == ext)
+}
 
 /// A credits group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -385,6 +464,50 @@ fn credited(e: &StreamEvent) -> bool {
 mod tests {
     use super::*;
     use crate::stream_events::{Amount, Removal, Store, User};
+
+    #[test]
+    fn logos_read_from_the_config_and_bad_ones_say_why() {
+        let c: CreditsConfig = toml::from_str(
+            r#"logos = [
+                { name = "YOLO", file = "/l/yolo.svg" },
+                { name = "Audiophore", file = "/l/a.PNG" },
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(c.logos.len(), 2);
+        assert!(c.problems().is_empty(), "{:?}", c.problems());
+        assert_eq!(logo_type(&c.logos[1].file), Some("png"));
+
+        let bad = CreditsConfig {
+            logos: vec![
+                CreditLogo {
+                    name: " ".into(),
+                    file: "/l/x.gif".into(),
+                },
+                CreditLogo {
+                    name: "x".repeat(61),
+                    file: "/l/noext".into(),
+                },
+            ],
+        };
+        let p = bad.problems();
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(
+            p[0].contains("needs a name") && p[1].contains("x.gif"),
+            "{p:?}"
+        );
+
+        let many = CreditsConfig {
+            logos: (0..=MAX_LOGOS)
+                .map(|i| CreditLogo {
+                    name: format!("{i}"),
+                    file: "/l/a.svg".into(),
+                })
+                .collect(),
+        };
+        assert!(many.problems()[0].contains("at most"));
+        assert!(toml::from_str::<CreditsConfig>("logo = []").is_err());
+    }
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 

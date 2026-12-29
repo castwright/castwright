@@ -222,6 +222,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         markers_config: Default::default(),
         clips_config: Default::default(),
         ads_config: Default::default(),
+        credits_config: Default::default(),
         themes_dir: None,
         obs_probe: None,
         obs_dirs: None,

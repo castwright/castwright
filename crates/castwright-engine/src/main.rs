@@ -1406,6 +1406,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             markers_config: config.markers.clone(),
             clips_config: config.clips.clone(),
             ads_config: config.ads.clone(),
+            credits_config: config.credits.clone(),
             catalog,
             themes_dir,
             obs_probe: Some(Arc::new(castwright_engine::obs_import::SystemProbe)),

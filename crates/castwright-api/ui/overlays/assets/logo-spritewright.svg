@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="1024" height="1024">
+  <!-- spritewright's icon: a chat bubble, its cells lit into an "s" (chat avatars).
+       Castwright's and Burnwright's sibling: same tile, glow, cyan and amber, same 4-wide cell grid. -->
+  <defs><radialGradient id="glow" cx="50%" cy="50%" r="55%"><stop offset="0" stop-color="#b55a2a" stop-opacity=".55"/><stop offset=".55" stop-color="#5a1c52" stop-opacity=".45"/><stop offset="1" stop-color="#1e1f26" stop-opacity="0"/></radialGradient></defs>
+  <rect x="4" y="4" width="172" height="172" rx="38" fill="#1e1f26" stroke="#3a3b47" stroke-width="2"/>
+  <rect x="4" y="4" width="172" height="172" rx="38" fill="url(#glow)"/>
+  <path d="M54 32H126A14 14 0 0 1 140 46V118A14 14 0 0 1 126 132H84L60 152V132H54A14 14 0 0 1 40 118V46A14 14 0 0 1 54 32Z" fill="#1e1f26" stroke="#8fe3f2" stroke-width="5" stroke-linejoin="round"/>
+  <g>
+    <rect x="61" y="44" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="77" y="44" width="11" height="11" rx="2" fill="#ffb347"/><rect x="93" y="44" width="11" height="11" rx="2" fill="#ffb347"/><rect x="109" y="44" width="11" height="11" rx="2" fill="#ffb347"/>
+    <rect x="61" y="60" width="11" height="11" rx="2" fill="#ffb347"/><rect x="77" y="60" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="93" y="60" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="109" y="60" width="11" height="11" rx="2" fill="#3a3b47"/>
+    <rect x="61" y="76" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="77" y="76" width="11" height="11" rx="2" fill="#ffb347"/><rect x="93" y="76" width="11" height="11" rx="2" fill="#ffb347"/><rect x="109" y="76" width="11" height="11" rx="2" fill="#3a3b47"/>
+    <rect x="61" y="92" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="77" y="92" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="93" y="92" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="109" y="92" width="11" height="11" rx="2" fill="#ffb347"/>
+    <rect x="61" y="108" width="11" height="11" rx="2" fill="#ffb347"/><rect x="77" y="108" width="11" height="11" rx="2" fill="#ffb347"/><rect x="93" y="108" width="11" height="11" rx="2" fill="#ffb347"/><rect x="109" y="108" width="11" height="11" rx="2" fill="#3a3b47"/>
+  </g>
+</svg>

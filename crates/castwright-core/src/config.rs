@@ -100,6 +100,12 @@ pub struct Config {
     /// Twitch ad breaks ([`crate::ads`], #870): a scene to show while one runs.
     #[serde(default, skip_serializing_if = "crate::ads::AdsConfig::is_empty")]
     pub ads: crate::ads::AdsConfig,
+    /// The end-of-stream credits page's logos ([`crate::credits::CreditsConfig`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::credits::CreditsConfig::is_empty"
+    )]
+    pub credits: crate::credits::CreditsConfig,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -166,6 +172,8 @@ pub enum Problem {
     EndStream(String),
     /// `[ads]` (#870): a break scene that isn't a scene.
     Ads(String),
+    /// Something wrong with `[credits]`, said in full.
+    Credits(String),
     /// Something wrong with `[auto_switch]`, said in full.
     AutoSwitch(String),
     /// Something wrong with the mix buses, said in full.
@@ -299,6 +307,7 @@ impl fmt::Display for Problem {
             | Problem::Radio(why)
             | Problem::EndStream(why)
             | Problem::Ads(why)
+            | Problem::Credits(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
             | Problem::Switch(why)
@@ -467,6 +476,7 @@ impl Config {
             radios: Vec::new(),
             end_stream: None,
             ads: Default::default(),
+            credits: Default::default(),
             extra: toml::Table::new(),
         }
     }
@@ -788,6 +798,7 @@ impl Config {
             problems.extend(e.problems(&scene_ids).into_iter().map(Problem::EndStream));
         }
         problems.extend(self.ads.problems(&scene_ids).into_iter().map(Problem::Ads));
+        problems.extend(self.credits.problems().into_iter().map(Problem::Credits));
         let sources: Vec<&Id> = self.sources.iter().map(|s| &s.id).collect();
         problems.extend(
             crate::audio::audio_problems(&self.audio, &sources)

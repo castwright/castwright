@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.145](https://github.com/castwright/castwright/compare/v0.1.144...v0.1.145) (2026-12-29)
+
+
+### Bug Fixes
+
+* **bench:** give benchhud's meter readings their units in !volts and !amps ([52b1d0d](https://github.com/castwright/castwright/commit/52b1d0dbbb69fa8fcebdda07fd70e4cc759ade1b))
+* **bench:** give benchhud's meter readings their units in !volts and !amps ([#920](https://github.com/castwright/castwright/issues/920)) ([3039aab](https://github.com/castwright/castwright/commit/3039aab0fa8e9c47be20951a9eea9b48a6b96528))
+* **uploads:** seek a cut only once the recording's tracks are running ([eb25c27](https://github.com/castwright/castwright/commit/eb25c2747eef1e535ad3b81aedc9ffb68f8388de))
+* **uploads:** seek a cut only once the recording's tracks are running ([#918](https://github.com/castwright/castwright/issues/918)) ([7f3d198](https://github.com/castwright/castwright/commit/7f3d1988b3fbc7055661a762b38eaa0eded4d1c3))
+
 ## [0.1.144](https://github.com/castwright/castwright/compare/v0.1.143...v0.1.144) (2026-12-29)
 
 

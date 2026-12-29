@@ -228,6 +228,7 @@ async fn serve_full(
             markers_config: Default::default(),
             clips_config: Default::default(),
             ads_config: Default::default(),
+            credits_config: Default::default(),
             catalog: Catalog {
                 plugin_sources: Vec::new(),
                 scenes: vec![
