@@ -150,6 +150,23 @@ async fn drain(ws: &mut Socket, wait: Duration) -> Vec<Value> {
     out
 }
 
+/// Every frame until each of `events` has come (up to 10 s, for a busy runner), and what else
+/// comes within `after`.
+async fn drain_past(ws: &mut Socket, events: &[&str], after: Duration) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while !events.iter().all(|e| out.iter().any(|v| v["event"] == *e)) {
+            let Some(Ok(Message::Text(t))) = ws.next().await else {
+                break;
+            };
+            out.push(serde_json::from_str(&t).unwrap());
+        }
+    })
+    .await;
+    out.extend(drain(ws, after).await);
+    out
+}
+
 async fn call(ws: &mut Socket, id: u64, method: &str, params: Value) -> Value {
     ws.send(Message::text(
         json!({"id": id, "method": method, "params": params}).to_string(),
@@ -589,7 +606,12 @@ async fn the_overlay_token_only_reads_stream_events_and_on_air_data() {
     .await;
     assert_eq!(code, 200);
 
-    let frames = drain(&mut ws, Duration::from_millis(500)).await;
+    let frames = drain_past(
+        &mut ws,
+        &["data.changed", "stream.event", "stream.totals"],
+        Duration::from_millis(300),
+    )
+    .await;
     let ev = frames
         .iter()
         .find(|v| v["event"] == "stream.event")

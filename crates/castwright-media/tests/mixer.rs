@@ -81,6 +81,21 @@ fn holds(dur: Duration, mut f: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// Whether `f` comes true and then stays true for all of `dur`, within the time [`wait`]
+/// gives. For a level that has to change and stay changed: a stalled process empties the meters
+/// for a moment, so one look that says "silent" may only mean nothing was heard, with the
+/// late audio still to come (#556).
+fn settles(dur: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(10) {
+        if holds(dur, &mut f) {
+            return true;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 /// The loudest buffer Program's mix has put out since `from`, at the mixer itself.
 fn program_peak_since(peaks: &std::sync::Mutex<Vec<f32>>, from: usize) -> f32 {
     let p = peaks.lock().unwrap();
@@ -357,13 +372,8 @@ fn a_bus_mixes_only_the_strips_sent_to_it() {
     ctl.set_send("b-music", "b-phones", Some(SendPoint::Post))
         .unwrap();
     assert!(
-        wait(|| bus() == f64::NEG_INFINITY),
+        settles(Duration::from_millis(500), || bus() == f64::NEG_INFINITY),
         "post-fader follows the mute: {:?}",
-        ctl.buses()
-    );
-    assert!(
-        holds(Duration::from_millis(500), || bus() == f64::NEG_INFINITY),
-        "{:?}",
         ctl.buses()
     );
 
@@ -700,9 +710,8 @@ fn monitor_modes_put_strips_in_the_headphones_on_stream_or_both() {
     ctl.set_monitor_mode("m-music", MonitorMode::Off).unwrap();
     ctl.set_monitor_mode("m-tone", MonitorMode::Off).unwrap();
     let from = program.lock().unwrap().len();
-    assert!(wait(|| phones() == f64::NEG_INFINITY), "{:?}", ctl.buses());
     assert!(
-        holds(Duration::from_secs(1), || phones() == f64::NEG_INFINITY),
+        settles(Duration::from_secs(1), || phones() == f64::NEG_INFINITY),
         "the mic stays out of the headphones: {:?}",
         ctl.buses()
     );
@@ -938,10 +947,9 @@ fn the_guest_send_carries_the_mic_and_music_and_never_the_guest() {
         .unwrap();
     assert!(wait(|| guest() > -6.0), "sent: {:?}", ctl.buses());
     ctl.set_send("x-discord", GUEST_BUS, None).unwrap();
-    assert!(wait(|| guest() < -6.5), "{:?}", ctl.buses());
     assert!(
-        holds(Duration::from_secs(1), || guest() < -6.5),
-        "and stays out: {:?}",
+        settles(Duration::from_secs(1), || guest() < -6.5),
+        "out, and stays out: {:?}",
         ctl.buses()
     );
     mixer.stop();
@@ -972,9 +980,8 @@ fn the_guest_sends_level_and_mute_leave_program_alone() {
     assert_eq!((b.volume, b.mute), (0.25, false));
     assert!(wait(|| (guest() - -18.0).abs() < 1.0), "{:?}", ctl.buses());
     ctl.set_bus(GUEST_BUS, None, Some(true)).unwrap();
-    assert!(wait(|| guest() == f64::NEG_INFINITY), "{:?}", ctl.buses());
     assert!(
-        holds(Duration::from_millis(500), || guest() == f64::NEG_INFINITY),
+        settles(Duration::from_millis(500), || guest() == f64::NEG_INFINITY),
         "{:?}",
         ctl.buses()
     );
