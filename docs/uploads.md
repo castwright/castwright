@@ -82,7 +82,8 @@ each recording. If that's missing, the files go up whole, and the upload's `note
 [API](#from-the-api) says so. Booth 0.1.27 and later show it under the upload. So don't delete those files, and
 keep `privacy` on `private` if footage from outside the stream would be a problem.
 
-This has been tested on generated recordings, not on a real stream yet.
+Trimming has been checked on a real recording from a test engine. The upload itself still hasn't gone to
+a real site.
 
 ## Sign in
 

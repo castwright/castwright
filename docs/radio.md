@@ -100,9 +100,13 @@ sends the current title again after a reconnect, since the server forgets it.
 
 - **MP3 and Vorbis** both work. On MP3, characters outside Western European ones — a long dash, `♫` —
   can come through as codes, so stick to a plain hyphen.
-- **Opus needs an engine newer than 0.1.140.** Icecast ignores a title sent alongside an Opus
-  stream, so newer engines put it inside the stream instead. It changes without reconnecting. That's
-  covered by automated tests, but hasn't been checked on a real Icecast yet.
+- **Opus needs engine 0.1.141 or later.** Icecast ignores a title sent alongside an Opus
+  stream, so the engine puts it inside the stream instead. It changes without reconnecting.
+- **On MP3 and Vorbis, set the title once the radio is live.** On engine 0.1.141 and older, setting it
+  while the radio is stopped fails with *the server answered 404 to the metadata update*, and the
+  title is lost. Opus doesn't have this problem.
+
+Opus and Vorbis title changes have been checked against a real Icecast 2.5 server.
 
 ### From the CDJs
 

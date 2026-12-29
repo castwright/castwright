@@ -5,8 +5,9 @@ the booth shows where it's up to.
 
 It's optional. Without it, ending the stream just stops it, the way it always has.
 
-Needs an engine newer than 0.1.140 and booth 0.1.28 or later. It's covered by automated tests, but
-hasn't been run on a real stream or sent a real raid yet.
+Needs engine 0.1.141 or later and booth 0.1.28 or later. The two stop steps have been checked on a
+test engine. The scene, credits and raid steps are covered by automated tests, but haven't been run on
+a real stream yet.
 
 ## Set it up
 
