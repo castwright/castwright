@@ -540,9 +540,13 @@ You talk, chat hears nothing, and nobody says so for minutes. While live or reco
 engine watches every mic strip's level *before* its mute — the mixer meters each strip after
 its filters and before its volume, and Program still gets a muted strip silent. A muted strip
 that's above -40 dBFS for 1.5 s of the last 3 s, with the level coming and going like speech
-(pauses 12 dB or more under the loud parts, then loud again), raises it. Steady music doesn't
+(loud, then a pause 12 dB or more under that, then loud again), raises it. Steady music doesn't
 dip like that and a cough is over too soon. It clears the moment the strip is unmuted, after
 3 s with nothing over the threshold, or when the stream and recording stop.
+
+**Engines up to 0.1.143 can get music wrong.** Steady music that starts from silence into a muted mic
+raises it there, because the quiet before it counted as a pause. Later engines only count a pause
+after something loud.
 
 Mics are watched by default: `pipewire-audio` input nodes (the DJI receiver is one) and
 `audio-input`. Not an output's `.monitor` or `@DEFAULT_MONITOR@`, not app audio, media or
@@ -556,8 +560,8 @@ mic = { threshold_db = -35, for_ms = 1000 }  # on, with its own numbers
 ```
 
 Needs engine 0.1.139 or later; booth 0.1.25 and later show it as a
-[banner with an Unmute button](booth.md#when-youre-talking-into-a-muted-mic). It's tested in CI, not
-yet with a real mic.
+[banner with an Unmute button](booth.md#when-youre-talking-into-a-muted-mic). It's been
+checked on the bench with a virtual mic, not yet with a real one.
 
 `threshold_db` is -80 to 0 and `for_ms` 100 to 3000. A table without `enabled = false` turns
 the strip on.
