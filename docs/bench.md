@@ -116,6 +116,8 @@ What each reads, by default:
 While benchhud's meter feed is down (`benchhud.meter` is `false`), its last PSU and DMM values
 are stale, so they aren't given.
 
+Engines up to 0.1.144 leave the unit off benchhud's PSU readings and leave its DMM out.
+
 ### Thermals
 
 benchhud has no thermal feed, so here's the shape for one: `thermal.<name>`, one key per probe

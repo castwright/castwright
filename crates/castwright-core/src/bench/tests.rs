@@ -216,6 +216,47 @@ fn readings_come_from_the_whitelist_and_the_dmm_goes_with_its_unit() {
 }
 
 #[test]
+fn benchhuds_own_format_gets_its_units() {
+    // As benchhud 0.41.3 sends it: bare PSU numbers, and the DMM's unit on its value.
+    let w = Whitelist::default();
+    let mut v = channel();
+    for (k, x) in [
+        ("psu.voltage", "0.00"),
+        ("psu.current", "0.51"),
+        ("dmm.mode", "VOLT:DC"),
+        ("dmm.value", "+0.0007V"),
+        ("dmm.unit", ""),
+    ] {
+        v.insert(k.into(), json!(x));
+    }
+    assert_eq!(
+        read(MeterCommand::Volts, &w, &v),
+        pairs(&[("PSU", "0.00 V"), ("DMM", "+0.0007 V")])
+    );
+    assert_eq!(
+        read(MeterCommand::Amps, &w, &v),
+        pairs(&[("PSU", "0.51 A")])
+    );
+    // The unit decides the command: milliamps go with `!amps`.
+    v.insert("dmm.value".into(), json!("-12.7mA"));
+    assert_eq!(
+        read(MeterCommand::Amps, &w, &v),
+        pairs(&[("PSU", "0.51 A"), ("DMM", "-12.7 mA")])
+    );
+    // No number, or no unit anywhere: left out rather than guessed. Same for a blank PSU.
+    for x in ["OL", "ERR", "3.301", "--", ""] {
+        v.insert("dmm.value".into(), json!(x));
+        assert_eq!(
+            read(MeterCommand::Volts, &w, &v),
+            pairs(&[("PSU", "0.00 V")]),
+            "{x}"
+        );
+    }
+    v.insert("psu.voltage".into(), json!(""));
+    assert!(read(MeterCommand::Volts, &w, &v).is_empty());
+}
+
+#[test]
 fn a_reading_off_the_whitelist_is_never_given() {
     let v = channel();
     // Only the PSU on air: no DMM, no thermals.
