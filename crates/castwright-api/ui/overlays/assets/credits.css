@@ -72,3 +72,61 @@ html, body.cw-credits-page {
 }
 .cw-badge-twitch { fill: var(--cw-twitch); }
 .cw-badge-youtube { fill: var(--cw-youtube); }
+
+/* "Made with": the tools the stream runs on, each with its GitHub address. */
+.cw-group-made-with { margin-top: 2.4em; }
+
+.cw-credits-tools-note {
+  margin: -0.2em 0 0.9em;
+  font-size: 0.85em;
+  opacity: 0.75;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+}
+
+.cw-credits-tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cw-credits-tool {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 0 0 0.8em;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+}
+
+.cw-credits-tool-logo {
+  width: 2.2em;
+  height: 2.2em;
+  margin-bottom: 0.25em;
+  object-fit: contain;
+  filter: drop-shadow(0 1px 6px rgba(0, 0, 0, 0.6));
+}
+.cw-credits-tool-name { font-size: 1.3em; font-weight: 700; }
+.cw-credits-tool-what { font-size: 0.85em; opacity: 0.8; }
+.cw-credits-tool-repo {
+  font-size: 0.85em;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  color: var(--cw-overlay-accent);
+}
+
+/* The streamer's own logos, `[credits] logos`, after the tools. */
+.cw-credits-logos {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 1.2em 1.8em;
+  margin: 1.6em auto 0;
+  max-width: 34em;
+}
+
+.cw-credits-logo {
+  height: 5em;
+  width: auto;
+  max-width: 14em;
+  object-fit: contain;
+  filter: drop-shadow(0 1px 6px rgba(0, 0, 0, 0.6));
+}

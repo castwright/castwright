@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<title>questwright</title>
+<rect width="512" height="512" rx="96" fill="#1f3a34"/>
+<g transform="translate(256 262) scale(1.14) translate(-268 -250)">
+<path d="M244 128C238 62 300 34 356 54c56 20 84 74 72 134-16-34-44-50-76-48-30 2-60 6-108-12z" fill="#e5715f"/>
+<path d="M244 128c40-40 96-44 136-20 26 16 42 44 48 80-16-34-44-50-76-48-30 2-60 6-108-12z" fill="#bd5145"/>
+<path d="M256 112c-88 0-138 58-138 144v116c0 20 10 34 28 42l110 42 110-42c18-8 28-22 28-42V256c0-86-50-144-138-144z" fill="#f4efde"/>
+<path d="M256 112c88 0 138 58 138 144v116c0 20-10 34-28 42l-110 42z" fill="#c9cfc0"/>
+<path d="M116.500 236h279v84H284l-28 34-28-34H116.500z" fill="#14211f"/>
+<path d="M150 264q34 42 68 0M294 264q34 42 68 0" fill="none" stroke="#f2b04e" stroke-width="28" stroke-linecap="round"/>
+<path d="M116.500 214h279v26H116.500z" fill="#f2b04e"/>
+</g>
+</svg>
