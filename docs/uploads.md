@@ -79,7 +79,7 @@ started earlier or carried on after. Needs engine 0.1.140 or later.
 
 **It can only trim a recording it has timing for.** The engine writes a small timing file beside
 each recording. If that's missing, the files go up whole, and the upload's `note` in the
-[API](#from-the-api) says so. The booth doesn't show the note yet. So don't delete those files, and
+[API](#from-the-api) says so. Booth 0.1.27 and later show it under the upload. So don't delete those files, and
 keep `privacy` on `private` if footage from outside the stream would be a problem.
 
 This has been tested on generated recordings, not on a real stream yet.

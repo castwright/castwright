@@ -122,6 +122,8 @@ From left to right:
   [When you're talking into a muted mic](#when-youre-talking-into-a-muted-mic).
 - **Twitch ad breaks**, while you're live: the next one, the one running, and **Snooze** — see
   [Twitch ad breaks](ads.md).
+- **Ending the stream**, while your ending steps run: each step, a countdown, **Skip step** and
+  **Cancel** — see [Ending the stream](end-stream.md).
 
 ### Going live and ending
 
@@ -132,10 +134,11 @@ works with the mouse, a touchscreen, or the ++space++ bar while the button has f
 | The button reads | What it means | Holding it |
 |---|---|---|
 | **Hold to go live** | Off air, ready. | Goes live. |
-| **LIVE 0:12:34** / **hold to end** | On air, with the time since you went live. | Ends the stream. |
+| **LIVE 0:12:34** / **hold to end** | On air, with the time since you went live. | Ends the stream, or starts [your ending steps](end-stream.md). |
+| **LIVE 0:12:34** / **hold to end now** | On air, with the ending steps running. | Skips the rest and goes off air. |
 | **Connecting…** | The engine hasn't said hello yet. | Greyed out. |
 | **No outputs to go live on** | The engine has reported nothing to go live with. | Greyed out. |
-| **Starting…** or **Ending…** | Waiting for the engine's answer. | Greyed out. |
+| **Starting…** or **Ending…** | Waiting for the engine's answer, or for the last of the ending steps. | Greyed out. |
 
 The button is also greyed out while the booth isn't connected. Booth 0.1.10 and older word
 the off-air states as **Go live** / **hold** and **Go live** / **no outputs**.
@@ -346,12 +349,15 @@ doing:
 - **Trying again** and **Failed** give the engine's reason.
 - **Done** has an **Open** button that takes you to it.
 
-**Cancel** stops one that's waiting or running, and **Retry** puts a failed or cancelled one back in
-line. **Upload an earlier stream…** queues a stream that's already over. You can pick a destination
+**Cancel** stops one that's waiting or running, or sets a failed one aside. **Retry** puts a failed or
+cancelled one back in line. **Upload an earlier stream…** queues a stream that's already over. You can pick a destination
 that's off in the config too, which is handy for a first private test.
 
-Needs booth 0.1.26 or later and engine 0.1.138 or later. It hasn't been tried on a real upload
-yet.
+If the engine has something to tell you about an upload — it went up whole because the recording had
+no timing, say — that shows under the row.
+
+Needs booth 0.1.26 or later and engine 0.1.138 or later. That note, and **Cancel** on a failed
+upload, need booth 0.1.27. It hasn't been tried on a real upload yet.
 
 ### Radio
 
