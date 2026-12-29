@@ -489,6 +489,21 @@ impl Api {
         read_status(r, "raid").map(|_| ())
     }
 
+    /// `DELETE /helix/raids`: call off the raid Twitch is counting down.
+    pub fn cancel_raid(&self) -> Result<(), String> {
+        let r = self
+            .agent
+            .delete(format!(
+                "{}/raids?broadcaster_id={}",
+                self.endpoints.helix,
+                enc(&self.broadcaster)
+            ))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Client-Id", &self.client_id)
+            .call();
+        read_status(r, "raid cancel").map(|_| ())
+    }
+
     /// Whether this sign-in can make stream markers: `Err` says how to fix it. When the scope
     /// check failed at connect, it's let through, and making the marker answers.
     pub fn marker_access(&self) -> Result<(), String> {
@@ -1447,8 +1462,30 @@ mod tests {
                 json!({"data": [{"created_at": "2026-12-28T22:00:00Z", "is_mature": false}]})
                     .to_string(),
             ),
+            ("DELETE", "/helix/raids?broadcaster_id=42") => (204, String::new()),
             _ => twitch(method, path, body),
         }
+    }
+
+    #[test]
+    fn a_pending_raid_is_called_off_by_broadcaster() {
+        let (base, seen) = fake(raid_sign_in);
+        let (api, _) = connected(&base);
+        api.cancel_raid().unwrap();
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("DELETE /helix/raids?broadcaster_id=42 "))
+        );
+        // None pending (it went already): Twitch's own words come back.
+        let (base, _) = fake(|m, p, b| match m {
+            "DELETE" => (404, json!({"message": "no pending raid"}).to_string()),
+            _ => raid_sign_in(m, p, b),
+        });
+        let (api, _) = connected(&base);
+        let e = api.cancel_raid().unwrap_err();
+        assert!(e.contains("404") && e.contains("no pending raid"), "{e}");
     }
 
     #[test]

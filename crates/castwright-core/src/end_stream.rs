@@ -8,7 +8,6 @@
 //!   { scene = "ending", hold_s = 20 },                          # switch, then wait
 //!   { scene = "credits", until = "credits-rest", max_s = 60 },  # until the roll rests, or the time runs out
 //!   { raid = "ask", timeout_s = 60 },                           # the booth picks a target or skips
-//!   { hold_s = 10 },
 //!   "stop-outputs",
 //!   "stop-recording",
 //! ]
@@ -22,7 +21,8 @@
 //!   stopped yet.
 //! - **Cancel stops where it is.** Nothing further runs, so a cancel before `stop-outputs`
 //!   leaves the stream live. A step already talking to something (a raid, the outputs
-//!   stopping) finishes first; nothing after it runs.
+//!   stopping) finishes first; nothing after it runs. A raid Twitch has accepted but not sent
+//!   yet is called off.
 //! - **Skip ends the current step** and moves to the next. It can't interrupt a step that's
 //!   talking to something.
 //! - **`until = "credits-rest"`** sends the credits cue when the step starts and waits until a
@@ -31,6 +31,9 @@
 //!   open costs `max_s`, never a stuck sequence.
 //! - **`raid = "ask"`** waits for a target from the booth, or a skip; nobody answering in
 //!   `timeout_s` (default [`DEFAULT_ASK_S`]) skips the raid.
+//! - **A raid step lasts until the raid goes** (#898). Twitch only starts a 90 s countdown
+//!   when it accepts one, so the step waits for Twitch to say the raid went
+//!   ([`Run::raid_went`]), or [`RAID_GO_S`], before the outputs may stop.
 //! - **The raid comes before the outputs stop**: a raid step after `stop-outputs` is a config
 //!   problem.
 //!
@@ -47,6 +50,8 @@ use crate::model::Id;
 pub const DEFAULT_MAX_S: u32 = 120;
 /// How long `raid = "ask"` waits for a target unless `timeout_s` says otherwise.
 pub const DEFAULT_ASK_S: u32 = 60;
+/// How long a raid step waits for Twitch to say the raid went: its 90 s countdown, and some.
+pub const RAID_GO_S: u32 = 100;
 /// The longest any hold, `max_s` or `timeout_s` may be, in seconds.
 pub const MAX_WAIT_S: u32 = 600;
 /// What `until` may say.
@@ -388,8 +393,10 @@ pub enum Effect {
     Scene(Id),
     /// Send the credits cue (`credits.roll`); the outcome's `roll_at` is the cue's `at_ms`.
     RollCredits,
-    /// Start a Twitch raid to this login.
+    /// Start a Twitch raid to this login. Twitch counts down before it goes.
     Raid(String),
+    /// Call off the raid Twitch is still counting down.
+    CancelRaid,
     StopOutputs,
     StopRecording,
 }
@@ -455,6 +462,8 @@ pub enum Waiting {
     Hold,
     CreditsRest,
     RaidTarget,
+    /// Twitch accepted the raid and is counting down.
+    RaidGo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +472,15 @@ enum Op {
     Hold(u64),
     Rest(u64),
     Ask(u64),
+    RaidGo(u64),
+}
+
+/// A raid Twitch has accepted, until it goes or its countdown must be over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRaid {
+    /// The step that started it.
+    step: usize,
+    until: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,8 +530,12 @@ pub struct Run {
     ended_ms: Option<u64>,
     /// The current step's credits cue, to match a page's report against.
     roll_at: Option<u64>,
-    /// A cancel that came while an effect was in flight: applied when it's done.
+    /// A cancel that couldn't end the run at once: applied when the effect in flight is done
+    /// and a pending raid is called off.
     cancel_asked: bool,
+    raid: Option<PendingRaid>,
+    /// [`Effect::CancelRaid`] is the effect in flight.
+    calling_off: bool,
     /// Bumps on every change, so a driver knows when to announce.
     rev: u64,
 }
@@ -543,6 +565,8 @@ impl Run {
             ended_ms: None,
             roll_at: None,
             cancel_asked: false,
+            raid: None,
+            calling_off: false,
             rev: 0,
         };
         r.enter(0);
@@ -563,6 +587,10 @@ impl Run {
 
     fn s(&self, n: u32) -> u64 {
         u64::from(n) * self.second_ms
+    }
+
+    fn raid_go(&self) -> Op {
+        Op::RaidGo(self.s(RAID_GO_S))
     }
 
     /// Load step `i`'s ops.
@@ -591,7 +619,7 @@ impl Run {
                 if let Some(r) = self.runs.get_mut(i) {
                     r.target = Some(login.clone());
                 }
-                vec![Op::Do(Effect::Raid(login))]
+                vec![Op::Do(Effect::Raid(login)), self.raid_go()]
             }
             Some(Kind::StopOutputs) => vec![Op::Do(Effect::StopOutputs)],
             Some(Kind::StopRecording) => vec![Op::Do(Effect::StopRecording)],
@@ -643,6 +671,13 @@ impl Run {
                             StepState::Skipped,
                             Some("nobody picked a raid target in time".into()),
                         ),
+                        Waiting::RaidGo => {
+                            self.raid = None;
+                            self.close(
+                                StepState::Done,
+                                Some("Twitch took the raid but never said it went".into()),
+                            );
+                        }
                         Waiting::CreditsRest => {
                             self.note(Some("max_s ran out before the credits came to rest".into()));
                             self.op += 1;
@@ -655,6 +690,16 @@ impl Run {
                             self.rev += 1;
                         }
                     }
+                }
+                Phase::Ready if self.cancel_asked => {
+                    if !self.raid_pending(now) {
+                        self.finish(RunState::Cancelled, now);
+                        return Next::Idle;
+                    }
+                    self.calling_off = true;
+                    self.phase = Phase::Busy;
+                    self.rev += 1;
+                    return Next::Do(Effect::CancelRaid);
                 }
                 Phase::Ready => {
                     if self.index >= self.steps.len() {
@@ -689,6 +734,12 @@ impl Run {
                                 kind: Waiting::RaidTarget,
                             }
                         }
+                        Op::RaidGo(ms) => {
+                            self.phase = Phase::Waiting {
+                                until: now + ms,
+                                kind: Waiting::RaidGo,
+                            }
+                        }
                     }
                 }
             }
@@ -702,8 +753,18 @@ impl Run {
         }
         self.phase = Phase::Ready;
         self.rev += 1;
+        if std::mem::take(&mut self.calling_off) {
+            self.called_off(result, now);
+            return;
+        }
         match result {
             Ok(o) => {
+                if let Some(Op::Do(Effect::Raid(_))) = self.ops.get(self.op) {
+                    self.raid = Some(PendingRaid {
+                        step: self.index,
+                        until: now + self.s(RAID_GO_S),
+                    });
+                }
                 if o.roll_at.is_some() {
                     self.roll_at = o.roll_at;
                 }
@@ -718,7 +779,7 @@ impl Run {
                     } else if let Some(r) = self.runs.get_mut(self.index) {
                         r.state = StepState::Cancelled;
                     }
-                    self.finish(RunState::Cancelled, now);
+                    self.end_cancelled(now);
                 }
             }
             Err(e) => {
@@ -730,7 +791,7 @@ impl Run {
                 if required {
                     self.finish(RunState::Failed, now);
                 } else if self.cancel_asked {
-                    self.finish(RunState::Cancelled, now);
+                    self.end_cancelled(now);
                 } else {
                     self.enter(self.index + 1);
                 }
@@ -738,7 +799,41 @@ impl Run {
         }
     }
 
+    /// Whether Twitch is still counting a raid down.
+    fn raid_pending(&self, now: u64) -> bool {
+        self.raid.is_some_and(|r| now < r.until)
+    }
+
+    /// End a cancelled run, unless there's a raid to call off first ([`Self::next`] does).
+    fn end_cancelled(&mut self, now: u64) {
+        if !self.raid_pending(now) {
+            self.finish(RunState::Cancelled, now);
+        }
+    }
+
+    /// How calling the raid off went: onto the raid's own step, and the run is over.
+    fn called_off(&mut self, result: Result<Outcome, String>, now: u64) {
+        // Gone meanwhile: Twitch said so before it answered this.
+        if let Some(raid) = self.raid.take()
+            && let Some(r) = self.runs.get_mut(raid.step)
+        {
+            (r.state, r.message) = match result {
+                Ok(_) => (StepState::Cancelled, Some("the raid was called off".into())),
+                Err(e) => (
+                    StepState::Failed,
+                    Some(format!(
+                        "couldn't call the raid off, so cancel it in your Twitch chat: {e}"
+                    )),
+                ),
+            };
+        }
+        self.finish(RunState::Cancelled, now);
+    }
+
     fn busy(&self) -> Option<RunError> {
+        if self.cancel_asked {
+            return Some(RunError::Busy("cancelling".into()));
+        }
         (self.phase == Phase::Busy).then(|| {
             RunError::Busy(
                 self.ops
@@ -746,7 +841,7 @@ impl Run {
                     .map(|op| match op {
                         Op::Do(Effect::Scene(s)) => format!("switching to `{s}`"),
                         Op::Do(Effect::RollCredits) => "rolling the credits".into(),
-                        Op::Do(Effect::Raid(l)) => format!("raiding {l}"),
+                        Op::Do(Effect::Raid(l)) => format!("asking Twitch to raid {l}"),
                         Op::Do(Effect::StopOutputs) => "stopping the outputs".into(),
                         Op::Do(Effect::StopRecording) => "stopping the recording".into(),
                         _ => "working".into(),
@@ -764,12 +859,27 @@ impl Run {
         if let Some(e) = self.busy() {
             return Err(e);
         }
-        self.close(StepState::Skipped, Some("skipped".into()));
+        if matches!(
+            self.phase,
+            Phase::Waiting {
+                kind: Waiting::RaidGo,
+                ..
+            }
+        ) {
+            // Moving on isn't calling it off: Twitch still has the raid.
+            self.close(
+                StepState::Done,
+                Some("moved on before the raid went".into()),
+            );
+        } else {
+            self.close(StepState::Skipped, Some("skipped".into()));
+        }
         Ok(())
     }
 
-    /// Stop here: nothing further runs. An effect in flight finishes first. Returns whether
-    /// the sequence is over now (else it ends when that effect is done).
+    /// Stop here: nothing further runs. An effect in flight finishes first, and a raid Twitch
+    /// is still counting down is called off. Returns whether the sequence is over now (else it
+    /// ends when that's done).
     pub fn cancel(&mut self, now: u64) -> Result<bool, RunError> {
         if !self.running() {
             return Err(RunError::NotRunning);
@@ -781,6 +891,12 @@ impl Run {
         }
         if let Some(r) = self.runs.get_mut(self.index) {
             r.state = StepState::Cancelled;
+        }
+        if self.raid_pending(now) {
+            self.cancel_asked = true;
+            self.phase = Phase::Ready;
+            self.rev += 1;
+            return Ok(false);
         }
         self.finish(RunState::Cancelled, now);
         Ok(true)
@@ -799,8 +915,8 @@ impl Run {
             return Err(RunError::NotAsking);
         };
         let login = clean_login(login).ok_or_else(|| RunError::BadLogin(login.to_string()))?;
-        self.ops
-            .insert(self.op + 1, Op::Do(Effect::Raid(login.clone())));
+        self.ops.push(Op::Do(Effect::Raid(login.clone())));
+        self.ops.push(self.raid_go());
         self.op += 1;
         self.phase = Phase::Ready;
         if let Some(r) = self.runs.get_mut(self.index) {
@@ -826,6 +942,38 @@ impl Run {
             return Err(RunError::NotAsking);
         }
         self.skip(now)
+    }
+
+    /// Twitch says a raid from this channel to `login` went. Returns whether it was this
+    /// sequence's; if its step was waiting for that, the sequence moves on.
+    pub fn raid_went(&mut self, login: &str, _now: u64) -> bool {
+        let Some(raid) = self.raid else { return false };
+        let ours = self
+            .runs
+            .get(raid.step)
+            .and_then(|r| r.target.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case(login));
+        if !self.running() || !ours {
+            return false;
+        }
+        self.raid = None;
+        let note = Some(format!("raided {}", login.to_ascii_lowercase()));
+        let waiting = matches!(
+            self.phase,
+            Phase::Waiting {
+                kind: Waiting::RaidGo,
+                ..
+            }
+        );
+        if waiting {
+            self.close(StepState::Done, note);
+        } else if let Some(r) = self.runs.get_mut(raid.step) {
+            // Skipped past, or cancelled just as it went.
+            r.state = StepState::Done;
+            r.message = note;
+            self.rev += 1;
+        }
+        true
     }
 
     /// A credits page says the roll cued at `roll_at` came to rest. Returns whether it moved
@@ -1309,11 +1457,15 @@ mod tests {
         );
         assert_eq!(r.raid_target("@Pal", 1_000).unwrap(), "pal");
         assert_eq!(r.view(1_000)["steps"][0]["target"], "pal");
-        assert_eq!(drive(&mut r, 1_000, &mut fx), Next::Idle);
+        assert_eq!(drive(&mut r, 1_000, &mut fx), Next::Wait(Some(100_000)));
+        assert_eq!(r.view(1_000)["waiting"], "raid-go");
+        assert!(r.raid_went("PAL", 91_000));
+        assert_eq!(drive(&mut r, 91_000, &mut fx), Next::Idle);
         assert_eq!(
             fx.did,
             vec![Effect::Raid("pal".into()), Effect::StopOutputs]
         );
+        assert_eq!(r.view(91_000)["steps"][0]["message"], "raided pal");
         assert_eq!(states(&r), ["done", "done"]);
         assert_eq!(r.raid_target("pal", 2_000), Err(RunError::NotRunning));
     }
@@ -1357,13 +1509,101 @@ mod tests {
             steps = [{ raid = "pal" }, "stop-outputs"]"#,
         );
         assert_eq!(r.next(0), Next::Do(Effect::Raid("pal".into())));
-        assert!(matches!(r.skip(0), Err(RunError::Busy(m)) if m.contains("raiding pal")));
+        assert!(matches!(r.skip(0), Err(RunError::Busy(m)) if m.contains("raid pal")));
         assert!(!r.cancel(0).unwrap());
         assert_eq!(r.view(0)["cancelling"], true);
+        // Twitch took it after all, so it's called off before the run ends.
         r.done(Ok(Outcome::default()), 10);
-        assert_eq!(r.next(10), Next::Idle);
+        assert_eq!(r.next(10), Next::Do(Effect::CancelRaid));
+        r.done(Ok(Outcome::default()), 20);
+        assert_eq!(r.next(20), Next::Idle);
         assert_eq!(r.state(), RunState::Cancelled);
-        assert_eq!(states(&r), ["done", "pending"]);
+        assert_eq!(states(&r), ["cancelled", "pending"]);
+        // A raid Twitch refused leaves nothing to call off.
+        let mut r = run_of(RAID);
+        r.next(0);
+        r.cancel(0).unwrap();
+        r.done(Err("no".into()), 10);
+        assert_eq!(r.next(10), Next::Idle);
+        assert_eq!(states(&r), ["failed", "pending", "pending"]);
+    }
+
+    const RAID: &str = r#"[end_stream]
+        steps = [{ raid = "pal" }, { hold_s = 30 }, "stop-outputs"]"#;
+
+    #[test]
+    fn a_raid_twitch_never_confirms_moves_on_after_the_cap() {
+        let mut r = run_of(RAID);
+        let mut fx = Fake::default();
+        assert_eq!(drive(&mut r, 0, &mut fx), Next::Wait(Some(100_000)));
+        assert!(!r.raid_went("someoneelse", 50_000));
+        assert_eq!(drive(&mut r, 99_999, &mut fx), Next::Wait(Some(1)));
+        assert_eq!(drive(&mut r, 100_000, &mut fx), Next::Wait(Some(30_000)));
+        assert_eq!(states(&r), ["done", "running", "pending"]);
+        // Its countdown is long over: a cancel now has nothing to call off.
+        assert!(r.cancel(101_000).unwrap());
+        assert_eq!(fx.did, vec![Effect::Raid("pal".into())]);
+    }
+
+    #[test]
+    fn cancelling_a_counting_down_raid_calls_it_off() {
+        let mut r = run_of(RAID);
+        let mut fx = Fake::default();
+        drive(&mut r, 0, &mut fx);
+        assert!(!r.cancel(5_000).unwrap());
+        assert!(matches!(r.skip(5_000), Err(RunError::Busy(_))));
+        assert_eq!(drive(&mut r, 5_000, &mut fx), Next::Idle);
+        assert_eq!(fx.did, vec![Effect::Raid("pal".into()), Effect::CancelRaid]);
+        assert_eq!(states(&r), ["cancelled", "pending", "pending"]);
+        assert_eq!(r.state(), RunState::Cancelled);
+
+        // Twitch won't: the step says to do it by hand, and the run still ends.
+        let mut r = run_of(RAID);
+        let mut fx = Fake {
+            fail: vec![Effect::CancelRaid],
+            ..Default::default()
+        };
+        drive(&mut r, 0, &mut fx);
+        r.cancel(5_000).unwrap();
+        assert_eq!(drive(&mut r, 5_000, &mut fx), Next::Idle);
+        assert_eq!(states(&r), ["failed", "pending", "pending"]);
+        assert_eq!(r.state(), RunState::Cancelled);
+        let m = r.view(5_000)["steps"][0]["message"].to_string();
+        assert!(m.contains("Twitch chat"), "{m}");
+    }
+
+    #[test]
+    fn a_raid_that_goes_while_its_being_called_off_says_so() {
+        let mut r = run_of(RAID);
+        drive(&mut r, 0, &mut Fake::default());
+        r.cancel(5_000).unwrap();
+        assert_eq!(r.next(5_000), Next::Do(Effect::CancelRaid));
+        assert!(r.raid_went("pal", 5_100));
+        r.done(Err("no pending raid".into()), 5_200);
+        assert_eq!(r.next(5_200), Next::Idle);
+        assert_eq!(states(&r), ["done", "pending", "pending"]);
+        assert_eq!(r.view(5_200)["steps"][0]["message"], "raided pal");
+    }
+
+    #[test]
+    fn skipping_the_countdown_leaves_the_raid_going_until_a_cancel() {
+        let mut r = run_of(RAID);
+        let mut fx = Fake::default();
+        drive(&mut r, 0, &mut fx);
+        r.skip(5_000).unwrap();
+        assert_eq!(drive(&mut r, 5_000, &mut fx), Next::Wait(Some(30_000)));
+        assert_eq!(states(&r), ["done", "running", "pending"]);
+        let mut gone = r.clone();
+        // Still counting down during the hold, so a cancel calls it off.
+        r.cancel(10_000).unwrap();
+        assert_eq!(drive(&mut r, 10_000, &mut fx), Next::Idle);
+        assert_eq!(fx.did.last(), Some(&Effect::CancelRaid));
+        assert_eq!(states(&r), ["cancelled", "cancelled", "pending"]);
+        // Gone during the hold: noted on its step, and the hold carries on.
+        assert!(gone.raid_went("pal", 10_000));
+        assert_eq!(gone.next(10_000), Next::Wait(Some(25_000)));
+        assert!(gone.cancel(10_000).unwrap());
+        assert_eq!(states(&gone), ["done", "cancelled", "pending"]);
     }
 
     #[test]

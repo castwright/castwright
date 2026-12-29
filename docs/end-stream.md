@@ -19,7 +19,6 @@ steps = [
   { scene = "ending", hold_s = 20 },
   { scene = "credits", until = "credits-rest", max_s = 60 },
   { raid = "ask", timeout_s = 60 },
-  { hold_s = 95 },
   "stop-outputs",
   "stop-recording",
 ]
@@ -31,9 +30,9 @@ They run top to bottom:
 |---|---|
 | `{ scene = "ending", hold_s = 20 }` | Switches to the scene, then waits. Leave `hold_s` out to move on right away. |
 | `{ scene = "credits", until = "credits-rest", max_s = 60 }` | Switches to the scene, starts the credits, and waits for them to finish. `max_s` is the longest it waits (120 if you leave it out). |
-| `{ raid = "ask", timeout_s = 60 }` | Asks you in the booth who to raid. No answer in `timeout_s` (60 if you leave it out) skips the raid. |
-| `{ raid = "somechannel" }` | Raids that Twitch channel without asking. |
-| `{ hold_s = 95 }` | Waits. |
+| `{ raid = "ask", timeout_s = 60 }` | Asks you in the booth who to raid, then waits for the raid to go. No answer in `timeout_s` (60 if you leave it out) skips the raid. |
+| `{ raid = "somechannel" }` | Raids that Twitch channel without asking, and waits for the raid to go. |
+| `{ hold_s = 10 }` | Waits. |
 | `"stop-outputs"` | Goes off air everywhere. |
 | `"stop-recording"` | Stops the recording. |
 
@@ -46,14 +45,18 @@ They run top to bottom:
 A mistake in the steps — a scene that doesn't exist, a raid after the stop — is a config error that
 names the step.
 
-### Leave 90 seconds after a raid
+### Raids take about 90 seconds
 
 **Twitch doesn't raid right away.** It starts a 90-second countdown, and the raid goes when that
-runs out or when you click **Raid Now** in your Twitch chat. Castwright moves on as soon as Twitch
-accepts the request. Stop the stream too soon and you may be off air before the raid goes.
+runs out or when you click **Raid Now** in your Twitch chat. The raid step waits for that, so you
+don't go off air first. Click **Raid Now** and it moves on by itself.
 
-That's what `{ hold_s = 95 }` is for. If you click **Raid Now**, press **Skip step** in the booth
-once the raid has gone.
+If Twitch never says the raid went, the step moves on after 100 seconds and says so. **Skip step**
+moves on sooner, and leaves the raid counting down.
+
+**Engine 0.1.141 doesn't wait.** It moves on as soon as Twitch accepts the raid, so put
+`{ hold_s = 95 }` after the raid step there. On anything newer, take that hold out: it adds 95
+seconds after the raid has already gone.
 
 ### Sign in to Twitch again for raids
 
@@ -98,8 +101,9 @@ each, and a countdown on the current one.
 - **Hold the button again** to end now. It cancels the rest and goes off air. A recording you started
   yourself keeps running.
 
-**Cancel doesn't call off a raid Twitch has already accepted.** Its countdown keeps going, so cancel
-it in your Twitch chat too.
+**Cancel calls off a raid that's still counting down.** So does holding the button again. If Twitch
+won't cancel it, the raid step turns red and says to do it in your Twitch chat. Engine 0.1.141 doesn't
+call it off, so there you always have to.
 
 Failed steps show in red with the reason. When it's over, the result stays up for 8 seconds.
 
@@ -142,11 +146,11 @@ The `end_stream` event (`live:control`) carries the same state after every chang
 
 - **`run`** is `null` until the first one, then stays after it ends. Its `state` is `running`,
   `done`, `cancelled` or `failed`. `done` means it got to the end, so check the steps for failures.
-- **`waiting`** is `action` (something's in progress), `hold`, `credits-rest`, `raid-target` or
-  `null`. Count down from `until_ms` yourself: the event isn't sent every second.
+- **`waiting`** is `action` (something's in progress), `hold`, `credits-rest`, `raid-target`,
+  `raid-go` (Twitch is counting down) or `null`. Count down from `until_ms` yourself: the event isn't sent every second.
 - **Each step's `state`** is `pending`, `running`, `done`, `skipped`, `failed` or `cancelled`, with a
   `message` when there's something to say. A raid step has its `target` once it's known. `done` on a
-  raid means Twitch accepted it, not that it has gone.
+  raid means it went, unless its `message` says Twitch never confirmed it or you moved on first.
 - **A `409`** means it can't do that now: already running, not live or recording, nothing to skip,
   or not asking for a raid. A target that isn't a channel name is a `400`.
 

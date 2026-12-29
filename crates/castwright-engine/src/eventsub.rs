@@ -4,7 +4,8 @@
 //! chat removals, as [`Removal`]s (#259); and Twitch's own goals, as [`PlatformGoalUpdate`]s
 //! (#279), seeded on each new socket from `GET /helix/goals`; and poll counts, as
 //! [`PollUpdate`]s (#443), from `channel.poll.progress` and `channel.poll.end`; and ad breaks,
-//! as [`AdBreak`]s (#870), from `channel.ad_break.begin`.
+//! as [`AdBreak`]s (#870), from `channel.ad_break.begin`; and this channel's own raids going
+//! out (#898), which tell End stream the raid went.
 //!
 //! The engine connects out to Twitch (no public URL), and within the 10 seconds Twitch allows
 //! it subscribes to [`TOPICS`] with the broadcaster's own sign-in (each costs 0).
@@ -61,6 +62,8 @@ enum Cond {
     BroadcasterAsModerator,
     /// Raids *to* the channel.
     ToBroadcaster,
+    /// Raids *from* the channel.
+    FromBroadcaster,
     /// Chat types read the channel's chat as a user: the broadcaster.
     BroadcasterAsUser,
 }
@@ -95,6 +98,7 @@ pub const TOPICS: &[Topic] = &[
     topic("channel.subscription.gift", "1", Cond::Broadcaster),
     topic("channel.follow", "2", Cond::BroadcasterAsModerator),
     topic("channel.raid", "1", Cond::ToBroadcaster),
+    topic("channel.raid", "1", Cond::FromBroadcaster),
     topic(
         "channel.channel_points_custom_reward_redemption.add",
         "1",
@@ -125,6 +129,14 @@ const AD_BREAK_TOPIC: &str = "channel.ad_break.begin";
 pub fn to_ad_break(sub_type: &str, e: &Value) -> Option<AdBreak> {
     (sub_type == AD_BREAK_TOPIC)
         .then(|| AdBreak::from_event(e))
+        .flatten()
+}
+
+/// The login a `channel.raid` notification says `broadcaster` raided. `None` for other types,
+/// and for raids to the channel, which are events ([`to_event`]).
+pub fn to_raid_out(sub_type: &str, broadcaster: &str, e: &Value) -> Option<String> {
+    (sub_type == "channel.raid" && e["from_broadcaster_user_id"].as_str() == Some(broadcaster))
+        .then(|| text(&e["to_broadcaster_user_login"]))
         .flatten()
 }
 
@@ -166,6 +178,7 @@ impl Topic {
                 json!({ "broadcaster_user_id": broadcaster, "moderator_user_id": broadcaster })
             }
             Cond::ToBroadcaster => json!({ "to_broadcaster_user_id": broadcaster }),
+            Cond::FromBroadcaster => json!({ "from_broadcaster_user_id": broadcaster }),
             Cond::BroadcasterAsUser => {
                 json!({ "broadcaster_user_id": broadcaster, "user_id": broadcaster })
             }
@@ -578,6 +591,8 @@ pub type GoalSink = Arc<dyn Fn(PlatformGoalUpdate) + Send + Sync>;
 pub type PollSink = Arc<dyn Fn(PollUpdate) + Send + Sync>;
 /// Where ad breaks go: the engine's ad state in the API (#870).
 pub type AdSink = Arc<dyn Fn(AdBreak) + Send + Sync>;
+/// Hears the login this channel raided, once the raid went (#898).
+pub type RaidOutSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Timings. The defaults are Twitch's; tests shorten them.
 #[derive(Debug, Clone)]
@@ -619,6 +634,7 @@ pub struct EventSub {
     goals: Arc<Mutex<Option<GoalSink>>>,
     polls: Arc<Mutex<Option<PollSink>>>,
     ads: Arc<Mutex<Option<AdSink>>>,
+    raids_out: Arc<Mutex<Option<RaidOutSink>>>,
 }
 
 impl Default for EventSub {
@@ -639,12 +655,18 @@ impl EventSub {
             goals: Arc::default(),
             polls: Arc::default(),
             ads: Arc::default(),
+            raids_out: Arc::default(),
         }
     }
 
     /// Where ad breaks go, set before [`EventSub::spawn`]. Without one they're dropped.
     pub fn on_ad_breaks(&self, sink: AdSink) {
         *self.ads.lock().unwrap() = Some(sink);
+    }
+
+    /// Who hears this channel's raids go, set before [`EventSub::spawn`].
+    pub fn on_raid_out(&self, sink: RaidOutSink) {
+        *self.raids_out.lock().unwrap() = Some(sink);
     }
 
     /// Where poll counts go, set before [`EventSub::spawn`]. Without one they're dropped.
@@ -692,6 +714,8 @@ impl EventSub {
             goals: self.goals.lock().unwrap().clone(),
             polls: self.polls.lock().unwrap().clone(),
             ads: self.ads.lock().unwrap().clone(),
+            raids_out: self.raids_out.lock().unwrap().clone(),
+            broadcaster: Mutex::default(),
             status: self.status.clone(),
             sessions: self.sessions.clone(),
         });
@@ -707,6 +731,9 @@ struct Ctx {
     goals: Option<GoalSink>,
     polls: Option<PollSink>,
     ads: Option<AdSink>,
+    raids_out: Option<RaidOutSink>,
+    /// The signed-in channel's id, from the current socket's sign-in.
+    broadcaster: Mutex<String>,
     status: Arc<Mutex<Status>>,
     sessions: Arc<watch::Sender<u64>>,
 }
@@ -924,6 +951,14 @@ fn handle(ctx: &Ctx, v: &Value) -> Then {
                 }
                 return Then::Carry;
             }
+            let me = ctx.broadcaster.lock().unwrap().clone();
+            if let Some(login) = to_raid_out(ty, &me, &v["payload"]["event"]) {
+                debug!("Twitch raid out");
+                if let Some(sink) = &ctx.raids_out {
+                    sink(&login);
+                }
+                return Then::Carry;
+            }
             match to_event(
                 ty,
                 meta["message_id"].as_str().unwrap_or_default(),
@@ -972,12 +1007,14 @@ async fn session(ctx: Arc<Ctx>) -> Result<(), String> {
     let helix = ctx.helix.clone();
     let id = welcome.id.clone();
     let wants_goals = ctx.goals.is_some();
-    let (accepted, failed, seed) = blocking(move || {
+    let (broadcaster, accepted, failed, seed) = blocking(move || {
         let broadcaster = helix.broadcaster()?;
         let mut accepted = Vec::new();
         let mut failed = BTreeMap::new();
         for t in TOPICS {
             match helix.subscribe(&t.body(&broadcaster, &id)) {
+                // Raids are subscribed to both ways, under one name.
+                Ok(()) if accepted.contains(&t.name) => {}
                 Ok(()) => accepted.push(t.name),
                 Err(e) => {
                     failed.insert(t.name, e);
@@ -988,9 +1025,10 @@ async fn session(ctx: Arc<Ctx>) -> Result<(), String> {
         // since nothing on the socket is read until this returns.
         let seed = (wants_goals && accepted.iter().any(|t| is_goal_topic(t)))
             .then(|| helix.goals(&broadcaster));
-        Ok((accepted, failed, seed))
+        Ok((broadcaster, accepted, failed, seed))
     })
     .await?;
+    *ctx.broadcaster.lock().unwrap() = broadcaster;
     match seed {
         Some(Ok(rows)) => {
             let goals: Vec<_> = rows.iter().filter_map(twitch_goal).collect();
@@ -1395,6 +1433,11 @@ mod tests {
         assert_eq!(
             raid.body("42", "s1")["condition"],
             json!({"to_broadcaster_user_id": "42"})
+        );
+        let out = TOPICS.iter().rfind(|t| t.name == "channel.raid").unwrap();
+        assert_eq!(
+            out.body("42", "s1")["condition"],
+            json!({"from_broadcaster_user_id": "42"})
         );
         let follow = TOPICS.iter().find(|t| t.name == "channel.follow").unwrap();
         let b = follow.body("42", "s1");

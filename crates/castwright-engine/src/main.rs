@@ -1656,6 +1656,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         client.on_polls(Arc::new(move |u| polls.poll_update(&u)));
         let ads = api.clone();
         client.on_ad_breaks(Arc::new(move |b| ads.ad_break(b)));
+        let raids = api.clone();
+        client.on_raid_out(Arc::new(move |login| raids.raid_went(login)));
         client.spawn(
             castwright_engine::eventsub::Config::default(),
             events_platforms,
