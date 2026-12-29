@@ -11,6 +11,7 @@ Needs engine 0.1.141 or later and booth 0.1.28 or later.
 
 - **Worked:** the ending scene and its hold, a raid prompt nobody answered, going off air, and the
   credits on engine 0.1.144. That roll was only the title — there were no supporters to list.
+  The longer roll with [Made with](#made-with) has only been checked off air (engine 0.1.146).
 - **Didn't:** the credits on 0.1.143, which [aired a blank screen](#getting-the-credits-to-finish)
   until `max_s`. Use 0.1.144 or later if you roll them.
 - **Not tried yet:** an actual raid.
@@ -106,6 +107,10 @@ Put the credits [overlay](booth.md#overlays) in the scene, with these options:
 - **`start=command`**, so it waits for the step to start it.
 - **`end=stop`** or **`end=clear`**, so it has an end. With `end=loop` the credits never finish, and
   the step waits the full `max_s`.
+
+**Give a long roll enough `max_s`.** The roll moves at a fixed speed, so more names take longer, and
+the step moves on at `max_s` even if it's still going. On the bench, the title, nine tools and four
+logos took about 30 seconds with no supporters listed. We haven't timed one with a lot of names.
 
 If the overlay isn't open or doesn't answer, the step moves on after `max_s`. It never gets stuck.
 
