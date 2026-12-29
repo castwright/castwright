@@ -545,7 +545,7 @@ dip like that and a cough is over too soon. It clears the moment the strip is un
 3 s with nothing over the threshold, or when the stream and recording stop.
 
 **Engines up to 0.1.143 can get music wrong.** Steady music that starts from silence into a muted mic
-raises it there, because the quiet before it counted as a pause. Later engines only count a pause
+raises it there, because the quiet before it counted as a pause. From 0.1.144, a pause only counts
 after something loud.
 
 Mics are watched by default: `pipewire-audio` input nodes (the DJI receiver is one) and

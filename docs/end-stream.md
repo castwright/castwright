@@ -11,7 +11,7 @@ Needs engine 0.1.141 or later and booth 0.1.28 or later.
 
 - **Worked:** the ending scene and its hold, a raid prompt nobody answered, and going off air.
 - **Didn't:** the credits, which [aired a blank screen](#getting-the-credits-to-finish) until `max_s`.
-  The fix comes after 0.1.143 and hasn't been run on a stream yet.
+  The fix is in 0.1.144 and hasn't been run on a stream yet.
 - **Not tried yet:** an actual raid.
 
 ## Set it up
@@ -83,7 +83,7 @@ If the overlay isn't open or doesn't answer, the step moves on after `max_s`. It
 
 **On engines up to 0.1.143, turn off `reload_when_active` on the credits source.** The page can
 still be reloading when the step tells it to roll, and then the step airs a blank screen until `max_s`.
-Later engines tell the page again once it has loaded.
+From 0.1.144 the engine tells the page again once it has loaded.
 
 ### If a step fails
 
