@@ -22,16 +22,44 @@
 //! The credits also ride along in `stream.totals` and `hello` (under `stream_events`), so a
 //! page has them as soon as it connects and keeps up as names come in.
 //!
+//! A cue goes out once, so a page still loading when it does would miss it and stay blank
+//! (#911). A page that connects within [`CUE_KEPT`] of the last cue gets it in `hello`, as
+//! `stream_events.credits_cue` (`{"action", "at_ms"}`, left out otherwise).
+//!
 //! `credits.roll` is the desk's button for the outro (castwright/desk#46): `roll` starts every
 //! `/overlays/credits` page from the top (a page opened with `start=command` waits for it),
 //! and `stop` hides them. It changes nothing in the engine; it's a cue. The overlay token may
 //! read the credits and hears the `credits` event, but may not send the cue.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{ApiError, AppState, Reply};
+
+/// How long after a cue a page that connects still gets it: long enough for a browser source
+/// that reloads as its scene goes on, too short to replay an old roll.
+const CUE_KEPT: Duration = Duration::from_secs(15);
+
+/// The last cue sent, and when.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LastCue(Arc<Mutex<Option<(Instant, Value)>>>);
+
+impl LastCue {
+    fn set(&self, at: Instant, cue: Value) {
+        *self.0.lock().unwrap() = Some((at, cue));
+    }
+
+    /// The cue, while it's still fresh at `now`.
+    fn fresh(&self, now: Instant) -> Option<Value> {
+        let last = self.0.lock().unwrap();
+        let (at, cue) = last.as_ref()?;
+        (now.saturating_duration_since(*at) < CUE_KEPT).then(|| cue.clone())
+    }
+}
 
 /// What `credits.roll` asks the pages to do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -85,8 +113,15 @@ impl AppState {
             ));
         }
         let data: Value = json!({ "action": p.action.name(), "at_ms": now_ms() });
+        // Kept before it's sent: a page connecting in between then has it one way or the other.
+        self.credits_cue.set(Instant::now(), data.clone());
         self.emit("credits", data.clone());
         Ok(data)
+    }
+
+    /// The last cue, for a page connecting just after it.
+    pub(crate) fn recent_credits_cue(&self) -> Option<Value> {
+        self.credits_cue.fresh(Instant::now())
     }
 }
 
@@ -109,4 +144,26 @@ pub(crate) fn routes() -> axum::Router<AppState> {
                 },
             ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cue_is_kept_for_a_page_still_loading_and_no_longer() {
+        let last = LastCue::default();
+        let t0 = Instant::now();
+        assert_eq!(last.fresh(t0), None);
+        last.set(t0, json!({"action": "roll", "at_ms": 1}));
+        assert_eq!(last.fresh(t0).unwrap()["at_ms"], 1);
+        assert!(
+            last.fresh(t0 + CUE_KEPT - Duration::from_millis(1))
+                .is_some()
+        );
+        assert_eq!(last.fresh(t0 + CUE_KEPT), None);
+        // The newest wins, so a stop isn't undone by the roll before it.
+        last.set(t0, json!({"action": "stop", "at_ms": 2}));
+        assert_eq!(last.fresh(t0).unwrap()["action"], "stop");
+    }
 }

@@ -831,6 +831,8 @@ pub(crate) struct AppState {
     /// Twitch's own goals, as it last reported them (#279).
     platform_goals: goals::SharedPlatformGoals,
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
+    /// The last credits cue, for a page that connects just after it ([`credits`]).
+    credits_cue: credits::LastCue,
     /// The alert queue every alert box plays from ([`alerts`]).
     alerts: Arc<alerts::Alerts>,
     catalog: Arc<Catalog>,
@@ -2141,6 +2143,7 @@ impl Api {
                 goals: controls.goals,
                 platform_goals: Arc::default(),
                 totals_throttle: Arc::default(),
+                credits_cue: credits::LastCue::default(),
                 alerts: Arc::new(alerts::Alerts::new(controls.alerts)),
                 catalog: Arc::new(controls.catalog),
                 active_theme: Arc::new(std::sync::Mutex::new(

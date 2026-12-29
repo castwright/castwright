@@ -288,6 +288,7 @@ async fn the_roll_cue_reaches_overlays_but_only_the_full_token_sends_it() {
         json!({"cheers": ["ed"]}),
         "{hello}"
     );
+    assert_eq!(hello["data"]["stream_events"].get("credits_cue"), None);
     let got = call(&mut overlay, 1, "credits.get", json!({})).await;
     assert_eq!(names(&got["result"]["credits"]), json!({"cheers": ["ed"]}));
 
@@ -331,6 +332,10 @@ async fn the_roll_cue_reaches_overlays_but_only_the_full_token_sends_it() {
     assert_eq!(code, 200, "{v}");
     let cue = next(&mut overlay, |v| v["event"] == "credits").await;
     assert_eq!(cue["data"]["action"], "stop");
+
+    // A page that connects just after a cue still gets it, the newest one (#911).
+    let (_late, hello) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    assert_eq!(hello["data"]["stream_events"]["credits_cue"], cue["data"]);
 
     let r = call(&mut desk, 2, "credits.roll", json!({"action": "rewind"})).await;
     assert_eq!(r["error"]["code"], 400, "{r}");

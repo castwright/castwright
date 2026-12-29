@@ -76,6 +76,10 @@ Put the credits [overlay](booth.md#overlays) in the scene, with these options:
 
 If the overlay isn't open or doesn't answer, the step moves on after `max_s`. It never gets stuck.
 
+**On engines up to 0.1.143, turn off `reload_when_active` on the credits source.** The page can
+still be reloading when the step tells it to roll, and then the step airs a blank screen until `max_s`.
+Later engines tell the page again once it has loaded.
+
 ### If a step fails
 
 The sequence says why and carries on, so a refused raid doesn't keep you on air. To stop there

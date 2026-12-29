@@ -274,10 +274,14 @@ impl AppState {
     }
 
     /// What `hello` carries: the totals, the last [`RECENT`] events, and the alert queue's
-    /// state (`alerts`, [`crate::alerts`]).
+    /// state (`alerts`, [`crate::alerts`]), and a credits cue sent moments ago (`credits_cue`,
+    /// [`crate::credits`]).
     pub(crate) fn stream_snapshot(&self, role: &Role) -> Option<Value> {
         let mut v = self.stream_events(GetParams::default(), role).ok()?;
         v["alerts"] = self.alerts_state(role);
+        if let Some(cue) = self.recent_credits_cue() {
+            v["credits_cue"] = cue;
+        }
         Some(v)
     }
 
