@@ -11,6 +11,12 @@ on:
     paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
+# A newer push to a PR takes the older run's place. On main the run that has a Mac finishes,
+# because it saves the build cache every PR starts from, and only the newest commit waits.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
