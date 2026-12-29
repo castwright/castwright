@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.141](https://github.com/castwright/castwright/compare/v0.1.140...v0.1.141) (2026-12-29)
+
+
+### Features
+
+* **live:** an End stream sequence: outro, credits, raid, then stop ([9b8f52e](https://github.com/castwright/castwright/commit/9b8f52e51f8aef58826c67274868eeaa1f6995a2))
+* **radio:** carry Now Playing inside Ogg streams as a new chain ([87598da](https://github.com/castwright/castwright/commit/87598dacb8969e97ec6a9c5d64c0a001a2d5055c))
+* **radio:** run the CDJ listener for radios that follow the CDJs, stream or not ([a707455](https://github.com/castwright/castwright/commit/a7074554ef755896c3de4844752217aaea59a946))
+
+
+### Bug Fixes
+
+* **browser:** publish the empty frame before the load error, so a reader never sees the old page after it ([302e687](https://github.com/castwright/castwright/commit/302e687bfa1b6e7f0dc040198f9e1d8fce8a46c9))
+* **browser:** publish the empty frame before the load error, so a reader never sees the old page after it ([2e9dbd7](https://github.com/castwright/castwright/commit/2e9dbd72cdc552a154ea4307998bc430c3d4aad1))
+
 ## [0.1.140](https://github.com/castwright/castwright/compare/v0.1.139...v0.1.140) (2026-12-28)
 
 
