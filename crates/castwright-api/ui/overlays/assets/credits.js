@@ -53,7 +53,7 @@
     { id: "announcewright", logo: "logo-announcewright.svg", name: "Announcewright", what: "go-live posts", repo: "github.com/castwright/announcewright" },
     { id: "burnwright", logo: "logo-burnwright.svg", name: "Burnwright", what: "chip programmer app", repo: "github.com/IamMrCupp/burnwright" },
     { id: "benchhud", logo: "logo-benchhud.svg", name: "Bench HUD", what: "microscope and meter overlay", repo: "github.com/IamMrCupp/benchhud" },
-    { id: "benchhud-intake", logo: "logo-benchhud.svg", name: "Bench HUD Intake", what: "repair job intake", repo: "github.com/IamMrCupp/benchhud-intake" },
+    { id: "benchhud-intake", logo: "logo-benchhud-intake.svg", name: "Bench HUD Intake", what: "repair job intake", repo: "github.com/IamMrCupp/benchhud-intake" },
   ];
   const KIND_GROUP = {
     gift: "gifts", member_gift: "gifts",
