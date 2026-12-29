@@ -458,5 +458,6 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 - [Polls](polls.md) — one poll across Twitch and YouTube.
 - [YouTube output](youtube-output.md) — streaming to YouTube, with the broadcast set up for
   you.
-- [YouTube sign-in](youtube-sign-in.md) — connecting your YouTube account.
+- [YouTube sign-in](youtube-sign-in.md) — connecting your YouTube account, and the
+  [daily quota](youtube-sign-in.md#daily-quota) to know about for long streams.
 - [Relay](relay.md) — Ko-fi, Buy Me a Coffee and Patreon tips on stream.
