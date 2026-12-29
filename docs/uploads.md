@@ -166,7 +166,7 @@ sections, or the chapters when there's no tracklist.
 | YouTube's uploads for the day are used up | Waits an hour and looks again. YouTube takes 100 a day, and they don't touch the quota chat and going live use. |
 | Not signed in, or the site refused it | Fails at once and says why. Fix it, then press **Retry** in the [booth](booth.md#uploads). |
 | `no recording holds this stream` | There's nothing to upload: no recording output was running. |
-| `the join stalled: nothing written for 60 s` | Putting the file together got stuck, so nothing was sent. Press **Retry**. Engines up to 0.1.144 don't have this message: a trimmed upload that got stuck there could sit for up to 6 hours. |
+| `couldn't make the file to upload: the join stalled: nothing written for 60 s` | Putting the file together got stuck, so nothing was sent. Press **Retry**. Engines up to 0.1.144 don't have this message: a trimmed upload that got stuck there could sit for up to 6 hours. |
 
 **If the mistake was in the `[[upload]]`** — wrong privacy, a title you don't like — fix the config,
 restart the engine, then retry. The upload picks up the new settings and starts over. On engine
