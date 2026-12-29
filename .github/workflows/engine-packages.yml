@@ -21,6 +21,10 @@ on:
       tag:
         description: "Engine release tag to build and attach, e.g. v0.1.28"
         required: true
+      announce:
+        description: "Post the release to Discord when its packages are up (release-please sets it)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -352,21 +356,23 @@ jobs:
   # own job, so a problem at Discord can't touch the release, and "Re-run
   # failed jobs" announces it without building anything again.
   #
-  # Only the engine's own releases (v*), only when release-please dispatched
-  # this run (a rebuild by hand isn't announced), and only releases with new
-  # features: the engine releases several times a day. discord-check.yml checks
-  # the webhook by hand.
+  # Only the engine's own releases (v*), only when release-please asked for it
+  # (`announce`: a rebuild by hand leaves it off, and a re-run keeps it), and
+  # only releases with new features: the engine releases several times a day.
+  # A re-run after a post doesn't post again (the script checks earlier
+  # attempts). discord-check.yml checks the webhook by hand.
   announce:
     name: Announce on Discord
     needs: [publish-deb, publish-macos]
     if: >-
       ${{ !cancelled() && needs.publish-deb.result == 'success'
       && github.event_name == 'workflow_dispatch'
-      && github.triggering_actor == 'github-actions[bot]'
+      && inputs.announce
       && startsWith(inputs.tag, 'v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # an earlier attempt that already posted means no second post
     steps:
       - uses: actions/checkout@v7
         with:

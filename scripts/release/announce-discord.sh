@@ -18,7 +18,10 @@
 #
 # `post` reads the release with gh, so it needs GH_TOKEN and GH_REPO. It
 # doesn't retry: a timeout can hide a post that worked, and two announcements
-# are worse than a failed job you can run again.
+# are worse than a failed job you can run again. For the same reason, on a
+# re-run (GITHUB_RUN_ATTEMPT above 1) it posts nothing if an earlier attempt's
+# "Announce on Discord" job succeeded: re-running a failed build re-runs the
+# jobs after it, this one included.
 set -euo pipefail
 
 die() { echo "::error::$*" >&2; exit 1; }
@@ -63,6 +66,20 @@ fi
 name="${ANNOUNCE_NAME:-}"
 [ -n "$name" ] || die "ANNOUNCE_NAME isn't set."
 
+attempt="${GITHUB_RUN_ATTEMPT:-1}"
+if [ "$attempt" -gt 1 ]; then
+  for ((a = 1; a < attempt; a++)); do
+    # Can't tell whether it posted: don't risk posting twice.
+    done_before="$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$a/jobs" --paginate \
+      --jq '.jobs[] | select((.name | endswith("Announce on Discord")) and .conclusion == "success") | .id')" ||
+      die "Couldn't read attempt $a's jobs, so it isn't announced again. Look in the channel."
+    if [ -n "$done_before" ]; then
+      echo "::notice::Attempt $a of this run already announced $tag, so it isn't announced again."
+      exit 0
+    fi
+  done
+fi
+
 gh release view "$tag" --json body,url,isDraft,isPrerelease > "$work/release.json"
 if [ "$(jq '.isDraft or .isPrerelease' "$work/release.json")" = true ]; then
   echo "::notice::$tag is a draft or a pre-release, so it isn't announced."
@@ -88,7 +105,9 @@ if [ ! -s "$work/lines" ]; then
   heading=Fixes
 fi
 # Cut between lines if it's long; Discord allows 4096 in a description.
-awk '{ size += length($0) + 1; if (size > 1500) { print "…"; exit } print }' "$work/lines" > "$work/notes"
+# Reads to the end rather than stopping early, so nothing upstream can die on a
+# closed pipe.
+awk '{ size += length($0) + 1; if (size > 1500) { if (!cut) print "…"; cut = 1; next } print }' "$work/lines" > "$work/notes"
 
 jq -n --arg title "$name $tag" --arg heading "$heading" --rawfile notes "$work/notes" \
   --slurpfile release "$work/release.json" '{

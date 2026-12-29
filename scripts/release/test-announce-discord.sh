@@ -32,6 +32,14 @@ STUB
 cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$WORK/gh"
+if [ "$1" = api ]; then
+  # An earlier attempt's jobs: "$WORK/announced" names the attempt that posted.
+  attempt="$(sed -E 's#.*/attempts/([0-9]+)/jobs.*#\1#' <<<"$2")"
+  if [ "$attempt" = "$(cat "$WORK/announced" 2>/dev/null)" ]; then
+    echo 1
+  fi
+  exit 0
+fi
 cat "$WORK/release.json"
 STUB
 chmod +x "$work/bin/"*
@@ -43,6 +51,7 @@ release() {
 }
 
 # run <webhook> <http status> <features only> <args...>: sets $rc and $log.
+# ATTEMPT is the run's attempt (default 1).
 run() {
   local webhook="$1" status="$2" only="$3"
   shift 3
@@ -50,6 +59,7 @@ run() {
   rc=0
   log="$(env -i PATH="$work/bin:$PATH" WORK="$work" STATUS="$status" ANNOUNCE_NAME=Thing \
     ANNOUNCE_FEATURES_ONLY="$only" DISCORD_RELEASES_WEBHOOK="$webhook" \
+    GH_REPO=o/r GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT="${ATTEMPT:-1}" \
     "$here/announce-discord.sh" "$@" 2>&1)" || rc=$?
   ! grep -q sekrit <<<"$log" || fail "printed the webhook's secret: $log"
   if [ -e "$work/args" ] && grep -q sekrit "$work/args"; then
@@ -151,6 +161,18 @@ run "$hook" timeout "" post v1.2.3
 [ "$(wc -l < "$work/args")" -eq 1 ] || fail "timeout: tried again"
 grep -q "Look in the channel" <<<"$log" || fail "timeout: unexpected error: $log"
 echo "ok: Discord doesn't answer -> fails, no second try"
+
+release false false "$both"
+echo 1 > "$work/announced"
+ATTEMPT=3 run "$hook" 200 "" post v1.2.3
+[ "$rc" -eq 0 ] || fail "re-run, posted before: exited $rc: $log"
+[ ! -e "$work/args" ] || fail "re-run, posted before: announced it again"
+grep -q "Attempt 1 of this run already announced" <<<"$log" || fail "re-run: didn't say why: $log"
+rm "$work/announced"
+ATTEMPT=2 run "$hook" 200 "" post v1.2.3
+[ "$rc" -eq 0 ] || fail "re-run, not posted before: exited $rc: $log"
+[ -e "$work/sent.json" ] || fail "re-run, not posted before: didn't announce"
+echo "ok: a re-run -> announces only if no earlier attempt did"
 
 run "$hook" 200 "" check
 [ "$rc" -eq 0 ] || fail "check: exited $rc: $log"
