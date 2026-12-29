@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.143](https://github.com/castwright/castwright/compare/v0.1.142...v0.1.143) (2026-12-29)
+
+
+### Features
+
+* **youtube:** quota budget and planned stream length settings, with Google's current call costs ([#896](https://github.com/castwright/castwright/issues/896)) ([8c4ff7f](https://github.com/castwright/castwright/commit/8c4ff7f657b774f7cd1b1ae0ef651bacedc3ba35))
+
 ## [0.1.142](https://github.com/castwright/castwright/compare/v0.1.141...v0.1.142) (2026-12-29)
 
 
