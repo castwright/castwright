@@ -134,9 +134,14 @@ The engine goes by its own count, which the booth shows as
 - **All day:** the engine spreads what's left over a 6-hour stream. As the quota drops, it
   waits longer between chat reads, up to a minute.
 - **At 70 %:** the booth's gauge marks the warning, and the log says so.
-- **At 90 %:** chat, Super Chats, memberships and the viewer and subscriber counts from YouTube
-  stop, and new recording uploads wait. The last 10 % is kept for going live and ending the
-  broadcast. Reading picks up again after midnight Pacific.
+- **At 90 %:** the engine stops reading YouTube. Super Chats, memberships and the viewer and
+  subscriber counts stop, and new recording uploads wait. The last 10 % is kept for going live
+  and ending the broadcast. Reading picks up again after midnight Pacific.
+
+**Chat on screen should carry on if you run
+[Chatwright](https://github.com/castwright/chatwright#with-castwright).** When the engine's chat
+feed pauses, Chatwright goes back to reading YouTube's chat page, which costs no quota. That's
+how it's built; we haven't run a day's quota out to watch it happen.
 
 Twitch isn't affected by any of this.
 
@@ -149,7 +154,8 @@ The price is that YouTube messages can show up to half a minute late. It takes a
 ### Getting more from Google
 
 **A bigger quota doesn't help Castwright yet.** The 10,000 is built into the engine, so it slows
-down and stops at the same points whatever Google grants you. There's no setting for it.
+down and stops at the same points whatever Google grants you. A setting for it is planned in
+[castwright/castwright#896](https://github.com/castwright/castwright/issues/896).
 
 For reference, the way to ask is Google's
 [Audit and Quota Extension Form](https://support.google.com/youtube/contact/yt_api_form). It

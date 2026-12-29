@@ -89,7 +89,7 @@ The friendly way in is the docs site, **[castwright.github.io/castwright](https:
 - [Switch rules and transitions](docs/auto-switch.md) — per-scene rules, cuts and fades, the arm detector and window focus
 - [The alert box](docs/alerts.md) — which events alert, the page options, and moving from StreamElements alerts
 - [The YouTube output](docs/youtube-output.md) — broadcasts Castwright makes, and the latency trade-off
-- [Signing in to YouTube](docs/youtube-sign-in.md) — and [YouTube's daily API quota](docs/youtube-sign-in.md#daily-quota): it covers roughly 5.5 hours of full-speed chat a day, then chat slows and stops while the video keeps going
+- [Signing in to YouTube](docs/youtube-sign-in.md) — and [YouTube's daily API quota](docs/youtube-sign-in.md#daily-quota): it covers roughly 5.5 hours of full-speed chat a day. Past that the engine slows down, then stops reading YouTube chat, Super Chats and counts. The video keeps going
 - [StreamElements tips and purchases](docs/streamelements.md)
 - [Streamlabs tips](docs/streamlabs.md)
 - [Ko-fi, Buy Me a Coffee and Patreon through castwright-relay](docs/relay.md)

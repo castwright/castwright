@@ -92,8 +92,9 @@ shows once you go live or you open stream info. Plugins can't reach YouTube off 
 get the title that's waiting for the next go-live, and a change they make waits with it.
 
 **A long stream can run low on quota.** YouTube allows 10,000 API units a day, and live chat uses
-most of them: a fresh day covers roughly 5.5 hours of full-speed chat (an estimate). After that
-chat slows down, then stops. The video keeps going. See
+most of them: a fresh day covers roughly 5.5 hours of full-speed chat (an estimate). Past that,
+the engine reads chat less often, then stops, along with Super Chats, memberships and the
+counts. The video keeps going, and with Chatwright the chat on screen should too. See
 [Daily quota](youtube-sign-in.md#daily-quota).
 
 **Older engines spend quota off air.** 0.1.130 and older ask YouTube about once a minute while
