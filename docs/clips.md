@@ -8,8 +8,8 @@ folder until you do something with them.
 Needs a recording output (`[[output]]` with `kind = "recording"`) and stream markers
 ([Stream markers](markers.md)). Going live records too, so a normal stream has both.
 
-Needs engine 0.1.109 or later; trimmed files need engine 0.1.117 or later. It's been
-tested in CI and unit tests, not yet on the bench with a real recording.
+Needs engine 0.1.109 or later; trimmed files need engine 0.1.117 or later. The cut,
+the vertical crop and the trim have been checked on the bench with a real recording (engine 0.1.143).
 
 ## When clips get cut
 
