@@ -5,13 +5,13 @@
 //! the SoundCloud and Mixcloud sign-ins.
 //!
 //! **YouTube**: `videos.insert` as a resumable upload, with the stored YouTube sign-in. Its
-//! scope (`youtube`) already allows uploads, so nobody signs in again. Starting an upload
-//! costs [`YOUTUBE_UPLOAD_COST`] quota units, counted in the engine's ledger; it waits (an
-//! hour at a time) while that would take the day past the 90 % cut the chat reader keeps for
-//! going live and ending. The session URI is kept with the job, so an upload stopped by going
+//! scope (`youtube`) already allows uploads, so nobody signs in again. YouTube takes
+//! [`DAILY_UPLOADS`] uploads a day, apart from the quota units chat and going live use; the
+//! engine's ledger counts them, and one past that waits an hour at a time. The session URI is kept with the job, so an upload stopped by going
 //! live, a restart or a dropped connection carries on from the byte YouTube says it has.
-//! Uploads from a Google Cloud project YouTube hasn't audited stay private whatever the
-//! config says: that's Google's rule.
+//! YouTube used to keep uploads from a Google Cloud project it hadn't audited private,
+//! whatever the config said. Its audit page now has uploads going public without one
+//! (`docs/uploads.md`); nobody has checked that with a real upload yet.
 //!
 //! **SoundCloud**: `POST https://api.soundcloud.com/tracks`, multipart (`track[title]`,
 //! `track[description]`, `track[sharing]`, `track[tag_list]`, `track[asset_data]`), with
@@ -39,13 +39,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use castwright_core::uploads::{
-    Control, Cut, Job, Privacy, Section, Site, UploadError, Uploaded, YOUTUBE_UPLOAD_COST,
-};
+use castwright_core::uploads::{Control, Cut, Job, Privacy, Section, Site, UploadError, Uploaded};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::youtube;
+use crate::youtube_chat::DAILY_UPLOADS;
 
 /// YouTube's upload host.
 pub const YOUTUBE_UPLOAD: &str = "https://www.googleapis.com/upload/youtube/v3";
@@ -655,9 +654,9 @@ impl Sites {
         total: u64,
         ctl: &dyn Control,
     ) -> Result<String, UploadError> {
-        if !api.quota_allows(YOUTUBE_UPLOAD_COST) {
+        if !api.upload_allowed() {
             return Err(UploadError::Quota(format!(
-                "YouTube's quota for today hasn't the {YOUTUBE_UPLOAD_COST} units an upload takes and still leave the next stream its share; trying again later"
+                "YouTube takes {DAILY_UPLOADS} uploads a day and today's are used; trying again later"
             )));
         }
         let url = format!(
@@ -676,7 +675,7 @@ impl Sites {
         });
         let a = answer(r.map_err(|e| no_answer("YouTube", &e, ctl))?);
         if (200..300).contains(&a.status) {
-            api.charge_units(YOUTUBE_UPLOAD_COST);
+            api.charge_upload();
             return a.location.ok_or_else(|| UploadError::Retry {
                 message: "YouTube started an upload but gave no session URI".into(),
                 after: None,

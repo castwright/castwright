@@ -459,7 +459,7 @@ fn transitions_hold_off_when_the_quota_is_nearly_spent() {
         ..Default::default()
     });
     let ledger = Ledger::open(None, 10_000);
-    ledger.charge(9_950);
+    ledger.charge(9_999);
     let r = run(
         &w,
         Some(ledger),

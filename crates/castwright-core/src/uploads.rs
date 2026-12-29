@@ -55,8 +55,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::clips::Segment;
 
-/// What one `videos.insert` costs in YouTube quota.
-pub const YOUTUBE_UPLOAD_COST: u64 = 100;
 /// YouTube's longest video title, in characters.
 pub const YOUTUBE_MAX_TITLE: usize = 100;
 /// YouTube's longest description, in bytes.

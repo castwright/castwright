@@ -12,7 +12,7 @@ use castwright_core::uploads::{
 };
 
 use super::*;
-use crate::youtube_chat::{DAILY_QUOTA, Ledger};
+use crate::youtube_chat::{DAILY_QUOTA, DAILY_UPLOADS, Ledger};
 
 /// One request as the stand-in saw it.
 #[derive(Debug, Clone)]
@@ -361,11 +361,19 @@ fn a_new_youtube_upload_starts_a_session_with_the_videos_metadata_and_pays_for_i
     assert!(seen[1..].iter().all(|r| r.path == "/session/new"));
     let body: Vec<u8> = seen[1..].iter().flat_map(|r| r.body.clone()).collect();
     assert_eq!(body, bytes);
-    assert_eq!(ledger.used(), YOUTUBE_UPLOAD_COST);
+    assert_eq!(ledger.used(), 0, "an upload takes no quota units");
+    for _ in 1..DAILY_UPLOADS {
+        assert!(ledger.upload_allowed());
+        ledger.charge_upload();
+    }
+    assert!(
+        !ledger.upload_allowed(),
+        "the upload was the first of the day's 100"
+    );
 }
 
 #[test]
-fn a_gone_youtube_session_starts_over_and_a_spent_quota_waits() {
+fn a_gone_youtube_session_starts_over_and_a_spent_day_of_uploads_waits() {
     let (file, _) = TempFile::new("yt-gone.mkv", 1000);
     let base_cell: Arc<Mutex<String>> = Arc::default();
     let bc = base_cell.clone();
@@ -389,9 +397,11 @@ fn a_gone_youtube_session_starts_over_and_a_spent_quota_waits() {
         *ctl.resume.lock().unwrap(),
         [None, Some(format!("{base}/session/fresh"))]
     );
-    // Today's quota nearly spent: nothing is asked of YouTube.
+    // Today's uploads all used: nothing is asked of YouTube.
     let ledger = Ledger::open(None, DAILY_QUOTA);
-    ledger.charge(DAILY_QUOTA * 90 / 100 - 50);
+    for _ in 0..DAILY_UPLOADS {
+        ledger.charge_upload();
+    }
     let before = seen.lock().unwrap().len();
     let s = sites(&base, Some(ledger));
     let e = s

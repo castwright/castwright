@@ -163,7 +163,7 @@ sections, or the chapters when there's no tracklist.
 | What went wrong | What the engine does |
 |---|---|
 | The network, a site error, a rate limit | Waits and tries again, a minute at first and longer each time. It gives up after five tries. |
-| YouTube's daily quota is low | Waits an hour and looks again. The engine counts 100 units for starting an upload, and it won't start one that would eat into what's kept for going live and ending. |
+| YouTube's uploads for the day are used up | Waits an hour and looks again. YouTube takes 100 a day, and they don't touch the quota chat and going live use. |
 | Not signed in, or the site refused it | Fails at once and says why. Fix it, then press **Retry** in the [booth](booth.md#uploads). |
 | `no recording holds this stream` | There's nothing to upload: no recording output was running. |
 
