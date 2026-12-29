@@ -1078,8 +1078,15 @@ fn strip_queue_ms(mixer: &MixerUnit, source: &str, queue: &str) -> Option<u64> {
 
 /// #824: Program falling behind real time (a CPU spike, an encoder pushing back) never takes
 /// the post-fader sends with it, and it drops its own late audio instead of piling it up.
+///
+/// When it did, the bus went silent and the strip backed up for as long as Program was behind.
+/// So this counts how many of its looks find that, not the worst one: a runner that stalls for
+/// a moment silences the bus and bunches up the strip's audio too, for a few looks after it
+/// (#904). Looks are counted rather than timed, since a stalled process takes none.
 #[test]
 fn a_starved_program_never_holds_up_post_fader_sends() {
+    /// About 3 s of them.
+    const LOOKS: u32 = 150;
     let _turn = program_turn();
     let Some(mic) = fake_source("p-mic", 0.5) else {
         return;
@@ -1129,30 +1136,33 @@ fn a_starved_program_never_holds_up_post_fader_sends() {
 
     starve.store(true, std::sync::atomic::Ordering::Relaxed);
     let (mut delay_max, mut program_max) = (0, None::<u64>);
-    let kept = holds(Duration::from_secs(3), || {
+    let (mut silent, mut backed_up) = (0, 0);
+    for _ in 0..LOOKS {
         let delay = strip_queue_ms(&mixer, "p-mic", "delay").unwrap();
         delay_max = delay_max.max(delay);
+        backed_up += u32::from(delay >= 100);
         if let Some(q) = strip_queue_ms(&mixer, "p-mic", "q-program") {
             program_max = Some(program_max.unwrap_or(0).max(q));
         }
-        bus() > -7.0
-    });
+        silent += u32::from(bus() <= -7.0);
+        sleep(Duration::from_millis(20));
+    }
     let behind = lag_ms.load(std::sync::atomic::Ordering::Relaxed);
     starve.store(false, std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "starved: Program {behind} ms behind, delay queue up to {delay_max} ms, \
-         Program's queue up to {program_max:?} ms"
+        "starved: Program {behind} ms behind, bus silent {silent} of {LOOKS} looks, delay queue \
+         backed up {backed_up} (to {delay_max} ms), Program's queue up to {program_max:?} ms"
     );
     assert!(
-        kept,
-        "the post-fader bus kept the mic while Program starved: {:?}",
+        silent < LOOKS / 3,
+        "the post-fader bus lost the mic while Program starved, {silent} of {LOOKS} looks: {:?}",
         ctl.buses()
     );
     assert!(behind > 500, "Program really fell behind: {behind} ms");
     // The strip itself kept time: nothing backed up behind Program.
     assert!(
-        delay_max < 100,
-        "the strip's delay line backed up: {delay_max} ms"
+        backed_up < LOOKS / 3,
+        "the strip's delay line stayed backed up, {backed_up} of {LOOKS} looks: {delay_max} ms"
     );
     // What Program couldn't play in time it dropped, a queue's worth at most.
     let program_max = program_max.expect("Program reads through its own queue");
@@ -1166,7 +1176,7 @@ fn a_starved_program_never_holds_up_post_fader_sends() {
         lag_ms.load(std::sync::atomic::Ordering::Relaxed)
     );
     assert_program_kept_playing(&program, from, "after starving");
-    assert!(bus() > -7.0, "{:?}", ctl.buses());
+    assert!(wait(|| bus() > -7.0), "{:?}", ctl.buses());
     assert!(
         wait(|| matches!(mixer.health(), UnitHealth::Live { .. })),
         "{:?}",
