@@ -55,7 +55,7 @@ If Twitch never says the raid went, the step moves on after 100 seconds and says
 moves on sooner, and leaves the raid counting down.
 
 **Engine 0.1.141 doesn't wait.** It moves on as soon as Twitch accepts the raid, so put
-`{ hold_s = 95 }` after the raid step there. On anything newer, take that hold out: it adds 95
+`{ hold_s = 95 }` after the raid step there. On 0.1.142 and later, take that hold out: it adds 95
 seconds after the raid has already gone.
 
 ### Sign in to Twitch again for raids
@@ -90,7 +90,7 @@ If a required step fails before `"stop-outputs"`, **you're still live**.
 ## In the booth
 
 Hold the live button to end, as usual. A block opens under the top bar with every step, a mark for
-each, and a countdown on the current one.
+each, and a countdown on the current one. The raid's own countdown needs booth 0.1.29 or later.
 
 - **Skip step** ends the current wait and moves on. It's greyed out while something's in progress,
   like a scene switch or the outputs stopping.

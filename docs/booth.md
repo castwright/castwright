@@ -344,7 +344,7 @@ One row per upload, newest first, with the title it goes up with, where it's goi
 doing:
 
 - **Uploading** shows a bar, the speed and about how long is left.
-- **Waiting** is for the recording to stop, or for YouTube's daily quota.
+- **Waiting** is for the recording to stop, or for YouTube's daily upload limit.
 - **Paused while live** picks up again once you're off air.
 - **Trying again** and **Failed** give the engine's reason.
 - **Done** has an **Open** button that takes you to it.
