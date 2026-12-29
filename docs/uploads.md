@@ -90,9 +90,11 @@ This has been tested on generated recordings, not on a real stream yet.
 
 Nothing new to do. The [YouTube sign-in](youtube-sign-in.md) you stream with covers uploads.
 
-**Google may keep your uploads private whatever `privacy` says.** It does that for any Google
-Cloud project YouTube hasn't audited, and the project you made for the sign-in is probably one.
-If it does, change the video's visibility yourself in YouTube Studio.
+**Check the visibility of your first upload.** Google used to keep uploads private when they came
+from a project YouTube hadn't audited, and yours probably hasn't been. Its
+[audit page](https://developers.google.com/youtube/v3/guides/quota_and_compliance_audits) now
+says public and unlisted uploads work without one. We haven't tried it on a real account. If a
+video comes out private anyway, change it in YouTube Studio.
 
 ### SoundCloud and Mixcloud
 
@@ -160,7 +162,7 @@ sections, or the chapters when there's no tracklist.
 | What went wrong | What the engine does |
 |---|---|
 | The network, a site error, a rate limit | Waits and tries again, a minute at first and longer each time. It gives up after five tries. |
-| YouTube's daily quota is low | Waits an hour and looks again. Starting an upload costs 100 units, and it won't start one that would eat into what's kept for going live and ending. |
+| YouTube's daily quota is low | Waits an hour and looks again. The engine counts 100 units for starting an upload, and it won't start one that would eat into what's kept for going live and ending. |
 | Not signed in, or the site refused it | Fails at once and says why. Fix it, then press **Retry** in the [booth](booth.md#uploads). |
 | `no recording holds this stream` | There's nothing to upload: no recording output was running. |
 
