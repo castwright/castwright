@@ -60,7 +60,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cores"
           sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/cores/core.%p.%E"
       # The compositor's pixel tests render on lavapipe (mesa-vulkan-drivers) and must not skip.
-      - run: |
+      # A hung test fails the job here instead of holding a release for hours (#918); the
+      # suite normally takes a few minutes.
+      - timeout-minutes: 20
+        run: |
           ulimit -c unlimited
           cargo test --workspace --exclude castwright-browser --locked
         env:
