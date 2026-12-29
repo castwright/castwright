@@ -8,8 +8,16 @@ streams stake them ([Bench streams](bench.md)). Every change goes in a
 ledger, so a balance can always be explained, and undone when it shouldn't be there.
 
 Points are **off** until you turn them on. Needs engine 0.1.100 or later; linking accounts and
-the points overlay need 0.1.106 or later; plugin awards need 0.1.121 or later. Linking's been tested in CI, not yet in
-real chat.
+the points overlay need 0.1.106 or later; plugin awards need 0.1.121 or later.
+
+**Tried in real chat** (2026-12-28, engine 0.1.144): `!points` on Twitch and YouTube, and
+`!addpoints` on Twitch, adding and taking away — all typed by the broadcaster. Not tried
+live yet: `!give`, `!link`, earning by watching, plugin awards, or any of it from an ordinary viewer.
+
+!!! warning "Running StreamElements too?"
+    Its bot has its own `!points` and `!addpoints`. With both on, both answer, and one `!addpoints`
+    changes the viewer's balance in both. Turn those commands off in StreamElements, or leave
+    points off here.
 
 ## Config
 

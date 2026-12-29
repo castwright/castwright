@@ -7,11 +7,12 @@ It's optional. Without it, ending the stream just stops it, the way it always ha
 
 Needs engine 0.1.141 or later and booth 0.1.28 or later.
 
-**What's been tried on a real stream** (2026-12-28, engine 0.1.143):
+**What's been tried on a real stream** (2026-12-28):
 
-- **Worked:** the ending scene and its hold, a raid prompt nobody answered, and going off air.
-- **Didn't:** the credits, which [aired a blank screen](#getting-the-credits-to-finish) until `max_s`.
-  The fix is in 0.1.144 and hasn't been run on a stream yet.
+- **Worked:** the ending scene and its hold, a raid prompt nobody answered, going off air, and the
+  credits on engine 0.1.144. That roll was only the title — there were no supporters to list.
+- **Didn't:** the credits on 0.1.143, which [aired a blank screen](#getting-the-credits-to-finish)
+  until `max_s`. Use 0.1.144 or later if you roll them.
 - **Not tried yet:** an actual raid.
 
 ## Set it up

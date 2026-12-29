@@ -9,8 +9,16 @@ and `!temp` in chat on Twitch and YouTube — and runs a "Will it live?" predict
 Everything here goes through the on-air whitelist (`[data] on_air`). If a key can't go on a
 data-bound source, it can't go on the job card or into a chat reply either.
 
-Needs engine 0.1.105 or later. It's been tested in CI only — not yet on the bench or
-in real chat.
+Needs engine 0.1.105 or later. To read benchhud, tell the engine where it is and restart it:
+
+```toml
+[data]
+benchhud = "http://127.0.0.1:8780"
+```
+
+**Tried in real chat** (2026-12-28, engine 0.1.144): `!volts` on Twitch and YouTube, and `!amps` on
+Twitch, with the readings set by hand over the API rather than from benchhud. `!temp` has only been
+seen saying there's no reading. The job overlay has been tested in CI only.
 
 ## The job on the bench
 
