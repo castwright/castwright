@@ -455,3 +455,96 @@ async fn the_credits_page_is_listed_and_served_like_the_others() {
     assert_eq!(code, 400);
     assert!(v["error"].as_str().unwrap().contains("raids"), "{v}");
 }
+
+/// Raw HTTP GET with the token in the query, as a page's <img> asks: status, type and body.
+async fn get_raw(addr: std::net::SocketAddr, path: &str) -> (u16, String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&out[..at]).to_string();
+    let code = head[9..12].parse().unwrap();
+    let kind = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-type: ")
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    (code, kind, out[at + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn the_streamers_logos_reach_the_credits_page() {
+    use castwright_core::credits::{CreditLogo, CreditsConfig};
+    let dir = TempDir::new("logos");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let svg = dir.0.join("shop.svg");
+    std::fs::write(&svg, "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+    let api = castwright_api::Api::new(
+        Arc::new(|| json!({"units": {}})),
+        Controls {
+            token: Some(TOKEN.into()),
+            overlay_token: Some(OVERLAY.into()),
+            stream_events: Some(Arc::new(Mutex::new(
+                Store::open(dir.0.join("events")).unwrap(),
+            ))),
+            credits_config: CreditsConfig {
+                logos: vec![
+                    CreditLogo {
+                        name: "The Shop".into(),
+                        file: svg,
+                    },
+                    CreditLogo {
+                        name: "Gone".into(),
+                        file: dir.0.join("missing.png"),
+                    },
+                ],
+            },
+            ..Controls::default()
+        },
+    );
+    let app = api.router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // The page learns them from hello.
+    let (_ws, hello) = connect(addr, &format!("token={OVERLAY}")).await;
+    assert_eq!(
+        hello["data"]["stream_events"]["credit_logos"],
+        json!([
+            {"name": "The Shop", "src": "/overlays/logos/0"},
+            {"name": "Gone", "src": "/overlays/logos/1"},
+        ])
+    );
+
+    // The overlay token gets the file, as an SVG; no token gets nothing.
+    let (code, kind, body) = get_raw(addr, &format!("/overlays/logos/0?token={OVERLAY}")).await;
+    assert_eq!(code, 200);
+    assert_eq!(kind, "image/svg+xml");
+    assert!(body.starts_with(b"<svg"));
+    let (code, _, _) = get_raw(addr, "/overlays/logos/0").await;
+    assert_eq!(code, 401);
+    // A missing file, or past the end of the list, is a 404.
+    let (code, _, _) = get_raw(addr, &format!("/overlays/logos/1?token={OVERLAY}")).await;
+    assert_eq!(code, 404);
+    let (code, _, _) = get_raw(addr, &format!("/overlays/logos/9?token={OVERLAY}")).await;
+    assert_eq!(code, 404);
+
+    // The tools' own logos are built in and open, like the page's other files.
+    let (code, kind, _) = get_raw(addr, "/overlays/assets/logo-castwright.svg").await;
+    assert_eq!((code, kind.as_str()), (200, "image/svg+xml"));
+}
+
+#[tokio::test]
+async fn without_logos_hello_leaves_them_out() {
+    let dir = TempDir::new("nologos");
+    let s = serve(&dir, false).await;
+    let (_ws, hello) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    assert_eq!(hello["data"]["stream_events"].get("credit_logos"), None);
+}

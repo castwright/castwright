@@ -26,6 +26,10 @@
 //! (#911). A page that connects within [`CUE_KEPT`] of the last cue gets it in `hello`, as
 //! `stream_events.credits_cue` (`{"action", "at_ms"}`, left out otherwise).
 //!
+//! `[credits] logos` are the streamer's own pictures for the end of the roll. `hello` lists them
+//! as `stream_events.credit_logos` (`[{"name", "src"}]`, left out when there are none), and
+//! `GET /overlays/logos/<n>` serves each one from its file, read when asked.
+//!
 //! `credits.roll` is the desk's button for the outro (castwright/desk#46): `roll` starts every
 //! `/overlays/credits` page from the top (a page opened with `start=command` waits for it),
 //! and `stop` hides them. It changes nothing in the engine; it's a cue. The overlay token may
@@ -43,6 +47,9 @@ use crate::{ApiError, AppState, Reply};
 /// How long after a cue a page that connects still gets it: long enough for a browser source
 /// that reloads as its scene goes on, too short to replay an old roll.
 const CUE_KEPT: Duration = Duration::from_secs(15);
+
+/// The biggest logo file served.
+const MAX_LOGO_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The last cue sent, and when.
 #[derive(Debug, Clone, Default)]
@@ -117,6 +124,37 @@ impl AppState {
         self.credits_cue.set(Instant::now(), data.clone());
         self.emit("credits", data.clone());
         Ok(data)
+    }
+
+    /// `[credits] logos` for `hello`: each one's name and where the page gets it.
+    pub(crate) fn credit_logos(&self) -> Vec<Value> {
+        self.credits_config
+            .logos
+            .iter()
+            .enumerate()
+            .map(|(i, l)| json!({ "name": l.name.trim(), "src": format!("/overlays/logos/{i}") }))
+            .collect()
+    }
+
+    /// `GET /overlays/logos/<n>`: logo `n`'s file.
+    pub(crate) fn credit_logo(&self, n: usize) -> Result<(&'static str, Vec<u8>), ApiError> {
+        let none = || ApiError::not_found(format!("no credits logo {n}"));
+        let logo = self.credits_config.logos.get(n).ok_or_else(none)?;
+        let mime = match castwright_core::credits::logo_type(&logo.file).ok_or_else(none)? {
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            _ => "image/jpeg",
+        };
+        let meta = std::fs::metadata(&logo.file).map_err(|_| none())?;
+        if meta.len() > MAX_LOGO_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("credits logo {n} is over 4 MB"),
+            ));
+        }
+        let bytes = std::fs::read(&logo.file).map_err(|_| none())?;
+        Ok((mime, bytes))
     }
 
     /// The last cue, for a page connecting just after it.

@@ -282,6 +282,10 @@ impl AppState {
         if let Some(cue) = self.recent_credits_cue() {
             v["credits_cue"] = cue;
         }
+        let logos = self.credit_logos();
+        if !logos.is_empty() {
+            v["credit_logos"] = Value::Array(logos);
+        }
         Some(v)
     }
 

@@ -192,6 +192,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/overlays", EVENTS_READ),
     ("GET", "/overlays/{name}", EVENTS_READ),
     ("GET", "/overlays/assets/{file}", OPEN),
+    ("GET", "/overlays/logos/{n}", EVENTS_READ),
     ("GET", "/overlays/sounds/{kind}", EVENTS_READ),
     ("GET", "/overlay-token", ADMIN),
     ("POST", "/overlay-token/rotate", ADMIN),

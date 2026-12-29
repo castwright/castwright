@@ -833,6 +833,8 @@ pub(crate) struct AppState {
     totals_throttle: Arc<std::sync::Mutex<stream_events::Throttle>>,
     /// The last credits cue, for a page that connects just after it ([`credits`]).
     credits_cue: credits::LastCue,
+    /// `[credits]`: the logos the credits page shows ([`credits`]).
+    credits_config: Arc<castwright_core::credits::CreditsConfig>,
     /// The alert queue every alert box plays from ([`alerts`]).
     alerts: Arc<alerts::Alerts>,
     catalog: Arc<Catalog>,
@@ -1069,6 +1071,8 @@ pub struct Controls {
     pub clips_config: castwright_core::clips::ClipsConfig,
     /// `[ads]`: the break scene. The editable config's wins when there is one.
     pub ads_config: castwright_core::ads::AdsConfig,
+    /// `[credits]`: the credits page's logos ([`credits`]).
+    pub credits_config: castwright_core::credits::CreditsConfig,
     pub catalog: Catalog,
     /// Where user themes live (`*.cwtheme.toml`). Read on every request, so a theme dropped
     /// in shows up without a restart. The built-ins are always there.
@@ -2144,6 +2148,7 @@ impl Api {
                 platform_goals: Arc::default(),
                 totals_throttle: Arc::default(),
                 credits_cue: credits::LastCue::default(),
+                credits_config: Arc::new(controls.credits_config),
                 alerts: Arc::new(alerts::Alerts::new(controls.alerts)),
                 catalog: Arc::new(controls.catalog),
                 active_theme: Arc::new(std::sync::Mutex::new(

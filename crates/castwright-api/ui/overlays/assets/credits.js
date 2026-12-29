@@ -2,7 +2,13 @@
 // End-of-stream credits (#226): every Patreon patron by tier (#689), then this stream's
 // gifters, subs and members, cheerers, Super Chatters, tippers and raiders, grouped by kind,
 // both platforms, names only, rolling up the screen for the outro. Options (checked by the engine, listed at GET /overlays): speed,
-// kinds, end (stop | loop | clear), start (auto | command), title, badges.
+// kinds, end (stop | loop | clear), start (auto | command), title, badges, made_with, tools.
+//
+// "Made with" closes the roll: the open-source tools the stream runs on, each with its GitHub
+// address as text (a video can't be clicked), and its logo where it has one. Then the
+// streamer's own logos, `[credits] logos` in the config, which `hello` lists as
+// `credit_logos`. `made_with=off` leaves the whole section out; `tools=` picks which tools and
+// in what order.
 //
 // The engine works the credits out from the stream's events on disk and sends them in
 // `hello` and every `stream.totals`, so a restart keeps them and a removed user leaves with
@@ -24,7 +30,7 @@
 "use strict";
 
 (function () {
-  const { option, connect } = window.Castwright;
+  const { option, connect, url } = window.Castwright;
   const GROUPS = ["patrons", "gifts", "subs", "cheers", "super_chats", "tips", "raids"];
   // Headings for groups that only test events have filled; the engine sends its own.
   const HEADINGS = {
@@ -36,6 +42,18 @@
     tips: "Tips",
     raids: "Raiders",
   };
+  // What "Made with" can list, in `tools=` order by default.
+  const TOOLS = [
+    { id: "castwright", logo: "logo-castwright.svg", name: "Castwright", what: "the streaming engine", repo: "github.com/castwright/castwright" },
+    { id: "booth", logo: "logo-castwright.svg", name: "Booth", what: "the control app", repo: "github.com/castwright/booth" },
+    { id: "chatwright", logo: "logo-chatwright.svg", name: "Chatwright", what: "two-way chat", repo: "github.com/castwright/chatwright" },
+    { id: "spritewright", name: "Spritewright", what: "chat avatars", repo: "github.com/castwright/spritewright" },
+    { id: "questwright", logo: "logo-questwright.svg", name: "Questwright", what: "the idle RPG", repo: "github.com/castwright/questwright" },
+    { id: "announcewright", name: "Announcewright", what: "go-live posts", repo: "github.com/castwright/announcewright" },
+    { id: "burnwright", logo: "logo-burnwright.svg", name: "Burnwright", what: "chip programmer app", repo: "github.com/IamMrCupp/burnwright" },
+    { id: "benchhud", name: "Bench HUD", what: "microscope and meter overlay", repo: "github.com/IamMrCupp/benchhud" },
+    { id: "benchhud-intake", name: "Bench HUD Intake", what: "repair job intake", repo: "github.com/IamMrCupp/benchhud-intake" },
+  ];
   const KIND_GROUP = {
     gift: "gifts", member_gift: "gifts",
     sub: "subs", resub: "subs", member: "subs", member_milestone: "subs",
@@ -55,6 +73,14 @@
   const start = option("start", "auto") === "command" ? "command" : "auto";
   const title = option("title", "Thanks for watching", "text");
   const badges = option("badges", true, "flag");
+  const madeWithOn = option("made_with", true, "flag");
+  const tools = (() => {
+    if (!madeWithOn) return [];
+    const ids = TOOLS.map((t) => t.id);
+    const want = option("tools", ids.join(","), "text").split(",").map((s) => s.trim());
+    const ok = want.filter((id, i) => ids.includes(id) && want.indexOf(id) === i);
+    return (ok.length ? ok : ids).map((id) => TOOLS.find((t) => t.id === id));
+  })();
 
   const root = document.querySelector(".cw-credits");
   const roll = root.querySelector(".cw-credits-roll");
@@ -66,6 +92,8 @@
 
   /// The engine's credits ({session, live, groups}) or null.
   let credits = null;
+  /// The streamer's logos from the config: [{name, src}].
+  let logos = [];
   /// Test names by event id: {group, platform, display}.
   const tests = new Map();
   let shown = null;
@@ -143,9 +171,65 @@
     return svg;
   }
 
+  /// The closing section: each tool, what it is, and where its code lives.
+  function madeWith() {
+    const sec = document.createElement("section");
+    sec.className = "cw-credits-group cw-group-made-with";
+    const h = document.createElement("h2");
+    h.className = "cw-credits-heading";
+    h.textContent = "Made with";
+    sec.appendChild(h);
+    const note = document.createElement("p");
+    note.className = "cw-credits-tools-note";
+    note.textContent = "Open source, free to use";
+    sec.appendChild(note);
+    const ul = document.createElement("ul");
+    ul.className = "cw-credits-tools";
+    for (const t of tools) {
+      const li = document.createElement("li");
+      li.className = `cw-credits-tool cw-tool-${t.id}`;
+      if (t.logo) {
+        const img = document.createElement("img");
+        img.className = "cw-credits-tool-logo";
+        img.src = `assets/${t.logo}`;
+        img.alt = "";
+        li.appendChild(img);
+      }
+      const name = document.createElement("span");
+      name.className = "cw-credits-tool-name";
+      name.textContent = t.name;
+      const what = document.createElement("span");
+      what.className = "cw-credits-tool-what";
+      what.textContent = t.what;
+      const repo = document.createElement("span");
+      repo.className = "cw-credits-tool-repo";
+      repo.textContent = t.repo;
+      li.append(name, what, repo);
+      ul.appendChild(li);
+    }
+    if (tools.length) sec.appendChild(ul);
+    if (logos.length) {
+      const wall = document.createElement("div");
+      wall.className = "cw-credits-logos";
+      for (const l of logos) {
+        const img = document.createElement("img");
+        img.className = "cw-credits-logo";
+        img.src = url(l.src);
+        img.alt = l.name;
+        img.title = l.name;
+        wall.appendChild(img);
+      }
+      sec.appendChild(wall);
+    }
+    return sec;
+  }
+
   function render() {
     const want = groups();
-    const sig = JSON.stringify(want.map((g) => [g.group, g.tier, g.heading, g.names.map((n) => [n.platform, n.display])]));
+    const sig = JSON.stringify([
+      want.map((g) => [g.group, g.tier, g.heading, g.names.map((n) => [n.platform, n.display])]),
+      logos.map((l) => l.src),
+    ]);
     if (sig === shown) return;
     shown = sig;
     const frag = document.createDocumentFragment();
@@ -172,6 +256,7 @@
       sec.appendChild(ul);
       frag.appendChild(sec);
     }
+    if (madeWithOn && (tools.length || logos.length)) frag.appendChild(madeWith());
     groupsEl.replaceChildren(frag);
   }
 
@@ -255,6 +340,7 @@
       const s = d.stream_events;
       if (!s) return;
       for (const e of s.events || []) addTest(e);
+      logos = Array.isArray(s.credit_logos) ? s.credit_logos : [];
       take(s);
       if (s.credits_cue && s.credits_cue.at_ms !== lastCue) cue(s.credits_cue);
     },

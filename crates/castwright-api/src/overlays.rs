@@ -9,6 +9,8 @@
 //!   it. Options the page doesn't know are ignored, so an old URL keeps working.
 //! - `GET /overlays/assets/<file>`: the pages' scripts and stylesheets. They're the same for
 //!   everyone and hold no secrets, so they're open, like the control page.
+//! - `GET /overlays/logos/<n>?token=…`: logo `n` of `[credits] logos`, for the credits page
+//!   ([`crate::credits`]). It needs a token like the pages do.
 //! - `GET /overlays/sounds/<kind>?token=…`: the alert sound `[alerts.kinds.<kind>]` names, a
 //!   local file read when asked ([`crate::alerts`]). It needs a token like the pages do.
 //!
@@ -282,8 +284,9 @@ pub const PAGES: &[Page] = &[
         title: "End-of-stream credits",
         description: "A roll for the outro: every Patreon patron by tier, then this stream's \
                       gifters, subs and members, cheerers, Super Chatters, tippers and raiders, \
-                      grouped by kind, both platforms, names only. After the stream ends it \
-                      shows that stream's, until the next one starts (#226, #689).",
+                      grouped by kind, both platforms, names only, then the open-source \
+                      tools the stream runs on, with where to find them. After the stream ends \
+                      it shows that stream's, until the next one starts (#226, #689).",
         options: &[
             PageOption {
                 name: "speed",
@@ -336,6 +339,26 @@ pub const PAGES: &[Page] = &[
                 default: "on",
                 label: "Platform badges",
                 help: "A Twitch or YouTube badge beside each name.",
+            },
+            PageOption {
+                name: "made_with",
+                kind: OptionKind::Flag,
+                default: "on",
+                label: "Made with",
+                help: "End the roll with the open-source tools the stream runs on, each with its \
+                       GitHub address.",
+            },
+            PageOption {
+                name: "tools",
+                kind: OptionKind::Many {
+                    choices: CREDIT_TOOLS,
+                },
+                default: "castwright,booth,chatwright,spritewright,questwright,announcewright,\
+                          burnwright,benchhud,benchhud-intake",
+                label: "Tools",
+                help: "Which tools \"Made with\" lists, in this order: castwright, booth, \
+                       chatwright, spritewright, questwright, announcewright, burnwright, \
+                       benchhud, benchhud-intake.",
             },
         ],
         html: include_str!("../ui/overlays/credits.html"),
@@ -610,6 +633,20 @@ const CREDIT_GROUPS: &[&str] = &[
     "raids",
 ];
 
+/// The tools the credits page's "Made with" can list, as `?tools=` names them (the page's
+/// `TOOLS`).
+const CREDIT_TOOLS: &[&str] = &[
+    "castwright",
+    "booth",
+    "chatwright",
+    "spritewright",
+    "questwright",
+    "announcewright",
+    "burnwright",
+    "benchhud",
+    "benchhud-intake",
+];
+
 /// The ticker's slots, as `?kinds=` names them (the page's `SLOTS`).
 const TICKER_SLOTS: &[&str] = &[
     "follow",
@@ -687,6 +724,27 @@ const ASSETS: &[(&str, &str, &str)] = &[
         "credits.css",
         "text/css; charset=utf-8",
         include_str!("../ui/overlays/assets/credits.css"),
+    ),
+    // The tools' own logos, for the credits page's "Made with".
+    (
+        "logo-castwright.svg",
+        "image/svg+xml",
+        include_str!("../ui/overlays/assets/logo-castwright.svg"),
+    ),
+    (
+        "logo-chatwright.svg",
+        "image/svg+xml",
+        include_str!("../ui/overlays/assets/logo-chatwright.svg"),
+    ),
+    (
+        "logo-questwright.svg",
+        "image/svg+xml",
+        include_str!("../ui/overlays/assets/logo-questwright.svg"),
+    ),
+    (
+        "logo-burnwright.svg",
+        "image/svg+xml",
+        include_str!("../ui/overlays/assets/logo-burnwright.svg"),
     ),
     (
         "ticker.js",
@@ -883,6 +941,27 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/overlays/assets/{file}",
             get(|Path(file): Path<String>| async move { serve_asset(&file) }),
+        )
+        .route(
+            "/overlays/logos/{n}",
+            get(
+                |State(s): State<AppState>, Path(n): Path<usize>| async move {
+                    let (mime, bytes) = s.credit_logo(n)?;
+                    Ok::<_, ApiError>(
+                        (
+                            [
+                                (header::CONTENT_TYPE, mime),
+                                (header::CACHE_CONTROL, "no-cache"),
+                                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                                // An SVG opened on its own runs nothing and loads nothing.
+                                (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"),
+                            ],
+                            bytes,
+                        )
+                            .into_response(),
+                    )
+                },
+            ),
         )
         .route(
             "/overlays/sounds/{kind}",
