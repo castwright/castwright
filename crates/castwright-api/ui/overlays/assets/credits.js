@@ -46,7 +46,7 @@
   // What "Made with" can list, in `tools=` order by default.
   const TOOLS = [
     { id: "castwright", logo: "logo-castwright.svg", name: "Castwright", what: "the streaming engine", repo: "github.com/castwright/castwright" },
-    { id: "booth", logo: "logo-castwright.svg", name: "Booth", what: "the control app", repo: "github.com/castwright/booth" },
+    { id: "booth", logo: "logo-booth.svg", name: "Booth", what: "the control app", repo: "github.com/castwright/booth" },
     { id: "chatwright", logo: "logo-chatwright.svg", name: "Chatwright", what: "two-way chat", repo: "github.com/castwright/chatwright" },
     { id: "spritewright", logo: "logo-spritewright.svg", name: "Spritewright", what: "chat avatars", repo: "github.com/castwright/spritewright" },
     { id: "questwright", logo: "logo-questwright.svg", name: "Questwright", what: "the idle RPG", repo: "github.com/castwright/questwright" },
