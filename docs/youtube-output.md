@@ -94,9 +94,10 @@ get the title that's waiting for the next go-live, and a change they make waits 
 **A long stream can run low on quota.** YouTube allows 10,000 API units a day, and live chat uses
 most of them: a fresh day covers roughly 5.5 hours of full-speed chat (an estimate). Past that,
 the engine reads chat less often, then stops, along with Super Chats, memberships and the
-counts. The video keeps going, and with Chatwright the chat on screen should too. Streaming longer
-than 6 hours? [Set `planned_hours`](youtube-sign-in.md#making-it-last) and the engine paces chat to
-last. More in [Daily quota](youtube-sign-in.md#daily-quota).
+counts. The video keeps going, and so does the chat on screen if one of Chatwright's sources reads
+that broadcast. Streaming longer than 6 hours?
+[Set `planned_hours`](youtube-sign-in.md#making-it-last) and the engine paces chat to last. More in
+[Daily quota](youtube-sign-in.md#daily-quota).
 
 **Older engines spend quota off air.** 0.1.130 and older ask YouTube about once a minute while
 the booth is open — around 4,300 of the day's 10,000 units with nothing on air. 0.1.131 fixed
