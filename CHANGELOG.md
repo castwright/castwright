@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.147](https://github.com/castwright/castwright/compare/v0.1.146...v0.1.147) (2026-12-29)
+
+
+### Features
+
+* **credits:** Bench HUD Intake gets its own logo in Made with ([500c310](https://github.com/castwright/castwright/commit/500c310c3ccac06cb4ac3ad3e32087ee7de99c21))
+* **credits:** Booth and Bench HUD Intake get their own logos in Made with ([a47ace9](https://github.com/castwright/castwright/commit/a47ace95a24934e5e6f00732bea951bebbfb40e6))
+* **credits:** Booth gets its own logo in Made with ([6e4b91a](https://github.com/castwright/castwright/commit/6e4b91a7bc1f6e71faf34b4bd19e0ed1b1be518b))
+
 ## [0.1.146](https://github.com/castwright/castwright/compare/v0.1.145...v0.1.146) (2026-12-29)
 
 
