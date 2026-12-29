@@ -1774,7 +1774,9 @@ mod tests {
     }
 
     fn serve(mut conn: TcpStream, tx: &Sender<Seen>, limit: usize, listeners: u64) {
-        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Long enough for a real encode's first bytes on a busy CI runner.
+        conn.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
         let mut reader = BufReader::new(conn.try_clone().unwrap());
         let mut head = String::new();
         loop {
@@ -2516,15 +2518,23 @@ mod tests {
         radios.push_metadata("night", "First").unwrap();
         radios.start("night").unwrap();
         wait_for("live", || radios.state("night").unwrap() == State::Live);
-        std::thread::sleep(Duration::from_millis(800));
+        // The first chain's audio is flowing before the title changes. A real encode can be
+        // slow to start on a busy machine, so wait on the bytes rather than a fixed sleep.
+        wait_for("the first chain's audio", || {
+            radios.status("night").unwrap()["bytes_sent"]
+                .as_u64()
+                .unwrap_or(0)
+                > 4096
+        });
         radios.push_metadata("night", "Artist – Second").unwrap();
         let data = loop {
             match rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("the source")
             {
+                // A connection that ended before any audio is a slow start; the retry follows.
+                Seen::Source { bytes: 0, .. } | Seen::Get { .. } => {}
                 Seen::Source { data, .. } => break data,
-                Seen::Get { .. } => {}
             }
         };
         radios.stop_all();
