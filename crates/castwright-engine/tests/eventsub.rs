@@ -512,6 +512,63 @@ async fn a_removal_revocation_and_a_missed_keepalive() {
     assert!(sessions[per..].iter().all(|s| s == "s2"));
 }
 
+/// A `channel.raid` notification.
+fn raid(id: &str, from: (&str, &str), to: (&str, &str)) -> Value {
+    serde_json::json!({
+        "metadata": {"message_id": id, "message_type": "notification",
+                     "message_timestamp": "2026-12-06T20:00:02Z",
+                     "subscription_type": "channel.raid", "subscription_version": "1"},
+        "payload": {"subscription": {"id": "sub-3", "type": "channel.raid"},
+                    "event": {"from_broadcaster_user_id": from.0, "from_broadcaster_user_login": from.1,
+                              "from_broadcaster_user_name": from.1, "to_broadcaster_user_id": to.0,
+                              "to_broadcaster_user_login": to.1, "to_broadcaster_user_name": to.1,
+                              "viewers": 9}}
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raid_out_is_told_apart_from_a_raid_in() {
+    // Recorder's broadcaster is 1234.
+    let addr = fake_twitch(|_| {
+        vec![
+            raid("out", ("1234", "me"), ("77", "pal")),
+            raid("in", ("88", "friend"), ("1234", "me")),
+        ]
+    })
+    .await;
+    let client = EventSub::new();
+    let (otx, outs) = channel();
+    let otx = std::sync::Mutex::new(otx);
+    client.on_raid_out(Arc::new(move |login| {
+        let _ = otx.lock().unwrap().send(login.to_string());
+    }));
+    let (etx, events) = channel::<StreamEvent>();
+    let etx = std::sync::Mutex::new(etx);
+    client.spawn(
+        Config {
+            ws_url: format!("ws://{addr}/ws"),
+            ..Config::default()
+        },
+        Arc::new(Recorder::default()),
+        Arc::new(move |e| {
+            let _ = etx.lock().unwrap().send(e);
+        }),
+    );
+    let e = events.recv_timeout(WAIT).expect("the raid in");
+    assert_eq!(e.kind, Kind::Raid);
+    assert_eq!(e.user.login.as_deref(), Some("friend"), "never our own");
+    assert_eq!(outs.try_iter().collect::<Vec<_>>(), ["pal"]);
+    let s = client.status();
+    assert_eq!(
+        s.subscribed
+            .iter()
+            .filter(|t| **t == "channel.raid")
+            .count(),
+        1,
+        "listed once: {s:#?}"
+    );
+}
+
 /// A sign-in that isn't there until the test signs in, and says so on its watch (#270).
 struct LateSignIn {
     signed_in: std::sync::atomic::AtomicBool,

@@ -11,7 +11,8 @@
 //! end-stream.skip              POST /end-stream/skip
 //! ← <state>    409 when not running, or the step is mid-action (a raid, the outputs stopping)
 //! end-stream.cancel            POST /end-stream/cancel
-//! ← <state>    stops here; nothing further runs, so before `stop-outputs` you stay live
+//! ← <state>    stops here; nothing further runs, so before `stop-outputs` you stay live. A
+//!              raid Twitch is still counting down is called off first (`cancelling`)
 //! end-stream.raid {target}     POST /end-stream/raid
 //! ← <state>    the answer to `raid = "ask"`: a Twitch login (`@name` and twitch.tv links are
 //!              fine); 409 when not asking, 400 for something that isn't a login
@@ -24,7 +25,8 @@
 //! <state> = {"configured": bool, "steps": [<step>…] (as configured, or the plain stop),
 //!            "run": null | {"state": "running" | "done" | "cancelled" | "failed",
 //!                           "configured", "step": index | null, "cancelling": bool,
-//!                           "waiting": null | "action" | "hold" | "credits-rest" | "raid-target",
+//!                           "waiting": null | "action" | "hold" | "credits-rest"
+//!                                      | "raid-target" | "raid-go",
 //!                           "until_ms": wall ms | null, "remaining_ms": n | null,
 //!                           "started_ms", "ended_ms": ms | null,
 //!                           "steps": [<step> + {"state": "pending" | "running" | "done"
@@ -45,7 +47,10 @@
 //!
 //! **Raids** go through Twitch's Start a Raid (`POST /helix/raids`, scope
 //! `channel:manage:raids`). A sign-in without the scope fails the raid step with "sign in to
-//! Twitch again", and the sequence carries on.
+//! Twitch again", and the sequence carries on. Twitch then counts down 90 s before the raid
+//! goes, and the step waits (`raid-go`) for its `channel.raid` event ([`crate::Api::raid_went`])
+//! or [`core::RAID_GO_S`], so the outputs don't stop first (#898). Cancelling meanwhile calls
+//! the raid off (`DELETE /helix/raids`).
 //!
 //! Every route and method needs `live:control`, except `credits.rested` (`events:read`).
 //! The `run` stays after it ends, until the next start.
@@ -61,11 +66,13 @@ use serde_json::{Value, json};
 
 use crate::{ApiError, AppState, Reply};
 
-/// Starts a raid on Twitch. The engine implements it over Helix; tests use a fake. Blocks.
+/// Starts and calls off raids on Twitch. The engine implements it over Helix; tests use a fake. Blocks.
 pub trait RaidPlatform: Send + Sync {
     /// Raid the channel `login` from the signed-in one. An error says why (no sign-in,
     /// missing scope, no such channel, Twitch refused).
     fn raid(&self, login: &str) -> Result<(), String>;
+    /// Call off the raid Twitch is counting down.
+    fn cancel_raid(&self) -> Result<(), String>;
 }
 
 /// The sequence and whoever wakes its driver.
@@ -101,11 +108,12 @@ pub(crate) struct RestedParams {
     pub at_ms: u64,
 }
 
-/// How long one config second is. Tests run the sequence a hundred times faster.
+/// How long one config second is. Tests run the sequence ten times faster: slow enough that the
+/// raid's cap (10 s then) can't run out under a test on a busy machine.
 #[cfg(not(test))]
 const SECOND_MS: u64 = 1000;
 #[cfg(test)]
-const SECOND_MS: u64 = 10;
+const SECOND_MS: u64 = 100;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -253,6 +261,14 @@ impl AppState {
         }
     }
 
+    fn raid_platform(&self) -> Result<Arc<dyn RaidPlatform>, String> {
+        self.end_stream
+            .raid
+            .get()
+            .cloned()
+            .ok_or_else(|| "raids aren't available on this engine".into())
+    }
+
     /// Does one effect of the sequence.
     async fn end_stream_effect(&self, effect: Effect) -> Result<Outcome, String> {
         match effect {
@@ -274,17 +290,18 @@ impl AppState {
                 })
             }
             Effect::Raid(login) => {
-                let p = self
-                    .end_stream
-                    .raid
-                    .get()
-                    .cloned()
-                    .ok_or("raids aren't available on this engine")?;
-                let who = login.clone();
-                tokio::task::spawn_blocking(move || p.raid(&who))
+                let p = self.raid_platform()?;
+                tokio::task::spawn_blocking(move || p.raid(&login))
                     .await
                     .map_err(|e| format!("the raid crashed: {e}"))??;
-                Ok(Outcome::note(format!("raided {login}")))
+                Ok(Outcome::note("Twitch is counting down to the raid"))
+            }
+            Effect::CancelRaid => {
+                let p = self.raid_platform()?;
+                tokio::task::spawn_blocking(move || p.cancel_raid())
+                    .await
+                    .map_err(|e| format!("calling off the raid crashed: {e}"))??;
+                Ok(Outcome::default())
             }
             Effect::StopOutputs => {
                 let live = self.live.as_ref().ok_or("no outputs configured")?;
@@ -368,6 +385,20 @@ impl crate::Api {
     /// raid step fails and the sequence carries on.
     pub fn set_raid_platform(&self, p: Arc<dyn RaidPlatform>) {
         let _ = self.state.end_stream.raid.set(p);
+    }
+
+    /// Twitch says a raid from this channel to `login` went: End stream's raid step, if it
+    /// was its raid, moves on.
+    pub fn raid_went(&self, login: &str) {
+        let mut slot = self.state.end_stream.slot.lock().unwrap();
+        if slot
+            .run
+            .as_mut()
+            .is_some_and(|r| r.raid_went(login, now_ms()))
+        {
+            self.state.end_stream_announce(&mut slot);
+            slot.wake.notify_one();
+        }
     }
 }
 
@@ -474,6 +505,10 @@ mod tests {
                 return Err("Twitch needs re-authorizing for raids".into());
             }
             self.did.lock().unwrap().push(format!("raid {login}"));
+            Ok(())
+        }
+        fn cancel_raid(&self) -> Result<(), String> {
+            self.did.lock().unwrap().push("cancel raid".into());
             Ok(())
         }
     }
@@ -624,6 +659,16 @@ mod tests {
         assert_eq!(bad["error"]["code"], 400, "{bad}");
         let ok = rpc(&w.api, "end-stream.raid", json!({"target": "@Pal"})).await;
         assert!(ok.get("error").is_none(), "{ok}");
+        // Twitch took it and is counting down: still live until it says the raid went.
+        let v = until(&w, |r| r["waiting"] == "raid-go").await;
+        assert_eq!(v["run"]["steps"][2]["state"], "running");
+        w.api.raid_went("someoneelse");
+        assert!(*w.live.live.lock().unwrap(), "someone else's raid");
+        assert_eq!(
+            w.api.state.end_stream_get().unwrap()["run"]["waiting"],
+            "raid-go"
+        );
+        w.api.raid_went("Pal");
         let v = until(&w, |r| r["state"] == "done").await;
         assert_eq!(
             did(&w),
@@ -644,6 +689,20 @@ mod tests {
             }
         }
         assert!(saw_end);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_the_countdown_calls_the_raid_off_and_stays_live() {
+        let w = world(Some(r#"[{ raid = "pal" }, "stop-outputs"]"#), Some(false));
+        rpc(&w.api, "end-stream.start", json!({})).await;
+        until(&w, |r| r["waiting"] == "raid-go").await;
+        let r = rpc(&w.api, "end-stream.cancel", json!({})).await;
+        assert_eq!(r["result"]["run"]["cancelling"], true, "{r}");
+        let v = until(&w, |r| r["state"] == "cancelled").await;
+        assert_eq!(v["run"]["steps"][0]["state"], "cancelled");
+        assert_eq!(v["run"]["steps"][0]["message"], "the raid was called off");
+        assert_eq!(did(&w), ["raid pal", "cancel raid"]);
+        assert!(*w.live.live.lock().unwrap(), "still live");
     }
 
     #[tokio::test]

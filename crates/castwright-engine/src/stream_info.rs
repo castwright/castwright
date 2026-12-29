@@ -807,6 +807,18 @@ impl Platforms {
     /// not signed in, the sign-in lacks the raid scope, no such channel, or Twitch's own
     /// refusal. Blocks.
     pub fn twitch_raid(&self, login: &str) -> Result<(), String> {
+        self.raid_call(|api| api.start_raid(login))
+    }
+
+    /// Calls off the raid Twitch is counting down (#898). Blocks.
+    pub fn twitch_raid_cancel(&self) -> Result<(), String> {
+        self.raid_call(|api| api.cancel_raid())
+    }
+
+    fn raid_call(
+        &self,
+        call: impl Fn(&crate::twitch::Api) -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.off {
             return Err(crate::secrets::PLATFORMS_OFF.into());
         }
@@ -817,7 +829,7 @@ impl Platforms {
             if let Err(e) = api.raid_access() {
                 return Ok(Err(e));
             }
-            match api.start_raid(login) {
+            match call(api) {
                 Ok(()) => Ok(Ok(())),
                 Err(e) if e.contains("HTTP 401") && e.to_lowercase().contains("scope") => {
                     Ok(Err(format!("Twitch needs re-authorizing for raids: {e}")))
@@ -1070,6 +1082,10 @@ impl castwright_api::ads::AdPlatforms for Platforms {
 impl castwright_api::end_stream::RaidPlatform for Platforms {
     fn raid(&self, login: &str) -> Result<(), String> {
         self.twitch_raid(login)
+    }
+
+    fn cancel_raid(&self) -> Result<(), String> {
+        self.twitch_raid_cancel()
     }
 }
 
