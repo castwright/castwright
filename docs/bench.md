@@ -18,7 +18,9 @@ benchhud = "http://127.0.0.1:8780"
 
 **Tried in real chat** (2026-12-28, engine 0.1.144): `!volts` on Twitch and YouTube, and `!amps` on
 Twitch, with the readings set by hand over the API rather than from benchhud. `!temp` has only been
-seen saying there's no reading. The job overlay has been tested in CI only.
+seen saying there's no reading. benchhud's own feed
+has been checked off air: its meter readings and job come through with the right values. The job
+overlay hasn't been tried on a stream.
 
 ## The job on the bench
 
