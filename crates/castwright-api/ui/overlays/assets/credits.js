@@ -14,6 +14,9 @@
 // it. With `start=command` the page waits for that cue; with `start=auto` it rolls as soon
 // as it has the credits.
 //
+// A page that was still loading when the cue went out gets it in `hello` (`credits_cue`), and
+// each cue counts once, so a reconnect doesn't start the roll over.
+//
 // A roll the cue started reports back when it's done — at rest (`end=stop`) or rolled off
 // (`end=clear`) — with `credits.rested {at_ms}`, the cue's own time. End stream (#878) waits
 // on that for a `until = "credits-rest"` step; `end=loop` never rests, and End stream's
@@ -77,6 +80,8 @@
   // The cue (its `at_ms`) the running roll came from, to report when it's done; null for a
   // roll the page started itself.
   let cueAt = null;
+  // The last cue acted on, so `hello` can't repeat it.
+  let lastCue = null;
   // Sends a request once connected (`call` from overlay.js); null while not.
   let call = null;
 
@@ -239,12 +244,19 @@
     }
   }
 
+  function cue(d) {
+    lastCue = d.at_ms;
+    if (d.action === "stop") stopNow();
+    else rollNow(d.at_ms);
+  }
+
   connect({
     hello(d) {
       const s = d.stream_events;
       if (!s) return;
       for (const e of s.events || []) addTest(e);
       take(s);
+      if (s.credits_cue && s.credits_cue.at_ms !== lastCue) cue(s.credits_cue);
     },
     "stream.totals"(d) {
       take(d);
@@ -257,10 +269,7 @@
       for (const id of d.hidden || []) changed = tests.delete(id) || changed;
       if (changed) render();
     },
-    credits(d) {
-      if (d.action === "stop") stopNow();
-      else rollNow(d.at_ms);
-    },
+    credits: cue,
   }, { open: (c) => { call = c; } });
 
   // The roll is laid out against the frame: keep the resting place right on a resize.
