@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.142](https://github.com/castwright/castwright/compare/v0.1.141...v0.1.142) (2026-12-29)
+
+
+### Features
+
+* **live:** End stream waits for the raid to go, and cancelling calls it off ([#898](https://github.com/castwright/castwright/issues/898)) ([369944d](https://github.com/castwright/castwright/commit/369944d1d223577f79db968228c409c1eff7703d))
+
+
+### Bug Fixes
+
+* **radio:** keep a title set while the radio is off and send it on connect, instead of failing on the server's 404 ([e39f6d9](https://github.com/castwright/castwright/commit/e39f6d966dc88e8ec2fa526cbc22a5a0bf5bc3aa))
+* **radio:** keep a title set while the radio is off, send it on connect ([267d1a1](https://github.com/castwright/castwright/commit/267d1a1ededb8cd67d2a7454efbad6f362688350))
+
 ## [0.1.141](https://github.com/castwright/castwright/compare/v0.1.140...v0.1.141) (2026-12-29)
 
 
