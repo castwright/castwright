@@ -415,7 +415,8 @@ curl -s http://127.0.0.1:4466/health
 
 ### End the test
 
-In the booth, hold the button (it reads **hold to end**) until it stops. Or:
+In the booth, hold the button (it reads **hold to end**) until it stops. You can have that run an
+outro, credits and a raid first: see [Ending the stream](end-stream.md). Or:
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \

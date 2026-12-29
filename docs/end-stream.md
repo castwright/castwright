@@ -1,0 +1,154 @@
+# Ending the stream
+
+One hold runs the whole goodbye: outro scene → credits → raid → off air. You set the steps, and
+the booth shows where it's up to.
+
+It's optional. Without it, ending the stream just stops it, the way it always has.
+
+Needs an engine newer than 0.1.140 and booth 0.1.28 or later. It's covered by automated tests, but
+hasn't been run on a real stream or sent a real raid yet.
+
+## Set it up
+
+List the steps in the engine's config, then restart the engine:
+
+```toml
+[end_stream]
+steps = [
+  { scene = "ending", hold_s = 20 },
+  { scene = "credits", until = "credits-rest", max_s = 60 },
+  { raid = "ask", timeout_s = 60 },
+  { hold_s = 95 },
+  "stop-outputs",
+  "stop-recording",
+]
+```
+
+They run top to bottom:
+
+| Step | What it does |
+|---|---|
+| `{ scene = "ending", hold_s = 20 }` | Switches to the scene, then waits. Leave `hold_s` out to move on right away. |
+| `{ scene = "credits", until = "credits-rest", max_s = 60 }` | Switches to the scene, starts the credits, and waits for them to finish. `max_s` is the longest it waits (120 if you leave it out). |
+| `{ raid = "ask", timeout_s = 60 }` | Asks you in the booth who to raid. No answer in `timeout_s` (60 if you leave it out) skips the raid. |
+| `{ raid = "somechannel" }` | Raids that Twitch channel without asking. |
+| `{ hold_s = 95 }` | Waits. |
+| `"stop-outputs"` | Goes off air everywhere. |
+| `"stop-recording"` | Stops the recording. |
+
+- **Include `"stop-outputs"`.** Without it, the steps finish and you're still live.
+- **`"stop-recording"` is for a recording you started yourself.** One that started when you went
+  live stops with the outputs, and this step then says *nothing was recording*.
+- **Waits are 1 to 600 seconds.**
+- **Raids go before `"stop-outputs"`.** Twitch won't raid from a channel that's off air.
+
+A mistake in the steps — a scene that doesn't exist, a raid after the stop — is a config error that
+names the step.
+
+### Leave 90 seconds after a raid
+
+**Twitch doesn't raid right away.** It starts a 90-second countdown, and the raid goes when that
+runs out or when you click **Raid Now** in your Twitch chat. Castwright moves on as soon as Twitch
+accepts the request. Stop the stream too soon and you may be off air before the raid goes.
+
+That's what `{ hold_s = 95 }` is for. If you click **Raid Now**, press **Skip step** in the booth
+once the raid has gone.
+
+### Sign in to Twitch again for raids
+
+Raids need a permission older sign-ins don't have: `channel:manage:raids`. Press **Sign in** on the
+booth's Twitch card ([Accounts](booth.md#accounts)). Until you do, the raid step fails and says so,
+and the rest carries on.
+
+Raids are Twitch only.
+
+### Getting the credits to finish
+
+Put the credits [overlay](booth.md#overlays) in the scene, with these options:
+
+- **`start=command`**, so it waits for the step to start it.
+- **`end=stop`** or **`end=clear`**, so it has an end. With `end=loop` the credits never finish, and
+  the step waits the full `max_s`.
+
+If the overlay isn't open or doesn't answer, the step moves on after `max_s`. It never gets stuck.
+
+### If a step fails
+
+The sequence says why and carries on, so a refused raid doesn't keep you on air. To stop there
+instead, add `required = true` to the step:
+
+```toml
+{ scene = "ending", hold_s = 20, required = true }
+```
+
+If a required step fails before `"stop-outputs"`, **you're still live**.
+
+## In the booth
+
+Hold the live button to end, as usual. A block opens under the top bar with every step, a mark for
+each, and a countdown on the current one.
+
+- **Skip step** ends the current wait and moves on. It's greyed out while something's in progress,
+  like a scene switch or the outputs stopping.
+- **Cancel (stay live)** stops the sequence where it is. Nothing after it runs. Once the outputs are
+  down it just reads **Cancel**.
+- **At a raid step set to `"ask"`**, type a Twitch channel and press **Raid**, or press
+  **Skip raid**.
+- **Hold the button again** to end now. It cancels the rest and goes off air. A recording you started
+  yourself keeps running.
+
+**Cancel doesn't call off a raid Twitch has already accepted.** Its countdown keeps going, so cancel
+it in your Twitch chat too.
+
+Failed steps show in red with the reason. When it's over, the result stays up for 8 seconds.
+
+**Only the booth's hold and the calls below run the sequence.** `POST /live` with `{"live": false}`,
+and stopping the stream through the OBS WebSocket, still go straight off air.
+
+## From the API
+
+All of these need `live:control`, and answer with the new state.
+
+| HTTP | WebSocket | |
+|---|---|---|
+| `GET /end-stream` | `end-stream.get` | The steps, and the run if there's been one |
+| `POST /end-stream` | `end-stream.start` | Start. With no `[end_stream]`, it stops the outputs and the recording |
+| `POST /end-stream/skip` | `end-stream.skip` | End the current step |
+| `POST /end-stream/cancel` | `end-stream.cancel` | Stop here |
+| `POST /end-stream/raid` | `end-stream.raid` | Answer `raid = "ask"`: `{"target": "somechannel"}`. `@name` and twitch.tv links work too |
+| `POST /end-stream/raid/skip` | `end-stream.raid-skip` | No raid this time |
+
+The `end_stream` event (`live:control`) carries the same state after every change:
+
+```json
+{
+  "configured": true,
+  "steps": [
+    { "kind": "scene", "scene": "ending", "hold_s": 20, "required": false },
+    { "kind": "stop-outputs", "required": false }
+  ],
+  "run": {
+    "state": "running", "configured": true, "step": 0, "cancelling": false,
+    "waiting": "hold", "until_ms": 1798502420000, "remaining_ms": 20000,
+    "started_ms": 1798502400000, "ended_ms": null,
+    "steps": [
+      { "kind": "scene", "scene": "ending", "hold_s": 20, "required": false, "state": "running" },
+      { "kind": "stop-outputs", "required": false, "state": "pending" }
+    ]
+  }
+}
+```
+
+- **`run`** is `null` until the first one, then stays after it ends. Its `state` is `running`,
+  `done`, `cancelled` or `failed`. `done` means it got to the end, so check the steps for failures.
+- **`waiting`** is `action` (something's in progress), `hold`, `credits-rest`, `raid-target` or
+  `null`. Count down from `until_ms` yourself: the event isn't sent every second.
+- **Each step's `state`** is `pending`, `running`, `done`, `skipped`, `failed` or `cancelled`, with a
+  `message` when there's something to say. A raid step has its `target` once it's known. `done` on a
+  raid means Twitch accepted it, not that it has gone.
+- **A `409`** means it can't do that now: already running, not live or recording, nothing to skip,
+  or not asking for a raid. A target that isn't a channel name is a `400`.
+
+**For your own credits page:** a roll the engine starts sends a `credits` event with an `at_ms`. When
+your roll finishes, call `credits.rested` with that `{"at_ms": …}` (WebSocket only, `events:read`).
+It answers `{"moved": true}` if a step was waiting on it.

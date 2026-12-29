@@ -226,7 +226,7 @@ PR.
 | `sources:provide`, `docks:provide` | Offering browser sources and booth docks in `plugin.hello`. |
 | `scenes:switch` | Switching the program scene, and the stream type. |
 | `scenes:edit` | Reading and editing the scene config, and setting camera controls. |
-| `live:control` | Going live, ending the stream, the go-live preflight, snoozing the next Twitch ad break, and starting, stopping and titling radio outputs. The plugin manager shows it in red. |
+| `live:control` | Going live, ending the stream, the go-live preflight, snoozing the next Twitch ad break, starting, stopping and titling radio outputs, and the [End stream steps](end-stream.md). The plugin manager shows it in red. |
 | `record:control` | Starting, stopping, pausing and resuming recording. |
 | `markers:write` | Dropping a stream marker, and nothing else: a deck key. |
 | `predictions:run` | Opening, locking, resolving and cancelling the bench's "Will it live?" prediction, and nothing else: the deck's prediction keys. Resolving pays out viewer points. |
@@ -256,7 +256,7 @@ read them. They stay in the keyring.
 | `chat:publish` | `chat.publish` |
 | `chat:read` | `chat.get` |
 | `events:publish:<platform>` | `stream-events.publish`, `stream-events.remove` (for the platform in the params) |
-| `events:read` | `stream-events.get`, `goals.get`, `polls.get`, `predictions.get`, `credits.get`, `points.leaderboard`, `recaps.list`, `recaps.get`, `clips.list`, `uploads.list` |
+| `events:read` | `stream-events.get`, `goals.get`, `polls.get`, `predictions.get`, `credits.get`, `credits.rested`, `points.leaderboard`, `recaps.list`, `recaps.get`, `clips.list`, `uploads.list` |
 | `actions:provide` | `plugin.action.result` |
 | `actions:invoke` | `plugins.invoke`, `plugins.actions` |
 | `points:read` | `points.get`, `points.balances` |
@@ -264,7 +264,7 @@ read them. They stay in the keyring.
 | `points:award` | `points.award` |
 | `scenes:switch` | `program.switch`, `stream-type.set` |
 | `scenes:edit` | `edit.get`, `edit.config`, `edit.apply`, `edit.undo`, `edit.redo` |
-| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry`, `ads.snooze`, `radio.start`, `radio.stop`, `radio.metadata` |
+| `live:control` | `live.set`, `live.preflight`, `live.youtube-retry`, `ads.snooze`, `radio.start`, `radio.stop`, `radio.metadata`, `end-stream.get`, `end-stream.start`, `end-stream.skip`, `end-stream.cancel`, `end-stream.raid`, `end-stream.raid-skip` |
 | `record:control` | `record.pause`, `record.resume` |
 | `markers:write` | `markers.add` |
 | `predictions:run` | `predictions.open`, `predictions.close`, `predictions.resolve`, `predictions.cancel` |
@@ -297,7 +297,7 @@ config file. A plugin that wants the scene list reads `catalog.get` or `status.g
 | `points:award` | `POST /points/award` |
 | `scenes:switch` | `POST /program/scene`, `POST /stream-type` |
 | `scenes:edit` | `GET /edit`, `POST /edit`, `GET /edit/config`, `POST /edit/undo`, `POST /edit/redo`, `POST /sources/{id}/controls` |
-| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry`, `POST /ads/snooze`, `POST /radio/{id}/start`, `POST /radio/{id}/stop`, `POST /radio/{id}/metadata` |
+| `live:control` | `POST /live`, `GET /live/preflight`, `POST /live/youtube/retry`, `POST /ads/snooze`, `POST /radio/{id}/start`, `POST /radio/{id}/stop`, `POST /radio/{id}/metadata`, `GET /end-stream`, `POST /end-stream`, `POST /end-stream/skip`, `POST /end-stream/cancel`, `POST /end-stream/raid`, `POST /end-stream/raid/skip` |
 | `record:control` | `POST /record`, `POST /record/pause`, `POST /record/resume` |
 | `markers:write` | `POST /markers` |
 | `predictions:run` | `POST /predictions`, `POST /predictions/close`, `POST /predictions/resolve`, `POST /predictions/cancel` |
@@ -318,6 +318,7 @@ A connection only hears the events its scopes cover. An event not listed here is
 |---|---|
 | `state:read` | `program.scene`, `live`, `record`, `preflight`, `stream-info`, `stream-type`, `profile.switched`, `profile.layout`, `themes.changed`, `status`, `stats`, `audio.strip`, `audio.alert`, `audio.monitor`, `audio.guest`, `audio.bus`, `audio.program`, `audio.meters`, `source.controls`, `marker`, `ads`, `radio` |
 | `scenes:edit` | `scene.edited` |
+| `live:control` | `end_stream` |
 | `data:read` | `data.changed` (for keys it watches and may read), `bench.job`, `dj.track` |
 | `chat:read` | `chat.message`, `chat.delete`, `chat.delete-user`, `chat.clear` |
 | `chat:feed:youtube` | `chat.youtube.message`, `chat.youtube.delete`, `chat.youtube.delete-user`, `chat.youtube.feed` |
