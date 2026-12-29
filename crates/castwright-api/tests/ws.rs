@@ -231,6 +231,7 @@ async fn serve(token: Option<&str>) -> std::net::SocketAddr {
         dj: Default::default(),
         dj_tracklists: None,
         predictions: None,
+        end_stream: None,
         catalog: castwright_api::Catalog {
             plugin_sources: Vec::new(),
             scenes: vec![castwright_api::Named {

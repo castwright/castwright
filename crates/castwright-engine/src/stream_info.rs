@@ -803,6 +803,33 @@ impl Platforms {
         self.twitch_ad("snooze", |api| api.snooze_ad())
     }
 
+    /// Raids Twitch channel `login` (#878), for End stream's raid step. An error says why:
+    /// not signed in, the sign-in lacks the raid scope, no such channel, or Twitch's own
+    /// refusal. Blocks.
+    pub fn twitch_raid(&self, login: &str) -> Result<(), String> {
+        if self.off {
+            return Err(crate::secrets::PLATFORMS_OFF.into());
+        }
+        if !self.twitch_stored() {
+            return Err("not signed in to Twitch".into());
+        }
+        self.twitch(|api| {
+            if let Err(e) = api.raid_access() {
+                return Ok(Err(e));
+            }
+            match api.start_raid(login) {
+                Ok(()) => Ok(Ok(())),
+                Err(e) if e.contains("HTTP 401") && e.to_lowercase().contains("scope") => {
+                    Ok(Err(format!("Twitch needs re-authorizing for raids: {e}")))
+                }
+                // A refused token: sign in again and try once more.
+                Err(e) if expired(&e) => Err(e),
+                Err(e) => Ok(Err(e)),
+            }
+        })
+        .and_then(|r| r)
+    }
+
     /// Ends Twitch poll `id` now; its final counts when Twitch gave them. Blocks.
     pub fn twitch_poll_close(&self, id: &str) -> Result<Option<Vec<u64>>, String> {
         self.twitch(|api| api.end_poll(id))
@@ -1036,6 +1063,13 @@ impl castwright_api::ads::AdPlatforms for Platforms {
 
     fn snooze(&self) -> Result<castwright_core::ads::Snoozed, castwright_core::ads::AdError> {
         self.twitch_ad_snooze()
+    }
+}
+
+/// End stream's raid step (#878): Twitch's Start a Raid, over Helix.
+impl castwright_api::end_stream::RaidPlatform for Platforms {
+    fn raid(&self, login: &str) -> Result<(), String> {
+        self.twitch_raid(login)
     }
 }
 

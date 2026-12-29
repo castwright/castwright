@@ -93,6 +93,10 @@ pub struct Config {
     /// Audio-only outputs to Icecast and SHOUTcast servers ([`crate::radio`], #857).
     #[serde(default, rename = "radio", skip_serializing_if = "Vec::is_empty")]
     pub radios: Vec<crate::radio::Radio>,
+    /// The End stream sequence ([`crate::end_stream`], #878): outro, credits, raid, stop.
+    /// Absent: End stream just stops the outputs and the recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_stream: Option<crate::end_stream::EndStreamConfig>,
     /// Twitch ad breaks ([`crate::ads`], #870): a scene to show while one runs.
     #[serde(default, skip_serializing_if = "crate::ads::AdsConfig::is_empty")]
     pub ads: crate::ads::AdsConfig,
@@ -158,6 +162,8 @@ pub enum Problem {
     Clips(String),
     /// Something wrong with a `[[radio]]`, said in full.
     Radio(String),
+    /// Something wrong with `[end_stream]`, said in full.
+    EndStream(String),
     /// `[ads]` (#870): a break scene that isn't a scene.
     Ads(String),
     /// Something wrong with `[auto_switch]`, said in full.
@@ -291,6 +297,7 @@ impl fmt::Display for Problem {
             Problem::Alerts(why)
             | Problem::Clips(why)
             | Problem::Radio(why)
+            | Problem::EndStream(why)
             | Problem::Ads(why)
             | Problem::AutoSwitch(why)
             | Problem::Audio(why)
@@ -458,6 +465,7 @@ impl Config {
             markers: Default::default(),
             clips: Default::default(),
             radios: Vec::new(),
+            end_stream: None,
             ads: Default::default(),
             extra: toml::Table::new(),
         }
@@ -776,6 +784,9 @@ impl Config {
                 .into_iter()
                 .map(Problem::Clips),
         );
+        if let Some(e) = &self.end_stream {
+            problems.extend(e.problems(&scene_ids).into_iter().map(Problem::EndStream));
+        }
         problems.extend(self.ads.problems(&scene_ids).into_iter().map(Problem::Ads));
         let sources: Vec<&Id> = self.sources.iter().map(|s| &s.id).collect();
         problems.extend(
