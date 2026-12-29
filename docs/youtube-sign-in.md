@@ -129,8 +129,8 @@ The booth shows it as [**API quota today**](booth.md#accounts). Google's own num
 **Quotas** page in the Google Cloud console. We haven't compared the two over a full day yet.
 If anything else uses the same Google Cloud project, the engine can't see what it spends.
 
-Engines up to 0.1.142 count live-broadcast calls at 50 units instead of 1, so their number runs
-higher than Google's.
+Engines up to 0.1.142 count live-broadcast calls at 50 units instead of 1, a poll's at 50 instead of
+20, and 100 for an upload, so their number runs higher than Google's.
 
 ### What happens as it runs down
 
@@ -160,7 +160,7 @@ planned_hours = 12   # 1 to 24; 6 if you leave it out
 ```
 
 At 12 hours a fresh day works out to a chat read about every 24 seconds, so YouTube messages can
-show up that late. It takes an engine restart.
+show up that late. It takes an engine restart, and an engine newer than 0.1.142.
 
 For a fixed floor instead, set `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` in the engine's environment:
 the shortest time between chat reads. At `30`, chat costs about 600 units an hour instead of about 1,500.
@@ -178,7 +178,7 @@ daily_quota = 50000   # units a day; 10000 if you leave it out
 
 The 70 % and 90 % marks move with it. Setting it higher than Google gave you doesn't get you more:
 YouTube starts refusing calls mid-stream, and there may be nothing left for ending the broadcast.
-It takes an engine restart.
+It takes an engine restart, and an engine newer than 0.1.142.
 
 The way to ask for more is Google's
 [Audit and Quota Extension Form](https://support.google.com/youtube/contact/yt_api_form). It

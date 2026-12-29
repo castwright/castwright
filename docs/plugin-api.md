@@ -848,7 +848,7 @@ itself. There's no `.get` for it, and no history past what YouTube sends on the 
 **When the feed is healthy.** Each message is handed on as YouTube pushes it. YouTube
 closes each open after about 10 s, and the engine reopens as soon as it does, while the
 day's quota affords it (#539): the quota ledger spreads what's left of the day over a 6-hour
-stream, so on a fresh day that's an open about every 12 s, stretched toward 60 s as the
+stream (or [`planned_hours`](youtube-sign-in.md#making-it-last)), so on a fresh day that's an open about every 12 s, stretched toward 60 s as the
 quota runs down. Chat sent while no open is held arrives with the next one. Each open costs
 5 units, so a fresh day runs about 1,500 units an hour live. The engine's
 `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` sets a floor between opens to spend less, at the cost of
