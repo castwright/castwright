@@ -16,6 +16,15 @@
 //! on the source's pads keep what the pipeline read before the seek, and the seek's flush,
 //! from the muxer, and drop buffers that end before the cut. The cut's out point ends it.
 //!
+//! **The seek waits for the source's pads.** `splitmuxsrc` adds its pads once it has opened
+//! the first file, which can come after the pipeline says it's paused. A seek sent before then
+//! flushes no pad, so no gate ever opens: they drop everything, EOS included, and the join
+//! would wait forever (#918). So the seek goes out only once every track has its pad
+//! (`no-more-pads`) and each gated one has sent something.
+//!
+//! **A join that stops writing gives up** after [`STALL`] with nothing new in `out`, rather
+//! than waiting out [`TIMEOUT`].
+//!
 //! `stop` is checked every 100 ms; once it says true the pipeline is torn down and the call
 //! fails with [`STOPPED`]. On failure `out` may be left half written: the caller writes to a
 //! `.part` and removes it.
@@ -34,6 +43,13 @@ pub const STOPPED: &str = "stopped: the stream comes first";
 /// The longest a join may take before it's given up on: far more than copying a day of
 /// recording takes.
 const TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
+/// How long a join may go without `out` growing before it's given up on. Copying without
+/// re-encoding writes steadily; a minute of nothing means it's stuck.
+const STALL: Duration = Duration::from_secs(60);
+
+/// How long the source may take to open the recording and add its pads.
+const OPEN: Duration = Duration::from_secs(60);
 
 /// Stops the pipeline whichever way the join ends.
 struct Running(gst::Pipeline);
@@ -100,6 +116,9 @@ pub fn join(
     let weak = pipeline.downgrade();
     let p = problem.clone();
     let mux_w = mux.downgrade();
+    // How far the source has got opening the recording, for the seek to wait on (#918).
+    let opening: Arc<(Mutex<Opening>, std::sync::Condvar)> = Arc::default();
+    let opening_w = opening.clone();
     src.connect_pad_added(move |_, pad| {
         let (Some(pipeline), Some(mux)) = (weak.upgrade(), mux_w.upgrade()) else {
             return;
@@ -168,7 +187,13 @@ pub fn join(
             }
         }
         if take.is_some() && cut.is_some() {
-            gate(pad, audio_only, (name.as_str() == lead).then(|| start_w.clone()));
+            opening_w.0.lock().unwrap().gated += 1;
+            gate(
+                pad,
+                audio_only,
+                (name.as_str() == lead).then(|| start_w.clone()),
+                opening_w.clone(),
+            );
         }
         let _ = bin.sync_state_with_parent();
         if let Some(sink) = bin.static_pad("sink")
@@ -176,6 +201,12 @@ pub fn join(
         {
             *p.lock().unwrap() = Some(format!("couldn't link the recording's {name}"));
         }
+    });
+    let open_w = opening.clone();
+    src.connect_no_more_pads(move |_| {
+        let (lock, changed) = &*open_w;
+        lock.lock().unwrap().all_pads = true;
+        changed.notify_all();
     });
     let bus = running.0.bus().ok_or("the pipeline has no bus")?;
     let started = std::time::Instant::now();
@@ -190,6 +221,16 @@ pub fn join(
             .map_err(|e| format!("couldn't open the recording: {e}"))?;
         let (r, _, _) = running.0.state(gst::ClockTime::from_seconds(60));
         r.map_err(|e| format!("couldn't open the recording: {e}"))?;
+        // The tracks have to be there and running for the seek's flush to reach the gates:
+        // a seek before then opens none of them, and nothing would ever be written.
+        let (lock, changed) = &*opening;
+        let (o, _) = changed
+            .wait_timeout_while(lock.lock().unwrap(), OPEN, |o| !o.ready())
+            .unwrap();
+        if !o.ready() {
+            return Err("couldn't open the recording: its tracks never started".into());
+        }
+        drop(o);
         if let Some(e) = problem.lock().unwrap().take() {
             return Err(e);
         }
@@ -216,6 +257,8 @@ pub fn join(
         .0
         .set_state(gst::State::Playing)
         .map_err(|e| format!("couldn't start the join: {e}"))?;
+    let mut written = 0;
+    let mut grew = std::time::Instant::now();
     loop {
         if let Some(e) = problem.lock().unwrap().take() {
             return Err(e);
@@ -225,6 +268,16 @@ pub fn join(
         }
         if started.elapsed() > TIMEOUT {
             return Err("the join took too long".into());
+        }
+        let now = std::fs::metadata(out).map_or(0, |m| m.len());
+        if now != written {
+            written = now;
+            grew = std::time::Instant::now();
+        } else if grew.elapsed() > STALL {
+            return Err(format!(
+                "the join stalled: nothing written for {} s",
+                STALL.as_secs()
+            ));
         }
         let Some(msg) = bus.timed_pop_filtered(
             gst::ClockTime::from_mseconds(100),
@@ -265,6 +318,23 @@ pub fn join(
     }
 }
 
+/// How far the source has got opening the recording.
+#[derive(Default)]
+struct Opening {
+    /// `no-more-pads`: every track has its pad.
+    all_pads: bool,
+    /// Tracks with a gate.
+    gated: usize,
+    /// Gated tracks that have sent something (the pipeline reads ahead of the seek).
+    flowing: usize,
+}
+
+impl Opening {
+    fn ready(&self) -> bool {
+        self.all_pads && self.flowing >= self.gated
+    }
+}
+
 /// What a gate has seen of its track.
 #[derive(Default)]
 struct Gate {
@@ -274,6 +344,8 @@ struct Gate {
     held: Option<gst::FormattedSegment<gst::ClockTime>>,
     segment: Option<gst::FormattedSegment<gst::ClockTime>>,
     started: bool,
+    /// Something came through before the seek: the track is running.
+    flowing: bool,
 }
 
 /// Lets only the cut through `pad`: nothing from before the seek (the pipeline runs a little
@@ -282,7 +354,12 @@ struct Gate {
 /// the frame that holds the in point: its segment is moved back to that frame, so not a
 /// sample of the cut is lost and the file still starts at 0. With `start`, the lead track
 /// says where in the joined files the output starts.
-fn gate(pad: &gst::Pad, audio_only: bool, start: Option<Arc<Mutex<Option<u64>>>>) {
+fn gate(
+    pad: &gst::Pad,
+    audio_only: bool,
+    start: Option<Arc<Mutex<Option<u64>>>>,
+    opening: Arc<(Mutex<Opening>, std::sync::Condvar)>,
+) {
     let g: Arc<Mutex<Gate>> = Arc::default();
     pad.add_probe(
         gst::PadProbeType::BUFFER
@@ -291,6 +368,12 @@ fn gate(pad: &gst::Pad, audio_only: bool, start: Option<Arc<Mutex<Option<u64>>>>
             | gst::PadProbeType::EVENT_FLUSH,
         move |pad, info| {
             let mut g = g.lock().unwrap();
+            if !g.flowing && !g.open {
+                g.flowing = true;
+                let (lock, changed) = &*opening;
+                lock.lock().unwrap().flowing += 1;
+                changed.notify_all();
+            }
             match &info.data {
                 Some(gst::PadProbeData::Event(e)) => match e.view() {
                     gst::EventView::FlushStart(_) => gst::PadProbeReturn::Drop,
