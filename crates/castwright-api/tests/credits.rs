@@ -548,3 +548,12 @@ async fn without_logos_hello_leaves_them_out() {
     let (_ws, hello) = connect(s.addr, &format!("token={OVERLAY}")).await;
     assert_eq!(hello["data"]["stream_events"].get("credit_logos"), None);
 }
+
+#[tokio::test]
+async fn hello_says_which_plugins_are_on() {
+    let dir = TempDir::new("pluginson");
+    let s = serve(&dir, false).await;
+    let (_ws, hello) = connect(s.addr, &format!("token={OVERLAY}")).await;
+    // No plugins folder: an empty list, so `tools=auto` is Castwright and Booth.
+    assert_eq!(hello["data"]["stream_events"]["plugins_on"], json!([]));
+}

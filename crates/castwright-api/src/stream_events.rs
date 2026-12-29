@@ -286,6 +286,7 @@ impl AppState {
         if !logos.is_empty() {
             v["credit_logos"] = Value::Array(logos);
         }
+        v["plugins_on"] = Value::Array(self.plugins_on());
         Some(v)
     }
 

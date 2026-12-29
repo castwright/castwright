@@ -8,7 +8,8 @@
 // address as text (a video can't be clicked), and its logo where it has one. Then the
 // streamer's own logos, `[credits] logos` in the config, which `hello` lists as
 // `credit_logos`. `made_with=off` leaves the whole section out; `tools=` picks which tools and
-// in what order.
+// in what order: `auto` (the default) is Castwright, Booth and the tools among the enabled
+// plugins (`hello`'s `plugins_on`), since the page can't tell what else the stream uses.
 //
 // The engine works the credits out from the stream's events on disk and sends them in
 // `hello` and every `stream.totals`, so a restart keeps them and a removed user leaves with
@@ -74,13 +75,23 @@
   const title = option("title", "Thanks for watching", "text");
   const badges = option("badges", true, "flag");
   const madeWithOn = option("made_with", true, "flag");
-  const tools = (() => {
+  const wantTools = option("tools", "auto", "text").split(",").map((s) => s.trim());
+  /// Enabled plugins' ids, from `hello`.
+  let pluginsOn = [];
+  /// The tools to list: `tools=` in order, with `auto` standing for Castwright, Booth and the
+  /// enabled plugins among the tools.
+  function tools() {
     if (!madeWithOn) return [];
     const ids = TOOLS.map((t) => t.id);
-    const want = option("tools", ids.join(","), "text").split(",").map((s) => s.trim());
-    const ok = want.filter((id, i) => ids.includes(id) && want.indexOf(id) === i);
-    return (ok.length ? ok : ids).map((id) => TOOLS.find((t) => t.id === id));
-  })();
+    const auto = ids.filter((id) => id === "castwright" || id === "booth" || pluginsOn.includes(id));
+    const out = [];
+    for (const w of wantTools) {
+      for (const id of w === "auto" ? auto : [w]) {
+        if (ids.includes(id) && !out.includes(id)) out.push(id);
+      }
+    }
+    return (out.length ? out : auto).map((id) => TOOLS.find((t) => t.id === id));
+  }
 
   const root = document.querySelector(".cw-credits");
   const roll = root.querySelector(".cw-credits-roll");
@@ -172,7 +183,7 @@
   }
 
   /// The closing section: each tool, what it is, and where its code lives.
-  function madeWith() {
+  function madeWith(tools) {
     const sec = document.createElement("section");
     sec.className = "cw-credits-group cw-group-made-with";
     const h = document.createElement("h2");
@@ -229,6 +240,7 @@
     const sig = JSON.stringify([
       want.map((g) => [g.group, g.tier, g.heading, g.names.map((n) => [n.platform, n.display])]),
       logos.map((l) => l.src),
+      pluginsOn,
     ]);
     if (sig === shown) return;
     shown = sig;
@@ -256,7 +268,8 @@
       sec.appendChild(ul);
       frag.appendChild(sec);
     }
-    if (madeWithOn && (tools.length || logos.length)) frag.appendChild(madeWith());
+    const list = tools();
+    if (madeWithOn && (list.length || logos.length)) frag.appendChild(madeWith(list));
     groupsEl.replaceChildren(frag);
   }
 
@@ -341,6 +354,7 @@
       if (!s) return;
       for (const e of s.events || []) addTest(e);
       logos = Array.isArray(s.credit_logos) ? s.credit_logos : [];
+      pluginsOn = Array.isArray(s.plugins_on) ? s.plugins_on : [];
       take(s);
       if (s.credits_cue && s.credits_cue.at_ms !== lastCue) cue(s.credits_cue);
     },

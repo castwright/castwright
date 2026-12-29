@@ -285,7 +285,7 @@ pub const PAGES: &[Page] = &[
         description: "A roll for the outro: every Patreon patron by tier, then this stream's \
                       gifters, subs and members, cheerers, Super Chatters, tippers and raiders, \
                       grouped by kind, both platforms, names only, then the open-source \
-                      tools the stream runs on, with where to find them. After the stream ends \
+                      tools behind the stream, with where to find them. After the stream ends \
                       it shows that stream's, until the next one starts (#226, #689).",
         options: &[
             PageOption {
@@ -345,20 +345,20 @@ pub const PAGES: &[Page] = &[
                 kind: OptionKind::Flag,
                 default: "on",
                 label: "Made with",
-                help: "End the roll with the open-source tools the stream runs on, each with its \
-                       GitHub address.",
+                help: "End the roll with the open-source tools behind the stream, each with its \
+                       GitHub address, then the config's [credits] logos.",
             },
             PageOption {
                 name: "tools",
                 kind: OptionKind::Many {
                     choices: CREDIT_TOOLS,
                 },
-                default: "castwright,booth,chatwright,spritewright,questwright,announcewright,\
-                          burnwright,benchhud,benchhud-intake",
+                default: "auto",
                 label: "Tools",
-                help: "Which tools \"Made with\" lists, in this order: castwright, booth, \
+                help: "Which tools \"Made with\" lists, in this order. auto: Castwright, Booth \
+                       and the tools among the enabled plugins. Or name them: castwright, booth, \
                        chatwright, spritewright, questwright, announcewright, burnwright, \
-                       benchhud, benchhud-intake.",
+                       benchhud, benchhud-intake (auto can go in the list too).",
             },
         ],
         html: include_str!("../ui/overlays/credits.html"),
@@ -634,8 +634,9 @@ const CREDIT_GROUPS: &[&str] = &[
 ];
 
 /// The tools the credits page's "Made with" can list, as `?tools=` names them (the page's
-/// `TOOLS`).
+/// `TOOLS`), and `auto`: Castwright, Booth and the enabled plugins among them.
 const CREDIT_TOOLS: &[&str] = &[
+    "auto",
     "castwright",
     "booth",
     "chatwright",

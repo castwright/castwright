@@ -30,6 +30,9 @@
 //! as `stream_events.credit_logos` (`[{"name", "src"}]`, left out when there are none), and
 //! `GET /overlays/logos/<n>` serves each one from its file, read when asked.
 //!
+//! `hello` also lists the enabled plugins' ids as `stream_events.plugins_on`, so the page's
+//! "Made with" can list the tools this engine actually runs (`tools=auto`, the default).
+//!
 //! `credits.roll` is the desk's button for the outro (castwright/desk#46): `roll` starts every
 //! `/overlays/credits` page from the top (a page opened with `start=command` waits for it),
 //! and `stop` hides them. It changes nothing in the engine; it's a cue. The overlay token may
@@ -133,6 +136,30 @@ impl AppState {
             .iter()
             .enumerate()
             .map(|(i, l)| json!({ "name": l.name.trim(), "src": format!("/overlays/logos/{i}") }))
+            .collect()
+    }
+
+    /// The ids of the plugins turned on (running or meant to be), for `hello`.
+    pub(crate) fn plugins_on(&self) -> Vec<Value> {
+        use castwright_core::plugins::State;
+        let Some(reg) = self.plugins.as_ref() else {
+            return Vec::new();
+        };
+        let reg = reg.lock().unwrap();
+        reg.plugins()
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.state,
+                    State::Enabled
+                        | State::Starting
+                        | State::Running
+                        | State::Degraded
+                        | State::Crashed
+                        | State::Backoff
+                )
+            })
+            .map(|p| Value::String(p.id.clone()))
             .collect()
     }
 

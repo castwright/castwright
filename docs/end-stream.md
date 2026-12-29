@@ -74,9 +74,15 @@ Raids are Twitch only.
 
 ### Made with
 
-The credits end with **Made with**: the open-source tools the stream runs on, each with its GitHub
-address on screen and its logo where it has one. It's on by default. `made_with=off` leaves it out,
-and `tools=` picks which tools and in what order, for example `tools=castwright,chatwright,spritewright`.
+The credits end with **Made with**: the open-source tools behind the stream, each with its GitHub
+address on screen and its logo where it has one. It's on by default; `made_with=off` leaves it out.
+
+Which tools: `tools=auto`, the default, lists Castwright, Booth and the tools among your enabled
+plugins (Chatwright, Spritewright, Questwright, Announcewright). The page can't see anything else you
+use, so name the rest yourself. `auto` can go in the list, for example
+`tools=auto,burnwright,benchhud`. Or list exactly the ones you want, in order:
+`tools=castwright,chatwright,spritewright`. The names are castwright, booth, chatwright,
+spritewright, questwright, announcewright, burnwright, benchhud and benchhud-intake.
 
 Your own logos (a channel, a shop, a label) go after the tools. List them in the config, each a
 picture file on the engine's machine (SVG, PNG, JPEG or WebP, up to 4 MB, at most 16):
