@@ -9,7 +9,9 @@
 # ANNOUNCE_FEATURES_ONLY=1 posts only releases whose notes have new features,
 # for the repos that release several times a day; a fix-only release is left
 # out. Either way the post is short: the name and version, the feature lines
-# (the fix lines when there are no features), and the link.
+# (the fix lines when there are no features), and the link. ANNOUNCE_NOTE, if
+# set, is one more line just above the link ("The macOS package isn't on this
+# release yet.").
 #
 # DISCORD_RELEASES_WEBHOOK is the webhook's address. Unset means there's
 # nothing to announce to (forks), and that's not an error. The address is a
@@ -110,12 +112,15 @@ fi
 awk '{ size += length($0) + 1; if (size > 1500) { if (!cut) print "…"; cut = 1; next } print }' "$work/lines" > "$work/notes"
 
 jq -n --arg title "$name $tag" --arg heading "$heading" --rawfile notes "$work/notes" \
+  --arg note "${ANNOUNCE_NOTE:-}" \
   --slurpfile release "$work/release.json" '{
   allowed_mentions: { parse: [] },
   embeds: [{
     title: $title,
     url: $release[0].url,
-    description: ((if $notes == "" then "" else "**\($heading)**\n\($notes)\n" end) + "[Release notes and downloads](\($release[0].url))")
+    description: ((if $notes == "" then "" else "**\($heading)**\n\($notes)\n" end)
+      + (if $note == "" then "" else "\($note)\n" end)
+      + "[Release notes and downloads](\($release[0].url))")
   }]
 }' > "$work/message.json"
 

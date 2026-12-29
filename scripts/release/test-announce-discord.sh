@@ -51,7 +51,7 @@ release() {
 }
 
 # run <webhook> <http status> <features only> <args...>: sets $rc and $log.
-# ATTEMPT is the run's attempt (default 1).
+# ATTEMPT is the run's attempt (default 1), NOTE the post's extra line.
 run() {
   local webhook="$1" status="$2" only="$3"
   shift 3
@@ -59,7 +59,7 @@ run() {
   rc=0
   log="$(env -i PATH="$work/bin:$PATH" WORK="$work" STATUS="$status" ANNOUNCE_NAME=Thing \
     ANNOUNCE_FEATURES_ONLY="$only" DISCORD_RELEASES_WEBHOOK="$webhook" \
-    GH_REPO=o/r GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT="${ATTEMPT:-1}" \
+    GH_REPO=o/r GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT="${ATTEMPT:-1}" ANNOUNCE_NOTE="${NOTE:-}" \
     "$here/announce-discord.sh" "$@" 2>&1)" || rc=$?
   ! grep -q sekrit <<<"$log" || fail "printed the webhook's secret: $log"
   if [ -e "$work/args" ] && grep -q sekrit "$work/args"; then
@@ -132,6 +132,18 @@ want='**Fixes**
 [Release notes and downloads](https://example.test/v1.2.3)'
 [ "$(desc)" = "$want" ] || fail "fix-only: wrong text: $(desc)"
 echo "ok: every release, a fix-only one -> the fix lines"
+
+release false false "$both"
+NOTE="The macOS package isn't on this release yet." run "$hook" 200 1 post v1.2.3
+[ "$rc" -eq 0 ] || fail "note: exited $rc: $log"
+want='**New**
+• show @everyone a "bigger" window ([#5](https://example.test/5))
+• another thing
+
+The macOS package isn'"'"'t on this release yet.
+[Release notes and downloads](https://example.test/v1.2.3)'
+[ "$(desc)" = "$want" ] || fail "note: wrong text: $(desc)"
+echo "ok: a note -> one line just above the link"
 
 release false false "$(printf '### Features\n\n'; for i in $(seq 200); do echo "* change number $i"; done)"
 run "$hook" 200 1 post v1.2.3

@@ -385,4 +385,6 @@ jobs:
           TAG: ${{ inputs.tag }}
           ANNOUNCE_NAME: Castwright
           ANNOUNCE_FEATURES_ONLY: "1"
+          # The post goes out with the .deb alone; say so when the macOS package isn't up.
+          ANNOUNCE_NOTE: ${{ needs.publish-macos.result != 'success' && 'The macOS package isn''t on this release yet.' || '' }}
         run: scripts/release/announce-discord.sh post "$TAG"
