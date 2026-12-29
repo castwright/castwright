@@ -16,9 +16,14 @@ Needs engine 0.1.105 or later. To read benchhud, tell the engine where it is and
 benchhud = "http://127.0.0.1:8780"
 ```
 
-**Tried in real chat** (2026-12-28, engine 0.1.144): `!volts` on Twitch and YouTube, and `!amps` on
-Twitch, with the readings set by hand over the API rather than from benchhud. `!temp` has only been
-seen saying there's no reading. The job overlay has been tested in CI only.
+**Tried in real chat:**
+
+- **With benchhud's own readings** (2026-12-29, engine 0.1.145): `!volts` and `!amps` on Twitch, with
+  the supply at 0 V.
+- **With readings set by hand over the API** (2026-12-28, engine 0.1.144): `!volts` on Twitch and
+  YouTube, and `!amps` on Twitch.
+- **Not tried yet:** benchhud's readings on YouTube, and `!temp` with a real reading. The job card gets
+  the right values from benchhud off air, but the job overlay hasn't been on a stream.
 
 ## The job on the bench
 
@@ -99,7 +104,8 @@ The rules, in the order they're checked:
   capitals: `BENCH: iPhone 12 no power` counts, `bench day` and `BENCHMARK night` don't. Each
   platform goes by its own title, or the other's when its own can't be read. Titles are the
   ones the platforms last gave, read again when they're over five minutes old, and at once when
-  the booth changes them.
+  the booth changes them. It goes by the title, not by whether you're live, so on Twitch they
+  answer off air too.
 - **One answer per cooldown**, per command, per platform: a `!volts` on Twitch doesn't hold up
   `!amps`, or `!volts` on YouTube. Moderators and the broadcaster skip it.
 - **Only on-air readings.** A reading the whitelist keeps off stream is never given; if

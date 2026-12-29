@@ -76,6 +76,7 @@ Raids are Twitch only.
 
 The credits end with **Made with**: the open-source tools behind the stream, each with its GitHub
 address on screen and its logo where it has one. It's on by default; `made_with=off` leaves it out.
+Needs engine 0.1.146 or later.
 
 Which tools: `tools=auto`, the default, lists Castwright, Booth and the tools among your enabled
 plugins (Chatwright, Spritewright, Questwright, Announcewright). The page can't see anything else you
