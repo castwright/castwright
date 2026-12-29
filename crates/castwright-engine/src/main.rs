@@ -939,10 +939,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .with_platforms_off(sign_ins.platforms_off),
     );
     // Every YouTube call counts against the day's quota, the live chat reader's too (#219).
-    castwright_engine::youtube_chat::share_ledger(castwright_engine::youtube_chat::Ledger::open(
-        stream_events_dir().map(|d| d.with_file_name("youtube-quota.json")),
-        castwright_engine::youtube_chat::DAILY_QUOTA,
-    ));
+    let (quota, problems) = castwright_engine::youtube_chat::Quota::from_extra(&config.extra);
+    for p in problems {
+        warn!("youtube: {p}");
+    }
+    castwright_engine::youtube_chat::share_ledger(
+        castwright_engine::youtube_chat::Ledger::open_with(
+            stream_events_dir().map(|d| d.with_file_name("youtube-quota.json")),
+            &quota,
+        ),
+    );
     // `viewers.total` follows the platforms' viewer counts, whoever sets them (#220).
     castwright_engine::youtube_counts::keep_viewers_total(&data);
     // Where the engine's own platform clients record stream events, once the API is up.
@@ -3919,11 +3925,12 @@ fn start_youtube_chat(
     };
     let ledger = castwright_engine::youtube_chat::shared_ledger()
         .unwrap_or_else(|| Ledger::open(None, castwright_engine::youtube_chat::DAILY_QUOTA));
-    let cadence = std::env::var("CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S")
+    let mut cadence = std::env::var("CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S")
         .ok()
         .and_then(|s| s.parse().ok())
         .map(|s| Cadence::with_min(Duration::from_secs(s)))
         .unwrap_or_default();
+    cadence.planned = ledger.planned();
     // Bans and deleted messages (#256) take events off the overlays, like Twitch's (#259).
     let remover = api.clone();
     let poller = api.clone();

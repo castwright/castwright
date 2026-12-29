@@ -18,7 +18,7 @@
 //! burns the day.
 //!
 //! The [`Ledger`] counts every YouTube call, the broadcast ones too, per Pacific day (when
-//! YouTube resets the quota). At 70 % it warns; at 90 % the reader stops reopening, so going
+//! YouTube resets the quota), against `[youtube] daily_quota` ([`Quota`]). At 70 % it warns; at 90 % the reader stops reopening, so going
 //! live and ending a broadcast always have quota left.
 //!
 //! A poll's tally rides along (#443): each response's `activePollItem` (the open poll, with
@@ -44,8 +44,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// YouTube's default daily quota.
+/// YouTube's default daily quota, and `[youtube] daily_quota`'s default.
 pub const DAILY_QUOTA: u64 = 10_000;
+/// How long a stream is planned to run unless `[youtube] planned_hours` says.
+const PLANNED: Duration = Duration::from_secs(6 * 3600);
+/// How many `videos.insert` calls YouTube takes a day. They have a limit of their own,
+/// outside the units.
+pub const DAILY_UPLOADS: u64 = 100;
 /// What one `streamList` open costs.
 pub const OPEN_COST: u64 = 5;
 /// Warn from here (percent of the day's quota).
@@ -53,23 +58,80 @@ const WARN_AT: u64 = 70;
 /// Stop reopening from here, keeping the rest for going live and ending.
 const CUT_AT: u64 = 90;
 
-/// What a Data API call costs, by method and path. Lists are 1 unit; writes (insert, update,
-/// bind, transition) 50; a `streamList` open 5.
+/// What a Data API call costs, by method and path, from Google's table
+/// (<https://developers.google.com/youtube/v3/determine_quota_cost>, read 2026-12-28). Lists
+/// are 1 unit and a `streamList` open 5. A write to a broadcast or its stream (insert, bind,
+/// transition, update) is 1, one to live chat (a poll opening or closing) 20, and
+/// `videos.update` 50. A write not listed here counts as 50, so a new call can't be
+/// undercounted by much without someone looking it up.
 pub fn cost(method: &str, path: &str) -> u64 {
     match (method, path) {
         ("GET", p) if p.starts_with("liveChat/messages") => OPEN_COST,
         ("GET", _) => 1,
+        (_, p) if p.starts_with("liveBroadcasts") || p.starts_with("liveStreams") => 1,
+        (_, p) if p.starts_with("liveChat/messages") => 20,
         _ => 50,
     }
 }
 
 // ---------- quota ledger ----------
 
+/// The config's `[youtube]` quota settings (#896): `daily_quota`, for a project Google has
+/// given a different quota, and `planned_hours`, how long a stream the chat reader makes the
+/// day last. Read when the engine starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quota {
+    pub daily: u64,
+    pub planned: Duration,
+}
+
+impl Default for Quota {
+    fn default() -> Self {
+        Self {
+            daily: DAILY_QUOTA,
+            planned: PLANNED,
+        }
+    }
+}
+
+impl Quota {
+    /// From the config's extra tables. A value that makes no sense keeps its default and is
+    /// named in the problems.
+    pub fn from_extra(extra: &toml::Table) -> (Self, Vec<String>) {
+        let mut q = Self::default();
+        let mut problems = Vec::new();
+        let field = |k: &str| extra.get("youtube").and_then(|t| t.get(k));
+        if let Some(v) = field("daily_quota") {
+            match v.as_integer() {
+                Some(n) if (100..=1_000_000_000).contains(&n) => q.daily = n as u64,
+                _ => problems.push(format!(
+                    "`[youtube] daily_quota` must be a whole number of units, 100 or more, not {v}; using {DAILY_QUOTA}"
+                )),
+            }
+        }
+        if let Some(v) = field("planned_hours") {
+            match v.as_float().or_else(|| v.as_integer().map(|n| n as f64)) {
+                Some(h) if (1.0..=24.0).contains(&h) => {
+                    q.planned = Duration::from_secs_f64(h * 3600.0)
+                }
+                _ => problems.push(format!(
+                    "`[youtube] planned_hours` must be 1 to 24, not {v}; using {}",
+                    PLANNED.as_secs() / 3600
+                )),
+            }
+        }
+        (q, problems)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Day {
     /// The Pacific date, `2026-12-06`.
     day: String,
     units: u64,
+    /// `videos.insert` calls, which YouTube counts apart from the units.
+    #[serde(default)]
+    uploads: u64,
 }
 
 /// Units spent today, per Pacific day, shared by every YouTube call in the engine. Kept on
@@ -77,6 +139,7 @@ struct Day {
 #[derive(Debug)]
 pub struct Ledger {
     budget: u64,
+    planned: Duration,
     path: Option<PathBuf>,
     today: Mutex<Day>,
 }
@@ -96,13 +159,25 @@ pub fn shared_ledger() -> Option<Arc<Ledger>> {
 impl Ledger {
     /// A ledger for a `budget`-unit day, kept at `path` if given (what's there is read back).
     pub fn open(path: Option<PathBuf>, budget: u64) -> Arc<Self> {
+        Self::open_with(
+            path,
+            &Quota {
+                daily: budget,
+                ..Quota::default()
+            },
+        )
+    }
+
+    /// [`Self::open`] with the config's settings.
+    pub fn open_with(path: Option<PathBuf>, quota: &Quota) -> Arc<Self> {
         let today = path
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Arc::new(Self {
-            budget,
+            budget: quota.daily,
+            planned: quota.planned,
             path,
             today: Mutex::new(today),
         })
@@ -114,10 +189,32 @@ impl Ledger {
     }
 
     fn charge_at(&self, units: u64, now: u64) {
+        self.count_at(units, 0, now);
+    }
+
+    /// Count one upload started now.
+    pub fn charge_upload(&self) {
+        self.count_at(0, 1, now_secs());
+    }
+
+    /// Whether YouTube takes another upload today.
+    pub fn upload_allowed(&self) -> bool {
+        let mut t = self.today.lock().unwrap();
+        roll(&mut t, now_secs());
+        t.uploads < DAILY_UPLOADS
+    }
+
+    /// How long a stream the day's units are spread over.
+    pub fn planned(&self) -> Duration {
+        self.planned
+    }
+
+    fn count_at(&self, units: u64, uploads: u64, now: u64) {
         let snapshot = {
             let mut t = self.today.lock().unwrap();
             roll(&mut t, now);
             t.units += units;
+            t.uploads += uploads;
             t.clone()
         };
         if let Some(p) = &self.path {
@@ -194,7 +291,10 @@ impl Ledger {
 fn roll(t: &mut Day, now: u64) {
     let day = pacific_day(now);
     if t.day != day {
-        *t = Day { day, units: 0 };
+        *t = Day {
+            day,
+            ..Day::default()
+        };
     }
 }
 
@@ -766,7 +866,8 @@ pub struct Cadence {
     pub min: Duration,
     /// The longest (60 s).
     pub max: Duration,
-    /// How long the stream is planned to run, to spread the quota over (6 h).
+    /// How long the stream is planned to run, to spread the quota over (6 h, or the
+    /// ledger's [`Ledger::planned`]).
     pub planned: Duration,
     /// After a failed open: the first wait, doubling up to `max`.
     pub retry: Duration,
@@ -781,7 +882,7 @@ impl Default for Cadence {
         Self {
             min: Duration::ZERO,
             max: Duration::from_secs(60),
-            planned: Duration::from_secs(6 * 3600),
+            planned: PLANNED,
             retry: Duration::from_secs(5),
             grace: Duration::from_secs(120),
         }
@@ -1482,11 +1583,90 @@ mod tests {
     #[test]
     fn costs_follow_youtubes_table() {
         assert_eq!(cost("GET", "liveBroadcasts"), 1);
-        assert_eq!(cost("POST", "liveBroadcasts/transition"), 50);
+        assert_eq!(cost("POST", "liveBroadcasts"), 1);
+        assert_eq!(cost("PUT", "liveBroadcasts"), 1);
+        assert_eq!(cost("POST", "liveBroadcasts/bind"), 1);
+        assert_eq!(cost("POST", "liveBroadcasts/transition"), 1);
+        assert_eq!(cost("POST", "liveStreams"), 1);
         assert_eq!(cost("PUT", "videos"), 50);
+        assert_eq!(
+            cost("POST", "somethingNew"),
+            50,
+            "unknown writes count high"
+        );
         assert_eq!(cost("GET", "liveChat/messages/stream"), 5);
-        assert_eq!(cost("POST", "liveChat/messages"), 50, "a poll is a write");
-        assert_eq!(cost("POST", "liveChat/messages/transition"), 50);
+        assert_eq!(cost("POST", "liveChat/messages"), 20, "a poll opening");
+        assert_eq!(cost("POST", "liveChat/messages/transition"), 20);
+    }
+
+    fn quota(toml: &str) -> (Quota, Vec<String>) {
+        Quota::from_extra(&toml.parse().unwrap())
+    }
+
+    #[test]
+    fn the_quota_settings_come_from_the_config() {
+        assert_eq!(quota(""), (Quota::default(), vec![]));
+        assert_eq!(
+            quota("[youtube]\ndevice_client_id = \"x\"").0,
+            Quota::default()
+        );
+        let (q, problems) = quota("[youtube]\ndaily_quota = 50000\nplanned_hours = 10.5");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((q.daily, q.planned.as_secs()), (50_000, 37_800));
+        assert_eq!(
+            quota("[youtube]\nplanned_hours = 12").0.planned.as_secs(),
+            43_200
+        );
+        for bad in [
+            "daily_quota = 0",
+            "daily_quota = -5",
+            "daily_quota = \"lots\"",
+            "planned_hours = 0",
+            "planned_hours = 25",
+            "planned_hours = nan",
+        ] {
+            let (q, problems) = quota(&format!("[youtube]\n{bad}"));
+            assert_eq!(q, Quota::default(), "{bad}");
+            assert_eq!(problems.len(), 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bigger_quota_moves_the_marks_and_the_pace() {
+        let l = Ledger::open_with(
+            None,
+            &quota("[youtube]\ndaily_quota = 100000\nplanned_hours = 10").0,
+        );
+        l.charge(9_500);
+        assert!(
+            !l.warning() && l.events_allowed(),
+            "well under a tenth of the day"
+        );
+        assert_eq!(l.status()["budget"], 100_000);
+        // 80,500 units under the cut = 16,100 opens over 10 h.
+        assert_eq!(l.planned(), Duration::from_secs(36_000));
+        let gap = l.gap(l.planned(), Duration::ZERO, Duration::from_secs(60));
+        assert_eq!(gap.as_millis(), 36_000_000 / 16_100);
+    }
+
+    #[test]
+    fn uploads_are_counted_apart_from_the_units() {
+        let dir = std::env::temp_dir().join(format!("cw-ledger-up-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("youtube-quota.json");
+        // A file from before uploads were counted still reads back.
+        let today = pacific_day(now_secs());
+        std::fs::write(&path, json!({"day": today, "units": 7}).to_string()).unwrap();
+        let l = Ledger::open(Some(path.clone()), DAILY_QUOTA);
+        for _ in 0..DAILY_UPLOADS {
+            assert!(l.upload_allowed());
+            l.charge_upload();
+        }
+        assert!(!l.upload_allowed());
+        assert_eq!(l.used(), 7, "uploads take no units");
+        let again = Ledger::open(Some(path), DAILY_QUOTA);
+        assert!(!again.upload_allowed(), "read back after a restart");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

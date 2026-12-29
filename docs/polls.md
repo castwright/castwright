@@ -32,7 +32,7 @@ none, Twitch reports `no_chat` rather than quietly counting nothing.
 A poll in the live chat, closed with its final tally kept. YouTube needs a live chat, so off
 air it's `not_live`. Running counts come from the live chat stream the engine already holds
 open, so they move every 10 seconds or so (slower as the day's quota runs down), not on every
-vote. Opening and closing a poll costs 50 quota units each.
+vote. Opening and closing a poll costs 20 quota units each.
 
 ## On stream
 

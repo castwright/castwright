@@ -114,28 +114,32 @@ and every reopen costs 5 units, however quiet the chat is.
 | What | Units |
 | --- | --- |
 | An hour live, with chat and counts | 1,397 and 1,580 on two test streams (2026-12-28) |
-| Going live | about 240, by the engine's count |
-| Opening or closing a poll | 50 each, by the engine's count |
-| Starting a recording upload | 100, by the engine's count |
+| Going live | under 100, worked out from Google's costs |
+| Opening or closing a poll | 20 each |
+| Changing the video's category, or writing chapters | about 50 |
+| Starting a recording upload | none — uploads have their own limit of 100 a day |
 
 **A fresh day covers roughly 5.5 hours of full-speed chat.** That's an estimate from the busier
 of those two streams, not a measured limit. Two streams on the same Pacific day share the
 10,000.
 
-The engine keeps its own count, and it can run higher than Google's. Google's
-[cost table](https://developers.google.com/youtube/v3/determine_quota_cost) now lists the
-live-broadcast calls at 1 unit, where the engine still counts 50, and gives uploads a separate
-limit of 100 a day. Google's number is on the **Quotas** page in the Google Cloud console.
-The engine goes by its own count, which the booth shows as
-[**API quota today**](booth.md#accounts).
+The engine keeps its own count, using Google's
+[cost table](https://developers.google.com/youtube/v3/determine_quota_cost) as of 2026-12-28.
+The booth shows it as [**API quota today**](booth.md#accounts). Google's own number is on the
+**Quotas** page in the Google Cloud console. We haven't compared the two over a full day yet.
+If anything else uses the same Google Cloud project, the engine can't see what it spends.
+
+Engines up to 0.1.142 count live-broadcast calls at 50 units instead of 1, so their number runs
+higher than Google's.
 
 ### What happens as it runs down
 
-- **All day:** the engine spreads what's left over a 6-hour stream. As the quota drops, it
+- **All day:** the engine spreads what's left over a 6-hour stream, or the
+  [`planned_hours`](#making-it-last) you set. As the quota drops, it
   waits longer between chat reads, up to a minute.
 - **At 70 %:** the booth's gauge marks the warning, and the log says so.
 - **At 90 %:** the engine stops reading YouTube. Super Chats, memberships and the viewer and
-  subscriber counts stop, and new recording uploads wait. The last 10 % is kept for going live
+  subscriber counts stop. The last 10 % is kept for going live
   and ending the broadcast. Reading picks up again after midnight Pacific.
 
 **Chat on screen should carry on if you run
@@ -147,17 +151,36 @@ Twitch isn't affected by any of this.
 
 ### Making it last
 
-Set `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` in the engine's environment to put a floor under the
-time between chat reads. At `30`, chat costs about 600 units an hour instead of about 1,500.
+**Streaming longer than 6 hours? Say so in the config.** The engine then paces chat to last the
+whole stream, instead of running at full speed and stopping partway:
+
+```toml
+[youtube]
+planned_hours = 12   # 1 to 24; 6 if you leave it out
+```
+
+At 12 hours a fresh day works out to a chat read about every 24 seconds, so YouTube messages can
+show up that late. It takes an engine restart.
+
+For a fixed floor instead, set `CASTWRIGHT_YOUTUBE_EVENTS_MIN_GAP_S` in the engine's environment:
+the shortest time between chat reads. At `30`, chat costs about 600 units an hour instead of about 1,500.
 The price is that YouTube messages can show up to half a minute late. It takes an engine restart.
 
 ### Getting more from Google
 
-**A bigger quota doesn't help Castwright yet.** The 10,000 is built into the engine, so it slows
-down and stops at the same points whatever Google grants you. A setting for it is planned in
-[castwright/castwright#896](https://github.com/castwright/castwright/issues/896).
+**If Google gives your project a bigger quota, tell the engine.** It can't look the number up, so
+until you do it slows down and stops as if you had 10,000:
 
-For reference, the way to ask is Google's
+```toml
+[youtube]
+daily_quota = 50000   # units a day; 10000 if you leave it out
+```
+
+The 70 % and 90 % marks move with it. Setting it higher than Google gave you doesn't get you more:
+YouTube starts refusing calls mid-stream, and there may be nothing left for ending the broadcast.
+It takes an engine restart.
+
+The way to ask for more is Google's
 [Audit and Quota Extension Form](https://support.google.com/youtube/contact/yt_api_form). It
 starts a compliance audit of your project, and you have to pass that before you get more.
 

@@ -332,16 +332,15 @@ impl Api {
         self.send(call)
     }
 
-    /// Whether spending `units` more keeps the day under the 90 % cut, so the next stream's
-    /// go-live, chat reading and ending still have quota (always, without a ledger).
-    pub(crate) fn quota_allows(&self, units: u64) -> bool {
-        self.ledger.as_ref().is_none_or(|l| l.allows(units))
+    /// Whether YouTube takes another upload today (always, without a ledger).
+    pub(crate) fn upload_allowed(&self) -> bool {
+        self.ledger.as_ref().is_none_or(|l| l.upload_allowed())
     }
 
-    /// Count `units` spent against the day's quota.
-    pub(crate) fn charge_units(&self, units: u64) {
+    /// Count an upload against the day's uploads.
+    pub(crate) fn charge_upload(&self) {
         if let Some(l) = &self.ledger {
-            l.charge(units);
+            l.charge_upload();
         }
     }
 
@@ -998,7 +997,7 @@ impl Api {
     /// Put the broadcast on air once YouTube receives the video, if auto-start hasn't, and keep
     /// at it for as long as `keep_going` says the output is live (#512). Each poll reads the
     /// broadcast's life cycle (1 unit) and, while it waits, the stream's status (1 unit); a
-    /// transition (50 units) is only tried while the stream is active, backing off after each
+    /// transition (1 unit) is only tried while the stream is active, backing off after each
     /// refusal, and never once the day's quota is down to what ending the broadcast needs.
     /// `kick` (a manual retry) polls and tries a transition at once, active or not.
     ///
@@ -1211,7 +1210,7 @@ impl Clock for SystemClock {
 }
 
 /// What a `liveBroadcasts.transition` costs.
-const TRANSITION_COST: u64 = 50;
+const TRANSITION_COST: u64 = 1;
 
 /// How [`Api::bring_on_air`] paces itself.
 #[derive(Debug, Clone)]
