@@ -1287,10 +1287,16 @@ impl Radios {
     /// starts on its own thread. Not running, an Ogg stream's first chain carries it.
     pub fn push_metadata(&self, id: &str, song: &str) -> Result<Value, String> {
         // Not under the lock: the server may take a while.
-        let (radio, password) = self.with(id, |o| {
-            (o.config(), o.shared.password.lock().unwrap().clone())
+        let (radio, password, live) = self.with(id, |o| {
+            (
+                o.config(),
+                o.shared.password.lock().unwrap().clone(),
+                o.state() == State::Live,
+            )
         })?;
-        if titles_to_server(&radio) {
+        // Only a live mount takes a title: Icecast answers 404 for one nobody is sending to.
+        // Otherwise it's kept, and the session sends it once it connects.
+        if live && titles_to_server(&radio) {
             let password = match password {
                 Some(p) => p,
                 None => (self.passwords)(&radio)?,
@@ -1938,6 +1944,25 @@ mod tests {
         assert_eq!(s["state"], "disconnected");
         assert_eq!(s["started_by"], Value::Null);
         assert!(!radios.status("night").unwrap()["error"].is_string());
+    }
+
+    /// A title set while the radio is stopped isn't sent to the server (a real Icecast answers
+    /// 404 for a mount nobody is sending to): it's kept, and sent once the radio connects.
+    #[test]
+    fn a_title_set_before_the_start_waits_for_the_connection() {
+        let (port, rx) = fake_icecast(usize::MAX, 0);
+        let (radios, _) = radios(radio(&format!("port = {port}\nretry_limit = 0")));
+        let s = radios.push_metadata("night", "Before").unwrap();
+        assert_eq!(s["now_playing"], "Before");
+        assert_eq!(
+            songs_within(&rx, Duration::from_millis(300)),
+            Vec::<String>::new(),
+            "nothing sent while stopped"
+        );
+        radios.start("night").unwrap();
+        wait_for("live", || radios.state("night").unwrap() == State::Live);
+        assert_eq!(songs_within(&rx, Duration::from_secs(2)), ["Before"]);
+        radios.stop_all();
     }
 
     /// Now Playing on Ogg goes inside the stream: a title set before the start is in the
