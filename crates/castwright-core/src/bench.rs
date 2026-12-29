@@ -326,6 +326,24 @@ fn label(key: &str) -> String {
     }
 }
 
+/// The unit a PSU key is in: benchhud sends the bare number (`0.00`).
+fn psu_unit(key: &str) -> Option<&'static str> {
+    match key {
+        "psu.voltage" => Some("V"),
+        "psu.current" | "psu.max_current" => Some("A"),
+        "psu.power" => Some("W"),
+        _ => None,
+    }
+}
+
+/// A reading with its unit on the end, as the number and the unit: `+0.0007V` is `+0.0007`
+/// and `V`. `None` when it doesn't start with a number (`OL`, `ERR`) or has nothing after it.
+fn split_unit(reading: &str) -> Option<(&str, &str)> {
+    let end = reading.find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.')))?;
+    let (number, unit) = (&reading[..end], reading[end..].trim());
+    (number.parse::<f64>().is_ok() && !unit.is_empty()).then_some((number, unit))
+}
+
 /// The on-air readings `cmd` gives from `values` (every key the channel has, on air or not):
 /// `(label, reading)` in the configured order. Only keys `whitelist` allows; never a value
 /// that's null or blank; nothing from benchhud's meter while its feed is down.
@@ -348,27 +366,34 @@ pub fn readings(
             }
             seen.push(key.clone());
             let reading = if key == "dmm.value" {
-                // A DMM reading only counts for its unit's command, and carries the unit.
-                let Some(unit) = values
-                    .get("dmm.unit")
-                    .filter(|_| whitelist.allows("dmm.unit"))
-                    .and_then(|u| text(Some(u.clone())))
-                else {
+                // A DMM reading only counts for its unit's command, and carries the unit. It's
+                // in `dmm.unit`, or on the end of the value with that blank.
+                let (Some(value), Some(unit)) = (
+                    text(Some(v.clone())),
+                    values
+                        .get("dmm.unit")
+                        .filter(|_| whitelist.allows("dmm.unit")),
+                ) else {
                     continue;
+                };
+                let (number, unit) = match text(Some(unit.clone())) {
+                    Some(unit) => (value, unit),
+                    None => match split_unit(&value) {
+                        Some((n, u)) => (n.to_owned(), u.to_owned()),
+                        None => continue,
+                    },
                 };
                 if !cmd.dmm_unit(&unit) {
                     continue;
                 }
-                match text(Some(v.clone())) {
-                    Some(r) => format!("{r} {unit}"),
-                    None => continue,
-                }
+                format!("{number} {unit}")
             } else if key.starts_with("thermal.") && v.is_number() {
                 format!("{} °C", text(Some(v.clone())).unwrap_or_default())
             } else {
-                match text(Some(v.clone())) {
-                    Some(r) => r,
-                    None => continue,
+                match (text(Some(v.clone())), psu_unit(key)) {
+                    (Some(r), Some(unit)) if r.parse::<f64>().is_ok() => format!("{r} {unit}"),
+                    (Some(r), _) => r,
+                    (None, _) => continue,
                 }
             };
             out.push((label(key), reading));
