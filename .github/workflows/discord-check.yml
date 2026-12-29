@@ -1,0 +1,21 @@
+name: discord check
+
+# Asks Discord whether the releases webhook exists, and posts nothing. Run it
+# by hand after setting or changing DISCORD_RELEASES_WEBHOOK.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/release
+      - name: Check the webhook without posting
+        env:
+          DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+        run: scripts/release/announce-discord.sh check

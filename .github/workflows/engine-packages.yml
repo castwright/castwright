@@ -21,6 +21,10 @@ on:
       tag:
         description: "Engine release tag to build and attach, e.g. v0.1.28"
         required: true
+      announce:
+        description: "Post the release to Discord when its packages are up (release-please sets it)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -345,3 +349,42 @@ jobs:
           NOTE: "- `castwright-engine-*-macos-universal.tar.gz`: the full engine for macOS 15 or later (Apple silicon and Intel), signed and notarized, with GStreamer inside. Browser sources aren't on macOS yet (#367)."
         run: ${{ env.ATTACH }}
         shell: bash
+
+  # Last, so the link never leads to a release without the .deb on it. It waits
+  # for the macOS upload too, but doesn't need it: the arm64 runner is often
+  # cancelled waiting in the queue, and the .deb is the engine's package. Its
+  # own job, so a problem at Discord can't touch the release, and "Re-run
+  # failed jobs" announces it without building anything again.
+  #
+  # Only the engine's own releases (v*), only when release-please asked for it
+  # (`announce`: a rebuild by hand leaves it off, and a re-run keeps it), and
+  # only releases with new features: the engine releases several times a day.
+  # A re-run after a post doesn't post again (the script checks earlier
+  # attempts). discord-check.yml checks the webhook by hand.
+  announce:
+    name: Announce on Discord
+    needs: [publish-deb, publish-macos]
+    if: >-
+      ${{ !cancelled() && needs.publish-deb.result == 'success'
+      && github.event_name == 'workflow_dispatch'
+      && inputs.announce
+      && startsWith(inputs.tag, 'v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # an earlier attempt that already posted means no second post
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/release
+      - name: Announce the release
+        env:
+          DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ANNOUNCE_NAME: Castwright
+          ANNOUNCE_FEATURES_ONLY: "1"
+          # The post goes out with the .deb alone; say so when the macOS package isn't up.
+          ANNOUNCE_NOTE: ${{ needs.publish-macos.result != 'success' && 'The macOS package isn''t on this release yet.' || '' }}
+        run: scripts/release/announce-discord.sh post "$TAG"

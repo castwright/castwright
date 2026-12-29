@@ -69,7 +69,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.rp.outputs.tag_name }}
-        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref main -f tag="$TAG" -f announce=true
       - name: Build the plugin fake's binaries for the release
         if: steps.rp.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
         env:
@@ -252,7 +252,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.publish.outputs.tag_name }}
-        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+        run: gh workflow run engine-packages.yml -R "$GITHUB_REPOSITORY" --ref main -f tag="$TAG" -f announce=true
       - name: Build the plugin fake's binaries for the release
         if: steps.publish.outputs['crates/castwright-plugin-fake--release_created'] == 'true'
         env:
