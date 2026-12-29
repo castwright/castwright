@@ -64,6 +64,16 @@ over — Program keeps rolling and the dead piece shows as offline until it come
 
     [:octicons-arrow-right-24: Switch rules](auto-switch.md)
 
+-   **Ending the stream, and after**
+
+    ---
+
+    One hold for the outro, the credits, a raid and going off air. Then the recording can upload
+    itself to YouTube, SoundCloud and Mixcloud.
+
+    [:octicons-arrow-right-24: Ending the stream](end-stream.md) ·
+    [Uploading recordings](uploads.md)
+
 </div>
 
 ## How it fits together
@@ -80,6 +90,8 @@ over — Program keeps rolling and the dead piece shows as offline until it come
 - **Stream events and overlays are built in:** follows, subs, bits, Super Chats, tips, an
   alert box, goals, a leaderboard, polls, credits. See [Alerts](alerts.md) and
   [Polls](polls.md).
+- **Audio on its own, too.** Program's sound can feed an [internet radio](radio.md) server, with
+  or without video.
 
 ## Coming from OBS?
 
