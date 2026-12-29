@@ -748,6 +748,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/overlays/assets/logo-questwright.svg"),
     ),
     (
+        "logo-announcewright.svg",
+        "image/svg+xml",
+        include_str!("../ui/overlays/assets/logo-announcewright.svg"),
+    ),
+    (
+        "logo-benchhud.svg",
+        "image/svg+xml",
+        include_str!("../ui/overlays/assets/logo-benchhud.svg"),
+    ),
+    (
         "logo-burnwright.svg",
         "image/svg+xml",
         include_str!("../ui/overlays/assets/logo-burnwright.svg"),

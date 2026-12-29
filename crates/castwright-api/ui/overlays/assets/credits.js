@@ -50,10 +50,10 @@
     { id: "chatwright", logo: "logo-chatwright.svg", name: "Chatwright", what: "two-way chat", repo: "github.com/castwright/chatwright" },
     { id: "spritewright", logo: "logo-spritewright.svg", name: "Spritewright", what: "chat avatars", repo: "github.com/castwright/spritewright" },
     { id: "questwright", logo: "logo-questwright.svg", name: "Questwright", what: "the idle RPG", repo: "github.com/castwright/questwright" },
-    { id: "announcewright", name: "Announcewright", what: "go-live posts", repo: "github.com/castwright/announcewright" },
+    { id: "announcewright", logo: "logo-announcewright.svg", name: "Announcewright", what: "go-live posts", repo: "github.com/castwright/announcewright" },
     { id: "burnwright", logo: "logo-burnwright.svg", name: "Burnwright", what: "chip programmer app", repo: "github.com/IamMrCupp/burnwright" },
-    { id: "benchhud", name: "Bench HUD", what: "microscope and meter overlay", repo: "github.com/IamMrCupp/benchhud" },
-    { id: "benchhud-intake", name: "Bench HUD Intake", what: "repair job intake", repo: "github.com/IamMrCupp/benchhud-intake" },
+    { id: "benchhud", logo: "logo-benchhud.svg", name: "Bench HUD", what: "microscope and meter overlay", repo: "github.com/IamMrCupp/benchhud" },
+    { id: "benchhud-intake", logo: "logo-benchhud.svg", name: "Bench HUD Intake", what: "repair job intake", repo: "github.com/IamMrCupp/benchhud-intake" },
   ];
   const KIND_GROUP = {
     gift: "gifts", member_gift: "gifts",
