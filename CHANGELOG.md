@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.146](https://github.com/castwright/castwright/compare/v0.1.145...v0.1.146) (2026-12-29)
+
+
+### Features
+
+* **credits:** end the roll with the tools the stream runs on and the streamer's logos ([d21c895](https://github.com/castwright/castwright/commit/d21c8953e992c392701d2fe79150967fe82ab0ba))
+
 ## [0.1.145](https://github.com/castwright/castwright/compare/v0.1.144...v0.1.145) (2026-12-29)
 
 
