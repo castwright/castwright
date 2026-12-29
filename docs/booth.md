@@ -565,6 +565,9 @@ ends, the list stays that stream's until the next one starts, which leaves time 
 - **Roll credits** starts every credits overlay from the top.
 - **Stop** hides every credits overlay.
 
+The roll ends with **Made with**, a list of open-source tools, and then your own logos if you've set any:
+see [Made with](end-stream.md#made-with).
+
 Both are safe to press again. The panel reminds you: *Open the credits overlay with
 start=command so it waits for Roll.* — that's an option on the overlay page, set in the
 [overlay picker](#overlays).
