@@ -1526,7 +1526,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 every.tick().await;
-                let watched = mt::watched(&talk_config.read().unwrap());
+                let (watched, cue) = {
+                    let config = talk_config.read().unwrap();
+                    (mt::watched(&config), config.audio.monitor.muted_talking_cue)
+                };
                 let levels: Vec<mt::Level> = mix
                     .take_pre_fader()
                     .into_iter()
@@ -1547,6 +1550,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     start.elapsed(),
                     now_unix,
                 );
+                // The headphones only: muted, they don't get it.
+                if cue && mt::raised_any(&notices) {
+                    mix.cue(castwright_media::mixer::MONITOR_BUS);
+                }
                 castwright_engine::mic_watch::announce(&api, notices);
                 if let Some(v) = value
                     && let Err(e) = data.set(mt::DATA_KEY, v, mt::DATA_WRITER)
