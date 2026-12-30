@@ -47,12 +47,14 @@ pub(crate) struct Titles {
 
 impl Titles {
     /// Takes the titles from a `stream-info.get`/`.set` answer. A platform that answered with
-    /// an error, or wasn't there, has no title.
+    /// an error or an empty title, or wasn't there, has no title.
     pub(crate) fn note(&mut self, info: &Value) {
         let title = |p: &str| {
             info.get(p)
                 .and_then(|v| v.get("title"))
                 .and_then(Value::as_str)
+                // Off air, YouTube's is empty until one's been set for the next go-live.
+                .filter(|t| !t.is_empty())
                 .map(str::to_owned)
         };
         self.twitch = title("twitch");
