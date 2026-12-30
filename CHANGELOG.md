@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.152](https://github.com/castwright/castwright/compare/v0.1.151...v0.1.152) (2026-12-30)
+
+
+### Bug Fixes
+
+* **bench:** answer !volts and !amps on YouTube when no title is set there ([2c2a015](https://github.com/castwright/castwright/commit/2c2a0155fbe2572afe320b336131db5d18a70a39))
+
 ## [0.1.151](https://github.com/castwright/castwright/compare/v0.1.150...v0.1.151) (2026-12-30)
 
 
