@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.149](https://github.com/castwright/castwright/compare/v0.1.148...v0.1.149) (2026-12-30)
+
+
+### Bug Fixes
+
+* **plugins:** a supervisor tick never writes over needs-approval from a rescan ([991fd09](https://github.com/castwright/castwright/commit/991fd09ac71227db97d2d3d6c5ed710833ecc48a))
+* **plugins:** a supervisor tick never writes over needs-approval from a rescan ([fe190d2](https://github.com/castwright/castwright/commit/fe190d2c0bf39a1c50a688f1bdf33c69dd85a43d))
+
 ## [0.1.148](https://github.com/castwright/castwright/compare/v0.1.147...v0.1.148) (2026-12-30)
 
 
