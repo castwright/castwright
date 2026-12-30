@@ -232,12 +232,12 @@ pub trait StreamInfo: Send + Sync {
     /// stay. `"preset": "<id>"` fills in what the change leaves out from that preset. Returns
     /// what the platforms say afterwards. An error says which platform and why.
     fn set(&self, change: serde_json::Value) -> Result<serde_json::Value, String>;
-    /// [`Self::get`] for a plugin while off air: YouTube's part is what's kept for the next
+    /// [`Self::get`] while off air: YouTube's part is what's kept for the next
     /// go-live. Must not call YouTube, which spends the day's quota.
     fn get_off_air(&self) -> serde_json::Value {
         self.get()
     }
-    /// [`Self::set`] for a plugin while off air: a YouTube change is kept for the next go-live.
+    /// [`Self::set`] while off air: a YouTube change is kept for the next go-live.
     /// Must not call YouTube.
     fn set_off_air(&self, change: serde_json::Value) -> Result<serde_json::Value, String> {
         self.set(change)
@@ -1347,16 +1347,17 @@ impl AppState {
         Ok(r)
     }
 
-    /// Whether `role` must be kept from YouTube: a plugin's (or a scoped token's) call while
-    /// off air. Nothing spends the day's YouTube quota then unless the user asked.
-    fn keep_from_youtube(&self, role: &auth::Role) -> bool {
-        !role.is_admin() && self.live.as_ref().is_some_and(|l| l.live_since().is_none())
+    /// Whether a stream info call must be kept from YouTube: any while off air, since each
+    /// spends the day's quota (#940). Only the user can `ask` for it then; a plugin's (or a
+    /// scoped token's) `ask` changes nothing.
+    fn keep_from_youtube(&self, role: &auth::Role, ask: bool) -> bool {
+        !(ask && role.is_admin()) && self.live.as_ref().is_some_and(|l| l.live_since().is_none())
     }
 
-    /// What the platforms say the stream is called. Asks them, so it blocks. A plugin off air
-    /// gets YouTube's part without asking it.
-    async fn get_stream_info(&self, role: &auth::Role) -> Reply {
-        let kept = self.keep_from_youtube(role);
+    /// What the platforms say the stream is called. Asks them, so it blocks. Off air, YouTube's
+    /// part is what's kept for the next go-live, unless the user asks for YouTube's own.
+    async fn get_stream_info(&self, ask_youtube: bool, role: &auth::Role) -> Reply {
+        let kept = self.keep_from_youtube(role, ask_youtube);
         let i = self
             .stream_info
             .clone()
@@ -1370,9 +1371,21 @@ impl AppState {
     }
 
     /// Change the stream's title, category or tags; a refusal (a bad tag, an unknown category,
-    /// a platform saying no) is a 400 with the reason. Announced as `stream-info`.
-    async fn set_stream_info(&self, change: serde_json::Value, role: &auth::Role) -> Reply {
-        let kept = self.keep_from_youtube(role);
+    /// a platform saying no) is a 400 with the reason. Announced as `stream-info`. Off air, a
+    /// YouTube change is kept for the next go-live, unless the user's change has
+    /// `"ask_youtube": true`.
+    async fn set_stream_info(&self, mut change: serde_json::Value, role: &auth::Role) -> Reply {
+        let ask = match change.as_object_mut().and_then(|c| c.remove("ask_youtube")) {
+            None => false,
+            Some(serde_json::Value::Bool(ask)) => ask,
+            Some(_) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "`ask_youtube` is true or false",
+                ));
+            }
+        };
+        let kept = self.keep_from_youtube(role, ask);
         let i = self
             .stream_info
             .clone()
@@ -2707,8 +2720,12 @@ fn native_router(state: AppState) -> Router {
         .route(
             "/stream-info",
             get(
-                |State(s): State<AppState>, ext: axum::http::Extensions| async move {
-                    s.get_stream_info(&auth::Role::of(&ext)).await.map(Json)
+                |State(s): State<AppState>,
+                 axum::extract::Query(q): axum::extract::Query<StreamInfoAsk>,
+                 ext: axum::http::Extensions| async move {
+                    s.get_stream_info(q.ask_youtube, &auth::Role::of(&ext))
+                        .await
+                        .map(Json)
                 },
             )
             .post(
@@ -3059,6 +3076,14 @@ struct LiveRequest {
 
 fn yes() -> bool {
     true
+}
+
+/// `stream-info.get`'s params.
+#[derive(Deserialize)]
+struct StreamInfoAsk {
+    /// Ask YouTube even while off air. Only the user's own token can.
+    #[serde(default)]
+    ask_youtube: bool,
 }
 
 #[cfg(test)]
@@ -4016,27 +4041,29 @@ name = "Overhead"
         }
     }
 
-    /// YouTube counts every read against the day's quota, so off air a plugin gets the answer
-    /// that doesn't ask it. The user's own look, and a plugin on air, do ask.
+    /// YouTube counts every read against the day's quota, so off air nobody's look or change
+    /// asks it (#940), unless the user says to. A plugin can't say so. On air, all ask.
     #[tokio::test]
-    async fn a_plugin_off_air_gets_stream_info_without_asking_youtube() {
+    async fn stream_info_off_air_asks_youtube_only_when_the_user_says_so() {
         struct Which;
         impl StreamInfo for Which {
             fn get(&self) -> serde_json::Value {
                 serde_json::json!({"asked": true})
             }
-            fn set(&self, _: serde_json::Value) -> Result<serde_json::Value, String> {
+            fn set(&self, c: serde_json::Value) -> Result<serde_json::Value, String> {
+                assert_eq!(c, serde_json::json!({"youtube": {}}), "only platforms");
                 Ok(self.get())
             }
             fn get_off_air(&self) -> serde_json::Value {
                 serde_json::json!({"asked": false})
             }
-            fn set_off_air(&self, _: serde_json::Value) -> Result<serde_json::Value, String> {
+            fn set_off_air(&self, c: serde_json::Value) -> Result<serde_json::Value, String> {
+                assert_eq!(c, serde_json::json!({"youtube": {}}), "only platforms");
                 Ok(self.get_off_air())
             }
         }
         let live = Arc::new(FakeLive(Mutex::new(None), true));
-        let ask = |plugin: bool, change: bool| {
+        let ask = |plugin: bool, change: bool, say_so: bool| {
             let app = router_with(
                 Arc::new(|| serde_json::json!({})),
                 Controls {
@@ -4045,10 +4072,19 @@ name = "Overhead"
                     ..Default::default()
                 },
             );
-            let mut req = if change {
-                post("/stream-info", serde_json::json!({"youtube": {}}))
-            } else {
-                Request::get("/stream-info").body(Body::empty()).unwrap()
+            let mut req = match (change, say_so) {
+                (true, true) => post(
+                    "/stream-info",
+                    serde_json::json!({"youtube": {}, "ask_youtube": true}),
+                ),
+                (true, false) => post("/stream-info", serde_json::json!({"youtube": {}})),
+                (false, _) => Request::get(if say_so {
+                    "/stream-info?ask_youtube=true"
+                } else {
+                    "/stream-info"
+                })
+                .body(Body::empty())
+                .unwrap(),
             };
             if plugin {
                 // Any role but the API token's: what a plugin's token gets.
@@ -4057,12 +4093,15 @@ name = "Overhead"
             async move { call(app, req).await.1["asked"].as_bool().unwrap() }
         };
         for change in [false, true] {
-            assert!(!ask(true, change).await, "a plugin off air");
-            assert!(ask(false, change).await, "the user off air");
+            assert!(!ask(true, change, false).await, "a plugin off air");
+            assert!(!ask(true, change, true).await, "a plugin can't say so");
+            assert!(!ask(false, change, false).await, "the user off air");
+            assert!(ask(false, change, true).await, "the user, saying so");
         }
         live.set_live(true, false).unwrap();
         for change in [false, true] {
-            assert!(ask(true, change).await, "a plugin on air");
+            assert!(ask(true, change, false).await, "a plugin on air");
+            assert!(ask(false, change, false).await, "the user on air");
         }
     }
 

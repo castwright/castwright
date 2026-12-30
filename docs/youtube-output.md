@@ -57,7 +57,7 @@ go-live, Castwright reads the YouTube sign-in and the stream key from the keyrin
 finds the key among the signed-in channel's stream keys, and uses that one sign-in for the
 whole go-live: finding or creating the broadcast, putting it on air, live chat and the chat
 feed for plugins, viewer and subscriber counts, polls, stream info, removals and the Super
-Chat backfill. Off air, stream info and `status` read the keyring again on every call, so a
+Chat backfill. Off air, anything that does ask YouTube reads the keyring again first, so a
 switch made while the engine runs needs no restart.
 
 **A sign-in that doesn't own the key refuses YouTube.** Going live with one channel's key and
@@ -88,8 +88,14 @@ booth, the Stream Deck and `GET /live/preflight` run every other check but never
 however often they ask. They repeat what the last go-live found for 30 seconds, while the
 sign-in and keys stay the same. So a key on the wrong channel is refused when you go live, not
 warned about beforehand. Starting the engine doesn't call YouTube either: the channel's name
-shows once you go live or you open stream info. Plugins can't reach YouTube off air at all: they
-get the title that's waiting for the next go-live, and a change they make waits with it.
+shows once you go live.
+
+**Off air, stream info doesn't ask YouTube.** Reading the title shows what's waiting for the next
+go-live, and a change waits with it, whoever makes it. To read or change a broadcast that's already
+open, one made in Studio say, press **Ask YouTube** on the web page at `/`, or send `ask_youtube:
+true` with `stream-info.get` or `.set` (`GET /stream-info?ask_youtube=true`). That spends a few
+units, and only the API token can do it, never a plugin. Up to 0.1.150, your own reads and changes
+asked YouTube every time.
 
 **A long stream can run low on quota.** YouTube allows 10,000 API units a day, and live chat uses
 most of them: a fresh day covers roughly 5.5 hours of full-speed chat (an estimate). Past that,

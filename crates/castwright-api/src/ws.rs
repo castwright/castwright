@@ -12,9 +12,10 @@
 //! [`crate::stats`]), `catalog.get`, `program.get`, `program.switch` {scene, transition?, duration_ms?},
 //! `live.get`, `live.set` {live, end_broadcast?, force?} (refused while preflight finds a fatal
 //! problem, unless `force`), `live.preflight`, `record.pause` and `record.resume` (pause the
-//! running recording and resume it, #71; `live.get` says `recording_paused`, and while recording `recording_ms` and `recording_paused_ms`), `stream-info.get`, `stream-info.set`
-//! {twitch?: {title?, category?, tags?, language?}, youtube?: {title?, description?, privacy?,
-//! tags?}}, `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null},
+//! running recording and resume it, #71; `live.get` says `recording_paused`, and while recording `recording_ms` and `recording_paused_ms`), `stream-info.get`
+//! {ask_youtube?}, `stream-info.set` {twitch?: {title?, category?, tags?, language?}, youtube?:
+//! {title?, description?, privacy?, tags?}, ask_youtube?} (off air, YouTube is asked only with
+//! `ask_youtube`, which needs the API token, #940), `audio.get` (strips and mix buses), `audio.set` {source, volume?, mute?, offset_ms?, sends?: {bus: "pre"|"post"|null},
 //! ducking?: {triggers, enabled?, amount_db?, threshold_db?, attack_ms?, hold_ms?, release_ms?}|null,
 //! filters?: [{type, …}], filters_off?: [{type, …}]}, `audio.filters` (audio filter kinds and
 //! their settings),
@@ -277,7 +278,10 @@ impl AppState {
             "live.youtube-retry" => self.retry_youtube().await,
             "record.pause" => self.pause_recording(true).await,
             "record.resume" => self.pause_recording(false).await,
-            "stream-info.get" => self.get_stream_info(role).await,
+            "stream-info.get" => {
+                let ask = params::<crate::StreamInfoAsk>(p)?.ask_youtube;
+                self.get_stream_info(ask, role).await
+            }
             "stream-info.set" => self.set_stream_info(params(p)?, role).await,
             "accounts.sign-in" => {
                 let crate::accounts::PlatformParams { platform } = params(p)?;

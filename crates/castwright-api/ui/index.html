@@ -257,9 +257,9 @@
         <label data-for="youtube">YouTube description <textarea id="info-description"></textarea></label>
         <label data-for="youtube">YouTube category <input id="info-yt-category" autocomplete="off" placeholder="Science &amp; Technology"></label>
         <label data-for="youtube">YouTube privacy <select id="info-privacy">
-          <option value="public">Public</option><option value="unlisted">Unlisted</option><option value="private">Private</option>
+          <option value="" id="info-privacy-asis" hidden disabled>Leave as it is</option><option value="public">Public</option><option value="unlisted">Unlisted</option><option value="private">Private</option>
         </select></label>
-        <div class="actions"><button type="submit" id="info-save">Save to Twitch</button><span class="note" id="info-note"></span></div>
+        <div class="actions"><button type="submit" id="info-save">Save to Twitch</button><button type="button" id="info-ask" hidden>Ask YouTube</button><span class="note" id="info-note"></span></div>
         <div class="error" id="info-error" role="alert" hidden></div>
       </form>
     </section>
@@ -554,11 +554,19 @@ async function loadInfo() {
 // Show what the platforms say. The fields are only filled when nobody's typing in them; the
 // title and tags come from Twitch when it answers, else from YouTube.
 let infoOk = { twitch: false, youtube: false };
+// YouTube's info as kept for the next go-live (off air, YouTube isn't asked), else null.
+let infoKept = null;
+// The user asked for YouTube's own info while off air: saving goes to YouTube too.
+let infoAsked = false;
 function renderInfo(info, first) {
   const tw = info?.twitch, yt = info?.youtube;
   $("info-section").hidden = !tw && !yt;
   if (!tw && !yt) return;
   infoOk = { twitch: !!tw && !tw.error, youtube: !!yt && !yt.error };
+  infoKept = infoOk.youtube && yt.pending ? yt : null;
+  if (infoKept) infoAsked = false;
+  $("info-privacy-asis").hidden = $("info-privacy-asis").disabled = !infoKept;
+  $("info-ask").hidden = !infoKept;
   const problems = [];
   if (tw?.error) problems.push("Twitch: " + tw.error);
   if (yt?.error) problems.push("YouTube: " + yt.error);
@@ -577,13 +585,13 @@ function renderInfo(info, first) {
     if (infoOk.twitch) $("info-category").value = tw.category || "";
     if (infoOk.youtube) {
       $("info-description").value = yt.description || "";
-      $("info-privacy").value = yt.privacy || "public";
+      $("info-privacy").value = yt.privacy || (infoKept ? "" : "public");
       $("info-yt-category").value = yt.category || "";
     }
     infoEdited = false;
   }
-  $("info-note").textContent = infoOk.youtube && yt.pending
-    ? "No YouTube broadcast yet: YouTube's info is kept for the one going live creates." : "";
+  $("info-note").textContent = infoKept
+    ? "YouTube's info is kept for the next go-live. Anything left blank stays as YouTube has it." : "";
   renderPresets(info.presets || [], to.length > 0);
 }
 
@@ -622,6 +630,24 @@ $("preset-apply").addEventListener("click", async () => {
     $("preset-apply").disabled = false;
   }
 });
+$("info-ask").addEventListener("click", async () => {
+  $("info-error").hidden = true;
+  $("info-ask").disabled = true;
+  $("info-note").textContent = "Asking YouTube…";
+  try {
+    infoAsked = true;
+    const info = await call("stream-info.get", { ask_youtube: true });
+    renderInfo(info, true);
+    if (infoKept) $("info-note").textContent = "No YouTube broadcast yet. " + $("info-note").textContent;
+  } catch (err) {
+    infoAsked = false;
+    $("info-note").textContent = "";
+    $("info-error").textContent = err.message;
+    $("info-error").hidden = false;
+  } finally {
+    $("info-ask").disabled = false;
+  }
+});
 ["info-title", "info-category", "info-tags", "info-description", "info-privacy", "info-yt-category"].forEach((id) =>
   $(id).addEventListener("input", () => { infoEdited = true; }));
 
@@ -632,9 +658,15 @@ $("info").addEventListener("submit", async (e) => {
   const change = {};
   if (infoOk.twitch) change.twitch = { title, category: $("info-category").value.trim(), tags };
   if (infoOk.youtube) {
-    change.youtube = { title, description: $("info-description").value, privacy: $("info-privacy").value, tags };
+    const description = $("info-description").value, privacy = $("info-privacy").value;
+    change.youtube = { title };
+    // Kept for a broadcast this page hasn't seen: blanks mustn't wipe what it has.
+    if (!infoKept || description || infoKept.description) change.youtube.description = description;
+    if (!infoKept || tags.length || infoKept.tags?.length) change.youtube.tags = tags;
+    if (privacy) change.youtube.privacy = privacy;
     const cat = $("info-yt-category").value.trim();
     if (cat) change.youtube.category = cat;
+    if (infoAsked) change.ask_youtube = true;
   }
   $("info-error").hidden = true;
   $("info-save").disabled = true;
