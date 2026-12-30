@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.151](https://github.com/castwright/castwright/compare/v0.1.150...v0.1.151) (2026-12-30)
+
+
+### Bug Fixes
+
+* **youtube:** reading or setting the title off air never calls YouTube ([dd8d8f0](https://github.com/castwright/castwright/commit/dd8d8f018adaaefbb191a0153ebd29bac2b74bd2))
+
 ## [0.1.150](https://github.com/castwright/castwright/compare/v0.1.149...v0.1.150) (2026-12-30)
 
 
