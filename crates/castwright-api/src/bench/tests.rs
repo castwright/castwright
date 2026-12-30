@@ -258,6 +258,18 @@ async fn no_bench_in_the_title_no_answer_until_the_title_changes() {
     assert_eq!(r.info.asked.load(Ordering::Relaxed), asked);
 }
 
+/// Off air, YouTube's title is empty until one's set for the next go-live (#940).
+#[tokio::test]
+async fn an_empty_youtube_title_goes_by_twitchs() {
+    let r = rig(
+        json!({"twitch": {"title": "BENCH: Switch no HDMI"}, "youtube": {"title": "", "pending": true}}),
+        BenchConfig::default(),
+        Whitelist::default(),
+    );
+    feed(&r.data);
+    assert!(ask(&r.api, "youtube", "a", "!volts").await.is_ok());
+}
+
 #[tokio::test]
 async fn only_whitelisted_readings_are_given() {
     // Only the PSU goes on air here.
