@@ -1208,12 +1208,12 @@ how titles get clobbered. A plugin that wants to read them asks `stream-info.get
 Chatwright's `/info` panel isn't offered as a dock under Castwright. It keeps working
 for OBS.
 
-**Off air, a plugin's call never reaches YouTube.** Every YouTube read spends the user's daily
-API quota, so while nothing's live, `stream-info.get` answers a plugin with what's kept for the
+**Off air, stream info never reaches YouTube.** Every YouTube read spends the user's daily
+API quota, so while nothing's live, `stream-info.get` answers with what's kept for the
 next go-live: `"youtube": {"broadcast": null, "pending": true, "title": …}`, with an empty title
 if nothing's been set. A YouTube change through `stream-info.set` is kept the same way and
-applied when the user goes live. Twitch's part is read as usual. On air, both ask YouTube. The
-same goes for any scoped token.
+applied when the user goes live. Twitch's part is read as usual. On air, both ask YouTube. It's
+the same for a plugin, a scoped token and the user's own.
 
 ## 13. Versioning
 

@@ -90,7 +90,7 @@ POST /accounts/youtube/cancel         (WS accounts.cancel {"platform": "youtube"
 ```
 
 `signed_in` is `null` until the engine has looked. `sign_in` holds the waiting code while a
-sign-in is open. No restart needed: off air, the next go-live and stream info use the new
+sign-in is open. No restart needed: off air, the next go-live uses the new
 sign-in. A sign-in changed while you're live waits for the next go-live — the stream keeps the
 channel it went live on (see [One channel per go-live](youtube-output.md#one-channel-per-go-live)).
 
