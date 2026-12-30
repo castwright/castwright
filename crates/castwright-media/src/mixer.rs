@@ -363,6 +363,8 @@ struct BusEntry {
     peak: Meter,
     /// The master gain its output probe applies (0 when muted), shared with that probe.
     gain: Arc<Mutex<f32>>,
+    /// A cue its output probe mixes in, under the master gain (#874).
+    cue: Arc<Mutex<Cue>>,
     live: Option<LiveBus>,
 }
 
@@ -526,10 +528,11 @@ impl MixerControl {
                 mute: spec.mute,
                 peak: new_meter(),
                 gain: Arc::new(Mutex::new(1.0)),
+                cue: Arc::new(Mutex::new(Cue::default())),
                 live: None,
             };
             if let Some(p) = &pipeline {
-                match attach_bus(p, &bus.id, &bus.peak, &bus.gain) {
+                match attach_bus(p, &bus.id, &bus.peak, &bus.gain, &bus.cue) {
                     Ok(live) => bus.live = Some(live),
                     Err(err) => errors.push(err),
                 }
@@ -659,6 +662,18 @@ impl MixerControl {
             .into_iter()
             .find(|b| b.id == bus)
             .ok_or_else(|| format!("no bus `{bus}`"))
+    }
+
+    /// Play the cue in bus `bus` (#874): two short tones, about a third of a second, heard
+    /// in that bus only, under its level. Starting it again while it plays starts it over.
+    /// `false`, and nothing plays, when there's no such bus or it's muted.
+    pub fn cue(&self, bus: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(b) = state.buses.iter().find(|b| b.id == bus && !b.mute) else {
+            return false;
+        };
+        b.cue.lock().unwrap().start();
+        true
     }
 
     /// Put a strip in the headphones, on stream, or both (#480): a post-fader send to the
@@ -905,6 +920,68 @@ impl Duck {
             let (p, at) = *l.lock().unwrap();
             at.elapsed() < LEVEL_FRESH && p > threshold
         })
+    }
+}
+
+/// A headphone cue (#874): two short tones, high then low, mixed into a bus's own F32
+/// stereo audio at 48 kHz. Each tone fades in and out over 5 ms, so it never clicks.
+#[derive(Debug, Default)]
+pub struct Cue {
+    /// Frames played since it started; `None` when it isn't playing.
+    at: Option<u64>,
+}
+
+impl Cue {
+    const RATE: f64 = 48_000.0;
+    /// Peak level: -14 dBFS, clear over music without being a jolt.
+    const LEVEL: f64 = 0.2;
+    const FADE: f64 = 0.005;
+    /// (start, length, Hz), in seconds.
+    const TONES: [(f64, f64, f64); 2] = [(0.0, 0.12, 880.0), (0.2, 0.16, 660.0)];
+
+    /// Start it, or start it over.
+    pub fn start(&mut self) {
+        self.at = Some(0);
+    }
+
+    pub fn playing(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// The cue's length, in frames.
+    pub fn frames() -> u64 {
+        let (start, len, _) = Self::TONES[Self::TONES.len() - 1];
+        ((start + len) * Self::RATE).ceil() as u64
+    }
+
+    /// Its sample `n` frames in.
+    fn sample(n: u64) -> f32 {
+        let t = n as f64 / Self::RATE;
+        for (start, len, hz) in Self::TONES {
+            let x = t - start;
+            if (0.0..len).contains(&x) {
+                let fade = (x / Self::FADE).min((len - x) / Self::FADE).min(1.0);
+                return (Self::LEVEL * fade * (std::f64::consts::TAU * hz * x).sin()) as f32;
+            }
+        }
+        0.0
+    }
+
+    /// Add the next stretch of the cue to interleaved stereo F32 `bytes`.
+    pub fn mix_into(&mut self, bytes: &mut [u8]) {
+        let Some(mut n) = self.at else { return };
+        let end = Self::frames();
+        for frame in bytes.as_chunks_mut::<8>().0 {
+            if n >= end {
+                break;
+            }
+            let v = Self::sample(n);
+            for s in frame.as_chunks_mut::<4>().0 {
+                *s = (f32::from_le_bytes(*s) + v).to_le_bytes();
+            }
+            n += 1;
+        }
+        self.at = (n < end).then_some(n);
     }
 }
 
@@ -1621,6 +1698,7 @@ fn attach_bus(
     id: &str,
     peak: &Meter,
     gain: &Arc<Mutex<f32>>,
+    cue: &Arc<Mutex<Cue>>,
 ) -> Result<LiveBus, String> {
     let err = |e: &dyn std::fmt::Display| format!("bus `{id}`: {e}");
     let caps: gst::Caps = MIX_CAPS.parse().map_err(|e| err(&e))?;
@@ -1676,18 +1754,22 @@ fn attach_bus(
     }
     // The master level, as a probe rather than an element: the bus's chain stays the same
     // shape as Program's. It ramps across a buffer when the level changes, so no clicks.
+    // A cue (#874) is mixed in first, so the bus's level and mute apply to it too.
     if let Some(src) = mix_caps.static_pad("src") {
         let target = gain.clone();
+        let cue = cue.clone();
         let current = Mutex::new(1.0f32);
         src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             let to = *target.lock().unwrap();
             let mut from = current.lock().unwrap();
-            if *from == 1.0 && to == 1.0 {
+            let mut cue = cue.lock().unwrap();
+            if *from == 1.0 && to == 1.0 && !cue.playing() {
                 return gst::PadProbeReturn::Ok;
             }
             if let Some(buf) = info.buffer_mut()
                 && let Ok(mut map) = buf.make_mut().map_writable()
             {
+                cue.mix_into(map.as_mut_slice());
                 ramp_gain(map.as_mut_slice(), *from, to);
             }
             *from = to;
@@ -1807,7 +1889,7 @@ impl Unit for MixerUnit {
         let state = &mut *guard;
         let mut failed = None;
         for b in &mut state.buses {
-            match attach_bus(&pipeline, &b.id, &b.peak, &b.gain) {
+            match attach_bus(&pipeline, &b.id, &b.peak, &b.gain, &b.cue) {
                 Ok(live) => {
                     b.live = Some(live);
                     b.apply();
@@ -1886,6 +1968,93 @@ impl Drop for MixerUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cue's samples, `chunk` frames at a time, from silence.
+    fn cue_samples(cue: &mut Cue, frames: usize, chunk: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(chunk);
+            let mut bytes = vec![0u8; n * 8];
+            cue.mix_into(&mut bytes);
+            out.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c)),
+            );
+            left -= n;
+        }
+        out
+    }
+
+    #[test]
+    fn the_cue_is_two_tones_that_end_quietly() {
+        let mut cue = Cue::default();
+        assert!(!cue.playing());
+        assert_eq!(
+            cue_samples(&mut cue, 480, 480),
+            vec![0.0; 960],
+            "silent until started"
+        );
+        cue.start();
+        let total = Cue::frames() as usize;
+        assert_eq!(total, 17_280, "0.36 s");
+        // In odd-sized buffers, so it carries on across them.
+        let s = cue_samples(&mut cue, total + 1_000, 941);
+        assert!(!cue.playing(), "over after its length");
+        let left: Vec<f32> = s.iter().step_by(2).copied().collect();
+        assert_eq!(
+            left,
+            s.iter().skip(1).step_by(2).copied().collect::<Vec<_>>(),
+            "both ears"
+        );
+        let peak = |a: usize, b: usize| left[a..b].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            (0.19..=0.2).contains(&peak(0, 5_760)),
+            "first tone: {}",
+            peak(0, 5_760)
+        );
+        assert_eq!(peak(5_760, 9_600), 0.0, "a gap between them");
+        assert!((0.19..=0.2).contains(&peak(9_600, total)), "second tone");
+        assert_eq!(peak(total, left.len()), 0.0, "then nothing");
+        // No clicks: each tone starts and ends near zero, and no step is bigger than a sine
+        // at 880 Hz can make.
+        assert!(left[0].abs() < 0.001 && left[5_759].abs() < 0.01);
+        let max_step = left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0f32, f32::max);
+        assert!(max_step < 0.03, "{max_step}");
+    }
+
+    #[test]
+    fn the_cue_adds_to_what_the_bus_carries_and_starts_over_when_cued_again() {
+        let mut cue = Cue::default();
+        cue.start();
+        let mut bytes: Vec<u8> = [0.5f32; 2 * 480]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        cue.mix_into(&mut bytes);
+        let s: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert!(
+            s.iter().all(|&v| (0.3..=0.7).contains(&v)),
+            "the music stays under it"
+        );
+        assert!(s.iter().any(|&v| v != 0.5));
+        cue.start();
+        let again = cue_samples(&mut cue, 480, 480);
+        cue = Cue::default();
+        cue.start();
+        assert_eq!(again, cue_samples(&mut cue, 480, 480), "from the top");
+    }
 
     #[test]
     fn replacing_strips_keeps_the_settings_of_strips_that_stay() {

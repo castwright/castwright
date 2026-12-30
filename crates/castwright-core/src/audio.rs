@@ -38,6 +38,7 @@
 //! device = "alsa_output.usb-Apple_EarPods-00.analog-stereo"
 //! volume = 0.8
 //! modes = { music = "monitor-and-output", alerts = "monitor-and-output" }
+//! muted_talking_cue = true  # a short sound here when you talk into a muted mic (#874)
 //! ```
 //!
 //! The guest send (#484) is a built-in bus for co-streams: a mix-minus for a guest on Discord.
@@ -220,6 +221,10 @@ pub struct Monitor {
     /// Each strip's monitor mode, by source id. Not named: `off`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub modes: BTreeMap<Id, MonitorMode>,
+    /// A short sound in the headphones when "Mic muted: you're talking" goes up (#874). Off
+    /// unless set. Only the headphones hear it, and not while they're muted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted_talking_cue: bool,
 }
 
 impl Default for Monitor {
@@ -229,6 +234,7 @@ impl Default for Monitor {
             volume: 1.0,
             mute: false,
             modes: BTreeMap::new(),
+            muted_talking_cue: false,
         }
     }
 }

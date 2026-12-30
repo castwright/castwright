@@ -577,6 +577,17 @@ What it raises:
 - The data key `mic.muted_talking`, `{"active": bool, "sources": [source id…]}`, for a deck
   key. It's not on the default on-air whitelist: viewers never see it.
 
+It can also play a short sound in your headphones when the warning goes up: two quick tones,
+high then low, about a third of a second. Off unless you turn it on:
+
+```toml
+[audio.monitor]
+muted_talking_cue = true
+```
+
+Only the headphones (the monitor bus) hear it, never Program, so viewers don't. It follows the
+headphones' level, and muted headphones don't get it.
+
 ## When a mic won't open
 
 A Linux audio input (`pipewire-audio`) that keeps failing for the same reason — a wireless

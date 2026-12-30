@@ -736,6 +736,56 @@ fn monitor_modes_put_strips_in_the_headphones_on_stream_or_both() {
 }
 
 #[test]
+fn a_cue_plays_in_the_headphones_only() {
+    let _turn = program_turn();
+    let Some(mic) = fake_source_at("c-mic", 0.05, 440.0) else {
+        return;
+    };
+    let _sources = [Stops(mic)];
+    let ctl = Arc::new(
+        MixerControl::new(vec![Strip::new("c-mic")]).with_buses(vec![BusSpec::new(MONITOR_BUS)]),
+    );
+    let mut mixer = MixerUnit::new(ctl.clone());
+    mixer.start().unwrap();
+    let program = record_program(&mixer);
+    let phones = || bus_peak(&ctl, MONITOR_BUS);
+    assert!(!ctl.cue("nowhere"), "no such bus");
+    assert!(
+        settles(Duration::from_millis(500), || phones() == f64::NEG_INFINITY),
+        "nothing in the headphones yet: {:?}",
+        ctl.buses()
+    );
+    let from = program.lock().unwrap().len();
+    assert!(ctl.cue(MONITOR_BUS));
+    // The cue peaks at 0.2 (-14 dBFS) in the headphones, then they go quiet again.
+    assert!(wait(|| phones() > -16.0), "{:?}", ctl.buses());
+    assert!(
+        settles(Duration::from_millis(500), || phones() == f64::NEG_INFINITY),
+        "the cue ends: {:?}",
+        ctl.buses()
+    );
+    // Program had the mic all along and never the cue: the mic is 0.05.
+    assert!(
+        program_peak_since(&program, from) > 0.04,
+        "the mic on Program"
+    );
+    assert!(
+        program_peak_since(&program, from) < 0.1,
+        "no cue on Program: {}",
+        program_peak_since(&program, from)
+    );
+    // Muted headphones don't get one.
+    ctl.set_bus(MONITOR_BUS, None, Some(true)).unwrap();
+    assert!(!ctl.cue(MONITOR_BUS), "muted");
+    assert!(
+        holds(Duration::from_millis(600), || phones() == f64::NEG_INFINITY),
+        "{:?}",
+        ctl.buses()
+    );
+    mixer.stop();
+}
+
+#[test]
 fn buses_coming_and_going_never_take_the_mix_out_of_playing() {
     let _turn = program_turn();
     let Some(mic) = fake_source("p-mic", 0.5) else {

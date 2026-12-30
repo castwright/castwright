@@ -167,6 +167,14 @@ impl MutedTalking {
     }
 }
 
+/// Whether `notices` raise "Mic muted: you're talking" on some strip: the moment for the
+/// headphone cue, when `[audio.monitor] muted_talking_cue` is on.
+pub fn raised_any(notices: &[Notice]) -> bool {
+    notices
+        .iter()
+        .any(|n| matches!(n, Notice::Alert(a) if a["alert"] == "muted-talking"))
+}
+
 /// [`DATA_KEY`]'s value with `sources` raised.
 pub fn data_value(sources: &[String]) -> Value {
     json!({ "active": !sources.is_empty(), "sources": sources })
@@ -316,6 +324,7 @@ app = "spotify"
         let w = watched(&config(""));
         let (n, data) = rounds(&m, &w, Duration::ZERO, 4, talking, true, true);
         assert_eq!(alerts(&n), ["mic:muted-talking"]);
+        assert!(raised_any(&n), "the moment for the headphone cue");
         assert!(n.contains(&Notice::Strip("mic".into())));
         let alert = n.iter().find_map(|n| match n {
             Notice::Alert(a) => Some(a.clone()),
@@ -335,6 +344,7 @@ app = "spotify"
 
         let (n, data) = rounds(&m, &w, Duration::from_secs(4), 2, talking, false, true);
         assert_eq!(alerts(&n), ["mic:muted-talking-over"]);
+        assert!(!raised_any(&n), "no cue when it's over");
         let over = n.iter().find_map(|n| match n {
             Notice::Alert(a) => Some(a.clone()),
             _ => None,
@@ -343,6 +353,14 @@ app = "spotify"
         assert_eq!(data, [json!({"active": false, "sources": []})]);
         assert_eq!(m.since("mic"), None);
         assert_eq!(m.status_json(), json!([]));
+    }
+
+    #[test]
+    fn the_headphone_cue_is_off_unless_set() {
+        assert!(!config("").audio.monitor.muted_talking_cue);
+        let on = config("[audio.monitor]\nmuted_talking_cue = true\n");
+        assert!(on.audio.monitor.muted_talking_cue);
+        assert!(on.validate().is_empty(), "{:?}", on.validate());
     }
 
     #[test]
