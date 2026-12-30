@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.150](https://github.com/castwright/castwright/compare/v0.1.149...v0.1.150) (2026-12-30)
+
+
+### Features
+
+* **audio:** a headphone cue when you talk into a muted mic ([79cafbb](https://github.com/castwright/castwright/commit/79cafbb81c30e0f565887a36fd572ac325f8ce4e))
+* **audio:** a headphone cue when you talk into a muted mic ([5c3ee73](https://github.com/castwright/castwright/commit/5c3ee733b3afc9bee7052bab84c1c3718cb72109))
+
 ## [0.1.149](https://github.com/castwright/castwright/compare/v0.1.148...v0.1.149) (2026-12-30)
 
 
