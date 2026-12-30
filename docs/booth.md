@@ -782,6 +782,17 @@ Beside it:
 While the scene you're editing is on program, the live picture shows behind the boxes, so you
 can line things up against it.
 
+Any other scene shows its own preview there, redrawn about once a second and a bit softer than
+the live picture. That needs booth 0.1.31 or later; before that, a scene off program is plain
+outlines. The preview never starts a source, so one that isn't running shows its placeholder, or
+nothing. A line under the canvas names it: *Preview (off program). Not live: Camera
+(placeholder)*.
+
+No preview at all? The same line says why:
+
+- **…it needs the engine's full API token** — the booth is connected with a limited token.
+- **…this engine is too old to draw one** — update the engine.
+
 ### Adding a source
 
 **Add…**, under the layer list, opens **Add to the scene** with three ways in:
