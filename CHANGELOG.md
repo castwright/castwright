@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.148](https://github.com/castwright/castwright/compare/v0.1.147...v0.1.148) (2026-12-30)
+
+
+### Features
+
+* **overlays:** the credits show Chatwright's new family logo ([a72924b](https://github.com/castwright/castwright/commit/a72924b9928cfccbd5d32feb3bb7850c665a2c9b))
+* **overlays:** the credits show Chatwright's new family logo ([4f3c75f](https://github.com/castwright/castwright/commit/4f3c75f5c080e814f560473806b3b2a03f5cf939))
+
 ## [0.1.147](https://github.com/castwright/castwright/compare/v0.1.146...v0.1.147) (2026-12-29)
 
 
