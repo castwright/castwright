@@ -756,7 +756,20 @@ mod tests {
             eprintln!(
                 "{codec:?}: sent {sent} frames; one chain decodes to {base_frames}, three to {frames}: {ms:+.2} ms per cut"
             );
-            assert!(ms.abs() <= 25.0, "{codec:?}: {ms:+.2} ms per cut");
+            // The granule check above is the exact one. A decoder's count is looser at a
+            // chain's edges: vorbisdec gives back the tail of the last block whole instead of
+            // trimming it to the final granule, so a cut can add up to one long block (2048
+            // frames, 46 ms at 44.1 kHz), depending on where the cut fell in the block
+            // pattern. +1.5, +14.5 and +26.1 ms have all been seen. opusdec trims exactly.
+            let limit = if codec == RadioCodec::Opus {
+                25.0
+            } else {
+                2048.0 * 1000.0 / f64::from(s.sample_rate)
+            };
+            assert!(
+                ms.abs() <= limit,
+                "{codec:?}: {ms:+.2} ms per cut, over {limit:.1}"
+            );
             assert_eq!(enc.dropped(), 0);
         }
     }

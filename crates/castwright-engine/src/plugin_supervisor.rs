@@ -938,6 +938,19 @@ impl PluginSupervisor {
             moves
                 .into_iter()
                 .filter_map(|(id, state, reason)| {
+                    // A rescan can land between this tick's look at the registry and now. If
+                    // it moved the plugin to a state only discovery sets (found, invalid,
+                    // needs approval), that stands: writing `running` over `needs-approval`
+                    // would make the next tick see an enabled plugin with a new manifest and
+                    // restart it as an update instead of stopping it. The next tick stops it.
+                    if r.get(&id).is_some_and(|p| {
+                        matches!(
+                            p.state,
+                            State::Found | State::Invalid | State::NeedsApproval
+                        )
+                    }) {
+                        return None;
+                    }
                     self.shown.insert(id.clone(), state);
                     r.set_state(&id, state, reason)
                 })
@@ -1096,6 +1109,36 @@ impl castwright_api::plugins::PluginControl for Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use castwright_core::plugins::Registry;
+
+    /// A tick that read the registry before a rescan mustn't publish over what the rescan
+    /// decided: a plugin now waiting for approval stays waiting, not `running` (#556).
+    #[test]
+    fn a_tick_never_writes_over_needs_approval() {
+        let dir = std::env::temp_dir().join(format!("cw-plugin-approval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("echo")).unwrap();
+        std::fs::write(
+            dir.join("echo").join(castwright_core::plugins::MANIFEST),
+            "id = 'echo'\nname = 'Echo'\nversion = '0.1.0'\napi = '1'\n\
+             permissions = ['state:read', 'chat:publish']\n\n[run]\ncommand = 'echo'\n",
+        )
+        .unwrap();
+        let extra: toml::Table =
+            toml::from_str("[plugins.echo]\nenabled = true\ngranted = ['state:read']\n").unwrap();
+        let (registry, problems) = Registry::from_config(Some(dir.clone()), &extra);
+        assert!(problems.is_empty(), "{problems:?}");
+        let registry: SharedPlugins = Arc::new(Mutex::new(registry));
+        let state = || registry.lock().unwrap().get("echo").unwrap().state;
+        assert_eq!(state(), State::NeedsApproval);
+        let api = Api::new(Arc::new(|| serde_json::json!({})), Default::default());
+        let mut sup =
+            PluginSupervisor::new(Config::new("http://127.0.0.1:1"), registry.clone(), api);
+        sup.apply(vec![("echo".into(), State::Running, None)]);
+        assert_eq!(state(), State::NeedsApproval);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_bare_command_is_looked_up_in_the_plugin_folder_first() {
