@@ -81,15 +81,21 @@ channel, and say so if they're asked to sign in again.
 **A reused broadcast says where its settings came from.** The log notes each reused
 broadcast's privacy, latency and monitor stream, and preflight warns, as you go live and
 while live, when it's Unlisted or Private or isn't at the configured `latency`. Those are
-Studio's settings; change them there, or set `privacy` with stream info.
+Studio's settings; change them there, or set `privacy` with stream info. Set off air, it's
+applied as you go live.
 
 Preflight asks YouTube only when you go live, which costs about 4 quota units. Off air, the
 booth, the Stream Deck and `GET /live/preflight` run every other check but never call YouTube,
 however often they ask. They repeat what the last go-live found for 30 seconds, while the
 sign-in and keys stay the same. So a key on the wrong channel is refused when you go live, not
 warned about beforehand. Starting the engine doesn't call YouTube either: the channel's name
-shows once you go live or you open stream info. Plugins can't reach YouTube off air at all: they
-get the title that's waiting for the next go-live, and a change they make waits with it.
+shows once you go live.
+
+**Stream info waits too.** Off air, reading or changing the title never calls YouTube, for you or
+for plugins. You see what's waiting for the next go-live, not what a broadcast set up in Studio
+says, and a change is applied as you go live. Anything you leave blank stays as Studio has it. To
+rename a scheduled broadcast before then, use Studio. Twitch is still read and changed straight
+away.
 
 **A long stream can run low on quota.** YouTube allows 10,000 API units a day, and live chat uses
 most of them: a fresh day covers roughly 5.5 hours of full-speed chat (an estimate). Past that,
@@ -101,4 +107,5 @@ you stream Unlisted). Streaming longer than 6 hours?
 
 **Older engines spend quota off air.** 0.1.130 and older ask YouTube about once a minute while
 the booth is open — around 4,300 of the day's 10,000 units with nothing on air. 0.1.131 fixed
-that, except for plugins; those stop in 0.1.132.
+that, except for plugins; those stop in 0.1.132. Opening or saving stream info off air cost 4 to 7
+units until 0.1.151.

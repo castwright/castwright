@@ -257,7 +257,7 @@
         <label data-for="youtube">YouTube description <textarea id="info-description"></textarea></label>
         <label data-for="youtube">YouTube category <input id="info-yt-category" autocomplete="off" placeholder="Science &amp; Technology"></label>
         <label data-for="youtube">YouTube privacy <select id="info-privacy">
-          <option value="public">Public</option><option value="unlisted">Unlisted</option><option value="private">Private</option>
+          <option value="" id="info-privacy-kept" hidden disabled>Leave as it's set up</option><option value="public">Public</option><option value="unlisted">Unlisted</option><option value="private">Private</option>
         </select></label>
         <div class="actions"><button type="submit" id="info-save">Save to Twitch</button><span class="note" id="info-note"></span></div>
         <div class="error" id="info-error" role="alert" hidden></div>
@@ -554,6 +554,7 @@ async function loadInfo() {
 // Show what the platforms say. The fields are only filled when nobody's typing in them; the
 // title and tags come from Twitch when it answers, else from YouTube.
 let infoOk = { twitch: false, youtube: false };
+let kept = null; // off air, what's waiting for the next go-live's YouTube broadcast
 function renderInfo(info, first) {
   const tw = info?.twitch, yt = info?.youtube;
   $("info-section").hidden = !tw && !yt;
@@ -577,13 +578,16 @@ function renderInfo(info, first) {
     if (infoOk.twitch) $("info-category").value = tw.category || "";
     if (infoOk.youtube) {
       $("info-description").value = yt.description || "";
-      $("info-privacy").value = yt.privacy || "public";
+      // Nothing chosen yet: leave it be, rather than make an Unlisted broadcast Public.
+      $("info-privacy-kept").hidden = $("info-privacy-kept").disabled = !yt.pending || !!yt.privacy;
+      $("info-privacy").value = yt.privacy || (yt.pending ? "" : "public");
       $("info-yt-category").value = yt.category || "";
     }
     infoEdited = false;
   }
-  $("info-note").textContent = infoOk.youtube && yt.pending
-    ? "No YouTube broadcast yet: YouTube's info is kept for the one going live creates." : "";
+  kept = infoOk.youtube && yt.pending ? yt : null;
+  $("info-note").textContent = kept
+    ? "YouTube's info waits for you to go live. Anything left blank stays as it's set up there." : "";
   renderPresets(info.presets || [], to.length > 0);
 }
 
@@ -635,6 +639,14 @@ $("info").addEventListener("submit", async (e) => {
     change.youtube = { title, description: $("info-description").value, privacy: $("info-privacy").value, tags };
     const cat = $("info-yt-category").value.trim();
     if (cat) change.youtube.category = cat;
+    // Off air, or since this was filled in off air, the page hasn't seen the broadcast. A
+    // blank isn't a wish to blank it then, unless there was something waiting here to clear.
+    if (kept || !state.live?.live) {
+      const yt = change.youtube;
+      if (!yt.description && !kept?.description) delete yt.description;
+      if (!tags.length && !kept?.tags?.length) delete yt.tags;
+      if (!yt.privacy) delete yt.privacy;
+    }
   }
   $("info-error").hidden = true;
   $("info-save").disabled = true;
