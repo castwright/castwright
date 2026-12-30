@@ -1,5 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#ffb454"/>
-  <path d="M14 16h24a6 6 0 0 1 6 6v11a6 6 0 0 1-6 6H25l-8 7v-7h-3a6 6 0 0 1-6-6V22a6 6 0 0 1 6-6z" fill="#221c14"/>
-  <path d="M35 32h14a5 5 0 0 1 5 5v7a5 5 0 0 1-5 5h-2v6l-7-6h-5a5 5 0 0 1-5-5v-7a5 5 0 0 1 5-5z" fill="#fff3e0" stroke="#221c14" stroke-width="2.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="1024" height="1024">
+  <!-- chatwright's icon: two chat bubbles, a conversation, its cells lit into a "C".
+       Castwright's and Burnwright's sibling: same tile, glow, cyan and amber, same 4-wide cell grid. -->
+  <defs><radialGradient id="glow" cx="50%" cy="50%" r="55%"><stop offset="0" stop-color="#b55a2a" stop-opacity=".55"/><stop offset=".55" stop-color="#5a1c52" stop-opacity=".45"/><stop offset="1" stop-color="#1e1f26" stop-opacity="0"/></radialGradient></defs>
+  <rect x="4" y="4" width="172" height="172" rx="38" fill="#1e1f26" stroke="#3a3b47" stroke-width="2"/>
+  <rect x="4" y="4" width="172" height="172" rx="38" fill="url(#glow)"/>
+  <g stroke="#8fe3f2" stroke-width="5" stroke-linejoin="round">
+    <path d="M84 22H148A12 12 0 0 1 160 34V88A12 12 0 0 1 148 100H146L156 118L130 100H84A12 12 0 0 1 72 88V34A12 12 0 0 1 84 22Z" fill="#1e1f26" stroke-opacity=".6"/>
+    <path d="M54 46H126A14 14 0 0 1 140 60V128A14 14 0 0 1 126 142H84L60 160V142H54A14 14 0 0 1 40 128V60A14 14 0 0 1 54 46Z" fill="#1e1f26"/>
+  </g>
+  <g>
+    <rect x="61" y="58" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="77" y="58" width="11" height="11" rx="2" fill="#ffb347"/><rect x="93" y="58" width="11" height="11" rx="2" fill="#ffb347"/><rect x="109" y="58" width="11" height="11" rx="2" fill="#ffb347"/>
+    <rect x="61" y="74" width="11" height="11" rx="2" fill="#ffb347"/><rect x="77" y="74" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="93" y="74" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="109" y="74" width="11" height="11" rx="2" fill="#3a3b47"/>
+    <rect x="61" y="90" width="11" height="11" rx="2" fill="#ffb347"/><rect x="77" y="90" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="93" y="90" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="109" y="90" width="11" height="11" rx="2" fill="#3a3b47"/>
+    <rect x="61" y="106" width="11" height="11" rx="2" fill="#ffb347"/><rect x="77" y="106" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="93" y="106" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="109" y="106" width="11" height="11" rx="2" fill="#3a3b47"/>
+    <rect x="61" y="122" width="11" height="11" rx="2" fill="#3a3b47"/><rect x="77" y="122" width="11" height="11" rx="2" fill="#ffb347"/><rect x="93" y="122" width="11" height="11" rx="2" fill="#ffb347"/><rect x="109" y="122" width="11" height="11" rx="2" fill="#ffb347"/>
+  </g>
 </svg>
