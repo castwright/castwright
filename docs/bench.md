@@ -102,7 +102,9 @@ The rules, in the order they're checked:
 
 - **Only on a bench stream.** The stream's title has to have `BENCH` as a whole word, in
   capitals: `BENCH: iPhone 12 no power` counts, `bench day` and `BENCHMARK night` don't. Each
-  platform goes by its own title, or the other's when its own can't be read. Titles are the
+  platform goes by its own title, or the other's when its own can't be read or isn't set. (On
+  engine 0.1.151 a YouTube title that isn't set gets no answers there. Set one, or use a newer
+  engine.) Titles are the
   ones the platforms last gave, read again when they're over five minutes old, and at once when
   the booth changes them. It goes by the title, not by whether you're live, so on Twitch they
   answer off air too.
