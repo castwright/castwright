@@ -588,7 +588,7 @@ muted_talking_cue = true
 Only the headphones (the monitor bus) hear it, never Program, so viewers don't. It follows the
 headphones' level, and muted headphones don't get it.
 
-Needs an engine newer than 0.1.149. It hasn't been tried with real headphones yet.
+Needs engine 0.1.150 or later. It hasn't been tried with real headphones yet.
 
 ## When a mic won't open
 
