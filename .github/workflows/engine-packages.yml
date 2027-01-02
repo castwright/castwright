@@ -210,7 +210,10 @@ jobs:
   macos-universal:
     name: macOS universal tarball
     needs: macos
-    runs-on: macos-latest
+    # Intel, not Apple silicon: it only joins, signs and notarizes, and GitHub often has no
+    # Apple silicon runner free (0.1.151 and 0.1.152 shipped with no macOS package, #948).
+    # Intel runners turn up in seconds. The arm64 build above still needs one.
+    runs-on: macos-15-intel
     env:
       # Booleans as strings: a step's `if` can't read secrets. Never on a pull request, so a
       # PR's code never runs with the certificate.
@@ -265,7 +268,7 @@ jobs:
         run: |
           .pkg/packaging/macos/build-tarball.sh bins/engine-macos-arm64/castwright-engine \
             bins/engine-macos-x86_64/castwright-engine dist
-      - name: The arm64 slice runs from the bundle alone
+      - name: The x86_64 slice runs from the bundle alone
         run: |
           d=$(mktemp -d)
           tar -xzf dist/*.tar.gz -C "$d"
@@ -282,18 +285,21 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  macos-intel-smoke:
-    name: macOS bundle runs on Intel
+  macos-arm64-smoke:
+    name: macOS bundle runs on Apple silicon
     needs: macos-universal
-    # A clean Intel runner: no GStreamer installed, never Rosetta.
-    runs-on: macos-15-intel
+    # A clean Apple silicon runner: no GStreamer installed. Not a gate for publish-macos: the
+    # arm64 binary already ran in its own build, the bundle was just checked on Intel, and
+    # waiting on a second Apple silicon runner is what kept packages off releases (#948).
+    # A failure here still turns the run red.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           name: engine-macos-universal
           path: dist
-      - name: The x86_64 slice runs from the bundle alone
+      - name: The arm64 slice runs from the bundle alone
         run: |
           d=$(mktemp -d)
           tar -xzf dist/*.tar.gz -C "$d"
@@ -329,7 +335,7 @@ jobs:
 
   publish-macos:
     name: attach the macOS bundle to the release
-    needs: [macos-universal, macos-intel-smoke]
+    needs: macos-universal
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     concurrency:
